@@ -80,7 +80,9 @@ impl Going {
         output: &serde_json::Value,
         on: Option<&str>,
     ) -> Option<Self> {
-        let named = |of: &serde_json::Value| of["session_id"].as_str();
+        fn named(of: &serde_json::Value) -> Option<&str> {
+            of["session_id"].as_str()
+        }
         match tool {
             tool if STARTS.contains(&tool) => {
                 Self::of(named(output).or_else(|| output["id"].as_str())?, on, true)

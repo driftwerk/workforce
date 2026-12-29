@@ -648,7 +648,7 @@ impl BossTurn {
                         .about
                         .as_deref()?
                         .strip_prefix("item:")?
-                        .parse()
+                        .parse::<Uuid>()
                         .ok()
                 }),
         );
