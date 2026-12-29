@@ -6565,10 +6565,17 @@ impl Desk {
         };
         let model = model.as_deref();
         let mut env = self.with_added(&self.0.state.lock().session_env.clone());
+        // Its account may have been removed while it ran on under the hub
+        // before this one, its move to another forgotten with that hub.
+        let account =
+            crate::engine_accounts::still_kept(&self.0.state.lock().accounts, r.engine, r.account);
+        if account != r.account {
+            self.change(r.id, |r, _| r.account = account);
+        }
         // Read only now; it reaches the CLI on a descriptor, never in an
         // environment ([`crate::token_pipe`]).
-        let account_token = match r.account {
-            Some(_) => self.account_token(r.engine, r.account).await?,
+        let account_token = match account {
+            Some(_) => self.account_token(r.engine, account).await?,
             // No sign-in of the CLI's own here: on an account, kept as the
             // session's so its plan readings and switches are that account's.
             None => match self.instead_of_own(r.engine).await? {

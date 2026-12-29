@@ -560,7 +560,7 @@ async fn a_resume_that_fails_undoes_only_what_it_changed() {
     .await;
 }
 
-/// Nobody waits to hear whether [`Desk::forget`]'s removal was written.
+/// Whoever may still hear of it, it is kept, and they hear it once it is.
 #[tokio::test]
 async fn a_refused_removal_is_written_once_it_can_be() {
     with_test_pool(build_pool, |pool| async move {
@@ -568,12 +568,16 @@ async fn a_refused_removal_is_written_once_it_can_be() {
         let (d, id) = watched(&pool, dir.path()).await;
 
         refuse_deletes(&pool).await;
-        d.forget(id).await.unwrap();
+        let written = d
+            .forget_as(id, None, Memory::Forget, |_, _| Ok(()))
+            .await
+            .unwrap();
         assert!(!d.flush(Duration::from_secs(5)).await);
         assert!(kept_name(&d, id).await.is_some(), "refused");
         allow(&pool).await;
         assert!(d.flush(Duration::from_secs(5)).await);
         assert_eq!(kept_name(&d, id).await, None);
+        written.await.expect("told it is written");
     })
     .await;
 }

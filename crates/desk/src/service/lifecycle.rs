@@ -584,22 +584,44 @@ impl Desk {
         if deleting {
             // Only once the removal is written: a transcript never goes
             // while the registry could still bring the session back.
-            if Self::removal_written(&mut written).await {
-                transcripts = self.delete_transcripts(&r, &files);
-            } else {
-                tracing::warn!(%id, "a removed session's transcript stays until the registry has written its removal");
-                let desk = self.clone();
-                tokio::spawn(async move {
-                    if written.await.is_ok() {
-                        desk.delete_transcripts(&r, &files);
-                    }
-                });
+            match tokio::time::timeout(super::persist::NOW_WAIT, &mut written).await {
+                Ok(Ok(())) => transcripts = self.delete_transcripts(&r, &files),
+                Ok(Err(_)) => {
+                    tracing::warn!(%id, "a removed session's transcript stays: the session is there again");
+                }
+                Err(_) => {
+                    tracing::warn!(%id, "a removed session's transcript stays until the registry has written its removal");
+                    let desk = self.clone();
+                    tokio::spawn(async move {
+                        if written.await.is_ok() {
+                            desk.delete_transcripts_late(&r, &files).await;
+                        }
+                    });
+                }
             }
         }
         Ok(Removed {
             removed: 1,
             transcripts,
         })
+    }
+
+    /// [`Self::delete_transcripts`], long after it was seen not to run:
+    /// looked at again, as it may run anywhere by now.
+    async fn delete_transcripts_late(&self, r: &SessionRecord, files: &[Doomed]) {
+        let elsewhere = match r.engine {
+            Engine::Claude => self.running_elsewhere().await,
+            _ => Ok(HashSet::new()),
+        };
+        let runs = match (&elsewhere, r.cli_session_id.as_deref()) {
+            (Ok(elsewhere), Some(cli)) => elsewhere.contains(cli) || self.cli_runs(r.engine, cli),
+            _ => true,
+        };
+        if runs {
+            tracing::warn!(id = %r.id, "a removed session's transcript stays: its conversation runs again, or it couldn't be told");
+            return;
+        }
+        self.delete_transcripts(r, files);
     }
 
     /// Deletes `files`, `r`'s transcript, unless its CLI session came back
@@ -946,7 +968,7 @@ impl Desk {
             cwd: r.cwd.clone(),
             hidden_at: Utc::now(),
         };
-        let mut written = self
+        let written = self
             .forget_as(id, Some(hidden), Memory::Keep, |st, now| {
                 if now.state != SessionState::Closed || st.live.contains_key(&id) {
                     return Err(DeskError::Conflict(
@@ -956,7 +978,7 @@ impl Desk {
                 Ok(())
             })
             .await?;
-        if !Self::removal_written(&mut written).await {
+        if !Self::removal_written(written).await {
             tracing::warn!(%id, "a session's removal isn't written yet: until it is, a restart of the hub brings it back closed");
             kept.unwritten = true;
         }

@@ -200,9 +200,9 @@ impl Desk {
         }
     }
 
-    /// Whether a removal is written by now, as `written` hears. One that
-    /// isn't is still tried until it is, and `written` hears it then.
-    pub(super) async fn removal_written(written: &mut oneshot::Receiver<()>) -> bool {
+    /// Whether a removal is written in time, as `written` hears. One that
+    /// isn't is still tried until it is.
+    pub(super) async fn removal_written(written: oneshot::Receiver<()>) -> bool {
         matches!(tokio::time::timeout(NOW_WAIT, written).await, Ok(Ok(())))
     }
 
