@@ -503,6 +503,22 @@ Make audio on your own accounts. The finished file is saved as an artifact and p
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 
+#### Seedream
+
+Make and edit images with ByteDance's Seedream, on your own accounts. Accounts, live model lists, defaults and charges work as for ElevenLabs and Fish Audio above.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `seedream` |
+| Makes | `seedream.image`: an image from words, or an edit of the images in `images` (artifact ids) |
+| Reads | `seedream.workspaces`, `seedream.models` |
+| Required credential | `skills/seedream/workspaces/<name>/api_key` |
+| Default model | `image_model` beside the key |
+| Optional | `region`: where the key was made, `asia` (the usual), `eu` or `china` |
+| Default policy | `allow` |
+
+Seedream is served by ByteDance's ModelArk. Make a key in the [BytePlus console](https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey), and activate each model there before using it: a listed model that isn't activated is refused, at no charge. A key works in the region it was made in. ModelArk marks images as AI-generated unless told not to; `watermark: true` keeps the mark.
+
 ## External Skills
 
 External skills are directory-based packages containing a `SKILL.md` file. They can be installed from git repositories or local paths, and provide agent instructions and tool declarations.

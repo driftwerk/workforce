@@ -1,0 +1,188 @@
+//! Seedream: images from words, and edits of images, on the person's own
+//! ModelArk accounts ([`super::model_ark`]).
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use eyre::{bail, Result};
+use futures::FutureExt;
+use reqwest::Method;
+use serde_json::{json, Value};
+
+use super::media::account::{Access, Service, Trouble};
+use super::media::stage::Media;
+use super::media::tools::{finish_all, given, needed, object, text, Connector, Spec};
+use super::media::Kind;
+use super::model_ark::{self, Family};
+use crate::definition::SkillDefinition;
+
+const FAMILY: Family = Family {
+    name: "Seedream",
+    word: "seedream",
+    domain: "ImageGeneration",
+    makes: "images",
+};
+
+pub static SERVICE: Service = Service {
+    id: "seedream",
+    name: "Seedream",
+    hosts: model_ark::HOSTS,
+    makes: &[("images", "image_model")],
+    only_listed: false,
+    sign: |request, key| request.bearer_auth(key),
+    list: |access| model_ark::list(access, &FAMILY).boxed(),
+    check: |access| model_ark::check(access).boxed(),
+};
+
+pub static CONNECTOR: Connector = Connector {
+    service: &SERVICE,
+    about: "Images and image edits from ByteDance's Seedream, on your own accounts",
+    workspaces_tool: "seedream.workspaces",
+    models_tool: "seedream.models",
+    specs,
+};
+
+pub const READ_TOOLS: &[&str] = &["seedream.workspaces", "seedream.models"];
+
+/// Makes something the account is charged for.
+pub const WRITE_TOOLS: &[&str] = &["seedream.image"];
+
+pub fn definition() -> SkillDefinition {
+    super::media::tools::definition(&CONNECTOR)
+}
+
+/// A set of large images is one held-open request.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// The most images any model takes to work from, and makes at once.
+const MAX_INPUTS: usize = 14;
+const MAX_SET: u64 = 15;
+
+fn specs() -> Vec<Spec> {
+    vec![Spec {
+        name: "seedream.image",
+        description: "Make an image from `prompt` with Seedream, or edit or combine the images \
+                      in `images`, and deliver it to the chat. Each image is charged to the \
+                      account. For an edit, say in `prompt` what to change and what to keep.",
+        schema: object(
+            json!({
+                "prompt": { "type": "string", "description": "What to make or change. Say the shape here (e.g. 'wide 16:9') unless `size` gives pixels." },
+                "images": {
+                    "type": "array", "items": { "type": "string" }, "maxItems": MAX_INPUTS,
+                    "description": "Artifact ids (art_…) of images to edit or work from. The newer models take up to 10.",
+                },
+                "size": { "type": "string", "description": "A size the model has (1K, 1.5K, 2K, 3K or 4K) or pixels like 2048x1152. Omit for its usual size." },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Omit for the model's usual one; Seedream 4.5 and older only make jpeg." },
+                "background": { "type": "string", "enum": ["auto", "transparent", "opaque"], "description": "transparent needs png and a 5.0-pro or newer model" },
+                "set": { "type": "integer", "minimum": 2, "maximum": MAX_SET, "description": "Up to this many related images from one request, each charged. Only 5.0-lite, 4.5 and 4.0 can." },
+                "watermark": { "type": "boolean", "description": "Mark the image as AI-generated in its corner. Default false." },
+            }),
+            &["prompt"],
+        ),
+        paid: true,
+        run: |a, i| image(a, i).boxed(),
+    }]
+}
+
+async fn image(access: Access, input: Value) -> Result<Value> {
+    let prompt = needed(&input, "prompt")?.to_string();
+    let ids: Vec<String> = match &input["images"] {
+        Value::Null => Vec::new(),
+        Value::Array(all) => all
+            .iter()
+            .map(|v| v.as_str().or(v["artifact_id"].as_str()).map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| eyre::eyre!("images is a list of artifact ids"))?,
+        _ => bail!("images is a list of artifact ids"),
+    };
+    if ids.len() > MAX_INPUTS {
+        bail!("Seedream works from at most {MAX_INPUTS} images");
+    }
+    let images = model_ark::images(&ids)?;
+    let model = access.choose("images", text(&input, "model")).await?;
+
+    let mut body = given(&input, &["size", "background"]);
+    body.insert("model".into(), json!(model));
+    body.insert("prompt".into(), json!(prompt));
+    // The images come in the answer itself, so nothing is fetched after.
+    body.insert("response_format".into(), json!("b64_json"));
+    body.insert("watermark".into(), json!(input["watermark"] == true));
+    if let Some(format) = text(&input, "format") {
+        body.insert("output_format".into(), json!(format));
+    }
+    match images.len() {
+        0 => {}
+        1 => {
+            body.insert("image".into(), json!(images[0]));
+        }
+        _ => {
+            body.insert("image".into(), json!(images));
+        }
+    }
+    if let Some(set) = input["set"].as_u64().filter(|n| *n > 1) {
+        body.insert("sequential_image_generation".into(), json!("auto"));
+        body.insert(
+            "sequential_image_generation_options".into(),
+            json!({ "max_images": set.min(MAX_SET) }),
+        );
+    }
+    let request = access
+        .request(Method::POST, "/images/generations")
+        .json(&body);
+    let answer = access.make_json(request, PATIENCE).await?;
+    let (made, failed) = files(&answer)?;
+    let mut out = finish_all(&access, "seedream.image", &model, &input, &prompt, made)?;
+    if !failed.is_empty() {
+        out["not_made"] = json!(failed);
+    }
+    Ok(out)
+}
+
+/// The images `answer` carries, and why each other one of a set isn't here.
+fn files(answer: &Value) -> Result<(Vec<Media>, Vec<String>)> {
+    let mut made = Vec::new();
+    let mut missing = Vec::new();
+    // One that was made, and charged for, and can't be used.
+    let mut lost = false;
+    for one in answer["data"].as_array().into_iter().flatten() {
+        match one["b64_json"].as_str() {
+            Some(b64) => match decoded(b64) {
+                Ok(media) => made.push(media),
+                Err(why) => {
+                    lost = true;
+                    missing.push(why.to_string());
+                }
+            },
+            None => {
+                let why = one["error"]["message"].as_str();
+                missing.push(why.unwrap_or("no reason given").chars().take(400).collect());
+            }
+        }
+    }
+    if !made.is_empty() {
+        return Ok((made, missing));
+    }
+    Err(match missing.first() {
+        Some(why) if !lost => Trouble::Refused {
+            status: 200,
+            code: None,
+            message: format!("Seedream made no image: {why}"),
+        },
+        Some(why) => Trouble::Unclear(format!("Seedream: {why}")),
+        None => Trouble::Unclear("Seedream's answer held no image".to_string()),
+    }
+    .into())
+}
+
+fn decoded(b64: &str) -> Result<Media> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| eyre::eyre!("an image couldn't be read"))?;
+    if bytes.len() > Kind::Image.max_bytes() {
+        bail!("an image is too large to keep");
+    }
+    let mime = Kind::Image.check(&bytes)?;
+    Ok(Media { bytes, mime })
+}
+
+#[cfg(test)]
+mod tests;

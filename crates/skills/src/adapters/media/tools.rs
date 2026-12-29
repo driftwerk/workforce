@@ -241,9 +241,30 @@ pub fn finish(
     asked: &str,
     media: Media,
 ) -> Result<Value> {
-    let staged = stage::stage(tool, &stem(input, asked), media)
+    finish_all(access, tool, model, input, asked, vec![media])
+}
+
+/// [`finish`] for several files made by one request.
+pub fn finish_all(
+    access: &Access,
+    tool: &str,
+    model: &str,
+    input: &Value,
+    asked: &str,
+    made: Vec<Media>,
+) -> Result<Value> {
+    let stem = stem(input, asked);
+    let several = made.len() > 1;
+    let staged = made
+        .into_iter()
+        .enumerate()
+        .map(|(i, media)| match several {
+            true => stage::stage(tool, &format!("{stem}-{}", i + 1), media),
+            false => stage::stage(tool, &stem, media),
+        })
+        .collect::<Result<Vec<_>>>()
         .map_err(|e| Trouble::Unclear(format!("It was made, but {e}")))?;
-    let mut out = stage::answer(&[staged], input["deliver"] != false);
+    let mut out = stage::answer(&staged, input["deliver"] != false);
     out["model"] = json!(model);
     out["workspace"] = json!(access.account);
     Ok(out)

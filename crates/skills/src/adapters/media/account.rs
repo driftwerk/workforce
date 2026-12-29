@@ -27,6 +27,8 @@ use crate::adapters::utils::{retry_after_secs, InstancePaths};
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_CHARS: usize = 400;
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
+/// An answer that carries the files themselves, in base64.
+const MAX_FILES_JSON_BYTES: usize = 192 * 1024 * 1024;
 
 /// What tells one provider's connector from another's.
 pub struct Service {
@@ -408,6 +410,21 @@ impl Access {
         Ok((Media { bytes, mime }, headers))
     }
 
+    /// [`Self::make`] where the answer is JSON.
+    pub async fn make_json(
+        &self,
+        request: RequestBuilder,
+        patience: Duration,
+    ) -> Result<Value, Trouble> {
+        let name = self.service.name;
+        let response = self.make(request, patience).await?;
+        let bytes = body(response, MAX_FILES_JSON_BYTES)
+            .await
+            .map_err(|why| Trouble::Unclear(format!("{name}: {why}")))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Trouble::Unclear(format!("{name}: its answer couldn't be read")))
+    }
+
     /// `response` when it is a success; `paid` says a server error leaves
     /// open whether something was made.
     async fn settled(&self, response: Response, paid: bool) -> Result<Response, Trouble> {
@@ -432,6 +449,12 @@ impl Access {
             _ => format!("{name} refused this ({}): {said}", status.as_u16()),
         };
         Err(match status.as_u16() {
+            // A limit the person set there, which waiting doesn't lift.
+            429 if code.as_deref() == Some("SetLimitExceeded") => Trouble::Refused {
+                status: 429,
+                code,
+                message,
+            },
             429 => Trouble::Limited(RateLimitedError::new(
                 format!("{name} is limiting this account: {said}"),
                 retry,
