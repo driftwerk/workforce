@@ -779,49 +779,58 @@ fn open_again(opened: &[WorkItem]) -> String {
 }
 
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
-/// is closed, main told only of the person's words when ending it opens the
-/// ask again, as it was never answered; else ended, its request main's
-/// again, and its family woken to tell the person and start it again if it
-/// should, unless its end leaves main the words of that request, which main
-/// alone then answers ([`asks::left_to_main`]). Each request it marked done
-/// and never answered, of words it isn't left with, as main heard them or an
-/// earlier turn of its did, is opened again first ([`left_unanswered`]), and
-/// its family woken for those too. Left be when it was started again
-/// meanwhile.
+/// is closed, unless ending it opens the ask again, as it was never
+/// answered; else ended, its request main's again, and its family woken to
+/// tell the person and start it again if it should, or told that main alone
+/// answers it when main is left words to answer it by
+/// ([`asks::main_answers`]). Each request it marked done and never answered,
+/// of words it isn't left with, as main heard them or an earlier turn of its
+/// did, is opened again first ([`left_unanswered`]), and its family woken
+/// for those too. Left be when it was started again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
     // Opened before the helper ends: a hub that stops between the two leaves
     // it at work on an open ask, never one closed unanswered.
-    let opened = left_unanswered(store, helper).await?;
+    let mut opened = left_unanswered(store, helper).await?;
     let own = ask_of(store, helper).await?;
     let closed = own.as_ref().filter(|a| !a.state.is_open());
     // Read before the helper ends, which is done with its words.
-    let words_left = match &own {
-        Some(ask) => asks::left_to_main(store, ask, helper.id).await?,
+    let main_answers = match &own {
+        Some(ask) => asks::main_answers(store, ask, helper.id).await?,
         None => false,
     };
+    let mains = own.as_ref().filter(|_| main_answers);
     if let Some(answered) = closed {
-        if opened.is_empty() && !words_left {
+        if opened.is_empty() && mains.is_none() {
             return finished(bosses, helper, answered).await;
         }
-        if !words_left {
+        if mains.is_none() {
             told_main(bosses, helper, answered).await?;
         }
     }
     if !ended(bosses, helper).await? {
         return Ok(());
     }
-    let its_own = closed.is_none() && !words_left;
-    if its_own || !opened.is_empty() {
-        let first = open_again(&opened);
-        let said = match its_own {
-            false => format!("{first}{error}."),
-            true => format!(
-                "{first}{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
-            ),
-        };
-        channels::tell_main(bosses, helper, Event::Failing, &helper.latest_turn(), &said).await?;
-    }
+    opened.retain(|a| mains.is_none_or(|own| own.id != a.id));
+    let first = open_again(&opened);
+    // The error comes last, as only the start of what is said is shown.
+    let said = match (mains, closed) {
+        (Some(ask), _) => format!(
+            "Only main answers ask {}, whose words it has. {first}{error}.",
+            work::handle(ask.id)
+        ),
+        (None, Some(_)) => format!("{first}{error}."),
+        (None, None) => {
+            let named = own
+                .as_ref()
+                .map(|a| format!(" (ask {})", work::handle(a.id)))
+                .unwrap_or_default();
+            format!(
+                "{first}Its request is yours again{named}: tell the person, and start a helper on it again with {NAME} start if it should go on. {error}."
+            )
+        }
+    };
+    channels::tell_main(bosses, helper, Event::Failing, &helper.latest_turn(), &said).await?;
     if let Some(ask) = own {
         logged(helper.root(), helper, &ask, "helper failed");
     }

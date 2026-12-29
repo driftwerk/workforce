@@ -734,13 +734,16 @@ async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
 }
 
 /// The request a helper was started on is said to main one way as it fails:
-/// done when it answered it, and only as the person's words to answer when
-/// it marked it done and never did.
+/// done when it answered it, and as the person's words, main's alone to
+/// answer, when it marked it done and never did.
 #[tokio::test]
 async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
     for (shown, hears) in [
-        (asks::HELPER_ANSWERED, Event::Answered),
-        ("PR 12 merged", Event::Wrote),
+        (asks::HELPER_ANSWERED, vec![Event::Answered.as_str()]),
+        (
+            "PR 12 merged",
+            vec![Event::Wrote.as_str(), Event::Failing.as_str()],
+        ),
     ] {
         let f = family().await;
         let store = f.bosses.store.as_ref();
@@ -767,20 +770,24 @@ async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
             .unwrap();
 
         let told = store.pending(f.main.id, 50).await.unwrap();
-        let told: Vec<&str> = told
+        let events: Vec<&str> = told
             .iter()
             .filter_map(|n| channels::event_of(&n.notice.dedupe))
             .map(|event| event.as_str())
             .collect();
-        assert_eq!(told, [hears.as_str()], "said once: {shown}");
+        assert_eq!(events, hears, "said once: {shown}");
+        let mains = told
+            .iter()
+            .any(|n| n.notice.text.contains("Only main answers ask "));
+        assert_eq!(mains, shown != asks::HELPER_ANSWERED, "{shown}: {told:?}");
     }
 }
 
 /// A helper failed before it was done with the words it was started on: they
-/// are main's to answer, and only main's, so its family is told nothing else
-/// of that request, though told of another it marked done unanswered.
+/// are main's to answer, and only main's, so its family is told so first,
+/// then of another it marked done unanswered, and of why it failed.
 #[tokio::test]
-async fn a_request_whose_words_a_failed_helper_left_main_is_said_to_main_alone() {
+async fn a_request_whose_words_a_failed_helper_left_main_is_main_s_alone_to_answer() {
     for another in [false, true] {
         let f = family().await;
         let store = f.bosses.store.as_ref();
@@ -801,35 +808,100 @@ async fn a_request_whose_words_a_failed_helper_left_main_is_said_to_main_alone()
                 .await;
         }
 
-        // Short, so nothing said after it is cut off.
+        // Short, so nothing said is cut off.
         let told = f.told_once(&helper, "turn-1", "its model failed").await;
 
-        let wrote: Vec<&str> = told
-            .iter()
-            .filter(|(e, _)| *e == Event::Wrote)
-            .map(|(_, said)| said.as_str())
-            .collect();
-        assert!(
-            matches!(wrote.as_slice(), [said] if said.contains(&work::handle(own))),
-            "main told their words once: {told:?}"
+        let [(Event::Wrote, wrote), (Event::Failing, said)] = told.as_slice() else {
+            panic!("told their words once, and once that it failed: {told:?}");
+        };
+        assert!(wrote.contains(&work::handle(own)), "{wrote}");
+        let mains = format!(
+            "Only main answers ask {}, whose words it has.",
+            work::handle(own)
         );
-        let rest: Vec<&str> = told
-            .iter()
-            .filter(|(e, _)| *e != Event::Wrote)
-            .map(|(_, said)| said.as_str())
-            .collect();
-        assert_eq!(rest.len(), usize::from(another), "{told:?}");
-        for said in rest {
-            assert!(said.contains(&work::handle(other)), "{said}");
-            assert!(
-                !said.contains("Its request is yours again") && !said.contains(&work::handle(own)),
-                "{said}"
-            );
-        }
+        assert!(said.contains(&mains), "{said}");
+        assert!(!said.contains("Its request is yours again"), "{said}");
+        assert!(said.contains("its model failed"), "{said}");
+        assert_eq!(said.contains(&work::handle(other)), another, "{said}");
         let owed = store.item(own).await.unwrap().unwrap();
         assert!(asks::unreplied(&owed), "{owed:?}");
         assert_eq!(owed.held_by, None, "main's");
     }
+}
+
+/// The person's reply under an older request started a helper on it, which
+/// failed before it was done with the reply: main has the reply to answer,
+/// so main alone answers the request too, which comes back to it later. One
+/// left waiting comes back by nothing, so the helper's family is told of it.
+#[tokio::test]
+async fn an_older_request_is_main_s_alone_while_it_has_a_reply_on_it_to_answer() {
+    for state in [ItemState::Open, ItemState::Done, ItemState::Waiting] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let parent = person::row_id(f.main.id, "m1");
+        let own = store
+            .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+            .await
+            .unwrap()
+            .id;
+        let helper = f.reply(&parent, "m2", "Any luck?").await.unwrap();
+        assert_eq!(helper.child.as_ref().and_then(|k| k.helps()), Some(own));
+        f.gives_all(&helper, "turn-1").await;
+        match state {
+            ItemState::Done => {
+                f.on_it_then(&helper, own, state, Some("its index is missing"))
+                    .await
+            }
+            ItemState::Waiting => {
+                let held = store.item(own).await.unwrap().unwrap();
+                let waiting = WorkItem {
+                    state,
+                    waits_on: Some("its own work".into()),
+                    ..held
+                };
+                store.save_item(&waiting).await.unwrap().unwrap();
+            }
+            _ => {}
+        }
+
+        // Short, so nothing said is cut off.
+        let told = f.told_once(&helper, "turn-1", "its model failed").await;
+
+        let [(Event::Wrote, wrote), (Event::Failing, said)] = told.as_slice() else {
+            panic!("{state:?}: told the reply once, and once that it failed: {told:?}");
+        };
+        let reply = work::handle(f.ask_of(&parent, "m2"));
+        assert!(wrote.contains(&reply), "{state:?}: {wrote}");
+        let own_said = work::handle(own);
+        let mains = said.contains(&format!("Only main answers ask {own_said},"));
+        let again = said.contains(&format!("Its request is yours again (ask {own_said})"));
+        let waits = state == ItemState::Waiting;
+        assert_eq!((mains, again), (!waits, waits), "{state:?}: {said}");
+        assert!(!said.contains("Answer each"), "{state:?}: {said}");
+        asks::after_turn(store, &f.main).await.unwrap();
+        let back = store.item(own).await.unwrap().unwrap();
+        assert!(back.state.is_open() && back.held_by.is_none(), "{back:?}");
+        assert_eq!(back.carry_at.is_some(), !waits, "back to main: {back:?}");
+    }
+}
+
+/// What a failed helper's family is told names its request, and what to do
+/// of it, whatever the length of the error it failed with.
+#[tokio::test]
+async fn a_failed_helper_s_request_is_named_before_why_it_failed() {
+    let f = family().await;
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+
+    let told = f.told_once_failed(&helper, "turn-1").await;
+
+    let [(Event::Failing, said)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let named = format!(
+        "Its request is yours again (ask {}): tell the person",
+        work::handle(ask.id)
+    );
+    assert!(said.contains(&named), "{said}");
 }
 
 /// Main heard the person's words itself and started a helper on them, so

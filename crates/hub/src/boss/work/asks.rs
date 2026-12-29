@@ -204,6 +204,32 @@ pub(crate) async fn left_to_main(store: &dyn BossStore, ask: &WorkItem, id: Uuid
             .is_some_and(|n| n.state != NoticeState::Done))
 }
 
+/// Whether main alone answers `ask`, the request the child `id` is on, once
+/// `id` ends: that end leaves main the words it is of ([`left_to_main`]), or
+/// others of the person's to `id`, which may ask after it. One of main's own
+/// then comes back to main as it carries on, so only one that does
+/// ([`stalled`]) is left to it so.
+pub(crate) async fn main_answers(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    Ok(left_to_main(store, ask, id).await? || (stalled(ask) && leaves_words(store, id).await?))
+}
+
+/// Whether the end of the child `id` leaves main any of the person's words
+/// to answer: words `id` isn't done with, still owed them
+/// ([`no_longer_owed`]).
+async fn leaves_words(store: &dyn BossStore, id: Uuid) -> Result<bool> {
+    let since = store.now().await? - GIVEN_WITHIN;
+    for n in store.person_words(id, since).await? {
+        if n.notice.kind != NoticeKind::Person || n.state == NoticeState::Done {
+            continue;
+        }
+        let ask = store.item(ask_id(id, &n.notice.dedupe)).await?;
+        if ask.is_none_or(|a| !no_longer_owed(&a, id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the end of the child `id` opens `ask`, closed, again, as it
 /// leaves main the words it is of ([`left_to_main`]).
 pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
