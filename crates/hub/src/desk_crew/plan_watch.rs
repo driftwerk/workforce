@@ -62,7 +62,7 @@ use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
 
-use workforce_desk::plan::{PrRef, ReviewOf};
+use workforce_desk::plan::{PrRef, ReviewLink, ReviewOf};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
@@ -1534,7 +1534,15 @@ impl CrewHub {
                 // Given up on, its boss is told, and Desk is done with it:
                 // nothing holds it open any more.
                 Err(Unrecorded::No(why)) => {
-                    if self.record_failed(r.id) {
+                    let gave_up = self.record_failed(r.id);
+                    // Kept as clean, and still to be told: failing to read it
+                    // again, however often, doesn't lose that. The tries
+                    // counted here only space those reads out.
+                    if self.clean_waits(&l, head).await {
+                        tracing::info!(session = %r.id, %why, "a clean review still to be told couldn't be read again");
+                        continue;
+                    }
+                    if gave_up {
                         tell(format!(
                             "{key}: Desk couldn't record its review {} after {RECORD_TRIES} tries ({why}): record it with crew.record_review while it is open, or close it.",
                             r.label()
@@ -1544,6 +1552,18 @@ impl CrewHub {
                     tracing::info!(session = %r.id, %why, "a review wasn't recorded");
                 }
             }
+        }
+    }
+
+    /// Whether review `l` of `head` was kept as clean, and its work's
+    /// session still waits to be told so. What can't be read may be.
+    async fn clean_waits(&self, l: &ReviewLink, head: &str) -> bool {
+        if l.for_session.is_none() {
+            return false;
+        }
+        match self.desk.store().pr_review_by(l.session, &l.pr, head).await {
+            Ok(kept) => kept.is_some_and(|r| r.clean),
+            Err(_) => true,
         }
     }
 

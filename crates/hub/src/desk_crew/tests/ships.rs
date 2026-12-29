@@ -1322,6 +1322,62 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
     .await;
 }
 
+/// VEL-88: a clean review kept while the person drives its session outlasts
+/// a GitHub that can't be read, however often: it is told once they hand
+/// the session back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let web = implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        d.drive(web.id).await.unwrap();
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        eventually("its verdict kept", async || {
+            let kept = d.store().pr_review_by(review.id, &pr, &head).await;
+            kept.unwrap().filter(|r| r.clean).map(|_| ())
+        })
+        .await;
+
+        gh.down.store(true, Ordering::SeqCst);
+        eventually("GitHub not read five times", async || {
+            (crew.plan_watch.lock().tries(review.id) == 5).then_some(())
+        })
+        .await;
+        // And once more, as long after as its tries are ever apart.
+        past_its_tries(&crew).await;
+        let link = d.store().pr_review_of(review.id).await.unwrap().unwrap();
+        assert!(!link.settled && !link.recorded, "{link:?}");
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
+
+        gh.down.store(false, Ordering::SeqCst);
+        d.hand_back(web.id).await.unwrap();
+        told_of(&d, web.id, "is clean").await;
+        eventually("its review recorded", async || {
+            let link = d.store().pr_review_of(review.id).await.unwrap();
+            link.unwrap().recorded.then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
 /// VEL-88: a clean review its session can't be told of is left to its boss
 /// after a few tries, once: with that not kept yet, only keeping it is
 /// tried again.
