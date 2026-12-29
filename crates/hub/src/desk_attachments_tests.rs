@@ -233,7 +233,7 @@ pub(crate) fn gateway(
 }
 
 /// The next text frame on `socket`.
-async fn frame(
+pub(crate) async fn frame(
     socket: &mut (impl futures::Stream<
         Item = Result<
             tokio_tungstenite::tungstenite::Message,
@@ -255,7 +255,7 @@ async fn frame(
 }
 
 /// Frames on `socket` until one of type `kind`, which it answers with.
-async fn until(
+pub(crate) async fn until(
     socket: &mut (impl futures::Stream<
         Item = Result<
             tokio_tungstenite::tungstenite::Message,
@@ -273,7 +273,7 @@ async fn until(
 }
 
 /// `state`'s gateway on a port of its own: where it listens.
-async fn serve_on_a_port(state: &Arc<GatewayState>) -> std::net::SocketAddr {
+pub(crate) async fn serve_on_a_port(state: &Arc<GatewayState>) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = crate::gateway::router(Arc::clone(state));
