@@ -987,6 +987,16 @@ async fn what_depends_on_act_fully_waits_until_todays_spend_is_read() {
         b.open_dm();
         let web = new_session(&b.d, &base, "web").await.id;
         held_unasked(&b, web, "Releases need my OK").await;
+        // Its loops end at the look they are at: none reads it again after.
+        let mut syncs = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = *b.crew.synced.borrow();
+            if now > 0 && now == syncs {
+                break;
+            }
+            syncs = now;
+        }
         b.crew.spent_today.lock().clear();
         b.crew.sweep_holds().await;
         assert_eq!(todos_about(&b, web).await.len(), 0, "not known yet");

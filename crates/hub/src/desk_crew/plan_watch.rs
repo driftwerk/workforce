@@ -131,8 +131,9 @@ struct Tried {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Untold {
     /// It waits on the person: something they are asked about it is open,
-    /// or they drive it; or, just started, on Desk reading what Act fully
-    /// spent today. However long that takes, no try is spent on it.
+    /// or they drive it; or on Desk reading what Act fully spent today, just
+    /// started or while that can't be read. However long that takes, no try
+    /// is spent on it.
     Person(&'static str),
     /// It couldn't be: tried again a few times ([`RECORD_TRIES`]).
     Failed(String),
@@ -1642,8 +1643,9 @@ impl CrewHub {
         Ok(self.full_now(boss, o)? && self.is_open(work) && self.runs(work, boss))
     }
 
-    /// Whether `boss` is at Act fully now. Not known yet, just started: what
-    /// depends on it waits, as it would be said wrong, or not at all.
+    /// Whether `boss` is at Act fully now. Not known until today's spend is
+    /// read, just started or after that failed: what depends on it waits, as
+    /// it would be said wrong, or not at all.
     fn full_now(&self, boss: &str, o: &Oversight) -> Result<bool, Untold> {
         match self.level_now(boss, o) {
             (Level::Full, _) => Ok(true),
@@ -1933,7 +1935,7 @@ impl CrewHub {
     /// its session closed, or as it was no longer so
     /// ([`Self::unasked_past`]), is.
     async fn persons_to_tell(&self, by: &str, session: Uuid, key: String, text: &str) -> bool {
-        match self.desk.store().item_newest(by, &key).await {
+        match self.desk.store().item_newest_said(by, &key).await {
             Ok(Some(i))
                 if !matches!(i.closed_by, Some(ClosedBy::Session | ClosedBy::Superseded)) =>
             {

@@ -1822,6 +1822,10 @@ async fn a_hold_nothing_asks_about_is_said_once_no_question_is_open_and_to_whom_
         };
         assert_eq!(todos().await, Vec::<String>::new());
 
+        // Kept when the boss's DM was busy as it was told: the person wasn't.
+        let mark = format!("unasked:{}:{}", web.id, h.question);
+        crew.mark_raised("desk", &mark, "web is still on hold", chrono::Utc::now())
+            .await;
         write_config(
             &overseer,
             &UNBOUND.replace("level = \"full\"", "level = \"act\""),

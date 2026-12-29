@@ -667,14 +667,16 @@ impl DeskStore {
             .is_some())
     }
 
-    /// `boss`'s newest item keyed `key`, closed or not, if it ever had one.
-    pub async fn item_newest(&self, boss: &str, key: &str) -> Result<Option<OpenItem>> {
+    /// `boss`'s newest item keyed `key` the person was ever told of, closed
+    /// or not: never the watcher's mark of what it told the boss.
+    pub async fn item_newest_said(&self, boss: &str, key: &str) -> Result<Option<OpenItem>> {
         let client = self.pool().get().await?;
         client
             .query_opt(
                 &format!(
                     "SELECT {COLUMNS} FROM boss_open_items \
-                     WHERE boss = $1 AND dedupe_key = $2 ORDER BY opened_at DESC, id LIMIT 1"
+                     WHERE boss = $1 AND dedupe_key = $2 AND said_count > 0 \
+                     ORDER BY opened_at DESC, id LIMIT 1"
                 ),
                 &[&boss, &key],
             )
