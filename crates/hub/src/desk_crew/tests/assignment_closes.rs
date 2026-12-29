@@ -1128,3 +1128,26 @@ async fn a_close_github_never_answers_is_refused_in_time_and_stays_open() {
     })
     .await;
 }
+
+/// A review's start reads its pull request's head first, as a close reads
+/// its own: a GitHub that never answers has it refused in time, and
+/// nothing is started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_s_start_github_never_answers_is_refused_in_time_and_starts_nothing() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        never_answers(&gh, 8).await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let folder = dir.path().join("acme-web");
+        std::fs::create_dir_all(&folder).unwrap();
+        let input = json!({
+            "folder": folder, "goal": "Review acme/web#8", "reason": "It is ready for review.",
+            "review_of": { "repo": "acme/web", "number": 8 },
+        });
+        let start = CURRENT_USER_ID.scope(PERSON.to_string(), b.call("crew.start", input));
+        refused_in_time(&gh, 8, start).await;
+        assert!(b.d.list().iter().all(|s| s.goal != "Review acme/web#8"));
+    })
+    .await;
+}
