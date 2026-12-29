@@ -2537,6 +2537,62 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
+    async fn wait_on_work(&self, id: Uuid, waits_on: &str, due_at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET waits_on = $2, due_at = $3, due_told_at = NULL, \
+                     carry_at = NULL, updated_at = now() \
+                 WHERE id = $1 AND holder = $4 AND waits_on IS NULL AND due_at IS NULL \
+                     AND watch IS NULL AND {OPEN_ITEM}"
+            ),
+            &[&id, &waits_on, &due_at, &Holder::Boss.to_string()],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn rewait_on_work(&self, id: Uuid, was: &str, waits_on: &str) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET waits_on = $3, updated_at = now() \
+                 WHERE id = $1 AND waits_on = $2 AND {OPEN_ITEM}"
+            ),
+            &[&id, &was, &waits_on],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn back_from_work(
+        &self,
+        id: Uuid,
+        waits_on: &str,
+        carry_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET waits_on = NULL, due_at = NULL, due_told_at = NULL, \
+                     carry_at = $3, updated_at = now() \
+                 WHERE id = $1 AND waits_on = $2 AND {OPEN_ITEM}"
+            ),
+            &[&id, &waits_on, &carry_at],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn carry_again(&self, id: Uuid, was: DateTime<Utc>, at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET carry_at = $3 \
+                 WHERE id = $1 AND carry_at = $2 AND {OPEN_ITEM}"
+            ),
+            &[&id, &was, &at],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
     async fn leave_to_person(
         &self,
         id: Uuid,

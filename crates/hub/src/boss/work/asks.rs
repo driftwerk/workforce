@@ -2,7 +2,10 @@
 //! as an ask the hub keeps, not the model, tied to their words by their
 //! notice's key wherever they wrote them. An ask the boss leaves open with
 //! nothing it waits on when its turn ends comes back to it to carry on, at
-//! most [`CARRIES_MAX`] times and further apart each time; past that the
+//! most [`CARRIES_MAX`] times and further apart each time, but one replied
+//! to by a turn that left sessions at work only once a turn heard all that
+//! work end and told the person nothing that answers it, or as due after
+//! the longest of those waits ([`wait_on_work`]); past that the
 //! person is told the boss stalled on it, and only once they were does it
 //! wait on them ([`given_up`]); words of theirs still to be heard come first,
 //! for a day at most (`helpers::words_wait`). An ask is closed only once
@@ -546,24 +549,195 @@ pub async fn tell_carried(
     Ok(told)
 }
 
+/// The notices that say a session's work ended: its turn ended or failed.
+/// A question it asked holds its work, which goes on once it is answered.
+const ENDS_WORK: [NoticeKind; 2] = [NoticeKind::TurnEnd, NoticeKind::Failed];
+
+/// What an ask replied to waits on while the sessions its reply left at
+/// work run ([`wait_on_work`]), before their ids, which [`SESSIONS`] parts.
+const WORK_GOES_ON: &str = "the work your reply to them left going on, in session ";
+const SESSIONS: &str = ", ";
+
+/// Session `id` however it was named: a uuid as one is written, with any
+/// `engine/` or `machine/` it was named under left off.
+pub(crate) fn session_key(id: &str) -> String {
+    let bare = id.trim().rsplit('/').next().unwrap_or_default().trim();
+    Uuid::parse_str(bare).map_or_else(|_| bare.to_string(), |id| id.to_string())
+}
+
+/// What `ask` waits on, when it is the work its reply left going on
+/// ([`wait_on_work`]).
+pub(crate) fn work_waited(ask: &WorkItem) -> Option<&str> {
+    ask.waits_on
+        .as_deref()
+        .filter(|w| w.starts_with(WORK_GOES_ON))
+}
+
+/// The sessions `waits_on`, what an ask waits on while its work goes on,
+/// names.
+fn waits_for(waits_on: &str) -> impl Iterator<Item = &str> {
+    waits_on
+        .strip_prefix(WORK_GOES_ON)
+        .into_iter()
+        .flat_map(|ids| ids.split(SESSIONS))
+}
+
+/// What an ask waits on while `sessions` are at work.
+fn work_of<S: AsRef<str>>(sessions: &[S]) -> String {
+    let ids: Vec<&str> = sessions.iter().map(AsRef::as_ref).collect();
+    format!("{WORK_GOES_ON}{}", ids.join(SESSIONS))
+}
+
+/// Leaves each of `asks`, replied to by a turn that left `sessions` at
+/// work, waiting on that work (DW-1302 §7.2): answered stays answered, so
+/// none comes back to the boss while it goes on, but once a turn hears all
+/// of it end ([`work_ended`]), or as due after the longest wait between its
+/// times back should it never be heard to end. One the boss holds waiting
+/// on anything already is let be, and none is when no session was left at
+/// work.
+pub(crate) async fn wait_on_work(
+    store: &dyn BossStore,
+    asks: &[WorkItem],
+    sessions: &[String],
+) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let waits_on = work_of(sessions);
+    let due_at = store.now().await? + carry_wait(CARRIES_MAX);
+    for ask in asks {
+        store.wait_on_work(ask.id, &waits_on, due_at).await?;
+    }
+    Ok(())
+}
+
+/// An ask whose work a turn heard all end, released for that turn to
+/// answer ([`work_ended`]), and settled once it ends ([`settle`]) or put
+/// back should it never end kept ([`unrelease`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Released {
+    pub(crate) ask: Uuid,
+    /// What it waited on, and when it was due.
+    waits_on: String,
+    due_at: DateTime<Utc>,
+    /// Whether the turn told the person what answers it
+    /// ([`crate::boss::reply::answered_released`]).
+    pub(crate) answered: bool,
+}
+
+impl Released {
+    /// The sessions whose work it waited on.
+    pub(crate) fn sessions(&self) -> impl Iterator<Item = &str> {
+        waits_for(&self.waits_on)
+    }
+}
+
+/// Hears the end of the work of each session whose end `given` tells, for
+/// each open ask of `c`'s family waiting on it, whichever of the family
+/// heard it, before the turn given it runs: one still waiting on other
+/// sessions waits on those alone; one whose work all ended waits on
+/// nothing, released for that turn to answer, and comes back to the boss
+/// when it was due should that turn never end. Each is heard once, however
+/// many replicas hear it.
+pub(crate) async fn work_ended(
+    store: &dyn BossStore,
+    c: &Conversation,
+    given: &[Notice],
+) -> Result<Vec<Released>> {
+    let ended: HashSet<String> = given
+        .iter()
+        .filter(|n| ENDS_WORK.contains(&n.notice.kind))
+        .filter_map(|n| n.notice.about.as_deref()?.strip_prefix("session:"))
+        .map(session_key)
+        .collect();
+    if ended.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut released = Vec::new();
+    for ask in store.items(c.root(), true).await? {
+        let (Some(waits_on), Some(due_at)) = (work_waited(&ask), ask.due_at) else {
+            continue;
+        };
+        let (heard, unheard): (Vec<&str>, Vec<&str>) =
+            waits_for(waits_on).partition(|s| ended.contains(*s));
+        match (heard.is_empty(), unheard.is_empty()) {
+            (true, _) => {}
+            (false, false) => {
+                store
+                    .rewait_on_work(ask.id, waits_on, &work_of(&unheard))
+                    .await?;
+            }
+            (false, true) => {
+                if store.back_from_work(ask.id, waits_on, due_at).await? {
+                    released.push(Released {
+                        ask: ask.id,
+                        waits_on: waits_on.to_string(),
+                        due_at,
+                        answered: false,
+                    });
+                }
+            }
+        }
+    }
+    Ok(released)
+}
+
+/// Settles each of `released` the turn that heard its work end left open
+/// and waiting on nothing: closed as replied when main holds it and that
+/// turn told the person what answers it ([`Released::answered`]); else
+/// back to the boss in its time, still owed its answer.
+pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Result<()> {
+    let now = store.now().await?;
+    for r in released {
+        let Some(ask) = store.item(r.ask).await?.filter(stalled) else {
+            continue;
+        };
+        let back = owed_at(&ask, now);
+        if r.answered && ask.held_by.is_none() {
+            close(store, ask, REPLIED, now).await?;
+        } else if let Some(was) = ask.carry_at {
+            store.carry_again(ask.id, was, back).await?;
+        } else {
+            store.carry(ask.id, back).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts each of `released` back to wait on its work as it did, when the
+/// turn that heard its work end was never kept: the end it is given again
+/// releases it again. One that turn closed, or left waiting on other work,
+/// is let be.
+pub(crate) async fn unrelease(store: &dyn BossStore, released: &[Released]) -> Result<()> {
+    for r in released {
+        store.wait_on_work(r.ask, &r.waits_on, r.due_at).await?;
+    }
+    Ok(())
+}
+
 /// What a kept turn of `c` leaves its work list owing: stale items brought
 /// from the classic boss archived, each stalled ask owed back to the boss
 /// in its time, and one that came back its most times given up on; those,
 /// to tell the person of ([`given_up`]).
 pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<WorkItem>> {
-    let items = super::held(store, c).await?;
     let now = store.now().await?;
+    let items = super::held(store, c).await?;
     for item in super::stale::archived(&items, c.imported_at, now) {
         store.save_item(&item).await?;
     }
     for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
-        let at = match ask.carries >= CARRIES_MAX {
-            true => now,
-            false => now + carry_wait(ask.carries),
-        };
-        store.carry(ask.id, at).await?;
+        store.carry(ask.id, owed_at(ask, now)).await?;
     }
     given_up(store, c).await
+}
+
+/// When `ask`, stalled at `now`, comes back to the boss: in its time,
+/// further apart each time, and at once past its most.
+fn owed_at(ask: &WorkItem, now: DateTime<Utc>) -> DateTime<Utc> {
+    match ask.carries >= CARRIES_MAX {
+        true => now,
+        false => now + carry_wait(ask.carries),
+    }
 }
 
 /// The asks of `c` the boss is given up on, whose person is still to be

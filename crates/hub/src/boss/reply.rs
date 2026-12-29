@@ -15,6 +15,7 @@ use std::sync::Weak;
 use serde_json::Value;
 use uuid::Uuid;
 use workforce_agent::runner::{RunResult, ToolInvocation};
+use workforce_desk::update_write::EventKind;
 
 use super::closing::BossTurn;
 use super::person;
@@ -393,6 +394,99 @@ pub(crate) async fn close_replied(
     }
 }
 
+/// Leaves the person's asks `turn` of `c` heard, which it left `result`
+/// on, waiting on the sessions it left at work ([`left_at_work`]) when it
+/// replied to them and `c` holds them open with nothing they wait on, so
+/// none comes back to be answered again while that work goes on
+/// ([`asks::wait_on_work`]).
+pub(crate) async fn left_waiting(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+) {
+    let sessions = left_at_work(result);
+    if sessions.is_empty() {
+        return;
+    }
+    let begun = turn.begun();
+    let waiting: Vec<WorkItem> = owed(store, c, turn, result)
+        .await
+        .into_iter()
+        .filter_map(|o| o.ask)
+        .filter(|ask| {
+            asks::closed_by_reply(c, ask)
+                && asks::replied_since(ask)
+                && ask.replied_at.is_some_and(|at| at >= begun)
+        })
+        .collect();
+    if let Err(e) = asks::wait_on_work(store, &waiting, &sessions).await {
+        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn replied to weren't left waiting on its work");
+    }
+}
+
+/// Notes on `turn` of `c`, which left `result` and replied `told`, the asks
+/// released for it ([`asks::work_ended`]) that it told the person what
+/// answers: its reply to them, or a tell that says how work came out
+/// ([`Said::outcome`]) naming that ask, or about it or one of the sessions
+/// whose work it waited on. Any other word, however it reached them, leaves
+/// it owed its answer.
+pub(crate) async fn answered_released(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+    told: Option<&Reply>,
+) {
+    let released = turn.released_asks();
+    if released.is_empty() {
+        return;
+    }
+    let items = match store.items(c.root(), true).await {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what answers the asks a turn heard the work of end couldn't be read: they come back to it");
+            return;
+        }
+    };
+    let said = said_of(result);
+    let replied = told
+        .filter(|reply| !crate::quick_reply::holds_off(&reply.text))
+        .map_or(&[][..], |reply| reply.answers.as_slice());
+    let answered: Vec<Uuid> = released
+        .iter()
+        .filter(|r| replied.contains(&r.ask) || said.iter().any(|s| s.tells_of(r, &items)))
+        .map(|r| r.ask)
+        .collect();
+    turn.told_released(&answered);
+}
+
+/// The sessions `result`'s calls left at work past its turn, by the id
+/// each call's output names where it names one ([`asks::session_key`]):
+/// work sent or a question put to one, one resumed or restarted, one
+/// started.
+fn left_at_work(result: &RunResult) -> Vec<String> {
+    let sessions: BTreeSet<String> = result
+        .tool_invocations
+        .iter()
+        .filter(|call| goes_on(call))
+        .filter_map(|call| {
+            fn named<'a>(of: &'a Value, key: &str) -> Option<&'a str> {
+                of.get(key).and_then(Value::as_str)
+            }
+            let output = named(&call.output, "session_id");
+            match call.tool_name.as_str() {
+                SEND | CONTROL => output.or_else(|| named(&call.input, "session_id")),
+                super::tools::START => output.or_else(|| named(&call.output, "id")),
+                _ => None,
+            }
+        })
+        .map(asks::session_key)
+        .filter(|id| !id.is_empty())
+        .collect();
+    sessions.into_iter().collect()
+}
+
 /// Whether `call` left work going on past its turn: a card put to the
 /// person, a session started, resumed or restarted, a plan started, work
 /// passed to a session it runs or a question it answers once its turn
@@ -631,8 +725,13 @@ struct Said {
     answering: bool,
     /// Whether it says it finishes what they asked.
     finishes: bool,
+    /// Whether it may say how work came out: it says it finishes what they
+    /// asked, reports no event, or one of work finished or a problem.
+    outcome: bool,
     /// The handles of the asks it names: none for those it was given.
     names: Vec<String>,
+    /// What it is about, as it named it: an ask or a session.
+    about: Option<String>,
     /// The thread of their DM it reached them in, if any, as its result
     /// says ([`person::LANDED`]); else the one it named.
     thread: Option<String>,
@@ -649,11 +748,22 @@ impl Said {
             _ if !call.success || call.output.get("unsent").is_some() => None,
             TELL => {
                 let finishes = call.input.get("done").and_then(Value::as_bool) == Some(true);
+                let kind = field("kind")
+                    .map(|k| serde_json::from_value::<EventKind>(Value::from(k.trim())));
                 Some(Self {
                     text: field("text").unwrap_or_default().to_string(),
-                    answering: field("kind").is_none() || finishes,
+                    answering: kind.is_none() || finishes,
+                    outcome: finishes
+                        || matches!(
+                            kind,
+                            None | Some(Ok(EventKind::Finished | EventKind::Problem))
+                        ),
                     finishes,
                     names: named(call.input.get("ask").unwrap_or(&Value::Null)),
+                    about: field("about")
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string),
                     thread: call
                         .output
                         .get(person::LANDED)
@@ -690,6 +800,26 @@ impl Said {
             }),
         };
         self.answering && of_it
+    }
+
+    /// Whether it told the person how the work `released` waited on came
+    /// out: it may say so, holds them off in no way
+    /// ([`crate::quick_reply::holds_off`]), and names that ask, or is about
+    /// it or one of the sessions it waited on ([`asks::session_key`]), one
+    /// of `items`.
+    fn tells_of(&self, released: &asks::Released, items: &[WorkItem]) -> bool {
+        let of_ask = |said: &str| work::resolved(items, said).is_ok_and(|id| id == released.ask);
+        let of_session = |said: &str| {
+            let key = asks::session_key(said);
+            released.sessions().any(|s| s == key)
+        };
+        self.outcome
+            && !crate::quick_reply::holds_off(&self.text)
+            && (self.names.iter().any(|n| of_ask(n))
+                || self
+                    .about
+                    .as_deref()
+                    .is_some_and(|a| of_ask(a) || of_session(a)))
     }
 
     /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
@@ -1884,6 +2014,218 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answered.finished, Some(ask_of(&c, "dm:m1")));
+    }
+
+    /// A turn that replied to the person and left a session at work leaves
+    /// their ask waiting on it, so it isn't given back while it runs; one
+    /// that left none at work leaves it as it was, and an ask the turn
+    /// never heard is let be.
+    #[tokio::test]
+    async fn a_reply_that_left_a_session_at_work_leaves_its_ask_waiting_on_it() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        asks::track(store.as_ref(), &c, &[said_in("dm:m9")])
+            .await
+            .unwrap();
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let (kept, id) = (&store, ask_of(&c, "dm:m1"));
+        let ask = move || async move { kept.item(id).await.unwrap().unwrap() };
+        left_waiting(store.as_ref(), &c, &turn, &closing("On it.", Vec::new())).await;
+        assert_eq!(ask().await.waits_on, None, "nothing left at work");
+
+        let sent = tool_call(
+            SEND,
+            json!({ "session_id": "s-1", "message": "Rerun the nightly build." }),
+            true,
+        );
+        left_waiting(
+            store.as_ref(),
+            &c,
+            &turn,
+            &closing("Rerunning it now.", vec![sent]),
+        )
+        .await;
+        let waiting = ask().await;
+        assert!(
+            waiting
+                .waits_on
+                .as_deref()
+                .is_some_and(|w| w.ends_with("s-1")),
+            "{waiting:?}"
+        );
+        assert!(waiting.due_at.is_some() && waiting.carry_at.is_none());
+        let unheard = store.item(ask_of(&c, "dm:m9")).await.unwrap().unwrap();
+        assert_eq!(unheard.waits_on, None, "never heard by the turn: let be");
+    }
+
+    /// DW-1302 §7.2: of the words a turn that heard a request's work end
+    /// told the person, only those that answer that request settle it: its
+    /// reply to it, or a tell naming it, or about it or the session it
+    /// waited on, however named, that says how the work came out. Any other
+    /// word, a word of progress, one that only holds them off, or one about
+    /// another session leaves it owed its answer.
+    #[tokio::test]
+    async fn only_words_that_answer_a_request_whose_work_ended_settle_it() {
+        let (store, c, _) = heard(&["dm:m1"]).await;
+        let id = ask_of(&c, "dm:m1");
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let session = Uuid::new_v4();
+        let ask = store.item(id).await.unwrap().unwrap();
+        asks::wait_on_work(store.as_ref(), &[ask], &[session.to_string()])
+            .await
+            .unwrap();
+        let end = Notice {
+            notice: NewNotice {
+                kind: NoticeKind::TurnEnd,
+                about: Some(format!("session:{session}")),
+                dedupe: format!("turn_end:{session}:1"),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let released = asks::work_ended(store.as_ref(), &c, &[end]).await.unwrap();
+        assert_eq!(released.len(), 1);
+        let answers = |calls: Vec<ToolInvocation>, told: Option<Reply>| {
+            let (store, c, released) = (&store, &c, released.clone());
+            async move {
+                let turn = BossTurn::new("t:2".into(), &[]);
+                turn.released(released);
+                let left = closing("", calls);
+                answered_released(store.as_ref(), c, &turn, &left, told.as_ref()).await;
+                turn.released_asks().iter().all(|r| r.answered)
+            }
+        };
+        let green = "The nightly build finished green.";
+        let about_it = format!("machine/{}", session.to_string().to_uppercase());
+        assert!(
+            !answers(vec![tell(json!({ "text": green }))], None).await,
+            "any word"
+        );
+        assert!(
+            answers(
+                vec![tell(json!({ "text": green, "about": about_it }))],
+                None
+            )
+            .await,
+            "about its session, however named"
+        );
+        assert!(
+            answers(
+                vec![tell(
+                    json!({ "text": green, "about": about_it, "kind": "finished" })
+                )],
+                None
+            )
+            .await,
+            "a report of its work finished"
+        );
+        assert!(
+            answers(
+                vec![tell(json!({ "text": green, "ask": work::handle(id) }))],
+                None
+            )
+            .await,
+            "naming it"
+        );
+        assert!(
+            answers(
+                vec![tell(json!({ "text": green, "about": work::handle(id) }))],
+                None
+            )
+            .await,
+            "about it"
+        );
+        assert!(
+            !answers(
+                vec![tell(
+                    json!({ "text": green, "about": about_it, "kind": "progress" })
+                )],
+                None
+            )
+            .await,
+            "progress"
+        );
+        assert!(
+            !answers(
+                vec![tell(json!({ "text": "On it.", "about": about_it }))],
+                None
+            )
+            .await,
+            "a word that only holds them off"
+        );
+        assert!(
+            !answers(
+                vec![tell(
+                    json!({ "text": green, "about": Uuid::new_v4().to_string() })
+                )],
+                None
+            )
+            .await,
+            "about another session"
+        );
+        let reply = |answers: Vec<Uuid>| Reply {
+            text: green.into(),
+            place: None,
+            finished: None,
+            answers,
+            heard: String::new(),
+            id: String::new(),
+            regiven: false,
+        };
+        assert!(
+            answers(Vec::new(), Some(reply(vec![id]))).await,
+            "its reply"
+        );
+        assert!(
+            !answers(Vec::new(), Some(reply(vec![Uuid::new_v4()]))).await,
+            "a reply to other words"
+        );
+    }
+
+    #[test]
+    fn the_sessions_left_at_work_are_named_as_their_ends_name_them() {
+        let [sent, asked_of, resumed, started, unnamed] = [(); 5].map(|_| Uuid::new_v4());
+        let call = |tool: &str, input: Value, output: Value| ToolInvocation {
+            output,
+            ..tool_call(tool, input, true)
+        };
+        let calls = vec![
+            call(
+                SEND,
+                json!({ "session_id": format!("claude/{}", sent.to_string().to_uppercase()), "message": "Rerun it." }),
+                Value::Null,
+            ),
+            call(
+                SEND,
+                json!({ "session_id": "the build", "kind": "ask", "message": "Which branch?" }),
+                json!({ "session_id": format!("machine/{asked_of}"), "id": "q-1" }),
+            ),
+            call(
+                SEND,
+                json!({ "session_id": unnamed.to_string(), "message": "Go on." }),
+                json!({ "session_id": null }),
+            ),
+            call(
+                CONTROL,
+                json!({ "session_id": resumed.simple().to_string(), "action": "resume" }),
+                Value::Null,
+            ),
+            call(
+                CONTROL,
+                json!({ "session_id": Uuid::new_v4().to_string(), "action": "stop" }),
+                Value::Null,
+            ),
+            call(
+                crate::boss::tools::START,
+                json!({}),
+                json!({ "id": format!(" {started} ") }),
+            ),
+        ];
+        let mut named: Vec<String> = [sent, asked_of, resumed, started, unnamed]
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        named.sort();
+        assert_eq!(left_at_work(&closing("On it.", calls)), named);
     }
 
     #[tokio::test]

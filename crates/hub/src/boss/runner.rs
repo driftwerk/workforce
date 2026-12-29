@@ -902,6 +902,7 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        self.release(c, &turn, &batch).await;
         turn.began_at(store.now().await?);
         turn.lays_out(None, words);
         turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
@@ -911,8 +912,11 @@ impl Runner {
         timing.begins(&turn);
         let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
         timing.ends(how(&ended));
-        if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
-            return Ok(true);
+        if !matches!(ended, Ended::Kept { .. }) {
+            self.unrelease(c, &turn).await;
+            if self.retired_now(c).await? {
+                return Ok(true);
+            }
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
@@ -938,8 +942,9 @@ impl Runner {
                 if let Err(e) = super::channels::settle(&self.bosses, c).await {
                     tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
                 }
-                if !stopped {
-                    self.carry_on(c).await;
+                match stopped {
+                    true => self.unrelease(c, &turn).await,
+                    false => self.carry_on(c, &turn).await,
                 }
                 true
             }
@@ -1185,14 +1190,42 @@ impl Runner {
             .await;
     }
 
-    /// Leaves `c`'s work list owing what its kept turn left undone
-    /// ([`work::asks::after_turn`]), and gives up on each ask the boss
-    /// stalled on.
-    async fn carry_on(&self, c: &Conversation) {
+    /// Hears, for `turn` of `c`, the end of the work `given` tells
+    /// ([`work::asks::work_ended`]): before it runs, so what it tells the
+    /// person settles the asks it releases. Those not released come back
+    /// when they were due.
+    async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) {
+        match work::asks::work_ended(self.bosses.store.as_ref(), c, given).await {
+            Ok(released) => turn.released(released),
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks waiting on work a turn heard end weren't released");
+            }
+        }
+    }
+
+    /// Puts back to wait on their work the asks released for `turn` of `c`,
+    /// which was never kept ([`work::asks::unrelease`]).
+    async fn unrelease(&self, c: &Conversation, turn: &BossTurn) {
+        let released = turn.released_asks();
+        if let Err(e) = work::asks::unrelease(self.bosses.store.as_ref(), &released).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't put back to wait on it: they come back when due");
+        }
+    }
+
+    /// Leaves `c`'s work list owing what its kept `turn` left undone: the
+    /// asks released for it settled by what it told the person
+    /// ([`work::asks::settle`]), and the rest
+    /// as [`work::asks::after_turn`] has it; and gives up on each ask the
+    /// boss stalled on.
+    async fn carry_on(&self, c: &Conversation, turn: &BossTurn) {
         if c.child.is_none() {
             self.hands.keep_up(c).await;
         }
-        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c).await;
+        let store = self.bosses.store.as_ref();
+        if let Err(e) = work::asks::settle(store, &turn.released_asks()).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't settled");
+        }
+        let asks = work::asks::after_turn(store, c).await;
         self.give_up(c, asks).await;
     }
 
@@ -1465,7 +1498,10 @@ impl Runner {
             "a boss turn was followed up"
         );
         match taken {
-            true => gives.follow_ups.push(give),
+            true => {
+                self.release(&c, &turn, &batch).await;
+                gives.follow_ups.push(give);
+            }
             false => {
                 store.withdraw(id, &give).await?;
             }

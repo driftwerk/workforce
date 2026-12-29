@@ -104,6 +104,10 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
+    /// The asks whose work it heard end, released for it to answer
+    /// ([`asks::work_ended`]): shared with the turn given to answer for it,
+    /// whose follow-ups may hear more.
+    released: Arc<Mutex<Vec<asks::Released>>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -236,6 +240,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
+            released: Arc::default(),
         }
     }
 
@@ -251,6 +256,7 @@ impl BossTurn {
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
+            released: Arc::clone(&unanswered.released),
             ..Self::bare(id)
         })
     }
@@ -812,6 +818,31 @@ impl BossTurn {
     /// the person's asks, as their replies are.
     pub(crate) fn began_at(&self, at: DateTime<Utc>) {
         *self.begun.lock() = at;
+    }
+
+    /// When it began, as [`Self::began_at`] noted it.
+    pub(crate) fn begun(&self) -> DateTime<Utc> {
+        *self.begun.lock()
+    }
+
+    /// Notes `asks`, released for it to answer as it heard their work end.
+    pub(crate) fn released(&self, asks: Vec<asks::Released>) {
+        self.released.lock().extend(asks);
+    }
+
+    /// Notes those of the asks released for it that `answered` names as
+    /// answered by what it told the person.
+    pub(crate) fn told_released(&self, answered: &[Uuid]) {
+        self.released
+            .lock()
+            .iter_mut()
+            .filter(|r| answered.contains(&r.ask))
+            .for_each(|r| r.answered = true);
+    }
+
+    /// The asks released for it to answer ([`Self::released`]).
+    pub(crate) fn released_asks(&self) -> Vec<asks::Released> {
+        self.released.lock().clone()
     }
 
     /// Whether it replied to `ask`, or closed it: either since it began.
