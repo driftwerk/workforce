@@ -20,7 +20,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
 use workforce_common::channels::{is_platform, DESK_CHANNEL};
 use workforce_common::subscription::{is_automated_source, split_per_user_key, SubscriptionKind};
-use workforce_common::usage::{as_of, LoginRef, PlanKind, Reading, Window};
+use workforce_common::usage::{LoginRef, PlanKind, Reading, Window};
 use workforce_core::policy::PermissionChoice;
 use workforce_desk::crew::{By, PartyKind};
 use workforce_desk::engine::{Engine, SignIns};
@@ -1416,8 +1416,9 @@ fn signed_in(keys: impl IntoIterator<Item = String>, caller: &FloorCaller) -> Ha
 }
 
 /// What `caller` is shown of their plans: their logins here, this Mac's
-/// sign-ins (`mac`, on their own hub), and each reading of theirs, a
-/// window past its reset as begun again.
+/// sign-ins (`mac`, on their own hub), and each reading of theirs as it was
+/// kept: the app tells a window reset since and compares readings across
+/// hubs by what each said.
 fn usage_of(
     readings: Vec<Reading>,
     held: &HashSet<PlanKind>,
@@ -1462,7 +1463,7 @@ fn usage_of(
                 },
                 account: r.account,
                 plan: r.plan,
-                windows: as_of(&r.windows, now),
+                windows: r.windows,
                 observed_at: r.observed_at,
             })
             .collect(),
@@ -2308,10 +2309,9 @@ mod tests {
                 ],
                 "readings": [{
                     "kind": "claude", "where": "mac", "account": "3f1c", "login": null, "plan": "max",
-                    // The weekly window reset since it was read: begun again.
                     "windows": [
                         {"usedPercent": 62.0, "resetsAt": "2026-10-29T19:42:00Z", "minutes": 300},
-                        {"usedPercent": 0.0, "resetsAt": "2026-10-29T15:42:00Z", "minutes": 10_080}
+                        {"usedPercent": 90.0, "resetsAt": "2026-10-29T15:42:00Z", "minutes": 10_080}
                     ],
                     "observedAt": "2026-10-28T16:42:00Z"
                 }, {
