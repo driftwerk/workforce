@@ -447,7 +447,7 @@ mod tests {
                 _: &str,
                 _: chrono::DateTime<Utc>,
                 _: chrono::DateTime<Utc>,
-                _: bool,
+                _: crate::hub_core::logins::cooldown::CoolsTo,
             ) {
             }
             fn plan_key(&self, id: &str) -> Option<String> {

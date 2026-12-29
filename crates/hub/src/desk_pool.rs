@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_desk::Desk;
 
+use crate::hub_core::logins::cooldown::CoolsTo;
 use crate::hub_core::logins::install_pool::{self, InstallPool, PoolAccount};
 use crate::vault::Vault;
 use workforce_identity::store::{IdentityFilter, IdentityStore};
@@ -43,11 +44,12 @@ impl InstallPool for DeskPool {
         person == self.owner
     }
 
-    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, reset_unsaid: bool) {
+    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo) {
         if let Ok(id) = Uuid::parse_str(id) {
-            match reset_unsaid {
-                true => self.desk.hub_cooling_unsaid(id, until, at),
-                false => self.desk.hub_cooling(id, until, at),
+            match to {
+                CoolsTo::Reset => self.desk.hub_cooling(id, until, at),
+                CoolsTo::Unsaid => self.desk.hub_cooling_unsaid(id, until, at),
+                CoolsTo::Passing => self.desk.hub_passes_over(id, until, at),
             }
         }
     }

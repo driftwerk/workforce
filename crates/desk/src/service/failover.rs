@@ -404,8 +404,10 @@ impl Desk {
             }
             return Ok(read);
         }
-        let read = self.call_claude(side, by).await?;
-        *last = Some(Probed {
+        let (read, called) = self.call_claude(side, by).await?;
+        // Only a call answers for who waited: they may have the yes this
+        // one hadn't.
+        *last = called.then(|| Probed {
             raw,
             ended: Instant::now(),
             read: read.clone(),
@@ -423,8 +425,12 @@ impl Desk {
             .insert(side, (Instant::now(), name.to_string()));
     }
 
-    /// [`Self::read_claude`]'s call.
-    async fn call_claude(&self, side: Option<Uuid>, by: Probing) -> Result<Read, DeskError> {
+    /// [`Self::read_claude`]'s call, and whether it was made.
+    async fn call_claude(
+        &self,
+        side: Option<Uuid>,
+        by: Probing,
+    ) -> Result<(Read, bool), DeskError> {
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
@@ -435,7 +441,7 @@ impl Desk {
         };
         // A stop may have been heard while its sign-in was read.
         if let Some(uncalled) = self.uncalled(side, by) {
-            return Ok(uncalled);
+            return Ok((uncalled, false));
         }
         let raw = Self::raw_of(&self.0.state.lock(), side);
         let out = self.probe_claude(token.as_ref()).await;
@@ -498,11 +504,12 @@ impl Desk {
         if taught_nothing {
             self.0.state.lock().told_nothing.insert(raw, now);
         }
-        Ok(Read {
+        let read = Read {
             name,
             said,
             windows,
-        })
+        };
+        Ok((read, true))
     }
 
     /// Claude login `side` as last heard, when it may be at its limit and so

@@ -651,6 +651,21 @@ impl Desk {
         self.hub_stopped(account, Err(again_at), at);
     }
 
+    /// A call of the hub's own on `account` was refused at `at` for no limit
+    /// of its plan (a passing throttle, extra usage spent), and is tried
+    /// again at `until`: full until then, unless it may be at its plan's
+    /// limit already, which that says nothing of.
+    pub fn hub_passes_over(
+        &self,
+        account: Uuid,
+        until: chrono::DateTime<Utc>,
+        at: chrono::DateTime<Utc>,
+    ) {
+        if self.limit_on(Some(account)).is_none() {
+            self.hub_cooling(account, until, at);
+        }
+    }
+
     /// `until`: when the limit resets, or (`Err`) when the hub tries again,
     /// no reset said.
     fn hub_stopped(

@@ -1105,6 +1105,10 @@ impl Standing {
         let mut s = self.clone();
         s.read_at = shift(s.read_at);
         s.hit_at = shift(s.hit_at);
+        s.hub_stop = s.hub_stop.map(|stop| HubStop {
+            at: stop.at + skew,
+            again_at: stop.again_at + skew,
+        });
         s.started_at = shift(s.started_at);
         s.signed_in_at = shift(s.signed_in_at);
         s.ok_at = shift(s.ok_at);
@@ -2414,6 +2418,19 @@ mod tests {
         s.started_at = Some(at(500));
         let seen = s.as_seen(chrono::Duration::zero(), at(200)).unwrap();
         assert_eq!(seen.started_at, None, "later than now: a wrong clock");
+        // A stop of that computer's hub, no reset said, with its next try.
+        let stopped = Standing {
+            hit_at: Some(at(90)),
+            hub_stop: Some(HubStop {
+                at: at(90),
+                again_at: at(105),
+            }),
+            ..Default::default()
+        };
+        let seen = stopped
+            .as_seen(chrono::Duration::minutes(5), at(100))
+            .unwrap();
+        assert_eq!(seen.hub_tries_at(at(100)), Some(at(110)));
     }
 
     #[test]

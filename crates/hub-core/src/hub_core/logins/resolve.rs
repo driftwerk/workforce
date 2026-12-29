@@ -19,7 +19,7 @@ use workforce_common::subscription::{
 };
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
-use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
+use super::cooldown::{CooldownStore, CoolsTo, LimitSignal, LimitStatus, THROTTLED};
 use super::errors::{SubscriptionError, THROTTLE_COOLDOWN};
 use super::limits::{classify, Notice};
 use crate::user_config::per_user_key;
@@ -292,7 +292,10 @@ impl Login {
             (Some(signal), _) => signal,
             (None, true) => match classify(self.kind, round.notice, round.stderr_tail) {
                 Notice::Capped => refused(None),
-                Notice::Throttled => refused(Some(Utc::now() + THROTTLE_COOLDOWN)),
+                Notice::Throttled => LimitSignal {
+                    window: Some(THROTTLED.into()),
+                    ..refused(Some(Utc::now() + THROTTLE_COOLDOWN))
+                },
                 Notice::Auth => return Some(self.refuse(round.failure_line.clone(), caller)),
                 Notice::Refused => return Some(self.turn_away(round.notice, caller)),
                 Notice::Other => return None,
@@ -540,7 +543,9 @@ fn pooled(
         }
         if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
-                pool.cooling(&account.id, until, at, cooldowns.reset_unsaid(key));
+                if let Some(to) = cooldowns.cools_to(key) {
+                    pool.cooling(&account.id, until, at, to);
+                }
             }
             soonest = Some(soonest.map_or(until, |s| s.min(until)));
             continue;
@@ -1600,8 +1605,8 @@ mod tests {
         told: parking_lot::Mutex<Vec<(String, DateTime<Utc>)>>,
         /// When each was refused, as told.
         told_at: parking_lot::Mutex<Vec<DateTime<Utc>>>,
-        /// Whether each was told with no reset said.
-        told_unsaid: parking_lot::Mutex<Vec<bool>>,
+        /// What each cools to, as told.
+        told_to: parking_lot::Mutex<Vec<CoolsTo>>,
         /// When each was last signed in or served, as Desk would say.
         cleared: parking_lot::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
         /// Which were told a call on them succeeded.
@@ -1617,7 +1622,7 @@ mod tests {
                 person: Uuid::parse_str(ALICE).unwrap(),
                 told: parking_lot::Mutex::new(Vec::new()),
                 told_at: parking_lot::Mutex::new(Vec::new()),
-                told_unsaid: parking_lot::Mutex::new(Vec::new()),
+                told_to: parking_lot::Mutex::new(Vec::new()),
                 cleared: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 served: parking_lot::Mutex::new(Vec::new()),
                 read: parking_lot::Mutex::new(Vec::new()),
@@ -1650,10 +1655,10 @@ mod tests {
         fn serves(&self, person: Uuid) -> bool {
             person == self.person
         }
-        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, unsaid: bool) {
+        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo) {
             self.told.lock().push((id.into(), until));
             self.told_at.lock().push(at);
-            self.told_unsaid.lock().push(unsaid);
+            self.told_to.lock().push(to);
         }
         fn served(&self, id: &str, _at: DateTime<Utc>) {
             self.served.lock().push(id.into());
@@ -1848,7 +1853,7 @@ mod tests {
             vec![refused_at],
             "as of when it was refused, not now"
         );
-        assert_eq!(pool.told_unsaid.lock().clone(), vec![false]);
+        assert_eq!(pool.told_to.lock().clone(), vec![CoolsTo::Reset]);
         // The next is refused with no reset said: Desk is told so, never
         // that the limit ends when a call here tries it again.
         let next = super::super::install_pool::login_key("gmail");
@@ -1860,10 +1865,10 @@ mod tests {
         cooldowns.note(&next, &unsaid, Utc::now());
         assert!(call(&pool).is_err());
         let told: Vec<_> = pool.told.lock().iter().map(|(id, _)| id.clone()).collect();
-        let unsaid = pool.told_unsaid.lock().clone();
+        let to = pool.told_to.lock().clone();
         assert_eq!(
-            (told.last().map(String::as_str), unsaid.last()),
-            (Some("gmail"), Some(&true))
+            (told.last().map(String::as_str), to.last()),
+            (Some("gmail"), Some(&CoolsTo::Unsaid))
         );
         // Signed in again since (or a call on it succeeded): over here too.
         pool.cleared.lock().insert(

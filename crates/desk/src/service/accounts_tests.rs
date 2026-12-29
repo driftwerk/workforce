@@ -3783,6 +3783,10 @@ async fn a_hub_call_stopped_with_no_reset_said_holds_the_login_past_the_hubs_nex
         let moved = d.switch_account(a, Some(next), None).await;
         assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
         assert_eq!(probes_on(dir.path(), USAGE), 0);
+        // That try is throttled: nothing said of the limit.
+        let held = work_standing(&d, next);
+        d.hub_passes_over(next, now + mins(1), now - mins(4));
+        assert_eq!(work_standing(&d, next), held);
         // Refused again: passed over until the hub's next try, no longer.
         d.hub_cooling_unsaid(next, now + mins(15), now);
         assert_eq!(offered(&d), Some(now + mins(15)));

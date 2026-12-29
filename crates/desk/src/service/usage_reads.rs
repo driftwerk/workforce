@@ -342,14 +342,17 @@ impl Desk {
             }
     }
 
-    /// Whether the last call that checked or read login `side` may have been
-    /// charged and taught nothing of its plan, with no reading of it since:
-    /// another may be too, so only the person has it made.
+    /// Whether a call that checked or read login `side`, on any credential of
+    /// its plan, may have been charged and taught nothing of it, with no
+    /// reading or sign-in since: another may be charged too, so the timer
+    /// makes none.
     fn told_nothing(st: &State, side: Option<Uuid>) -> bool {
-        let read_at = Self::standing_for(st, ReadOf::Claude(side)).read_at;
-        st.told_nothing
-            .get(&Self::raw_of(st, side))
-            .is_some_and(|at| read_at.is_none_or(|read| read <= *at))
+        let standing = Self::standing_for(st, ReadOf::Claude(side));
+        let heard = standing.read_at.max(standing.signed_in_at);
+        let side = Self::canonical(st, side);
+        st.told_nothing.iter().any(|(raw, at)| {
+            Self::side_of_raw(st, raw) == Some(side) && heard.is_none_or(|heard| heard <= *at)
+        })
     }
 
     /// Whether a Claude session is working on `side` now: its turns report
