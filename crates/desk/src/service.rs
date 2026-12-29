@@ -99,6 +99,9 @@ mod machine_handoff_tests;
 mod machine_memory;
 #[cfg(test)]
 mod machine_memory_tests;
+mod persist;
+#[cfg(test)]
+mod persist_tests;
 #[cfg(test)]
 mod phone_tests;
 mod picture;
@@ -163,6 +166,7 @@ mod urgent;
 mod urgent_tests;
 mod worktree_hold;
 
+use persist::{Persist, Writer};
 use transition::Transition;
 
 pub use grants::{GrantView, GrantWritten, GrantsView, Native, Paused};
@@ -1317,52 +1321,6 @@ impl Drop for Starting {
     }
 }
 
-enum Persist {
-    Terminal(Box<TerminalRecord>),
-    DeleteTerminal(Uuid),
-    /// A session's record, with what its change tells the bosses that hear
-    /// of it ([`crate::boss_notice`]).
-    Put(Box<SessionRecord>, Option<Box<SessionChange>>),
-    /// A session was closed, or runs again when not: its tickets say so
-    /// ([`DeskStore::close_session_tickets`]), and a closed one's boss's
-    /// word that its work is done goes ([`DeskStore::said_done_forget`]).
-    Closed(Uuid, bool),
-    Attention(Uuid, DateTime<Utc>),
-    /// Sessions forgotten with all Activity says of them and how far they
-    /// were read, and the CLI sessions of those removed hidden, in one
-    /// transaction; `done` hears whether it was written.
-    Forget {
-        ids: Vec<Uuid>,
-        hidden: Vec<lifecycle::Hidden>,
-        /// Whether what Desk remembers of them goes too.
-        memory: crate::memory_store::Memory,
-        done: Option<oneshot::Sender<bool>>,
-    },
-    Unhide(Engine, String),
-    Event(Box<Event>),
-    Turn(Box<TurnOp>),
-    /// Who gave a session a prompt that was typed into it.
-    Given(Uuid, Box<Given>),
-    /// A session was seen to have a prompt, by its digest.
-    Heard(Uuid, Vec<u8>, DateTime<Utc>),
-    /// What a session asks the person now (nothing: it asks nothing).
-    Asks(Uuid, Vec<asks::KeptAsk>),
-    /// Told once everything sent before it is written: how a test reads
-    /// what was queued without guessing how long the write takes.
-    #[cfg(test)]
-    Barrier(oneshot::Sender<()>),
-}
-
-#[cfg(test)]
-impl Desk {
-    /// Returns once everything queued to be written so far is written.
-    pub(super) async fn persisted(&self) {
-        let (done, wrote) = oneshot::channel();
-        self.0.persist.send(Persist::Barrier(done)).unwrap();
-        wrote.await.unwrap();
-    }
-}
-
 struct Inner {
     opts: Options,
     /// What each phone has a speech provider asked for now.
@@ -2342,7 +2300,7 @@ impl Desk {
         desk.grants_load().await;
         desk.lineage_load().await;
         desk.memory_choices_load().await;
-        tokio::spawn(persist_loop(store, floor.turns, persist_rx));
+        tokio::spawn(Writer::new(store, floor.turns).run(persist_rx));
         tokio::spawn(desk.clone().read_engines());
         tokio::spawn(desk.clone().look_for_sign_ins());
         tokio::spawn(desk.clone().ledger_loop(ledger_jobs));
@@ -4438,8 +4396,10 @@ impl Desk {
         // before its process is: after a stop between the two, its id is
         // known, and the process the holder kept for it is adopted rather
         // than a second one started, so its first prompt goes in once.
+        let mut unsaved = false;
         if placed.is_ok() && named {
-            placed = self.0.store.put(&record).await.map_err(DeskError::Internal);
+            placed = self.save_now(id).await;
+            unsaved = placed.is_err();
         }
         // Linked before it runs, to the boss that started it: a review it
         // can't be found by is never recorded.
@@ -4499,6 +4459,10 @@ impl Desk {
             self.not_given(id, given.as_ref()).await;
             self.start_unplaced(id, group.is_some(), boss.is_some())
                 .await;
+            // Refused or late, it may be written all the same.
+            if unsaved && boss.is_none() {
+                self.delete_record(id).await;
+            }
             return Err(e);
         }
         if let Some((at, found)) = &ready {
@@ -4607,9 +4571,7 @@ impl Desk {
     async fn start_unplaced(&self, id: Uuid, grouped: bool, charged: bool) {
         if charged {
             self.charge_forget(id);
-            if let Err(e) = self.0.store.delete(id).await {
-                tracing::warn!(%id, error = format!("{e:#}"), "a session that didn't start keeps its charge's row until it is forgotten");
-            }
+            self.delete_record(id).await;
         }
         if grouped {
             self.born_undo(id).await;
@@ -10301,83 +10263,6 @@ fn find_transcript(home: &Path, session_id: &str) -> Option<String> {
         .map(|d| d.path().join(&file))
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
-}
-
-async fn persist_loop(
-    store: Arc<DeskStore>,
-    turns: Option<Arc<dyn TurnLog>>,
-    mut rx: mpsc::UnboundedReceiver<Persist>,
-) {
-    // What a session asks that couldn't be written: written again with the
-    // next save, until it is (or a newer write of it is).
-    let mut unwritten: HashMap<Uuid, Vec<asks::KeptAsk>> = HashMap::new();
-    while let Some(op) = rx.recv().await {
-        let result = match op {
-            Persist::Put(r, change) => {
-                let put = store.put_noticed(&r, change.as_deref()).await;
-                for (session, asks) in std::mem::take(&mut unwritten) {
-                    if let Err(e) = store.put_open_asks(session, &asks).await {
-                        tracing::warn!(%session, error = format!("{e:#}"), "couldn't keep what a session asks; trying again");
-                        unwritten.insert(session, asks);
-                    }
-                }
-                put
-            }
-            Persist::Closed(id, closed) => {
-                let tickets = store
-                    .close_session_tickets(&id.to_string(), closed)
-                    .await
-                    .map(drop);
-                match closed {
-                    true => tickets.and(store.said_done_forget(id).await),
-                    false => tickets,
-                }
-            }
-            Persist::Attention(id, at) => store.set_attention(id, at).await,
-            Persist::Forget {
-                ids,
-                hidden,
-                memory,
-                done,
-            } => {
-                let result = store.remove_sessions(&ids, &hidden, YOU, memory).await;
-                if let Some(done) = done {
-                    let _ = done.send(result.is_ok());
-                }
-                result.map(drop)
-            }
-            Persist::Unhide(engine, cli) => store.unhide(engine, &cli).await,
-            Persist::Event(e) => store.add_event(&e).await,
-            Persist::Terminal(t) => store.put_terminal(&t).await,
-            Persist::DeleteTerminal(id) => store.delete_terminal(id).await,
-            Persist::Turn(op) => {
-                if let Some(turns) = &turns {
-                    turns.send(*op);
-                }
-                Ok(())
-            }
-            Persist::Given(session, given) => store.put_given(session, &given).await,
-            Persist::Heard(session, digest, at) => store.given_heard(session, &digest, at).await,
-            Persist::Asks(session, asks) => {
-                let put = store.put_open_asks(session, &asks).await;
-                match put {
-                    Ok(()) => unwritten.remove(&session),
-                    Err(_) => unwritten.insert(session, asks),
-                };
-                put
-            }
-            #[cfg(test)]
-            Persist::Barrier(done) => {
-                let _ = done.send(());
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
-            // The whole chain: the outermost context alone ("saving desk
-            // session") never says why.
-            tracing::error!(error = format!("{e:#}"), "desk registry write failed");
-        }
-    }
 }
 
 /// The steps a session's start reached, and how long each took, said once

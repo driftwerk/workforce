@@ -1235,6 +1235,20 @@ fn holder_options(desk: &workforce_common::settings::DeskConfig) -> Option<Holde
     })
 }
 
+/// How long the hub's stop waits for Desk's last changes to be written.
+const LAST_SAVES: Duration = Duration::from_secs(10);
+
+/// Waits for what Desk's sessions changed last to be written, once nothing
+/// changes them any more: what is still queued goes with the process.
+pub async fn save_last_changes() {
+    let Some(desk) = desk() else { return };
+    if !desk.flush(LAST_SAVES).await {
+        tracing::error!(
+            "stopping with changes to Desk's sessions unwritten: after the restart they may show as they were before"
+        );
+    }
+}
+
 /// Merges the desk routes into `app` when `[desk]` is enabled. Fails closed
 /// without Postgres: the registry is what restore reads.
 pub async fn mount(

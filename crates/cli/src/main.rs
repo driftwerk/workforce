@@ -6576,6 +6576,8 @@ rules:
                 tracing::warn!("shutting down with work still settling");
             }
             teams_manager.stop().await;
+            // Nothing changes Desk's sessions any more.
+            workforce_hub::desk_driver::save_last_changes().await;
             // Final backstop: a claim renewal already in flight when the
             // drain began can land after finish_drain's release — sweep once
             // more now that nothing can write.

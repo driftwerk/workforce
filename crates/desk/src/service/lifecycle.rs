@@ -994,14 +994,17 @@ impl Desk {
                 ));
             }
             st.forgotten.remove(&id);
-            st.records.insert(id, record.clone());
+            st.records.insert(id, record);
         }
         // Written before anything can resume it.
-        if let Err(e) = self.0.store.put(&record).await {
-            let mut st = self.0.state.lock();
-            st.records.remove(&id);
-            st.forgotten.insert(id);
-            return Err(DeskError::Internal(e));
+        if let Err(e) = self.save_now(id).await {
+            {
+                let mut st = self.0.state.lock();
+                st.records.remove(&id);
+                st.forgotten.insert(id);
+            }
+            self.delete_record(id).await;
+            return Err(e);
         }
         self.unhide(kept.engine, &kept.cli_session_id);
         if let Some(g) = kept
