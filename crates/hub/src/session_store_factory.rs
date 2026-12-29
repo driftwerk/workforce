@@ -109,6 +109,8 @@ async fn forget_floor_rows(pool: &PostgresPool, agent: &str) -> eyre::Result<()>
     let subject = format!("agent:{agent}");
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
+    // All an agent's turns at once, however long that takes.
+    tx.batch_execute(workforce_postgres::UNLIMITED).await?;
     for table in ["floor.gists", "floor.turns"] {
         let kept: bool = tx
             .query_one("SELECT to_regclass($1) IS NOT NULL", &[&table])
@@ -175,7 +177,7 @@ async fn shared_sessions_pool(config: &WorkforceConfig) -> eyre::Result<Postgres
                 budget,
                 Duration::from_secs(5),
                 || async {
-                    let pool = PostgresSessionStore::build_pool(pg_cfg)?;
+                    let pool = PostgresSessionStore::build_serving_pool(pg_cfg)?;
                     pool.ping().await?;
                     Ok(pool)
                 },
@@ -212,4 +214,39 @@ async fn reject_edge_database(pool: &PostgresPool) -> eyre::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn forgetting_an_agents_floor_outlasts_the_statement_limit() {
+        with_test_pool(
+            |config| PostgresSessionStore::build_pool_within(config, Duration::from_millis(500)),
+            |pool| async move {
+                let conn = pool.get().await.unwrap();
+                conn.batch_execute(
+                    "CREATE SCHEMA floor; \
+                     CREATE TABLE floor.turns (subject text); \
+                     INSERT INTO floor.turns VALUES ('agent:desk'), ('agent:scout'); \
+                     CREATE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+                     CREATE TRIGGER slow AFTER DELETE ON floor.turns \
+                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow()",
+                )
+                .await
+                .unwrap();
+                forget_floor_rows(&pool, "desk").await.unwrap();
+                let left = conn
+                    .query_one("SELECT count(*) FROM floor.turns", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(left.get::<_, i64>(0), 1);
+            },
+        )
+        .await;
+    }
 }

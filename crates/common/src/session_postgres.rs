@@ -85,6 +85,14 @@ const DEFAULT_TENANT: &str = "default";
 /// again. Any other save is held to the pool's own waits.
 const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
+/// How long one statement of a serving hub's may take, a wait for a lock
+/// included ([`PostgresSessionStore::build_serving_pool`]): longer than
+/// anyone waits on a read, a search or a save, as a turn whose save fails is
+/// answered again, yet never for ever, as whatever asked holds its thread and
+/// its turn meanwhile. What takes all of an agent's or a person's sessions
+/// at once has no limit ([`workforce_postgres::UNLIMITED`]).
+const STATEMENT_WITHIN: Duration = Duration::from_secs(2 * 60);
+
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
 pub struct PostgresSessionStore {
@@ -179,6 +187,26 @@ impl PostgresSessionStore {
         )
     }
 
+    /// [`Self::build_pool`] for a hub that serves from it: Postgres gives up
+    /// on any one statement after [`STATEMENT_WITHIN`].
+    pub fn build_serving_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        Self::build_pool_within(config, STATEMENT_WITHIN)
+    }
+
+    /// [`Self::build_pool`], each statement held to `within`.
+    pub fn build_pool_within(
+        config: &PostgresConfig,
+        within: Duration,
+    ) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(
+            config,
+            &[
+                "SET search_path TO sessions, public",
+                &workforce_postgres::statement_limit(within),
+            ],
+        )
+    }
+
     /// Build a schema-pinned pool, run pending migrations once, and return a
     /// store handle scoped to `agent_id`.
     pub async fn new(config: &PostgresConfig, agent_id: impl Into<String>) -> Result<Arc<Self>> {
@@ -232,13 +260,15 @@ impl PostgresSessionStore {
     /// named in this store's schema ([`Self::SCHEMA`]), so Desk's own
     /// records (its `desk` schema's sessions, terminals, rooms, lines) are
     /// never reached whatever the connection's search path. In one
-    /// transaction; the sessions forgotten.
+    /// transaction, however long an agent's whole archive takes; the
+    /// sessions forgotten.
     pub async fn forget_agent(pool: &PostgresPool, agent: &str) -> Result<u64> {
         if agent.is_empty() {
             eyre::bail!("no agent named to forget");
         }
         let mut conn = pool.get().await?;
         let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let tenant = DEFAULT_TENANT;
         tx.execute(
             "DELETE FROM sessions.session_archive
@@ -1536,6 +1566,7 @@ impl SessionStore for PostgresSessionStore {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
+            tx.batch_execute(workforce_postgres::UNLIMITED).await?;
             self.bind_tenant(&tx).await?;
             let renamed: std::collections::HashSet<uuid::Uuid> = tx
                 .query(
@@ -3592,6 +3623,46 @@ pub(crate) mod tests {
             assert_eq!(again, 0);
             assert!(PostgresSessionStore::forget_agent(&pool, "").await.is_err());
         })
+        .await;
+    }
+
+    /// DW-1311: what takes all of a person's or an agent's sessions at once
+    /// outlasts a serving pool's statement limit, which holds again after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whole_owner_and_agent_work_outlasts_the_statement_limit() {
+        let limit = Duration::from_millis(500);
+        with_test_pool(
+            |config| {
+                let mut config = config.clone();
+                config.pool_size = 2;
+                PostgresSessionStore::build_pool_within(&config, limit)
+            },
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool.clone(), "desk")
+                    .await
+                    .unwrap();
+                let session = store.get_or_create("cli", "ada", "desk").unwrap();
+                let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+                     CREATE TRIGGER slow AFTER UPDATE OR DELETE ON sessions.sessions \
+                     FOR EACH STATEMENT EXECUTE FUNCTION slow()";
+                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
+
+                let cut = store
+                    .set_session_label(&session.id, Some("Sums".into()))
+                    .expect_err("a statement on one session is held to the limit");
+                assert!(workforce_postgres::passes(&cut), "{cut:#}");
+                assert_eq!(store.reassign_owner("ada", "bob", "t").unwrap().len(), 1);
+                let forgotten = PostgresSessionStore::forget_agent(&pool, "desk").await;
+                assert_eq!(forgotten.unwrap(), 1);
+
+                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                for c in [&c1, &c2] {
+                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                    assert_eq!(row.get::<_, &str>(0), "500ms");
+                }
+            },
+        )
         .await;
     }
 

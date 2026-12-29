@@ -97,5 +97,10 @@ pub fn statement_limit(within: std::time::Duration) -> String {
     format!("SET statement_timeout TO {}", within.as_millis())
 }
 
+/// Lifts [`statement_limit`] for the transaction it is run in alone, however
+/// that ends: for work on all there is of something at once, which cut off
+/// would be cut off again each time it is tried.
+pub const UNLIMITED: &str = "SET LOCAL statement_timeout = 0";
+
 #[cfg(feature = "test-support")]
 pub mod test_support;

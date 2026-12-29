@@ -4321,4 +4321,113 @@ mod hangs {
         })
         .await;
     }
+
+    /// The hub's own way of saying a word once, on the session store it is
+    /// posted in: cut off before the word is there or after, it is said
+    /// once in all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_word_said_once_is_there_once_however_the_session_store_hangs() {
+        use workforce_common::channels::desk::DeliveryKind;
+        use workforce_common::session::SessionStore;
+        use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+
+        with_test_database(|config| async move {
+            let pool = PostgresSessionStore::build_pool_within(&config, LIMIT).unwrap();
+            run_session_migrations(&pool).await.unwrap();
+            let sessions = PostgresSessionStore::with_shared_pool(pool, "desk");
+            let other = PostgresPool::from_config(&config).unwrap();
+            let store = MemoryBossStore::default();
+            let c = conversation(&store).await;
+            let word = Word {
+                text: "I've stopped, and it waits on you.".into(),
+                thread: None,
+                saying: Saying::Answer,
+                event: "stuck:1".into(),
+            };
+            let to = crate::boss::person::told_target(None);
+            // Says it, failing once it is posted when `cut`.
+            let say = async |cut: bool| {
+                deliver::deliver_once(
+                    &store,
+                    &c,
+                    &Cadence::default(),
+                    chrono_tz::UTC,
+                    &word,
+                    |row| {
+                        crate::desk_crew::conversing::cards::has_row(
+                            sessions.as_ref(),
+                            &to.channel,
+                            &c.key.person,
+                            row,
+                        )
+                    },
+                    async |stamp, row: Uuid| {
+                        let outbox = crate::desk_surface::Outbox {
+                            agent_id: "desk",
+                            sessions: sessions.as_ref(),
+                        };
+                        let delivery =
+                            crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text)
+                                .stamped(stamp);
+                        crate::desk_surface::deliver_as(
+                            outbox,
+                            &c.key.person,
+                            &to,
+                            delivery,
+                            row.to_string(),
+                        )
+                        .await?;
+                        eyre::ensure!(!cut, "cut off once it was posted");
+                        Ok(())
+                    },
+                )
+                .await
+            };
+            let there = || {
+                let dm = sessions.find(&to.channel, &c.key.person).unwrap();
+                dm.and_then(|dm| sessions.get(&dm.id).unwrap())
+                    .map_or(0, |dm| dm.messages.len())
+            };
+            let conn = other.get().await.unwrap();
+            let lock = "BEGIN; LOCK TABLE sessions.sessions IN ACCESS EXCLUSIVE MODE";
+            let hang = workforce_postgres::HeldTransaction::begin(conn, lock)
+                .await
+                .unwrap();
+            // Let go in the end whatever comes, as the session store's calls
+            // hold their thread and no timeout here could end one.
+            let (seen, mut over) = tokio::sync::oneshot::channel::<()>();
+            let hanging = tokio::spawn(async move {
+                let _ = tokio::time::timeout(FREED, &mut over).await;
+                hang.rollback().await.unwrap();
+            });
+            let e = say(false).await.expect_err("the session store hangs");
+            assert!(workforce_postgres::passes(&e), "{e:#}");
+            seen.send(()).expect("it hangs still");
+            hanging.await.unwrap();
+            assert_eq!(there(), 0);
+
+            say(true).await.expect_err("cut off after it was posted");
+            assert_eq!(there(), 1);
+            say(false).await.unwrap();
+            assert_eq!(there(), 1, "said once");
+        })
+        .await;
+    }
+
+    /// The other stores a boss's turn waits on, as the hub opens them.
+    #[tokio::test]
+    async fn the_session_and_desk_stores_limit_their_statements() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        with_test_database(|config| async move {
+            for (pool, limit) in [
+                (PostgresSessionStore::build_serving_pool(&config), "2min"),
+                (workforce_desk::store::build_pool(&config), "2min"),
+            ] {
+                let conn = pool.unwrap().get().await.unwrap();
+                let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                assert_eq!(row.get::<_, &str>(0), limit);
+            }
+        })
+        .await;
+    }
 }

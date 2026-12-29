@@ -22,10 +22,20 @@ mod embedded {
 
 pub const SCHEMA: &str = "desk";
 
+/// How long one statement of the store's may take, a wait for a lock
+/// included: longer than anyone waits on one, yet never for ever, as a
+/// boss's conversation is held while its turn asks the store. Sweeping
+/// session memory and forgetting sessions, which take all there is at once,
+/// have no limit ([`workforce_postgres::UNLIMITED`]).
+const STATEMENT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
 pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
     PostgresPool::from_config_with_session_init(
         &config.small(),
-        &["SET search_path TO desk, public"],
+        &[
+            "SET search_path TO desk, public",
+            &workforce_postgres::statement_limit(STATEMENT_WITHIN),
+        ],
     )
 }
 
@@ -232,13 +242,15 @@ impl DeskStore {
     }
 }
 
-/// [`DeskStore::forget_sessions`] within `tx`.
+/// [`DeskStore::forget_sessions`] within `tx`, whose statements have no
+/// limit from here on.
 pub(crate) async fn forget_in(
     tx: &tokio_postgres::Transaction<'_>,
     ids: &[Uuid],
     owner: &str,
     memory: crate::memory_store::Memory,
 ) -> Result<u64> {
+    tx.batch_execute(workforce_postgres::UNLIMITED).await?;
     // What session memory holds of them, while their records are still
     // known to tombstone; a session only cleared away keeps it.
     if memory == crate::memory_store::Memory::Forget {
