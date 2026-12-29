@@ -319,11 +319,16 @@ pub(crate) async fn close(
         .is_some())
 }
 
-/// Opens `ask`, closed and never answered, again, unreplied: whether it
-/// did, not when it is gone or another conversation took it meanwhile.
+/// Opens `ask`, closed and never answered, again, unreplied and waiting on
+/// nothing, as what closed it was done waiting, so it comes back to the boss:
+/// whether it did, not when it is gone or another conversation took it
+/// meanwhile.
 pub(crate) async fn reopened(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
     let open = WorkItem {
         state: ItemState::Open,
+        watch: None,
+        waits_on: None,
+        due_at: None,
         evidence: None,
         done_at: None,
         ..ask.clone()

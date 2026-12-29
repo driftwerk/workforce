@@ -815,10 +815,7 @@ async fn a_request_whose_words_a_failed_helper_left_main_is_main_s_alone_to_answ
             panic!("told their words once, and once that it failed: {told:?}");
         };
         assert!(wrote.contains(&work::handle(own)), "{wrote}");
-        let mains = format!(
-            "Only main answers ask {}, whose words it has.",
-            work::handle(own)
-        );
+        let mains = format!("Only main answers ask {}.", work::handle(own));
         assert!(said.contains(&mains), "{said}");
         assert!(!said.contains("Its request is yours again"), "{said}");
         assert!(said.contains("its model failed"), "{said}");
@@ -873,7 +870,7 @@ async fn an_older_request_is_main_s_alone_while_it_has_a_reply_on_it_to_answer()
         let reply = work::handle(f.ask_of(&parent, "m2"));
         assert!(wrote.contains(&reply), "{state:?}: {wrote}");
         let own_said = work::handle(own);
-        let mains = said.contains(&format!("Only main answers ask {own_said},"));
+        let mains = said.contains(&format!("Only main answers ask {own_said}."));
         let again = said.contains(&format!("Its request is yours again (ask {own_said})"));
         let waits = state == ItemState::Waiting;
         assert_eq!((mains, again), (!waits, waits), "{state:?}: {said}");
@@ -932,6 +929,35 @@ async fn a_request_main_gave_a_helper_that_marked_it_done_unanswered_is_main_s_a
     assert!(asks::unreplied(&owed), "{owed:?}");
     assert_eq!((owed.evidence, owed.done_at), (None, None));
     assert_eq!(owed.held_by, None, "main's");
+}
+
+/// The same of one that was left waiting before its helper marked it done:
+/// opened again, it waits on nothing, so it comes back to main.
+#[tokio::test]
+async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_to_main() {
+    for wait in ["waits_on", "watch", "due_at"] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+        let waiting = WorkItem {
+            state: ItemState::Waiting,
+            waits_on: (wait == "waits_on").then(|| "its own work".into()),
+            watch: (wait == "watch").then(Uuid::new_v4),
+            due_at: (wait == "due_at").then(|| Utc::now() + chrono::Duration::days(1)),
+            ..ask.clone()
+        };
+        store.save_item(&waiting).await.unwrap().unwrap();
+        f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+            .await;
+
+        f.told_once_failed(&helper, "turn-1").await;
+
+        asks::after_turn(store, &f.main).await.unwrap();
+        let back = store.item(ask.id).await.unwrap().unwrap();
+        assert!(asks::unreplied(&back), "{wait}: {back:?}");
+        assert_eq!(back.held_by, None, "{wait}: main's");
+        assert!(back.carry_at.is_some(), "{wait}: comes back: {back:?}");
+    }
 }
 
 /// The same of words a helper heard itself in a turn it finished: marked

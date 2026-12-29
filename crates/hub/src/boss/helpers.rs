@@ -817,7 +817,7 @@ pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) 
     // The error comes last, as only the start of what is said is shown.
     let said = match (mains, closed) {
         (Some(ask), _) => format!(
-            "Only main answers ask {}, whose words it has. {first}{error}.",
+            "Only main answers ask {}. {first}{error}.",
             work::handle(ask.id)
         ),
         (None, Some(_)) => format!("{first}{error}."),
