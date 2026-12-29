@@ -1523,7 +1523,9 @@ pub(super) async fn the_end_of_work_counts_only_in_a_turn_that_heard_it(store: A
     hears(store.as_ref(), &turn, &c, &end, "t:1:1").await;
     let untaken = turn.work(|w| w.take_released(|r| r.give == "t:1:1"));
     assert_eq!(untaken.len(), 1);
-    waits::unrelease(store.as_ref(), &untaken).await.unwrap();
+    waits::unrelease(store.as_ref(), &untaken, false)
+        .await
+        .unwrap();
     let again = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(
         (again.waits_on.as_deref(), again.due_at, again.carry_at),
@@ -1599,16 +1601,17 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     }
     for (id, sent) in [(again.id, &rerun), (elsewhere.id, &other)] {
         let waiting = store.item(id).await.unwrap().unwrap();
+        let going: Vec<_> = waiting.work.iter().filter(|w| w.ended.is_none()).collect();
         assert!(
             waits::work_waited(&waiting)
                 && waiting.carry_at.is_none()
+                && matches!(going.as_slice(), [w] if w.told.is_none())
                 && waiting
                     .work
                     .iter()
-                    .all(|w| w.ended.is_none() && w.told.is_none())
-                && waiting.work.iter().all(|w| w.tied)
-                && (id != again.id || waiting.work.iter().any(|w| &w.session == sent)),
-            "waiting on the work set going again: {waiting:?}"
+                    .all(|w| w.ended.is_some() == w.told.is_some() && w.tied)
+                && (id != again.id || going.iter().any(|w| &w.session == sent)),
+            "waiting on the work set going again, what it told kept: {waiting:?}"
         );
     }
 
@@ -3621,7 +3624,7 @@ mod table {
         Close(usize),
         /// A call sets session `s` to work, by a line message the hub reads
         /// when `line`.
-        Send { s: usize, line: bool },
+        SendTo { s: usize, line: bool },
         /// The line message last sent session `s` goes in.
         GoesIn(usize),
         /// A tell of `text` to `to`, those given when none, which names them
@@ -3636,8 +3639,12 @@ mod table {
         Reply(&'static str),
         /// Session `s`'s turn ends.
         End(usize),
-        /// Session `s`'s turn ends, heard by a follow-up the turn never takes.
-        Untaken(usize),
+        /// The last end of session `s` is given again.
+        Again(usize),
+        /// Session `s`'s turn ends, heard by a follow-up of the turn.
+        FollowUp(usize),
+        /// The turn never takes its follow-up.
+        NotTaken,
         /// The turn ends, kept.
         TurnEnd,
         /// The turn ends unkept.
@@ -3664,6 +3671,9 @@ mod table {
 
     const HOLDING: &str = "On it: checking that now.";
 
+    /// The give of a follow-up of the turn.
+    const FOLLOW_UP: &str = "follow-up";
+
     /// The words of the table's tells, as a request keeps them.
     const TOLD: [&str; 3] = [
         "The build is green.",
@@ -3683,7 +3693,7 @@ mod table {
         turn: Arc<crate::boss::closing::BossTurn>,
         given: Vec<Uuid>,
         clock: chrono::DateTime<Utc>,
-        ends: usize,
+        ends: std::collections::BTreeMap<usize, Notice>,
     }
 
     impl World {
@@ -3705,7 +3715,7 @@ mod table {
                 turn: crate::boss::closing::BossTurn::new("t:0".into(), &[]),
                 given: Vec::new(),
                 clock: Utc::now(),
-                ends: 0,
+                ends: std::collections::BTreeMap::new(),
             }
         }
 
@@ -3713,8 +3723,8 @@ mod table {
             of.iter().map(|&at| self.asks[at]).collect()
         }
 
-        /// The end of session `s`'s turn, as given.
-        async fn ending(&self, s: usize) -> Vec<Notice> {
+        /// A new end of session `s`'s turn, as given.
+        async fn ending(&self, s: usize) -> Notice {
             let session = &self.sessions[s];
             let seq = self
                 .store
@@ -3723,7 +3733,7 @@ mod table {
                     kind: NoticeKind::TurnEnd,
                     source: "crew".into(),
                     about: Some(format!("session:{session}")),
-                    dedupe: format!("end:{session}:{}", self.ends),
+                    dedupe: format!("end:{session}:{}", Uuid::new_v4()),
                     text: "A session finished its turn.".into(),
                     at: self.clock,
                     digest: None,
@@ -3732,7 +3742,20 @@ mod table {
                 .unwrap()
                 .unwrap();
             let pending = self.store.pending(self.c.id, 40).await.unwrap();
-            pending.into_iter().filter(|n| n.seq == seq).collect()
+            pending.into_iter().find(|n| n.seq == seq).unwrap()
+        }
+
+        /// Has the turn hear `end`, given it as `give`.
+        async fn hears(&mut self, s: usize, end: Notice, give: &str) {
+            let went_in = self.went_in.clone();
+            let heard = (std::slice::from_ref(&end), give);
+            let store = Arc::clone(&self.store);
+            waits::hear_ends(store.as_ref(), &self.c, &self.turn, heard, |_| async move {
+                went_in
+            })
+            .await
+            .unwrap();
+            self.ends.insert(s, end);
         }
 
         async fn apply(&mut self, event: Event) {
@@ -3755,7 +3778,7 @@ mod table {
                     let now = store.now().await.unwrap();
                     assert!(store.close_item(&ask, "done", now).await.unwrap());
                 }
-                Send { s, line } => {
+                SendTo { s, line } => {
                     let line = line.then(Uuid::new_v4);
                     if let Some(line) = line {
                         self.lines.insert(s, line);
@@ -3795,28 +3818,24 @@ mod table {
                     .await;
                 }
                 Reply(text) => waits::reply_told(store, &self.turn, &self.given, text).await,
-                End(s) | Untaken(s) => {
-                    self.ends += 1;
-                    let given = self.ending(s).await;
-                    let give = match event {
-                        Untaken(_) => "follow-up".to_string(),
-                        _ => self.turn.id().to_string(),
-                    };
-                    let went_in = self.went_in.clone();
-                    let heard = (given.as_slice(), give.as_str());
-                    waits::hear_ends(
-                        store,
-                        &self.c,
-                        &self.turn,
-                        heard,
-                        |_| async move { went_in },
-                    )
-                    .await
-                    .unwrap();
-                    if matches!(event, Untaken(_)) {
-                        waits::untaken(store, &self.turn, &give).await.unwrap();
-                    }
+                End(s) => {
+                    let end = self.ending(s).await;
+                    let give = self.turn.id().to_string();
+                    self.hears(s, end, &give).await;
                 }
+                Again(s) => {
+                    let end = Notice {
+                        gives: self.ends[&s].gives + 1,
+                        ..self.ends[&s].clone()
+                    };
+                    let give = self.turn.id().to_string();
+                    self.hears(s, end, &give).await;
+                }
+                FollowUp(s) => {
+                    let end = self.ending(s).await;
+                    self.hears(s, end, FOLLOW_UP).await;
+                }
+                NotTaken => waits::untaken(store, &self.turn, FOLLOW_UP).await.unwrap(),
                 TurnEnd | Fails => {
                     let kept = matches!(event, TurnEnd);
                     for ask in waits::turn_left(store, &self.turn, kept).await.unwrap() {
@@ -3897,7 +3916,7 @@ mod table {
     };
 
     const fn send(s: usize) -> Event {
-        Send { s, line: false }
+        SendTo { s, line: false }
     }
 
     /// DW-1308: each row's events, run by the code the runner and the crew
@@ -4268,7 +4287,7 @@ mod table {
                 "M-a: steered into a turn that ends with no call, that end is not its",
                 &[
                     given(&[0]),
-                    Send { s: 0, line: true },
+                    SendTo { s: 0, line: true },
                     TurnEnd,
                     NOTICES,
                     End(0),
@@ -4280,7 +4299,7 @@ mod table {
                 "M-a: the end of the turn it went in at the idle is",
                 &[
                     given(&[0]),
-                    Send { s: 0, line: true },
+                    SendTo { s: 0, line: true },
                     TurnEnd,
                     NOTICES,
                     End(0),
@@ -4295,7 +4314,7 @@ mod table {
                 "M-a: what went in before its turn ended counts that end",
                 &[
                     given(&[0]),
-                    Send { s: 0, line: true },
+                    SendTo { s: 0, line: true },
                     GoesIn(0),
                     TurnEnd,
                     NOTICES,
@@ -4383,7 +4402,7 @@ mod table {
                     tell(&[0], true, green, None),
                     Fails,
                     NOTICES,
-                    End(0),
+                    Again(0),
                     TurnEnd,
                 ],
                 &[Became::Closes],
@@ -4403,8 +4422,102 @@ mod table {
             ),
             (
                 "an end heard in a follow-up never taken goes on",
-                &[given(&[0]), send(0), TurnEnd, NOTICES, Untaken(0), TurnEnd],
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    NotTaken,
+                    TurnEnd,
+                ],
                 &[Became::Waits],
+            ),
+            (
+                "the same end given again to a turn that tells it: it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                    NOTICES,
+                    Again(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "H1: told of an end in a follow-up never taken: that end comes back untold",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    FollowUp(0),
+                    about(0, green),
+                    NotTaken,
+                    TurnEnd,
+                    NOTICES,
+                    Again(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "M1: told of its ended work, set going again beside another: it waits told",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[1]),
+                    End(0),
+                    about(0, green),
+                    send(1),
+                    Reply(fixed),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "M1: that work ended untold, it comes back with what they were told",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[1]),
+                    End(0),
+                    about(0, green),
+                    send(1),
+                    Reply(fixed),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(green)), Became::Back(None)],
+            ),
+            (
+                "M2: its session set going again beside another named: still its",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Turn {
+                        given: &[1],
+                        carried: &[0],
+                    },
+                    send(0),
+                    tell(&[1], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes, Became::Closes],
             ),
         ];
         for &(row, events, became) in rows {

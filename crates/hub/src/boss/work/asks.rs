@@ -505,11 +505,23 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         .iter()
         .filter_map(|w| w.told.as_ref().map(|told| format!("{}: {told}", w.session)))
         .collect();
-    let owed: Vec<&str> = item
+    let owed: Vec<String> = item
         .work
         .iter()
         .filter(|w| super::waits::owed(w))
         .map(|w| w.session.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|session| {
+            match item
+                .work
+                .iter()
+                .any(|w| w.session == session && w.told.is_some())
+            {
+                true => format!("the latest run of {session} (an earlier run of it was told)"),
+                false => session.to_string(),
+            }
+        })
         .collect();
     let told_all = !item.work.is_empty() && going.is_empty() && owed.is_empty();
     let why = match (item.work.is_empty(), going.is_empty(), runs_long) {

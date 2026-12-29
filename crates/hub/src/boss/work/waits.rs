@@ -10,10 +10,9 @@
 //! end, it closes as replied when the person was told what each of its
 //! sessions came to, and each was tied or the turn answered it as its last
 //! work ended; else it comes back to the boss once, told what the person
-//! heard of that work ([`settle`]). It comes
-//! back when due too, should its end never be heard while none of its
-//! sessions is at work, and once its work ran past [`WORK_RUNS_MAX`]
-//! whatever it is at ([`come_due`]).
+//! heard of that work ([`settle`]). It comes back when due too, should its
+//! end never be heard while none of its sessions is at work, and once its
+//! work ran past [`WORK_RUNS_MAX`] whatever it is at ([`come_due`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -52,6 +51,10 @@ const TOLD_MOST: usize = 400;
 /// by different clocks.
 const LINE_SKEW: Duration = Duration::seconds(2);
 
+/// How soon a request whose end its line message went in too near to tell
+/// is due, so that whether its session is at work is asked then.
+const SKEWED_DUE: Duration = Duration::minutes(3);
+
 /// The line messages to sessions whose going in holds an end of their
 /// work: when each went in, or none for one still to go. One not here
 /// went no way it can (refused, withdrawn, or unread), so ends count.
@@ -72,13 +75,23 @@ pub(crate) fn session_key(id: &str) -> Option<String> {
     })
 }
 
+/// The session `about`, what a word to the person or a notice is about,
+/// names by the `session:` before it; none when it says none.
+fn session_named(about: &str) -> Option<&str> {
+    about.trim().strip_prefix("session:").map(str::trim)
+}
+
+/// `about` as it names a session, the `session:` before it or not.
+fn session_said(about: &str) -> &str {
+    session_named(about).unwrap_or(about.trim())
+}
+
 /// The one of `sessions` that `about`, what a word to the person is about,
 /// names: as the hub names it, or by the start of its id, under the
 /// machine or engine it is on when it says one, `session:` before it or
 /// not.
 fn named_session<'a>(about: &str, sessions: impl Iterator<Item = &'a str>) -> Option<String> {
-    let about = about.trim();
-    let about = about.strip_prefix("session:").unwrap_or(about).trim();
+    let about = session_said(about);
     let whole = session_key(about);
     let (on, start) = about
         .rsplit_once('/')
@@ -229,12 +242,13 @@ impl TurnWork {
         self.carried_on.extend(asks);
     }
 
-    /// Notes that it told the person `said`, words of `to`, if only to hold
-    /// them on, which named those when `named`, and answers `answers` of
-    /// them, which names those as the ones it was for, and tells what the ended work of the session it is `about`
-    /// came to: the changes that makes to the requests released for it, each
-    /// told what its ended work came to, those of `answers` answered by it.
-    pub(crate) fn said(
+    /// Notes that it told the person `said`: words of `to`, if only to hold
+    /// them on, naming them when `named`; the answer of `answers`, which it
+    /// names as those it was for; and, `about` a session, what that
+    /// session's ended work came to. Gives the changes that makes: each
+    /// request released for it that it answers, or whose work it heard end
+    /// in that session, told of that work, and so given words.
+    fn said(
         &mut self,
         (to, named): (&[Uuid], bool),
         answers: &[Uuid],
@@ -248,21 +262,25 @@ impl TurnWork {
         self.named.extend(answers);
         self.answered.extend(answers);
         let session = about.and_then(|about| self.released_in(about));
-        self.released
+        let said = told_as(said);
+        let changes: Vec<(Uuid, Change)> = self
+            .released
             .iter_mut()
             .filter(|r| answers.contains(&r.ask) || session.as_ref() == Some(&r.session))
             .map(|r| {
                 if answers.contains(&r.ask) {
-                    r.answered = Some(told_as(said));
+                    r.answered = Some(said.clone());
                 }
                 let told = Change::ToldOf {
                     session: r.session.clone(),
                     end: r.end.clone(),
-                    said: told_as(said),
+                    said: said.clone(),
                 };
                 (r.ask, told)
             })
-            .collect()
+            .collect();
+        self.worded.extend(changes.iter().map(|(ask, _)| *ask));
+        changes
     }
 
     /// The session of the work it heard end that `about`, what a word to
@@ -414,6 +432,12 @@ pub(crate) fn owed(w: &Waited) -> bool {
     w.ended.is_some() && w.told.is_none()
 }
 
+/// Whether `w`'s ended work is kept as more work is set going: its outcome
+/// still owed, or told of work tied to it, which may close it.
+fn kept(w: &Waited) -> bool {
+    owed(w) || (w.ended.is_some() && w.tied)
+}
+
 /// `ask`'s work as `each` has it, when that changes it.
 fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait> {
     let work: Vec<Waited> = ask.work.iter().map(each).collect();
@@ -423,11 +447,11 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
     })
 }
 
-/// `ask` waiting on `going`'s session too, tied to it when `tied`, its
-/// work counted from `since`: due at `due_at`, or later when it was due
-/// later already, and keeping the ended work whose outcome the person is
-/// still owed: of that session's too. None when it doesn't take it on
-/// ([`takes`]).
+/// `ask` waiting on `going`'s session too, tied to it when `tied` or when
+/// the work going on there was already, its work counted from `since`: due
+/// at `due_at`, or later when it was due later already, and keeping the
+/// ended work it keeps ([`kept`]), of that session's too. None when it
+/// doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
     going: &Going,
@@ -436,6 +460,11 @@ fn work_for(
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
+    let tied = tied
+        || ask
+            .work
+            .iter()
+            .any(|w| w.session == going.session && w.ended.is_none() && w.tied);
     takes(ask).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
         due_at: Some(
@@ -448,7 +477,7 @@ fn work_for(
         work: ask
             .work
             .iter()
-            .filter(|w| (w.session != going.session || owed(w)) && (waiting || owed(w)))
+            .filter(|w| (w.session != going.session || kept(w)) && (waiting || kept(w)))
             .cloned()
             .chain(std::iter::once(Waited {
                 session: going.session.clone(),
@@ -468,7 +497,8 @@ fn work_for(
 /// as it is when `n`, given again, ended it already, its outcome still
 /// owed. None when it ended otherwise, or `n` is of work before it: from
 /// before it was set going, or before its line message went in, as
-/// `went_in` has when each did, the one not there still to.
+/// `went_in` has when each did, the one not there still to; due soon
+/// ([`SKEWED_DUE`]) when that went in too near `n` to tell.
 fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<WorkWait> {
     let end = &n.notice.dedupe;
     let of = |w: &&Waited| w.session == session;
@@ -485,13 +515,20 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
         .iter()
         .position(|w| w.session == session && w.ended.is_none())?;
     let was = &ask.work[at];
-    let before_line = was.line.is_some_and(|line| match went_in.get(&line) {
-        Some(Some(went)) => *went + LINE_SKEW >= n.notice.at,
-        Some(None) => true,
-        None => false,
-    });
-    if !work_waited(ask) || n.recorded_at < was.since || before_line {
+    if !work_waited(ask) || n.recorded_at < was.since {
         return None;
+    }
+    match was.line.and_then(|line| went_in.get(&line)) {
+        Some(None) => return None,
+        Some(Some(went)) if *went > n.notice.at => return None,
+        Some(Some(went)) if *went + LINE_SKEW >= n.notice.at => {
+            let soon = n.recorded_at + SKEWED_DUE;
+            return (ask.due_at > Some(soon)).then(|| WorkWait {
+                due_at: Some(soon),
+                ..ask.work_wait()
+            });
+        }
+        _ => {}
     }
     let now = match &was.behind {
         Some(Behind::Turn) => Waited {
@@ -516,9 +553,10 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
     Some(settled(ask.work_wait(), work, ask.due_at))
 }
 
-/// `ask` with the work of `ended` going on again, when it still waits on
-/// it, or waits on nothing still owed back when it was due.
-fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
+/// `ask` with the work of `ended` going on again, what the person was told
+/// of it kept when `keep_told`, when it still waits on it, or waits on
+/// nothing still owed back when it was due.
+fn unended(ask: &WorkItem, ended: &[&Released], keep_told: bool) -> Option<WorkWait> {
     let work: Vec<Waited> = ask
         .work
         .iter()
@@ -529,6 +567,7 @@ fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
             {
                 true => Waited {
                     ended: None,
+                    told: w.told.clone().filter(|_| keep_told),
                     ..w.clone()
                 },
                 false => w.clone(),
@@ -556,14 +595,14 @@ fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
     })
 }
 
-/// `ask` no longer waiting on the work going on in `session`: with none of
-/// its work left going on, owed back to the boss at `now` unless it is
-/// already.
+/// `ask` no longer waiting on the work going on in `session` that isn't
+/// tied to it: with none of its work left going on, owed back to the boss
+/// at `now` unless it is already.
 fn unworked(ask: &WorkItem, session: &str, now: DateTime<Utc>) -> Option<WorkWait> {
     let work = ask
         .work
         .iter()
-        .filter(|w| w.session != session || w.ended.is_some())
+        .filter(|w| w.session != session || w.ended.is_some() || w.tied)
         .cloned()
         .collect();
     work_waited(ask).then(|| settled(ask.work_wait(), work, ask.carry_at.or(Some(now))))
@@ -720,7 +759,7 @@ pub(crate) async fn turn_left(
     let now = store.now().await?;
     let (released, ending) = turn.work(|w| (w.take_released(|_| true), w.take_ending(kept, now)));
     if !kept {
-        unrelease(store, &released).await?;
+        unrelease(store, &released, true).await?;
         return Ok(Vec::new());
     }
     noted(store, &ending).await;
@@ -765,7 +804,7 @@ where
         .iter()
         .filter(|n| ENDS_WORK.contains(&n.notice.kind))
         .filter_map(|n| {
-            let about = n.notice.about.as_deref()?.strip_prefix("session:")?;
+            let about = session_named(n.notice.about.as_deref()?)?;
             Some((session_key(about)?, n))
         })
         .collect();
@@ -827,7 +866,7 @@ pub(crate) async fn untaken(
     give: &str,
 ) -> Result<()> {
     let released = turn.work(|w| w.take_released(|r| r.give == give));
-    unrelease(store, &released).await
+    unrelease(store, &released, false).await
 }
 
 /// `now`, a request that was `was` before `n`, the end of `session`'s work,
@@ -898,7 +937,7 @@ pub(crate) async fn told(
         return;
     };
     let outcome = tells_outcome(text, kind, done);
-    let noted = async {
+    let noting = async {
         let to = match asks.is_empty() {
             false => asks.to_vec(),
             true => c
@@ -920,15 +959,14 @@ pub(crate) async fn told(
             false => store.replied(&heard, store.now().await?).await,
         }
     };
-    if let Err(e) = noted.await {
+    if let Err(e) = noting.await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a tell did for the person's requests wasn't noted: those whose work ended come back to the boss");
     }
 }
 
 /// Whether `about`, what a word to the person is about, names a session.
 fn names_session(about: &str) -> bool {
-    let about = about.trim();
-    session_key(about.strip_prefix("session:").unwrap_or(about)).is_some()
+    session_key(session_said(about)).is_some()
 }
 
 /// Notes on `turn` that its closing words, `said`, replied to `to`, the
@@ -984,15 +1022,24 @@ pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Resu
 
 /// Puts the work `released` heard end back to going on, when the turn that
 /// heard it was never kept, or never took the give that told it: the end
-/// given again ends it again. A request closed or set waiting on other
-/// work meanwhile is let be.
-pub(crate) async fn unrelease(store: &dyn BossStore, released: &[Released]) -> Result<()> {
+/// given again ends it again. What the person was told of it is kept when
+/// `keep_told`, as by a turn that ran; a turn that never took the give
+/// told them nothing of it. A request closed or set waiting on other work
+/// meanwhile is let be.
+pub(crate) async fn unrelease(
+    store: &dyn BossStore,
+    released: &[Released],
+    keep_told: bool,
+) -> Result<()> {
     let by: BTreeMap<Uuid, Vec<&Released>> = released.iter().fold(BTreeMap::new(), |mut by, r| {
         by.entry(r.ask).or_default().push(r);
         by
     });
     for (ask, ended) in by {
-        logged(ask, rewaited(store, ask, |i| unended(i, &ended)).await);
+        logged(
+            ask,
+            rewaited(store, ask, |i| unended(i, &ended, keep_told)).await,
+        );
     }
     Ok(())
 }

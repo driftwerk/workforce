@@ -880,11 +880,15 @@ impl CrewHub {
         let store = self.desk.store();
         let read = futures::future::join_all(lines.iter().map(|&id| async move {
             match store.line_message(id).await {
-                Ok(row) => row.and_then(|m| match m.delivery {
+                Ok(Some(m)) => match m.delivery {
                     Delivery::Delivered => m.delivered_at.map(|at| (id, Some(at))),
                     _ if m.waits() => Some((id, None)),
                     _ => None,
-                }),
+                },
+                Ok(None) => {
+                    tracing::warn!(line = %id, "a line message that set a session to work is gone: an end its session is heard to have counts as its work's");
+                    None
+                }
                 Err(e) => {
                     tracing::warn!(line = %id, error = %format!("{e:#}"), "when a line message went in couldn't be read: an end its session is heard to have counts as its work's");
                     None
