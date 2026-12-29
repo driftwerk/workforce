@@ -17,6 +17,7 @@ use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskTarget};
 use workforce_common::session::{MessageRole, SessionMessage, SessionStore};
+use workforce_desk::update_write::EventKind;
 use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
@@ -996,17 +997,21 @@ pub(crate) async fn asks_named(
         .collect()
 }
 
-/// Nothing when none of `answers`, the requests a helper's tell `named`, was
-/// answered whole already ([`asks::answered_whole`]), or it named none; else
-/// why it is refused, naming each, so the person isn't answered twice. Not
-/// for the same answer told again, which is known by [`answer_id`].
+/// Nothing when none of `answers`, the requests a helper's tell answers, that
+/// it `named` was answered whole already ([`asks::answered_whole`]), nor, when
+/// it named none and is no report of a `kind`, all of them were; else why it
+/// is refused, naming each, so the person isn't answered twice. Not for the
+/// same answer told again, which is known by [`answer_id`].
 pub(crate) fn none_answered(
     named: &[Uuid],
+    kind: Option<EventKind>,
     answers: &[WorkItem],
 ) -> std::result::Result<(), String> {
+    let nothing_owed =
+        named.is_empty() && kind.is_none() && answers.iter().all(asks::answered_whole);
     let already: Vec<String> = answers
         .iter()
-        .filter(|a| named.contains(&a.id) && asks::answered_whole(a))
+        .filter(|a| asks::answered_whole(a) && (nothing_owed || named.contains(&a.id)))
         .map(|a| work::handle(a.id))
         .collect();
     match already.is_empty() {

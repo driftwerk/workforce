@@ -23,6 +23,7 @@ use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
 use workforce_desk::phone::speaking;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
+use crate::boss::channels::{told_by, Event};
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
@@ -517,6 +518,47 @@ fn closes_named(c: &Conversation, ask: &WorkItem) -> bool {
         && ask.held_by.is_none()
         && the_boss_holds(ask);
     holds(c, ask) || mains
+}
+
+/// Those of the asks `named` by the Watch `c` that main holds and is still
+/// answering: the notice that gave main their words, as the person's own or
+/// left by a child that couldn't answer them, isn't done. None for any other
+/// conversation.
+pub(crate) async fn main_at_work_on(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let mut at_work = Vec::new();
+    if !c.is_watch() {
+        return Ok(at_work);
+    }
+    let main = c.root();
+    for id in named {
+        let Some(ask) = store
+            .item(*id)
+            .await?
+            .filter(|i| i.conversation == main && i.held_by.is_none())
+        else {
+            continue;
+        };
+        let Some(key) = words_key(&ask) else { continue };
+        let given_as = match ask.id == ask_id(main, key) {
+            true => Some(key.to_string()),
+            false => store
+                .children(main, true)
+                .await?
+                .iter()
+                .find(|child| ask.id == ask_id(child.id, key))
+                .map(|child| told_by(child.id, Event::Wrote, key)),
+        };
+        let Some(given_as) = given_as else { continue };
+        let given = store.noticed(main, &given_as).await?;
+        if given.is_some_and(|n| n.state != NoticeState::Done) {
+            at_work.push(*id);
+        }
+    }
+    Ok(at_work)
 }
 
 /// `said`, what a post of the boss's to the person of `c` that reached

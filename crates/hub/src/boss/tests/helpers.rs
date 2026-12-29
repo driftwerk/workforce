@@ -1191,6 +1191,8 @@ async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_gi
             json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
+        works_on(&hub, &handle).await;
+        let more = "Main: Look at its indexes.";
         for (tool, arguments) in [
             (
                 "crew.tell_person",
@@ -1201,12 +1203,12 @@ async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_gi
                 json!({ "action": "done", "id": handle, "evidence": "its index is missing" }),
             ),
         ] {
-            hub.calls(&brief_of(&handle), tool, arguments).await;
+            hub.calls(more, tool, arguments).await;
         }
         // Its round after those two calls fails.
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .and(body_string_contains(brief_of(&handle)))
+            .and(body_string_contains(more))
             .and(body_string_contains("shown by: its index is missing"))
             .respond_with(ResponseTemplate::new(400).set_body_json(
                 json!({ "error": { "message": "this request can't be served", "type": "invalid_request_error" } }),
@@ -1218,6 +1220,23 @@ async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_gi
         says(&hub, &c, asked, true).await;
 
         let helper = helper_on(&kept, &c, asked).await;
+        // Main's own turn on the request is over before its helper fails, so
+        // nothing main ends it on is kept as a reply after.
+        for (of, key) in [(c.id, dm(asked)), (helper.id, "helper:brief:1".into())] {
+            eventually("main's turn and its helper's first over", async || {
+                store
+                    .noticed(of, &key)
+                    .await
+                    .unwrap()
+                    .filter(|n| n.state == NoticeState::Done)
+            })
+            .await;
+        }
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let said = "Look at its indexes.";
+        assert!(crate::boss::helpers::tell(&hub.bosses, &c, &helper, said, None)
+            .await
+            .unwrap());
         let again = "Open again, marked done but maybe never answered";
         super::chained::eventually_or(
             "the Watch given the request opened again",
@@ -1235,7 +1254,7 @@ async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_gi
         let marked = format!("[done] ask {handle}");
         assert!(
             sent.iter()
-                .any(|b| b.contains(&brief_of(&handle)) && b.contains(&marked)),
+                .any(|b| b.contains(more) && b.contains(&marked)),
             "marked done by its helper before it failed"
         );
         assert!(

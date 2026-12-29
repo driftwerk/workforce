@@ -765,6 +765,127 @@ async fn a_helper_tells_nothing_more_on_a_request_it_answered() {
     .await;
 }
 
+/// A helper whose requests are all answered tells nothing more by naming
+/// none, done or not; its answer to one that comes after goes all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_naming_no_request_tells_nothing_more_once_all_are_answered() {
+    const ANSWER: &str = "The release flow is build, then ship; billing ships on Friday.";
+    const MORE: &str = "The release flow is build and ship.";
+    const NEXT: &str = "The docs ship on Monday.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, ask) = main.helped(&store, "Draw me the release flow.").await;
+        heard(&store, &helper, "dm:m2", "When does billing ship?").await;
+        let handle = crate::boss::work::handle;
+        let of = |key: &str| crate::boss::work::asks::ask_id(helper.id, key);
+        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&helper.key.agent, &oversight.scope)
+            .unwrap();
+        let tell = async |text: &str, done: bool, asks: &[String]| {
+            let telling = crate::desk_crew::conversing::Telling {
+                text,
+                place: None,
+                kind: None,
+                done,
+                asks,
+                answer: None,
+                about: None,
+            };
+            main.crew.tell_person(&bound, &helper, telling).await
+        };
+        let both = [handle(ask.id), handle(of("dm:m2"))];
+        tell(ANSWER, true, &both).await.unwrap();
+
+        for done in [false, true] {
+            let refused = tell(MORE, done, &[]).await.unwrap_err();
+            assert!(
+                refused.contains(&format!("their answer to ask {} already", both[0])),
+                "done: {done}: {refused}"
+            );
+        }
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER]);
+
+        heard(&store, &helper, "dm:m3", "And the docs?").await;
+        tell(NEXT, true, &[]).await.unwrap();
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER, NEXT]);
+        let answered = store.item(of("dm:m3")).await.unwrap().unwrap();
+        assert_eq!(answered.state, ItemState::Done);
+    })
+    .await;
+}
+
+/// The Watch's answer to a request main is still answering, of words said to
+/// main or that a helper left it, is told to no one and closes nothing; once
+/// main is done with those words and it is open still, it goes and closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watch_tells_nothing_on_a_request_main_is_still_answering() {
+    const FIRST: &str = "The release is on Friday.";
+    const SECOND: &str = "Billing ships on Monday.";
+    with_stores(|pool, store| async move {
+        use crate::boss::work::{asks, handle};
+        let main = Main::readied(pool, &store).await;
+        let watch = store
+            .ensure_watch(Uuid::new_v4(), &main.c, "watch-row")
+            .await
+            .unwrap();
+        let (_, oversight) = main.crew.overseer_named(&main.c.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&main.c.key.agent, &oversight.scope)
+            .unwrap();
+        let tell = async |text: &str, done: bool, ask: Uuid| {
+            let named = [handle(ask)];
+            let telling = crate::desk_crew::conversing::Telling {
+                text,
+                place: None,
+                kind: None,
+                done,
+                asks: &named,
+                answer: None,
+                about: None,
+            };
+            main.crew.tell_person(&bound, &watch, telling).await
+        };
+        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
+        heard(&store, &helper, "dm:m2", "When does billing ship?").await;
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        crate::boss::helpers::failed(&bosses, &helper, "its model failed")
+            .await
+            .unwrap();
+        heard(&store, &main.c, "dm:m3", "When is the release?").await;
+        let own = asks::ask_id(main.c.id, "dm:m3");
+        let left = asks::ask_id(helper.id, "dm:m2");
+
+        for (text, ask) in [(FIRST, own), (SECOND, left)] {
+            for done in [false, true] {
+                let refused = tell(text, done, ask).await.unwrap_err();
+                assert!(
+                    refused.contains(&format!("main is still answering ask {}", handle(ask))),
+                    "done: {done}: {refused}"
+                );
+            }
+            assert!(store.item(ask).await.unwrap().unwrap().state.is_open());
+        }
+        assert!(told(&main.rows(&main.c)).is_empty());
+
+        let turn = main.c.latest_turn();
+        let pending = store.pending(main.c.id, 50).await.unwrap();
+        let seqs: Vec<i64> = pending.iter().map(|n| n.seq).collect();
+        store.give(main.c.id, &seqs, &turn).await.unwrap();
+        store.settle(main.c.id, &turn).await.unwrap();
+        for (text, ask) in [(FIRST, own), (SECOND, left)] {
+            let said = tell(text, true, ask).await.unwrap();
+            let said = said["told"].as_str().unwrap_or_default();
+            let closed = format!("Closed as answered: ask {}.", handle(ask));
+            assert!(said.ends_with(&closed), "{said}");
+        }
+        assert_eq!(told(&main.rows(&main.c)), [FIRST, SECOND]);
+    })
+    .await;
+}
+
 /// A helper's word of where it stands, naming no message, answers the
 /// person's words given to its turn as well as the request it helps with:
 /// none of them is left for a turn after it to answer again.

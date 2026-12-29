@@ -782,6 +782,12 @@ pub(crate) async fn tell_main_as(
     Ok(())
 }
 
+/// What the notice that tells main the `event` of its child `child`, once
+/// for `key`, is known by.
+pub(crate) fn told_by(child: Uuid, event: Event, key: &str) -> String {
+    format!("channel:{child}:{}:{key}", event.as_str())
+}
+
 /// What tells `child`'s main, once for `key`, `text` of its `event`, at `at`.
 fn to_main(
     child: &Conversation,
@@ -795,7 +801,7 @@ fn to_main(
         kind: NoticeKind::Channel,
         source: "hub".into(),
         about: Some(about(child.id)),
-        dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
+        dedupe: told_by(child.id, event, key),
         text,
         at,
         digest: None,
