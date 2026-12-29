@@ -7571,6 +7571,41 @@ async fn a_wait_that_ends_is_told_once_whatever_ended_it() {
 }
 
 #[tokio::test]
+async fn a_wait_that_ends_while_its_login_is_held_is_told_once_the_hold_ends() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let next = paste(&d, "Next", OTHER, true).await;
+        let mins = chrono::Duration::minutes;
+        let week = 7 * 24 * 60;
+        // Whether one is told `after` minutes from now.
+        let over = |after: i64| {
+            let at = chrono::Utc::now() + mins(after);
+            Desk::waits_over(&mut d.0.state.lock(), at)
+        };
+        // Passed over for longer than it waits.
+        untaught_as(&d, next, |_| {});
+        let now = chrono::Utc::now();
+        d.hub_passes_over(next, now + mins(30), now);
+        assert!(!over(11) && !over(29));
+        assert!(over(31));
+        assert!(!over(31), "once");
+        // Stopped six hours ago, with no reset said: held for a week.
+        untaught_as(&d, next, |u| u.woken = false);
+        stopped_with_no_reset_said(&d, next);
+        assert!(!over(11) && !over(week - 7 * 60));
+        assert!(over(week));
+        assert!(!over(week), "once");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_printed_error_after_a_call_that_taught_nothing_waits_longer_each_time_and_wakes_desk() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();

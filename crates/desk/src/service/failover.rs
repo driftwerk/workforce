@@ -1332,7 +1332,8 @@ impl Desk {
     /// Whether the wait after a call that taught nothing, a move's check or a
     /// read, is over at `now` and moves may go to its login: true once for
     /// each such call, so the needs are looked at again though nothing else
-    /// happens (the timer reads no such login).
+    /// happens (the timer reads no such login). One that ends while the login
+    /// may be at its limit, or is passed over, is kept until that ends.
     pub(super) fn waits_over(st: &mut super::State, now: DateTime<Utc>) -> bool {
         let seen: &super::State = st;
         let over: Vec<identities::Raw> = seen
@@ -1342,10 +1343,11 @@ impl Desk {
                 let Some(side) = Self::side_of_raw(seen, raw) else {
                     return false;
                 };
-                let ok_at = Self::standing_of(seen, side).ok_at;
+                let standing = Self::standing_of(seen, side);
                 Self::untaught(seen, side)
                     .iter()
-                    .any(|(on, u)| on == *raw && !u.woken && u.over(ok_at, now))
+                    .any(|(on, u)| on == *raw && !u.woken && u.over(standing.ok_at, now))
+                    && standing.at_limit(now).is_none()
                     && !Self::unchecked_at(seen, side, now)
             })
             .cloned()
