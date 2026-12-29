@@ -85,6 +85,41 @@ async fn github() -> MockServer {
     gh
 }
 
+/// `gh` takes what it is asked of acme/web#`n`, and never answers.
+async fn never_answers(gh: &MockServer, n: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/acme/web/pulls/{n}")))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+        .with_priority(1)
+        .mount(gh)
+        .await;
+}
+
+/// What `call` was refused with, GitHub not answering of acme/web#`n`:
+/// within the time a read of it may take, and with GitHub asked.
+async fn refused_in_time<T: std::fmt::Debug>(
+    gh: &MockServer,
+    n: u64,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> String {
+    let within = super::super::github::READ_WITHIN + Duration::from_secs(10);
+    let refused = tokio::time::timeout(within, call)
+        .await
+        .expect("answered though GitHub isn't")
+        .unwrap_err();
+    let asked = gh.received_requests().await.unwrap();
+    let pull = format!("/pulls/{n}");
+    assert!(
+        asked.iter().any(|r| r.url.path().ends_with(&pull)),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("GitHub couldn't be read just now"),
+        "{refused}"
+    );
+    refused
+}
+
 /// A conversation boss at `level`, its GitHub `gh` with the person's key.
 async fn boss(
     dir: &Path,
@@ -1073,6 +1108,23 @@ async fn a_merge_relayed_to_a_machine_that_never_answers_goes_all_the_same() {
         for a in [one, two] {
             stays_open(&b, &a, "host Desk doesn't know").await;
         }
+    })
+    .await;
+}
+
+/// The person waits on a close's answer: a GitHub that never gives one
+/// holds it up no longer than a read may take, and the job stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_github_never_answers_is_refused_in_time_and_stays_open() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        never_answers(&gh, 8).await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        let a = holds(&b.d, "desk", "merge", "#8").await;
+        let refused = refused_in_time(&gh, 8, close(&b, &a, "done")).await;
+        assert!(refused.contains("stays open"), "{refused}");
+        assert_eq!(kept(&b, &a).await.state, AssignmentState::Open);
     })
     .await;
 }

@@ -25,6 +25,7 @@ use workforce_desk::charge::{repo_name, RepoName, DEFAULT_HOST};
 use workforce_desk::crew::{one_line, Event, Kind};
 
 use super::assignments::Declared;
+use super::github::in_time;
 use super::tools::Bound;
 use super::CrewHub;
 
@@ -263,11 +264,11 @@ impl CrewHub {
         }
     }
 
-    /// That GitHub says `repo`#`n` merged, read now; or why it doesn't.
+    /// That GitHub says `repo`#`n` merged, read now, within what the person
+    /// waits for ([`in_time`]); or why it doesn't.
     async fn pull_merged(&self, b: &Bound, repo: &str, n: u64) -> Result<String, String> {
         let asked = json!({ "repo": repo, "number": n, "fresh": true });
-        let pr = self
-            .pr_tool(&b.service, &asked)
+        let pr = in_time(self.pr_tool(&b.service, &asked))
             .await
             .map_err(|why| format!("{repo}#{n} couldn't be checked: {why}"))?;
         // What Desk last read, GitHub not answering now.
