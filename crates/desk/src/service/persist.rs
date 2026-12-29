@@ -358,15 +358,27 @@ impl Writer {
     }
 
     /// Tells the bosses what they are still to be told, in order: all of
-    /// it, or what is of one session.
+    /// it, or what is of one session. One that can never be told is let go.
     async fn tell(&mut self, of: Option<Uuid>) {
         for change in std::mem::take(&mut self.unheard) {
             let id = change.session.id;
             let next =
                 of.is_none_or(|of| of == id) && !self.unheard.iter().any(|c| c.session.id == id);
-            if !next || self.store.notice(&change).await.is_err() {
-                self.unheard.push(change);
+            if next {
+                match self.store.notice(&change).await {
+                    Ok(()) => continue,
+                    Err(e) if !workforce_postgres::passes(&e) => {
+                        tracing::warn!(
+                            session = %id,
+                            error = format!("{e:#}"),
+                            "a refused change's notices for its bosses were refused too, and let go"
+                        );
+                        continue;
+                    }
+                    Err(_) => {}
+                }
             }
+            self.unheard.push(change);
         }
     }
 

@@ -146,11 +146,19 @@ impl DeskStore {
         }
     }
 
-    /// Records the notices `change` makes, apart from the change itself.
+    /// Records the notices `change` makes, apart from the change itself:
+    /// ones that can't be written are an error here, as nothing else is.
     pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
         match self.addressed(Some(Noticed::Session(change))).await {
             None => Ok(()),
-            Some(notices) => self.with_notices(&*notices, async |_| Ok(())).await,
+            Some(notices) => {
+                let mut client = self.pool.get().await?;
+                let tx = client.transaction().await?;
+                notices.record(&tx).await?;
+                tx.commit().await?;
+                notices.committed().await;
+                Ok(())
+            }
         }
     }
 

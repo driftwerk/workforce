@@ -63,6 +63,28 @@ pub struct Removed {
     pub removed: u64,
     /// Transcript files and folders deleted.
     pub transcripts: u64,
+    /// Transcript files and folders that were to be deleted and stay for
+    /// good, as their session's removal wasn't written in time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+    /// What to tell who asked, when any were kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Removed {
+    /// Says what became of the transcripts in `kept`, if any.
+    fn said(mut self) -> Self {
+        self.note = (!self.kept.is_empty()).then(|| {
+            format!(
+                "Removed from Desk, but that isn't written yet, so these transcripts were kept \
+                 and Desk won't delete them later. To delete them, delete these yourself on the \
+                 computer they ran on: {}",
+                self.kept.join(", ")
+            )
+        });
+        self
+    }
 }
 
 /// What a boss's removal of a session it closed keeps of it, so the
@@ -461,7 +483,11 @@ impl Desk {
         if st.forgotten.contains(&id) {
             return Err(DeskError::NotFound);
         }
-        kept.account = crate::engine_accounts::still_kept(&st.accounts, kept.engine, kept.account);
+        let account = crate::engine_accounts::still_kept(&st.accounts, kept.engine, kept.account);
+        if account != kept.account && !st.records.contains_key(&id) {
+            st.off_removed.insert(id, account);
+        }
+        kept.account = account;
         Ok(st.records.entry(id).or_insert(kept).clone())
     }
 
@@ -518,7 +544,8 @@ impl Desk {
     /// sidebar, and remembers its CLI session so it is never adopted again.
     /// One running here is stopped; one in another terminal keeps running
     /// there, untracked. Its engine's transcript stays unless asked, and
-    /// can't be deleted while it runs anywhere.
+    /// can't be deleted while it runs anywhere. One whose removal isn't
+    /// written in time keeps it for good, and says so ([`Removed::note`]).
     pub async fn remove(&self, id: Uuid, how: Removal) -> Result<Removed, DeskError> {
         let elsewhere = match how.transcript {
             // Only Claude Code says what runs in other terminals.
@@ -571,7 +598,7 @@ impl Desk {
             hidden_at: Utc::now(),
         });
         let deleting = !files.is_empty();
-        let mut written = self
+        let written = self
             .forget_as(id, hidden, memory, |st, now| {
                 if deleting && st.live.contains_key(&id) {
                     // Started since it was looked at.
@@ -580,48 +607,29 @@ impl Desk {
                 may(st, now)
             })
             .await?;
-        let mut transcripts = 0;
+        let mut done = Removed {
+            removed: 1,
+            ..Removed::default()
+        };
         if deleting {
             // Only once the removal is written: a transcript never goes
-            // while the registry could still bring the session back.
-            match tokio::time::timeout(super::persist::NOW_WAIT, &mut written).await {
-                Ok(Ok(())) => transcripts = self.delete_transcripts(&r, &files),
+            // while the registry could still bring the session back. Nor
+            // later: by then it may hold work done since.
+            match tokio::time::timeout(super::persist::NOW_WAIT, written).await {
+                Ok(Ok(())) => done.transcripts = self.delete_transcripts(&r, &files),
                 Ok(Err(_)) => {
                     tracing::warn!(%id, "a removed session's transcript stays: the session is there again");
                 }
                 Err(_) => {
-                    tracing::warn!(%id, "a removed session's transcript stays until the registry has written its removal");
-                    let desk = self.clone();
-                    tokio::spawn(async move {
-                        if written.await.is_ok() {
-                            desk.delete_transcripts_late(&r, &files).await;
-                        }
-                    });
+                    tracing::warn!(%id, "a removed session's transcript stays: its removal isn't written yet");
+                    done.kept = files
+                        .iter()
+                        .map(|f| f.path().display().to_string())
+                        .collect();
                 }
             }
         }
-        Ok(Removed {
-            removed: 1,
-            transcripts,
-        })
-    }
-
-    /// [`Self::delete_transcripts`], long after it was seen not to run:
-    /// looked at again, as it may run anywhere by now.
-    async fn delete_transcripts_late(&self, r: &SessionRecord, files: &[Doomed]) {
-        let elsewhere = match r.engine {
-            Engine::Claude => self.running_elsewhere().await,
-            _ => Ok(HashSet::new()),
-        };
-        let runs = match (&elsewhere, r.cli_session_id.as_deref()) {
-            (Ok(elsewhere), Some(cli)) => elsewhere.contains(cli) || self.cli_runs(r.engine, cli),
-            _ => true,
-        };
-        if runs {
-            tracing::warn!(id = %r.id, "a removed session's transcript stays: its conversation runs again, or it couldn't be told");
-            return;
-        }
-        self.delete_transcripts(r, files);
+        Ok(done.said())
     }
 
     /// Deletes `files`, `r`'s transcript, unless its CLI session came back
@@ -729,7 +737,7 @@ impl Desk {
         if c.dry_run {
             return Ok(Removed {
                 removed: ids.len() as u64,
-                transcripts: 0,
+                ..Removed::default()
             });
         }
         let elsewhere = if c.transcripts {
@@ -754,12 +762,13 @@ impl Desk {
                 Ok(r) => {
                     done.removed += r.removed;
                     done.transcripts += r.transcripts;
+                    done.kept.extend(r.kept);
                 }
                 Err(DeskError::NotFound) => {}
                 Err(e) => tracing::info!(%id, error = %e, "a finished session wasn't cleared"),
             }
         }
-        Ok(done)
+        Ok(done.said())
     }
 
     /// Whether `by` may end session `id` ([`super::finish::may_end`]): the
@@ -995,14 +1004,15 @@ impl Desk {
         if let Ok(v) = self.view(id) {
             return Ok(v);
         }
-        // Whether it was removed here: one the registry has, removed by an
-        // earlier hub that never wrote it, isn't deleted when this fails.
-        let mut removed = true;
-        if self.0.store.get(id).await?.is_some() {
-            // Its removal isn't written: as it is.
-            removed = self.0.state.lock().forgotten.remove(&id);
-            self.load(id).await?;
-        } else {
+        // Removed by an earlier hub that never wrote it: as the registry has
+        // it, and not deleted when this fails. One this hub removed is never
+        // loaded: the registry's copy may be older than what was kept.
+        let removed = match self.load(id).await {
+            Ok(_) => false,
+            Err(DeskError::NotFound) => true,
+            Err(e) => return Err(e),
+        };
+        if removed {
             let record = kept.record();
             let mut st = self.0.state.lock();
             if st.records.contains_key(&id) {

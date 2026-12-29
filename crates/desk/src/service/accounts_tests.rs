@@ -5731,16 +5731,37 @@ async fn a_session_left_on_a_removed_account_starts_on_the_default() {
         for state in [SessionState::Stopped, SessionState::Closed] {
             let mut r = crate::store::tests::record_fixture("left");
             r.state = state;
+            r.cwd = dir.path().to_string_lossy().into_owned();
             r.account = Some(Uuid::new_v4());
             store.put(&r).await.unwrap();
             ids.push(r.id);
         }
-        let o = account_options(dir.path(), Arc::new(MemoryKeys::default()));
+        let keys = Arc::new(MemoryKeys::default());
+        keys.set(
+            work.id,
+            &crate::engine_accounts::AccountToken::new(GOOD).unwrap(),
+        )
+        .unwrap();
+        let o = account_options(dir.path(), keys);
         let d = Desk::start(store, o, Default::default(), CancellationToken::new())
             .await
             .unwrap();
+        let (_, mut events) = d.subscribe();
         for id in ids {
             assert_eq!(d.load(id).await.unwrap().account, Some(work.id));
+            // Why it runs on another plan is said as it starts there, once.
+            d.resume(id, None, None).await.unwrap();
+            let mut said = Vec::new();
+            while let Ok(e) = events.try_recv() {
+                if let crate::model::DeskEvent::Activity { event } = e {
+                    let why = event.reason.as_deref().unwrap_or_default();
+                    if why.contains("was removed") {
+                        said.push(event.text.clone());
+                    }
+                }
+            }
+            assert_eq!(said, ["moved left to Work"]);
+            assert!(!d.0.state.lock().off_removed.contains_key(&id));
         }
     })
     .await;

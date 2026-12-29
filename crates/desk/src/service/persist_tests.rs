@@ -659,6 +659,66 @@ async fn a_removal_held_past_the_wait_is_undone_after_it_is_written() {
     .await;
 }
 
+/// The registry's copy may be older than what the removal kept.
+#[tokio::test]
+async fn an_undone_removal_brings_back_what_was_kept_not_an_older_copy() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        let before = kept_name(&d, id).await;
+        // Neither its last changes nor its removal are written.
+        refuse(&pool, Some(id), REFUSING).await;
+        sql(&pool, "UPDATE refusing SET deletes = TRUE").await;
+        rename(&d, id, "renamed last");
+        close(&d, id).await;
+        let removing = tokio::spawn({
+            let d = d.clone();
+            async move { d.remove_closed(id).await }
+        });
+        eventually("its removal sent", async || {
+            d.0.state.lock().forgotten.contains(&id).then_some(())
+        })
+        .await;
+        wait_over().await;
+        let kept = removing
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("what brings it back");
+        assert!(kept.unwritten);
+        assert_eq!(kept_name(&d, id).await, before, "an older copy");
+        // Its record can be written again, and still not deleted.
+        sql(
+            &pool,
+            "UPDATE refusing SET session = '00000000-0000-0000-0000-000000000000'",
+        )
+        .await;
+
+        // Tracked again already, as another session.
+        let mut twin = crate::store::tests::record_fixture("twin");
+        twin.engine = kept.engine;
+        twin.cli_session_id = Some(kept.cli_session_id.clone());
+        let twin_id = twin.id;
+        d.0.state.lock().records.insert(twin_id, twin);
+        assert!(matches!(
+            d.restore_removed(&kept).await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(d.view(id).is_err());
+        d.0.state.lock().records.remove(&twin_id);
+
+        let back = d.restore_removed(&kept).await.unwrap();
+        assert_eq!(
+            (back.name.as_str(), back.state),
+            ("renamed last", SessionState::Closed)
+        );
+        allow(&pool).await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await.as_deref(), Some("renamed last"));
+    })
+    .await;
+}
+
 /// Keeps, in the transaction it is given, what it is told happened.
 #[derive(Default)]
 struct Inbox(String);
@@ -720,6 +780,90 @@ async fn a_boss_hears_of_a_refused_change_a_newer_one_was_saved_over() {
             .map(|row| row.get(0))
             .collect();
         assert_eq!(said, ["[Finished]"]);
+    })
+    .await;
+}
+
+/// The inbox itself refuses it: told once it takes it, or let go when it
+/// never will, holding up neither the queue nor a stop.
+#[tokio::test]
+async fn a_notice_its_inbox_refuses_is_told_later_or_let_go_when_it_never_can_be() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        d.change(id, |r, _| r.state = SessionState::Working);
+        d.persisted().await;
+        sql(
+            &pool,
+            "CREATE TABLE inbox (n BIGSERIAL, said TEXT);
+             CREATE TABLE inbox_refusing (code TEXT NOT NULL);
+             CREATE FUNCTION inbox_written() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE refused TEXT;
+             BEGIN
+                 SELECT code INTO refused FROM inbox_refusing LIMIT 1;
+                 IF refused IS NOT NULL THEN
+                     RAISE EXCEPTION 'refused by the test' USING ERRCODE = refused;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER inbox_written BEFORE INSERT ON inbox
+                 FOR EACH ROW EXECUTE FUNCTION inbox_written();
+             ALTER TABLE sessions ADD CONSTRAINT never_done CHECK (state <> 'done') NOT VALID;",
+        )
+        .await;
+        d.store()
+            .notice_bosses_with(std::sync::Arc::new(Inbox::default()));
+
+        for (code, waits, told) in [(PASSING, true, 1), (REFUSING, false, 0)] {
+            sql(
+                &pool,
+                &format!("DELETE FROM inbox; INSERT INTO inbox_refusing VALUES ('{code}')"),
+            )
+            .await;
+            d.change(id, |r, _| {
+                r.state = SessionState::Done;
+                r.last_reply = Some("All green.".into());
+            });
+            d.change(id, |r, _| r.state = SessionState::Working);
+            assert_eq!(d.flush(Duration::from_secs(5)).await, !waits, "{code}");
+            sql(&pool, "DELETE FROM inbox_refusing").await;
+            assert!(d.flush(Duration::from_secs(5)).await, "{code}");
+            let said: i64 = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one("SELECT count(*) FROM inbox", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(said, told, "{code}");
+        }
+    })
+    .await;
+}
+
+/// A closed session isn't in the hub's memory after its restart.
+#[tokio::test]
+async fn a_start_named_as_a_closed_session_is_refused_and_leaves_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        let mut closed = crate::store::tests::record_fixture("closed before");
+        closed.state = SessionState::Closed;
+        d.0.store.put(&closed).await.unwrap();
+        // Were it started, it would fail: its prompt can't be kept.
+        sql(&pool, "ALTER TABLE session_prompts RENAME TO prompts_gone").await;
+        let new = asking(dir.path(), "again", "Fix the login");
+        assert!(matches!(
+            d.start_session(new, Some(closed.id), None, None, false, false)
+                .await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(
+            kept_name(&d, closed.id).await.as_deref(),
+            Some("closed before")
+        );
     })
     .await;
 }
