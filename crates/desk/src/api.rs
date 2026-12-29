@@ -819,11 +819,15 @@ async fn switch_all(
         Ok(may) => may,
         Err(refused) => return refused,
     };
-    s.desk
+    let done = s
+        .desk
         .switch_all_as(b.engine, b.from, b.to, By::you(), may)
-        .await
-        .map(Json)
-        .into_response()
+        .await;
+    if let (Ok(done), MayCost::OlderApp) = (&done, may) {
+        let moved = [&done.now[..], &done.after_turn[..], &done.next_start[..]].concat();
+        s.desk.older_app_moved(b.engine, b.to, &moved);
+    }
+    done.map(Json).into_response()
 }
 
 /// "Not now" on an account need.
@@ -984,11 +988,17 @@ async fn switch_account(
         Ok(may) => may,
         Err(refused) => return refused,
     };
-    s.desk
+    let was = s.desk.view(id).map(|v| v.account.map(|a| a.id)).ok();
+    let done = s
+        .desk
         .switch_account_as(id, b.account, Some(By::you()), may)
-        .await
-        .map(Json)
-        .into_response()
+        .await;
+    if let (Ok(view), MayCost::OlderApp) = (&done, may) {
+        if was != Some(b.account) {
+            s.desk.older_app_moved(view.engine, b.account, &[id]);
+        }
+    }
+    done.map(Json).into_response()
 }
 
 /// A start as New session asks it, or as a plan's ticket on this machine

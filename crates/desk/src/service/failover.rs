@@ -31,7 +31,7 @@ const UNCHECKED_FOR: Duration = Duration::from_secs(10 * 60);
 /// when no reset was said.
 const KEPT_AT_LIMIT_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(5);
 /// The longest a probe may take.
-const PROBE_WAIT: Duration = Duration::from_secs(90);
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(90);
 /// The most moves one look at the needs makes: each login is tried once.
 const MOVES_AT_MOST: usize = 8;
 /// Where what the person was last told of no login having room is kept,
@@ -95,10 +95,35 @@ impl Probing {
 
 /// What reading a Claude login found: its name, what its probe said, and
 /// the plan's windows it reported.
+#[derive(Debug, Clone)]
 pub(super) struct Read {
     pub name: String,
     pub said: Probe,
     pub windows: Vec<crate::usage::LimitWindow>,
+}
+
+/// The last call made to check or read a plan: on which credential of it,
+/// when it ended, and what it found.
+#[derive(Debug)]
+pub(super) struct Probed {
+    raw: identities::Raw,
+    ended: Instant,
+    read: Read,
+}
+
+/// Why a probe said nothing, and whether its call may have been made.
+struct NoAnswer {
+    why: String,
+    called: bool,
+}
+
+impl NoAnswer {
+    fn uncalled(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            called: false,
+        }
+    }
 }
 
 /// One move a need asks for.
@@ -348,6 +373,9 @@ impl Desk {
     /// is called only for a move or a read by hand that may cost
     /// ([`Probing::may_cost`]): with extra usage on, the call would be
     /// charged, and nothing Desk has says for certain that it is off.
+    ///
+    /// One call at a time on each plan, whichever of its credentials is
+    /// read: who waited for one goes by what it found.
     pub(super) async fn read_claude(
         &self,
         side: Option<Uuid>,
@@ -356,6 +384,47 @@ impl Desk {
         if let Some(uncalled) = self.uncalled(side, by) {
             return Ok(uncalled);
         }
+        let asked = Instant::now();
+        let plan = {
+            let mut st = self.0.state.lock();
+            let side = Self::canonical(&st, side);
+            std::sync::Arc::clone(st.probing.entry(side).or_default())
+        };
+        let mut last = plan.lock().await;
+        // The call waited for may have found it at its limit.
+        if let Some(uncalled) = self.uncalled(side, by) {
+            return Ok(uncalled);
+        }
+        let raw = Self::raw_of(&self.0.state.lock(), side);
+        // One credential serving doesn't say that another of the plan's does.
+        if let Some(just) = last.as_ref().filter(|p| p.ended >= asked && p.raw == raw) {
+            let read = just.read.clone();
+            if matches!(read.said, Probe::Failed(_)) && by.is_move() {
+                self.leave_unchecked(side, &read.name);
+            }
+            return Ok(read);
+        }
+        let read = self.call_claude(side, by).await?;
+        *last = Some(Probed {
+            raw,
+            ended: Instant::now(),
+            read: read.clone(),
+        });
+        Ok(read)
+    }
+
+    /// Login `side`, called `name`, didn't answer a move's check: it is left
+    /// out of moves for a while.
+    fn leave_unchecked(&self, side: Option<Uuid>, name: &str) {
+        self.0
+            .state
+            .lock()
+            .unchecked
+            .insert(side, (Instant::now(), name.to_string()));
+    }
+
+    /// [`Self::read_claude`]'s call.
+    async fn call_claude(&self, side: Option<Uuid>, by: Probing) -> Result<Read, DeskError> {
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
@@ -372,7 +441,7 @@ impl Desk {
         let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
         let said = out.as_deref().map_or_else(
-            |w| Probe::Failed(w.to_string()),
+            |no| Probe::Failed(no.why.clone()),
             accounts::claude_probe_said,
         );
         let limits = out.as_deref().ok().and_then(accounts::claude_probe_limits);
@@ -417,15 +486,18 @@ impl Desk {
             }
             Probe::Failed(_) => {
                 if by.is_move() {
-                    self.0
-                        .state
-                        .lock()
-                        .unchecked
-                        .insert(side, (Instant::now(), name.clone()));
+                    self.leave_unchecked(side, &name);
                 }
                 Vec::new()
             }
         };
+        let taught_nothing = match &out {
+            Err(no) => no.called,
+            Ok(_) => said == Probe::Serves && !windows.iter().any(accounts::plans_own),
+        };
+        if taught_nothing {
+            self.0.state.lock().told_nothing.insert(raw, now);
+        }
         Ok(Read {
             name,
             said,
@@ -472,11 +544,11 @@ impl Desk {
 
     /// One `claude -p` call on `token` (none: the CLI's own sign-in), as a
     /// session's would run, and what it printed.
-    async fn probe_claude(&self, token: Option<&AccountToken>) -> Result<String, String> {
+    async fn probe_claude(&self, token: Option<&AccountToken>) -> Result<String, NoAnswer> {
         use tokio::io::AsyncWriteExt;
         let program = self
             .program_of(Engine::Claude)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| NoAnswer::uncalled(e.to_string()))?
             .to_path_buf();
         let base = self.0.state.lock().session_env.clone();
         let mut env = self.with_added(&base);
@@ -486,7 +558,8 @@ impl Desk {
         env.remove(accounts::CLAUDE_TOKEN_ENV);
         // Its own folder: no project's settings or instructions are read.
         let cwd = self.0.opts.run_dir.join("probe");
-        std::fs::create_dir_all(&cwd).map_err(|_| "Desk couldn't make a folder to probe in")?;
+        std::fs::create_dir_all(&cwd)
+            .map_err(|_| NoAnswer::uncalled("Desk couldn't make a folder to probe in"))?;
         let mut cmd = match token {
             Some(_) => {
                 env.insert(
@@ -514,7 +587,7 @@ impl Desk {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|_| "Claude Code couldn't be run".to_string())?;
+                .map_err(|_| NoAnswer::uncalled("Claude Code couldn't be run"))?;
             if let Some(mut stdin) = child.stdin.take() {
                 if let Some(token) = token {
                     let mut line = token.expose().as_bytes().to_vec();
@@ -522,14 +595,18 @@ impl Desk {
                     let _ = stdin.write_all(&line).await;
                 }
             }
-            child
-                .wait_with_output()
-                .await
-                .map_err(|_| "Claude Code couldn't be run".to_string())
+            child.wait_with_output().await.map_err(|_| NoAnswer {
+                why: "Claude Code couldn't be run".into(),
+                called: true,
+            })
         };
-        let out = tokio::time::timeout(PROBE_WAIT, run)
+        let wait = *self.0.probe_wait.lock();
+        let out = tokio::time::timeout(wait, run)
             .await
-            .map_err(|_| "Claude Code didn't answer in time".to_string())??;
+            .map_err(|_| NoAnswer {
+                why: "Claude Code didn't answer in time".into(),
+                called: true,
+            })??;
         let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
         if said.trim().is_empty() {
             said = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -593,6 +670,42 @@ impl Desk {
             self.move_off(step).await;
         }
         self.tell_no_room().await;
+    }
+
+    /// The person moved sessions `moved` to `engine`'s login `to` by hand,
+    /// from an app that can't warn them. Where that login may be at its
+    /// limit, they are told what it may cost, once for them all, as Desk
+    /// tells its own moves: what such an app does show.
+    pub(crate) fn older_app_moved(&self, engine: Engine, to: Option<Uuid>, moved: &[Uuid]) {
+        let Some(full) = self.limit_on(to).filter(|_| engine == Engine::Claude) else {
+            return;
+        };
+        let labels: Vec<(Uuid, String)> = moved
+            .iter()
+            .filter_map(|id| self.view(*id).ok())
+            .map(|v| (v.id, v.label().to_string()))
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        let name = Self::login_called(&self.0.state.lock(), to);
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, self.timezone())))
+            .unwrap_or_default();
+        let text = format!(
+            "You moved {} to {name}, which is at its {}{until}: what runs there may use extra \
+             usage, which is charged.",
+            and_list(&told_apart(&labels)),
+            full.window_name(),
+        );
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": to, "name": name },
+                "sessions": moved,
+                "why": "by_hand",
+            })),
+        );
     }
 
     /// The next move the needs ask for, not tried already.

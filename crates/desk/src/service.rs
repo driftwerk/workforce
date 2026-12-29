@@ -1061,6 +1061,13 @@ struct State {
     /// Waiting switches the person asked for by hand from an app that can't
     /// warn them, to a login at its limit where a check served: to which.
     older_moves: HashMap<Uuid, Option<Uuid>>,
+    /// Held over each call Desk makes to check or read a login, one at a time
+    /// for each plan, with what the last found ([`Desk::read_claude`]).
+    probing: HashMap<Option<Uuid>, Arc<tokio::sync::Mutex<Option<failover::Probed>>>>,
+    /// When a call to check or read each login may have been charged and
+    /// taught nothing of its plan: it didn't answer in time, or said none of
+    /// the plan's windows.
+    told_nothing: HashMap<identities::Raw, DateTime<Utc>>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -1468,6 +1475,8 @@ struct Inner {
     reader: Mutex<Option<Weak<dyn crew::Crew>>>,
     /// How long it may take ([`READ_LATER`]; shorter in tests).
     read_wait: Mutex<Duration>,
+    /// The longest a call to check or read a login may take.
+    probe_wait: Mutex<Duration>,
     /// Held while the accounts' needs are acted on.
     accounts_moving: tokio::sync::Mutex<()>,
     /// Desk's own moves off logins that can't serve, one run at a time,
@@ -2351,6 +2360,7 @@ impl Desk {
             handoff: Default::default(),
             reader: Mutex::new(None),
             read_wait: Mutex::new(READ_LATER),
+            probe_wait: Mutex::new(failover::PROBE_WAIT),
             accounts_moving: tokio::sync::Mutex::new(()),
             failing_over: tokio::sync::Mutex::new(()),
             fail_over_again: std::sync::atomic::AtomicBool::new(false),

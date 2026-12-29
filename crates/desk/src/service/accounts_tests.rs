@@ -30,6 +30,12 @@ const USAGE: &str = "sk-ant-oat01-good-usage-0123456789abcdefghijklmnopqrstu";
 const FULL_READ: &str = "sk-ant-oat01-good-fullread-0123456789abcdefghijklmnop";
 /// Signs in, and its probe is served at the 5-hour limit on extra usage.
 const EXTRA: &str = "sk-ant-oat01-good-extra-0123456789abcdefghijklmnopqrstu";
+/// Signs in, and its probe answers after a second, no windows said.
+const LATER: &str = "sk-ant-oat01-good-later-0123456789abcdefghijklmnopqrstu";
+/// As [`EXTRA`], after a second.
+const LATER_EXTRA: &str = "sk-ant-oat01-good-later-extra-0123456789abcdefghijkl";
+/// Signs in, and its probe never answers.
+const HANG: &str = "sk-ant-oat01-good-hang-0123456789abcdefghijklmnopqrstuv";
 /// Signs in, and its probe says nothing.
 const MUTE: &str = "sk-ant-oat01-good-mute-0123456789abcdefghijklmnopqrstuv";
 /// Signs in, but the provider turns its account away: its organisation
@@ -68,6 +74,7 @@ fn claude(dir: &Path) -> PathBuf {
              esac ;;\n\
              '-p --model') t=$(cat <&3 2>/dev/null); echo \"$t\" >> '{d}/probes'\n\
                [ -z \"$t\" ] && [ -e '{d}/own-extra' ] && t=extra\n\
+               case \"$t\" in *later*) sleep 1 ;; *hang*) exec sleep 20 ;; esac\n\
                r=$(( $(date +%s) + 7200 )); w=$(( $(date +%s) + 259200 ))\n\
                case \"$t\" in\n\
                  *mute*) ;;\n\
@@ -5914,8 +5921,15 @@ async fn an_older_apps_move_by_hand_is_checked_once_and_desks_own_never_follow_i
         }
         assert_eq!(probes_on(dir.path(), EXTRA), 0);
 
+        let mut events = d.events();
         let (code, said) = api(&app, "POST", uri, Some(older)).await;
         assert_eq!(code, 200, "{said}");
+        // What it may cost, in Desk's own words: once for them all.
+        let warned = warnings(&mut events);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let words = &warned[0];
+        assert!(words.contains(" to Extra, which is at its "), "{words}");
+        assert!(words.ends_with("extra usage, which is charged."), "{words}");
         for id in moved {
             let (env, _) = started(dir.path(), id, 1).await;
             assert_eq!(env["TOKEN_ON_FD"], EXTRA);
@@ -5974,8 +5988,10 @@ async fn an_older_app_moves_one_session_as_before_and_others_still_move_where_th
         );
         assert!(said.get("code").is_none(), "{said}");
         let to = serde_json::json!({ "account": extra });
+        let mut events = d.events();
         let (code, said) = api(&app, "POST", &uri(a), Some(to)).await;
         assert_eq!(code, 200, "{said}");
+        assert_eq!(warnings(&mut events).len(), 1);
         assert_eq!(started(dir.path(), a, 1).await.0["TOKEN_ON_FD"], EXTRA);
         assert_eq!(probes_on(dir.path(), EXTRA), 1);
         // Who isn't the person moves to a login with room as ever.
@@ -5983,8 +5999,26 @@ async fn an_older_app_moves_one_session_as_before_and_others_still_move_where_th
         let (code, said) = api(&other, "POST", &uri(b), Some(to)).await;
         assert_eq!(code, 200, "{said}");
         assert_eq!(started(dir.path(), b, 1).await.0["TOKEN_ON_FD"], OTHER);
+        assert!(warnings(&mut events).is_empty(), "it has room");
     })
     .await;
+}
+
+/// What Desk said of moves between logins since `events` was last read.
+fn warnings(events: &mut tokio::sync::broadcast::Receiver<crate::model::DeskEvent>) -> Vec<String> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut said = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(crate::model::DeskEvent::Activity { event })
+                if event.kind == crate::crew::Kind::LoginMoved =>
+            {
+                said.push(event.text.clone())
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => return said,
+        }
+    }
 }
 
 #[tokio::test]
@@ -6715,6 +6749,83 @@ async fn a_read_at_the_limit_keeps_the_account_full_until_the_window_said() {
             c.said
         );
         assert_eq!(d.pool_accounts()[0], (work, Some(until), None));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_that_taught_nothing_is_never_repeated_until_the_login_is_heard_of() {
+    use super::usage_reads::ReadOf;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        *d.0.probe_wait.lock() = Duration::from_secs(5);
+        // One served and said no windows, one didn't answer in time.
+        let silent = paste(&d, "Silent", GOOD, true).await;
+        let hung = paste(&d, "Hung", HANG, false).await;
+        d.check_usage(None).await;
+        for token in [GOOD, HANG] {
+            assert_eq!(probes_on(dir.path(), token), 1);
+        }
+        // Whether the timer reads it, Desk in front of the person.
+        let due = |id: Uuid, after: chrono::Duration| {
+            let at = chrono::Utc::now() + after;
+            let mut st = d.0.state.lock();
+            st.attended_at = Some(at);
+            Desk::read_due(&st, ReadOf::Claude(Some(id)), at)
+        };
+        for id in [silent, hung] {
+            for after in [chrono::Duration::minutes(31), chrono::Duration::days(8)] {
+                assert!(!due(id, after), "{after}");
+            }
+            // A session on it reports its plan: read as any login is.
+            reports(&d, id, 10.0, 50.0);
+            assert!(due(id, chrono::Duration::minutes(31)));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_moves_check_and_a_read_at_once_make_one_call() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", USAGE, true).await;
+        let later = paste(&d, "Later", LATER, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let (_, moved) = tokio::join!(d.check_usage(None), d.switch_account(a, Some(later), None));
+        moved.unwrap();
+        assert_eq!(login_of(&d, a), Some(later));
+        assert_eq!(probes_on(dir.path(), LATER), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_plan_known_as_an_account_and_this_computers_sign_in_is_called_once() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = own_on_extra_usage(pool, dir.path(), Some(Arc::new(MemoryKeys::default()))).await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", USAGE, true).await;
+        let home = paste(&d, "Home", LATER_EXTRA, false).await;
+        d.link_own_sign_in(Some(home)).await.unwrap();
+        let [a, _] = two_idle(&d, dir.path()).await;
+        // The move waits for the read, which finds the plan at its limit.
+        let (_, moved) = tokio::join!(d.check_usage(None), d.switch_account(a, None, None));
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert_eq!(probes_on(dir.path(), LATER_EXTRA), 1);
+        assert_eq!(probes_on_own(dir.path()), 0);
     })
     .await;
 }

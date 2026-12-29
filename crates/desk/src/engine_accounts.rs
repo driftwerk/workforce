@@ -754,6 +754,11 @@ pub struct HubStop {
 /// (monthly extra usage, credits) is pay-as-you-go, never the plan's.
 const PLAN_WINDOW_MAX: u32 = 10_080;
 
+/// Whether `w` is one of the plan's own windows.
+pub fn plans_own(w: &crate::usage::LimitWindow) -> bool {
+    w.minutes <= PLAN_WINDOW_MAX
+}
+
 /// An account at its plan's limit: when that ends, and which window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full {

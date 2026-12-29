@@ -9,8 +9,9 @@
 //! else can. Desk can't know this of a login never read, signed in again, or
 //! used up elsewhere since it read with room: such a read may still be
 //! charged. When its answer says the plan's windows, they show the limit,
-//! which stops the next; one that says none shows nothing, and is made again
-//! when next due.
+//! which stops the next. One that says none, or doesn't come in time, shows
+//! nothing, and Desk doesn't read that login by itself again until a session
+//! on it reports its plan or it is signed in again.
 //!
 //! One never read is read whoever is there. A probe of a login with room is
 //! a one-word call, which may start its 5-hour window, so one nearly full
@@ -28,6 +29,7 @@ use uuid::Uuid;
 use workforce_common::usage::{self, PlanKind, ReadDue, READS_AT_ONCE};
 
 use super::failover::{last_heard, opening, when, Probing, Read};
+use super::identities::Raw;
 use super::{Desk, DeskError, State};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, Probe, Standing};
@@ -186,11 +188,11 @@ impl Desk {
     /// Account `id` was just signed in: its plan is read at once, whatever
     /// reads of its sign-in before did.
     pub(super) fn read_usage_soon(&self, id: Uuid) {
-        self.0
-            .state
-            .lock()
-            .usage_tries
-            .remove(&ReadOf::Claude(Some(id)));
+        {
+            let mut st = self.0.state.lock();
+            st.usage_tries.remove(&ReadOf::Claude(Some(id)));
+            st.told_nothing.remove(&Raw::Account(id));
+        }
         self.0.usage_kick.notify_one();
     }
 
@@ -315,8 +317,8 @@ impl Desk {
 
     /// Whether login `of` is read now by the loop: due by what was last
     /// heard of it ([`Standing::read_due`]) and not waiting after failed
-    /// reads; a Claude login never while it may be at its limit, a session
-    /// works on it or it is turned away until a re-check, and, once read,
+    /// reads; a Claude login never while it may be at its limit, after a read
+    /// that taught nothing ([`Self::told_nothing`]), while a session works on it or it is turned away until a re-check, and, once read,
     /// only while Desk is in front of the person.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
         let waits = st
@@ -331,11 +333,22 @@ impl Desk {
                     side.is_none_or(|id| !Self::refused_now(st, id, now))
                         && !Self::working_on(st, side)
                         && standing.at_limit(now).is_none()
+                        && !Self::told_nothing(st, side)
                         && due
                             .is_some_and(|why| why == ReadDue::Never || Self::attended_now(st, now))
                 }
                 ReadOf::Codex => due.is_some(),
             }
+    }
+
+    /// Whether the last call that checked or read login `side` may have been
+    /// charged and taught nothing of its plan, with no reading of it since:
+    /// another may be too, so only the person has it made.
+    fn told_nothing(st: &State, side: Option<Uuid>) -> bool {
+        let read_at = Self::standing_for(st, ReadOf::Claude(side)).read_at;
+        st.told_nothing
+            .get(&Self::raw_of(st, side))
+            .is_some_and(|at| read_at.is_none_or(|read| read <= *at))
     }
 
     /// Whether a Claude session is working on `side` now: its turns report

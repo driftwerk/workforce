@@ -73,11 +73,13 @@ All of these rules are pure functions over what is already kept, so they are tes
 - **On Check anyway:** `POST /api/desk/accounts/check` reads one named login at its limit once, whether or not its reset is known, on the yes of the person who holds the hub, warned that it may be charged.
 - **Not read:**
   - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room;
+  - a Claude login whose last read didn't answer in time, or served without saying the plan's windows: with extra usage on it may have been charged, so Desk doesn't repeat it by itself until a session on the login reports its plan, or it is signed in again. Check now does read it;
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.
 - **Backoff:** each failed read (no answer, an unreadable sign-in, a CLI that couldn't run) doubles the wait: 15 minutes, 30 minutes, 1 hour, 2 hours, then capped at 4 hours. A read that answers resets it.
 - **A failed read hides nothing:** only a move's own probe holds a login back from moves when it doesn't answer, or marks a sign-in it couldn't read. A background read or Check now that fails only backs off; a real refusal still marks the account turned away.
+- **One call at a time on each plan:** a move's check and a read of the same plan, on an account or on this computer's sign-in when it is known to be that account, wait for each other, and the one that waited goes by what the other found.
 - **One read at a time:** a single `usage_reads` lock is held over each round. Inside a round, every due login is read at once, at most eight per engine. If Check now arrives while the loop is mid-round, it waits for that round to finish and then reads only what is still stale.
 
 ## What a read does
