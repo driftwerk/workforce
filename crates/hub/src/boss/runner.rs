@@ -1248,7 +1248,10 @@ impl Runner {
             waits::unserved(store, &unserved).await?;
             let now = store.now().await?;
             for ask in waits::settle(store, &released).await? {
-                super::reply::closed_as_replied(&self.bosses, c, ask, now).await?;
+                let id = ask.id;
+                if let Err(e) = super::reply::closed_as_replied(&self.bosses, c, ask, now).await {
+                    tracing::warn!(conversation = %c.id, ask = %id, error = %format!("{e:#}"), "a request whose work's outcome was told wasn't closed: it comes back to the boss");
+                }
             }
             eyre::Ok(())
         };

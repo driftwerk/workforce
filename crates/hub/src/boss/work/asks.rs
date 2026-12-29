@@ -489,7 +489,7 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
         (false, true, _) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.".to_string(),
         (false, false, true) => format!(
-            "Back from its work: the person asked this, and the work you set going for it has run for over {} hours without being heard to end: see where it stands, and tell them it is still running.",
+            "Back from its work: the person asked this, and the work you set going for it has run for over {} hours without being heard to end: see where it stands, and tell them if it is still running.",
             super::waits::WORK_RUNS_MAX.num_hours()
         ),
         (false, false, false) => "Back from its work: the person asked this, and the work you set going for it wasn't heard to end by when it was due: see where it stands.".to_string(),

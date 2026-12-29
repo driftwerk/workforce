@@ -533,6 +533,7 @@ async fn a_held_job_let_go_sets_its_new_holder_to_work_for_the_request() {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
         b.open_dm();
+        b.d.picture_load().await;
         let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
         let in_folder = |name| super::assignments::session_in(&b.d, dir.path(), "harbor", name);
         let (old, new) = (

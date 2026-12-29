@@ -826,9 +826,9 @@ pub(crate) fn answer_id(helper: Uuid, starts: i64, answers: &[WorkItem]) -> Stri
 }
 
 /// `helper`'s tell `text` to the person told, answering `answers`: kept as
-/// replied to now, and those still open closed when it said it is `done`
-/// with them, main told each it answered, once, without being woken: the
-/// handles of those it closed.
+/// replied to now, and those still open, and held as they were, closed as
+/// they are now when it said it is `done` with them, main told each it
+/// answered, once, without being woken: the handles of those it closed.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
@@ -844,17 +844,18 @@ pub(crate) async fn answered(
         return Ok(Vec::new());
     }
     let mut closed = Vec::new();
-    for id in ids {
+    for was in answers {
         let Some(ask) = store
-            .item(id)
+            .item(was.id)
             .await?
-            .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
+            .filter(|a| a.state.is_open() && asks::the_boss_holds(a) && a.held_by == was.held_by)
         else {
             continue;
         };
         if asks::close(store, ask, asks::HELPER_ANSWERED, now).await? {
-            channels::tell_main(bosses, helper, Event::Answered, &id.to_string(), text).await?;
-            closed.push(work::handle(id));
+            let id = was.id.to_string();
+            channels::tell_main(bosses, helper, Event::Answered, &id, text).await?;
+            closed.push(work::handle(was.id));
         }
     }
     Ok(closed)

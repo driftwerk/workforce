@@ -31,6 +31,8 @@ enum Turn {
     /// Kept, taking none of what it was given mid-run.
     TookNothing,
     Failed,
+    /// Fails, having set the session it names going in `store`.
+    SetsGoingThenFails(Arc<dyn BossStore>, String),
     Stopped,
     Cut,
     Unrun,
@@ -314,7 +316,8 @@ impl Hands for Fake {
             closing,
             out_of_rounds: false,
         };
-        match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
+        let next = self.script.lock().pop_front().unwrap_or(Turn::Kept);
+        match next {
             Turn::Kept => kept(Closing::Answered),
             Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
             Turn::Compacted => {
@@ -335,6 +338,16 @@ impl Hands for Fake {
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
+            Turn::SetsGoingThenFails(store, session) => {
+                let id = c.id;
+                let going = async move {
+                    let c = store.conversation(id).await.unwrap().unwrap();
+                    let going = work::waits::Going::of(&session, None, false);
+                    work::waits::set_going(store.as_ref(), &c, going).await;
+                };
+                crate::boss::hands::within_boss_turn(Some(Arc::clone(turn)), going).await;
+                Ended::Failed("the engine went away".into())
+            }
             Turn::Stopped => Ended::Stopped,
             Turn::Cut => Ended::Cut,
             Turn::Unrun => Ended::Unrun,
@@ -1467,6 +1480,51 @@ pub(super) async fn the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on(
     assert!(
         going_on(store.as_ref(), ask, due).await,
         "heard by a failed turn: going on as it was"
+    );
+}
+
+/// DW-1302 §7.2: a turn that heard a request's work end, set other work
+/// going for it, then failed, leaves the ended work going on as it was,
+/// to be heard again by the next, and the request waiting on both.
+pub(super) async fn work_a_failed_turn_heard_end_and_set_going_waits_on_both(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let c = conversation(store.as_ref()).await;
+    let (x, y) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let fake = Fake::new(
+        &fleet,
+        true,
+        [Turn::SetsGoingThenFails(Arc::clone(&store), y.clone())],
+    );
+    let r = runner(&store, &fake);
+    person(store.as_ref(), &c, "dm:m1", "Rerun the nightly build.").await;
+    let words = store.pending(c.id, 40).await.unwrap();
+    work::asks::track(store.as_ref(), &c, &words).await.unwrap();
+    let id = work::asks::ask_id(c.id, "dm:m1");
+    let ask = store.item(id).await.unwrap().unwrap();
+    let now = Utc::now().trunc_subsecs(6);
+    let due = now + chrono::Duration::hours(2);
+    let waiting = work::waits::waiting_on(&x, now - chrono::Duration::seconds(1), due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    turn_ended(store.as_ref(), &c, &x).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(
+        fake.inputs().len(),
+        1,
+        "a turn ran, set work going, and failed"
+    );
+    let after = store.item(id).await.unwrap().unwrap();
+    let sessions: Vec<(&str, bool)> = after
+        .work
+        .iter()
+        .map(|w| (w.session.as_str(), w.ended.is_some()))
+        .collect();
+    assert!(
+        work::waits::work_waited(&after)
+            && after.carry_at.is_none()
+            && sessions == [(x.as_str(), false), (y.as_str(), false)],
+        "its end heard by a failed turn goes on, and the work it set going is kept: {after:?}"
     );
 }
 
@@ -3254,6 +3312,7 @@ contract!(
     the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_is_kept,
     the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_on,
     the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on,
+    work_a_failed_turn_heard_end_and_set_going_waits_on_both,
     an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
     a_hub_stopped_as_it_gives_up_on_an_ask_tells_the_person_once,
     an_ask_given_up_on_is_told_once_the_person_can_be,
