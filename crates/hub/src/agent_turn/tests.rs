@@ -6248,7 +6248,7 @@ async fn a_boss_mains_long_call_over_claude_codes_mcp_is_refused_and_a_quick_one
     let hub = hub(claude_first).await;
     hub.claude_login(ALICE);
     let long = Canned::new("investigate", json!({ "found": true }), false);
-    let quick = Canned::new("email.read", json!({ "body": "hi" }), false);
+    let quick = Canned::new("github.get_pull", json!({ "state": "open" }), false);
     for tool in [&long, &quick] {
         hub.service
             .tools
@@ -6263,14 +6263,14 @@ async fn a_boss_mains_long_call_over_claude_codes_mcp_is_refused_and_a_quick_one
                     "investigate",
                     json!({ "question": "Why is the export slow?" }),
                 ),
-                ("email_read", json!({})),
+                ("github_get_pull", json!({})),
             ],
             "Handed it over.",
         ),
     );
 
     {
-        let _front = crate::boss::front::Front::mark(main);
+        let _front = crate::boss::front::testing::hearing(main).await;
         hub.ask(ALICE, "Why is the export slow?").await.unwrap();
     }
 

@@ -2056,6 +2056,7 @@ mod tests {
             points: vec!["A user with no organisation.".into(), " ".into()],
             recommended: Some("deactivate · leave it empty".into()),
             not_blocking: Some("The docs PR doesn't depend on it.".into()),
+            ..Default::default()
         };
         let laid = NeedsYou::of(&i, now, false);
         assert_eq!(laid.question, "Two records need a decision.");

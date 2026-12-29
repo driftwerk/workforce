@@ -622,9 +622,173 @@ fn acknowledges(text: &str) -> bool {
             !rest.contains(CLAUSES)
                 && !BREAKS.iter().any(|b| rest.contains(b))
                 && !rest.split_whitespace().any(negates)
+                && !says(rest)
         })
         && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
         && !workforce_common::security_scanner::contains_credentials(text)
+}
+
+/// Words that tell what was found, as what the agent checks never does:
+/// a finite verb ("Checking the PRs shows all three merged").
+const FINDINGS: &[&str] = &[
+    "is", "are", "was", "were", "isnt", "arent", "wasnt", "werent", "has", "have", "had", "shows",
+    "show", "showed", "says", "said", "looks", "seems", "works", "fails", "passes", "goes", "went",
+    "broke", "ran", "runs", "gives", "gave", "returns", "landed",
+];
+/// Words that open what the agent checks as a question of its own ("what
+/// went into release 12"), whose verbs tell nothing found.
+const ASKING: &[&str] = &[
+    "what", "which", "how", "why", "whether", "if", "where", "who", "when",
+];
+
+/// Words that open a thing named, so a past word after one names it ("the
+/// failed run") rather than says what it did.
+const DETERMINERS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "its", "their", "your", "my", "our",
+];
+
+/// Whether `rest`, lowercased, what the agent says it checks, tells what
+/// it found: a finding's verb ([`FINDINGS`]) or a past one said of what
+/// comes before it ("all three merged"), not one naming a thing ("the
+/// failed run", "shared drives"), before any question of its own
+/// ([`ASKING`]). Unsure, it does.
+fn says(rest: &str) -> bool {
+    let words: Vec<String> = rest
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .take_while(|word| !ASKING.contains(&word.as_str()))
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        FINDINGS.contains(&word.as_str())
+            || (word.len() > 4
+                && word.ends_with("ed")
+                && i.checked_sub(1)
+                    .is_some_and(|before| !DETERMINERS.contains(&words[before].as_str())))
+    })
+}
+
+/// How a line that holds the person off may open beyond an
+/// acknowledgement's lead-ins, lowercased.
+const HOLDING_LEADS: &[&str] = &["i'm on it", "on it now", "working on it", "still"];
+/// How a line promises the person their answer without giving it,
+/// lowercased.
+const PROMISES: &[&str] = &[
+    "i'll send",
+    "i will send",
+    "will send",
+    "i'll let you know",
+    "i'll get back",
+    "i'll come back",
+    "i'll report back",
+    "i'll tell you",
+    "i'll update you",
+    "you'll hear",
+    "you'll have",
+];
+/// Words that say when the answer comes, which is news to the person
+/// ("You'll have it in about an hour", "I'll send it tomorrow morning").
+const WHEN: &[&str] = &[
+    "today",
+    "tonight",
+    "tomorrow",
+    "morning",
+    "afternoon",
+    "evening",
+    "minute",
+    "minutes",
+    "hour",
+    "hours",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "am",
+    "pm",
+    "noon",
+    "midnight",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+/// What a word to the person may say alone that answers them ("Sure.",
+/// "OK."), never holding them off by itself.
+const ANSWERING_LEADS: &[&str] = &["okay", "ok", "got it", "sure"];
+/// What ends a sentence or a clause of a word to the person.
+const CLAUSE_ENDS: &[&str] = &[". ", "! ", "; ", ", ", " and ", "\n", "\u{2026} "];
+/// How a clause may open on the one before it, lowercased.
+const JOINS: [&str; 2] = ["and ", "then "];
+
+/// Whether `text`, a word to the person, only holds them off: each of its
+/// clauses a lead-in, an acknowledgement ([`acknowledges`]) or a promise
+/// of their answer, so it tells them nothing they weren't told by being
+/// acknowledged. One that only says okay or sure ([`ANSWERING_LEADS`])
+/// may answer them, so it is news, as is anything it can't read so.
+pub(crate) fn holds_off(text: &str) -> bool {
+    let line = unwrapped(text.trim())
+        .replace('\u{2019}', "'")
+        .to_lowercase();
+    let clauses: Vec<&str> = CLAUSE_ENDS
+        .iter()
+        .fold(vec![line.as_str()], |parts, end| {
+            parts.into_iter().flat_map(|p| p.split(end)).collect()
+        })
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches(['.', '!', '\u{2026}']).trim())
+        .map(|s| JOINS.iter().find_map(|j| s.strip_prefix(j)).unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    !clauses.is_empty()
+        && !clauses.iter().all(|c| ANSWERING_LEADS.contains(c))
+        && clauses.into_iter().all(holding)
+}
+
+/// Whether `sentence`, a clause lowercased, is a lead-in alone, an
+/// acknowledgement or a promise of the answer.
+fn holding(sentence: &str) -> bool {
+    let rest = led(sentence);
+    rest.is_empty() || acknowledges(rest) || promises(rest)
+}
+
+/// `sentence` past every lead-in it opens on.
+fn led(sentence: &str) -> &str {
+    std::iter::successors(Some(sentence), |s| {
+        HOLDING_LEADS
+            .iter()
+            .chain(LEAD_INS)
+            .find_map(|lead| opens(s, lead))
+            .map(|rest| {
+                rest.trim_start_matches(|c: char| c.is_whitespace() || PARTING.contains(&c))
+            })
+    })
+    .last()
+    .unwrap_or(sentence)
+}
+
+/// Whether `line`, lowercased, is one short clause promising the person
+/// their answer, denying and hedging nothing, and saying no time it comes
+/// ([`WHEN`]), which would be news.
+fn promises(line: &str) -> bool {
+    PROMISES
+        .iter()
+        .find_map(|promise| opens(line, promise))
+        .is_some_and(|rest| {
+            !rest.contains(CLAUSES)
+                && !BREAKS.iter().any(|b| rest.contains(b))
+                && !rest.split_whitespace().any(negates)
+                && !rest.split_whitespace().any(|word| {
+                    let bare: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+                    WHEN.contains(&bare.as_str()) || bare.chars().any(|c| c.is_ascii_digit())
+                })
+        })
+        && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
 }
 
 /// What follows `opening` in `line`, when `line` opens on it as whole
@@ -1317,6 +1481,56 @@ mod tests {
         }
         for text in not {
             assert!(!acknowledges(text), "{text}");
+        }
+    }
+
+    /// A word to the person that only says what is being checked, or that
+    /// their answer will come, holds them off; any news, question, denial
+    /// or line it can't read so does not.
+    #[test]
+    fn only_lead_ins_acknowledgements_and_promises_of_the_answer_hold_the_person_off() {
+        let holding = [
+            CHECKING,
+            "On it.",
+            "I'm checking exactly what went into release 12 and will send you the list here.",
+            "On it \u{2014} I'm checking what went into release 12 now; I'll send you the list here.",
+            "Got it. Checking the deploy now. You'll hear from me shortly.",
+            "I\u{2019}m on it, looking into the docs build.",
+            "Still checking.",
+            "**On it: checking the PRs now.**",
+            "I'll let you know what I find.",
+            "I'm checking the update now, and I'll send you the list here.",
+            "I'm checking what went into the latest Desk update across every repository and will send you the full list here.",
+            "Checking now, then I'll let you know.",
+            "On it: checking the failed CI run now.",
+            "Checking the shared drive",
+        ];
+        let news = [
+            "Checking now: CI is red.",
+            "On it. CI is red on the docs lint.",
+            "Release 12 carries the new sign-in and two fixes.",
+            "Checking now. The PR is green.",
+            "I'm checking, but I can't see GitHub.",
+            "I'll send it once I can, though GitHub is down.",
+            "On it: which release do you mean?",
+            "Okay, the PR is green.",
+            "I'm checking the build and the docs.",
+            "I'll check, then send you the list.",
+            "Checking the PRs shows all three merged.",
+            "Looking at the logs the deploy failed at step 3",
+            "You'll have it in about an hour.",
+            "I'll send it tomorrow morning.",
+            "I'll send it by 5.",
+            "Sure.",
+            "OK.",
+            "Got it.",
+            "",
+        ];
+        for text in holding {
+            assert!(holds_off(text), "{text}");
+        }
+        for text in news {
+            assert!(!holds_off(text), "{text}");
         }
     }
 

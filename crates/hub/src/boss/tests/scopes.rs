@@ -208,6 +208,15 @@ async fn sweeps_making_the_conversation_at_once_make_one_and_set_none_aside() {
             matches!(theirs.as_slice(), [c] if c.key == BossKey::main(BOSS, PERSON) && c.pause.is_none()),
             "{theirs:?}"
         );
+        let watches = kept
+            .store
+            .children(theirs[0].id, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.child.as_ref().is_some_and(|k| k.watch))
+            .count();
+        assert_eq!(watches, 1, "and one Watch beside it");
     })
     .await;
 }

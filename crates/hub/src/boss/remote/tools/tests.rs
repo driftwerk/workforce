@@ -227,12 +227,12 @@ fn a_remote_bosss_prompt_speaks_of_nothing_it_doesnt_have() {
         "short card",
         "rule 9",
         "settle the ask",
-        "the ticket's column",
     ] {
         assert!(crate::boss::prompt::LOOP.contains(local), "{local}");
         let left = said.replace("they close them in their Desk", "");
         assert!(!left.contains(local), "{local}: {said}");
     }
+    assert!(!said.contains("the ticket's column"), "{said}");
     // The rest of it is as a local boss has it.
     for kept in [
         "you hear how that goes only when that session says so",

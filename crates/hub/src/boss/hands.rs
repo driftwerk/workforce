@@ -119,11 +119,7 @@ impl HubHands {
     async fn kept_up(&self, service: &AgentService, c: &Conversation) {
         retire(&self.bosses, service, c.id).await;
         let sessions = service.sessions.as_ref();
-        let kept = async {
-            let shown = super::channels::kept(sessions, c)?;
-            super::channels::kept_up(&self.bosses, sessions, c, shown).await
-        };
-        if let Err(e) = kept.await {
+        if let Err(e) = super::channels::kept_up(&self.bosses, sessions, c).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's Watch and helpers couldn't be kept up");
         }
     }
@@ -149,21 +145,21 @@ impl HubHands {
 
 /// Retires `main`'s channels ([`super::channels::retire`]), a main
 /// conversation of `service`'s boss, each one's turn stopped
-/// ([`stopped_retired`]): left for the next sweep when they can't be.
+/// ([`stopped_turns`]): left for the next sweep when they can't be.
 pub(crate) async fn retire(bosses: &Bosses, service: &AgentService, main: Uuid) {
     match super::channels::retire(bosses, main).await {
-        Ok(retired) => stopped_retired(Some(service), &retired).await,
+        Ok(retired) => stopped_turns(Some(service), &retired).await,
         Err(e) => {
             tracing::warn!(conversation = %main, error = %format!("{e:#}"), "a boss's channels couldn't be retired: the next sweep tries again");
         }
     }
 }
 
-/// Stops the turn of each of `retired`, children just retired, wherever it
-/// runs for `service`, all at once, and tells their person's Desks their
-/// threads changed.
-pub(crate) async fn stopped_retired(service: Option<&AgentService>, retired: &[Conversation]) {
-    futures::future::join_all(retired.iter().map(|child| async move {
+/// Stops the turn of each of `children`, wherever it runs for `service`,
+/// all at once, and tells their person's Desks their threads changed:
+/// children just retired, or the Watch of a main the person stopped.
+pub(crate) async fn stopped_turns(service: Option<&AgentService>, children: &[Conversation]) {
+    futures::future::join_all(children.iter().map(|child| async move {
         if let Some(service) = service {
             crate::gateway::steer(
                 service.nats().as_ref(),
@@ -512,6 +508,17 @@ impl Hands for HubHands {
         super::dm::show(service.sessions.as_ref(), c.id, given)
     }
 
+    async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {
+        match self.boss(c).filter(|_| super::channels::keeps_watch(c)) {
+            Some((_, service, _)) => {
+                super::channels::kept_watch(&self.bosses, service.sessions.as_ref(), c)
+                    .await
+                    .map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((crew, service, o)) = self.boss(c) else {
             return Ended::Failed(format!("the boss {} is gone", c.key.agent));
@@ -673,12 +680,12 @@ impl Hands for HubHands {
         }
     }
 
-    async fn stop_retired(&self, retired: &[Conversation]) {
-        let service = retired
+    async fn stop_turns(&self, children: &[Conversation]) {
+        let service = children
             .first()
             .zip(self.crew.upgrade())
             .and_then(|(c, crew)| crew.service(&c.key.agent));
-        stopped_retired(service.as_deref(), retired).await;
+        stopped_turns(service.as_deref(), children).await;
     }
 
     async fn say(&self, c: &Conversation, word: Word) {
@@ -885,7 +892,11 @@ impl Turns {
         text: String,
         external_id: String,
     ) -> bool {
-        injected(&self.live, service, c, text, external_id).await
+        let given = injected(&self.live, service, c, text, external_id.clone()).await;
+        if given {
+            super::front::followed(c.id, &external_id);
+        }
+        given
     }
 }
 
@@ -913,8 +924,9 @@ async fn injected(
         == Applied::Injected
 }
 
-/// Tells main's turn `c`, live here, once it has run `after`, to hand what
-/// is left to a helper: told once, never cut. Nothing for a child.
+/// Tells main's turn `c`, live here, once it has run `after` on the
+/// person's words, as its front's clock counts it, to hand what is left to
+/// a helper: told once, never cut. Nothing for a child.
 fn running_long(
     live: &Arc<Mutex<HashSet<Uuid>>>,
     service: &Arc<AgentService>,
@@ -925,7 +937,7 @@ fn running_long(
     let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
     Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
-            tokio::time::sleep(after).await;
+            super::front::ran_past(c.id, after).await;
             let id = format!("front-soft:{}", c.latest_turn());
             if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
                 tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
@@ -981,8 +993,8 @@ async fn attempt(
         super::conversation::mark(service.sessions.as_ref(), sid, &c.key)?;
     }
     let ours = Own::mark(&turns.live, c.id);
-    let _front =
-        (c.child.is_none() && seat.front_soft.is_some()).then(|| super::front::Front::mark(c.id));
+    let _front = (c.child.is_none() && seat.front_soft.is_some())
+        .then(|| super::front::Front::mark(&turns.bosses.store, c, turn));
     let _long = running_long(&turns.live, service, c, seat.front_soft);
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
@@ -1100,6 +1112,7 @@ async fn attempt(
         }
     };
     turn.ran_from(Utc::now());
+    super::front::runs(c.id);
     let session_id = progress.session_id.clone();
     let alive = shown.alive(&session_id, {
         let turn = Arc::clone(turn);
@@ -1129,16 +1142,21 @@ async fn attempt(
     };
     let told = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
-            super::reply::deliver(&seat.teller, store, c, turn, result).await
+            super::reply::delivered(&seat.teller, store, c, turn, result).await
         }
         _ => None,
     };
     let (ended, reply_id) = match &conducted.ending {
         Ending::Finished(Ok(result)) if kept => {
             let closing = turn.closing(store, c, result).await;
-            if let super::closing::Closing::Unanswered(still) = &closing {
-                turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
-            }
+            let still: &[String] = match &closing {
+                super::closing::Closing::Unanswered(still) => {
+                    turn.noted_told(super::reply::stood(store, c, turn, result, still).await);
+                    still.as_slice()
+                }
+                super::closing::Closing::Answered => &[],
+            };
+            super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
             (
                 Ended::Kept {
                     took: result
@@ -1153,7 +1171,7 @@ async fn attempt(
                     service.sessions.as_ref(),
                     &session_id,
                     turn,
-                    told.as_deref(),
+                    told.as_ref().map(|reply| reply.id.as_str()),
                 ),
             )
         }
@@ -1175,7 +1193,8 @@ async fn attempt(
 /// `told` in that session, the reply, its closing note taken out when the
 /// reply says the same, else kept for the model and weighed routine; once
 /// told elsewhere, none, its closing note kept and weighed routine; else
-/// its closing note.
+/// none, as its closing words reached no one (held by the gate, or no
+/// reply at all) and its closing note is the model's alone.
 fn answered_by(
     sessions: &dyn SessionStore,
     session_id: &str,
@@ -1207,7 +1226,7 @@ fn answered_by(
             }
             None
         }
-        (None, row) => row,
+        (None, _) => None,
     }
 }
 
@@ -1368,7 +1387,7 @@ mod tests {
         let closing = format!("Fixed the parser.\n\n{notice}");
         for (reply, kept) in [(closing.clone(), false), (notice.to_string(), true)] {
             let sessions = workforce_common::session::InMemorySessionStore::new();
-            let mut session = sessions.get_or_create("desk", "kingsley", "desk").unwrap();
+            let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
             let note = session.add_assistant_message(&closing, 4);
             session.messages.last_mut().unwrap().desk = Some(DeskMark {
                 note: true,
@@ -1390,11 +1409,34 @@ mod tests {
         }
     }
 
+    /// A turn whose closing words were told to no one, held by the gate or
+    /// owed to no one, is answered by no row: its closing note, kept for
+    /// the model, is never shown as its reply.
+    #[test]
+    fn a_turn_told_nothing_is_answered_by_no_row_and_keeps_its_note() {
+        use workforce_common::channels::desk::DeskMark;
+
+        let sessions = workforce_common::session::InMemorySessionStore::new();
+        let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
+        let note = session.add_assistant_message("Checking now, then I'll let you know.", 4);
+        session.messages.last_mut().unwrap().desk = Some(DeskMark {
+            note: true,
+            turn: Some("c:1".into()),
+            ..DeskMark::default()
+        });
+        sessions.save(&session).unwrap();
+        let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
+
+        assert_eq!(answered_by(&sessions, &session.id, &turn, None), None);
+        let left = sessions.get(&session.id).unwrap().unwrap();
+        assert!(left.messages.iter().any(|m| m.id == note), "kept");
+    }
+
     #[tokio::test]
     async fn main_compacts_within_its_front_budget_whatever_its_window_and_children_as_set() {
         let store = MemoryBossStore::default();
         let main = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "person"))
             .await
             .unwrap();
         let child = store
@@ -1412,7 +1454,7 @@ mod tests {
         let sessions: Arc<dyn SessionStore> =
             Arc::new(workforce_common::session::InMemorySessionStore::new());
         let family = store
-            .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+            .ensure(Uuid::new_v4(), &BossKey::main("desk", "person"))
             .await
             .unwrap();
         let other = store
@@ -1732,7 +1774,7 @@ mod tests {
 
     #[test]
     fn every_compaction_of_the_session_starts_its_context_over_on_any_engine() {
-        let mut session = Session::new("desk", "kingsley", "desk");
+        let mut session = Session::new("desk", "person", "desk");
         session.set_engine_slot(CliKind::ClaudeCode.slot_key(), &EngineSlot::fresh());
         let mut marks = vec![context_mark(&session)];
         for n in 0..2 {
