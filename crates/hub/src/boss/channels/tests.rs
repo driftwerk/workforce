@@ -112,7 +112,11 @@ async fn an_old_watch_s_thread_is_listed_again_once_the_person_writes_after_its_
             .unwrap();
         crate::desk_threads::retired_left(kept, "the-person", &rows).unwrap()
     };
-    assert_eq!(left().await, [row.clone()], "what Watch answered already");
+    assert_eq!(
+        left().await,
+        std::slice::from_ref(&row),
+        "what Watch answered already"
+    );
 
     thread.messages.push(theirs("And session 5?", at(30)));
     sessions.save(&thread).unwrap();
