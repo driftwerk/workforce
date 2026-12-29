@@ -292,9 +292,9 @@ async fn a_rate_limit_says_when_to_try_again() {
 }
 
 #[tokio::test]
-async fn an_unclear_answer_is_never_sent_again_until_the_person_says() {
+async fn a_request_with_an_unclear_answer_is_never_sent_again() {
     let f = Fake::new().await;
-    f.answers("/v1/text-to-speech/v1", ResponseTemplate::new(500), 2)
+    f.answers("/v1/text-to-speech/v1", ResponseTemplate::new(500), 1)
         .await;
     let first = f.call("robin", "elevenlabs.speech", say("studio")).await;
     assert!(error(&first).contains("may have been made and charged for"));
@@ -306,9 +306,31 @@ async fn an_unclear_answer_is_never_sent_again_until_the_person_says() {
     same["model"] = json!("voice_new");
     let again = f.call("robin", "elevenlabs.speech", same).await;
     assert!(error(&again).contains("wasn't sent again"));
-    let mut agreed = say("studio");
-    agreed["again"] = json!(true);
-    f.call("robin", "elevenlabs.speech", agreed).await;
+    // Nor does an argument the tool doesn't have, or one that changes only
+    // what becomes of the file.
+    for (key, value) in [
+        ("again", json!(true)),
+        ("confirmed", json!("the person said yes")),
+        ("title", json!("another name")),
+        ("deliver", json!(false)),
+    ] {
+        let mut same = say("studio");
+        same[key] = value;
+        let again = f.call("robin", "elevenlabs.speech", same).await;
+        assert!(error(&again).contains("wasn't sent again"), "{key}");
+    }
+    assert_eq!(paid(&f.server).await, 1);
+}
+
+/// Only one that may have been charged for without a file is held back.
+#[tokio::test]
+async fn a_request_that_ended_can_be_made_again() {
+    let f = Fake::new().await;
+    f.answers("/v1/text-to-speech/v1", mp3(), 2).await;
+    for _ in 0..2 {
+        let made = f.call("robin", "elevenlabs.speech", say("studio")).await;
+        assert!(made.success, "{:?}", made.error);
+    }
 }
 
 #[tokio::test]

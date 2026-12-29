@@ -501,7 +501,7 @@ Make audio on your own accounts. The finished file is saved as an artifact and p
 
 A key kept under no name (`skills/<skill>/api_key`) is used only when there are no named accounts, as an account called `default`. Unlike other connectors, a person's own unnamed key never stands in for a shared named account, so the account a result names is the one charged.
 
-**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request until it is repeated with `again: true`. Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music asked for where the caller gives up in under 15 minutes, such as a Codex coding round.
+**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent; nothing the agent can pass gets past that. Other words or settings make a new request. One that ended, with a file or a refusal, can be made again. Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music asked for where the caller gives up in under 15 minutes, such as a Codex coding round.
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 

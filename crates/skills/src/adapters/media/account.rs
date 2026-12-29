@@ -161,8 +161,8 @@ impl std::fmt::Display for Trouble {
             Trouble::Limited(_) => f.write_str("Nothing was made"),
             Trouble::Unclear(why) => write!(
                 f,
-                "{why}. It may have been made and charged for, and it was not sent again. Tell \
-                 the person; only if they say so, repeat the call with `again`: true"
+                "{why}. It may have been made and charged for, and the same request won't be sent \
+                 again. Tell the person, and ask them before making it in other words"
             ),
         }
     }

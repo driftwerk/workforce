@@ -1,6 +1,6 @@
 //! The tools of a connector that makes media. Each takes `workspace`, the
-//! account to use; one that makes something also takes `model`, `title`,
-//! `deliver` and `again`.
+//! account to use; one that makes something also takes `model`, `title` and
+//! `deliver`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,7 +17,7 @@ use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
-use super::ledger::{self, Ledger};
+use super::ledger::{self, Begun, Ledger};
 use super::stage::{self, Media};
 use crate::adapters::utils::{
     unknown_instance, wrap_fields_in_place, LiveInstances, WorkspacesTool,
@@ -254,8 +254,9 @@ pub fn finish(
 }
 
 /// What tells this request from every other, for [`ledger`]. Spacing, and
-/// naming the model it would use anyway, make no other request of it.
-fn print_of(tool: &str, access: &Access, input: &Value) -> String {
+/// naming the model it would use anyway, make no other request of it; nor
+/// does an argument the tool doesn't have, which changes nothing it sends.
+fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
     use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let mut asked = input.clone();
     if let Some(map) = asked.as_object_mut() {
@@ -263,9 +264,8 @@ fn print_of(tool: &str, access: &Access, input: &Value) -> String {
             let word = value.as_str().map(str::trim);
             let usual = key == "model"
                 && word.is_none_or(|m| m.is_empty() || access.defaults().values().any(|d| d == m));
-            !usual
-                && !value.is_null()
-                && !["again", "workspace", "deliver", "title"].contains(&key.as_str())
+            let sent = key == "model" || spec.schema["properties"].get(key).is_some();
+            sent && !usual && !value.is_null()
         });
         for value in map.values_mut() {
             if let Some(words) = value.as_str() {
@@ -280,7 +280,7 @@ fn print_of(tool: &str, access: &Access, input: &Value) -> String {
         &[
             &who(&CURRENT_AGENT_ID),
             &who(&CURRENT_USER_ID),
-            tool,
+            spec.name,
             &access.account,
         ],
         &asked,
@@ -300,7 +300,6 @@ fn whole_schema(service: &Service, spec: &Spec) -> Value {
         )});
         also["title"] = json!({ "type": "string", "description": "What to name the file" });
         also["deliver"] = json!({ "type": "boolean", "description": "false keeps the file without showing it in the chat, for a part of something you are still making. Default true." });
-        also["again"] = json!({ "type": "boolean", "description": "Only after the person agreed to repeat a request that may already have been charged for." });
     }
     if let (Some(props), Some(also)) = (schema["properties"].as_object_mut(), also.as_object()) {
         props.extend(also.clone());
@@ -336,22 +335,21 @@ impl MediaTool {
             return (self.spec.run)(access, input).await;
         }
         stage::ready()?;
-        let print = print_of(self.spec.name, &access, &input);
+        let print = print_of(&self.spec, &access, &input);
         let unwritten =
             |e: Report| eyre!("nothing was sent, as it couldn't be written down first: {e:#}");
         let ledger = ledger::ledger().map_err(unwritten)?;
         // Down before it is sent: a turn stopped while it waits, or a hub
         // that goes down, leaves it there.
-        let mark = ledger
-            .begin(&print, input["again"] == true)
-            .await
-            .map_err(unwritten)?;
-        let Some(mark) = mark else {
-            bail!(
-                "This same request was sent before and may have been made and charged for, or is \
-                 still being made, so it wasn't sent again. Ask the person; if they say to repeat \
-                 it, pass `again`: true."
-            );
+        let mark = match ledger.begin(&print).await.map_err(unwritten)? {
+            Begun::Ours(mark) => mark,
+            Begun::Before(sent) => bail!(
+                "This same request was sent at {} and may have been made and charged for, or is \
+                 still being made, so it wasn't sent again, and nothing you can pass will send \
+                 it. Tell the person and ask what they want. Making it in other words is a new \
+                 request, charged for again: do that only if they say so.",
+                sent.format("%Y-%m-%d %H:%M UTC")
+            ),
         };
         // And in the turn's own record, so that a turn taken up again after
         // a restart is told of it, whatever words it would use next.
@@ -441,9 +439,8 @@ impl Tool for MediaTool {
         Ok(ToolResult::failure(
             format!(
                 "The hub restarted while {} was making this on account '{}', and how it ended \
-                 isn't known. It may have been made and charged for, and it was not sent again. \
-                 Tell the person, and make it again, in these words or others, only if they say \
-                 so.",
+                 isn't known. It may have been made and charged for, and the same request won't \
+                 be sent again. Tell the person, and ask them before making it in other words.",
                 self.service.name,
                 plan["account"].as_str().unwrap_or("unknown"),
             ),

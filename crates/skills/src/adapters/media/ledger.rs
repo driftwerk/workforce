@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Context, Result};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -22,12 +23,20 @@ use uuid::Uuid;
 /// How long a request with no known outcome is remembered.
 pub const REMEMBERED: Duration = Duration::from_secs(24 * 3600);
 
+/// What came of writing a request down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Begun {
+    /// It may be sent; the mark to let go of.
+    Ours(Uuid),
+    /// The same one was down already, sent then, and so must not be sent.
+    Before(DateTime<Utc>),
+}
+
 #[async_trait]
 pub trait Ledger: Send + Sync {
-    /// Writes down that the request `print` is about to be sent, and gives
-    /// the mark to let go of; `None` when the same one is already down, and
-    /// so must not be sent. `again` sends it all the same.
-    async fn begin(&self, print: &str, again: bool) -> Result<Option<Uuid>>;
+    /// Writes down that the request `print` is about to be sent, unless the
+    /// same one is down already. Nothing gets past that.
+    async fn begin(&self, print: &str) -> Result<Begun>;
 
     /// Lets go of the request `mark` stands for: its outcome is known.
     async fn settle(&self, print: &str, mark: Uuid) -> Result<()>;
@@ -94,7 +103,7 @@ impl OnDisk {
         Ok(())
     }
 
-    fn write_down(&self, print: &str, again: bool) -> Result<Option<Uuid>> {
+    fn write_down(&self, print: &str) -> Result<Begun> {
         let _turn = self.turn.lock();
         std::fs::create_dir_all(&self.dir)?;
         self.let_go_of_old()?;
@@ -103,11 +112,12 @@ impl OnDisk {
         file.write_all(mark.to_string().as_bytes())?;
         file.as_file().sync_all()?;
         let path = self.dir.join(print);
-        if again {
-            file.persist(&path)?;
-        } else if let Err(e) = file.persist_noclobber(&path) {
+        if let Err(e) = file.persist_noclobber(&path) {
             return match e.error.kind() {
-                std::io::ErrorKind::AlreadyExists => Ok(None),
+                std::io::ErrorKind::AlreadyExists => {
+                    let sent = std::fs::metadata(&path)?.modified()?;
+                    Ok(Begun::Before(sent.into()))
+                }
                 _ => Err(e.error.into()),
             };
         }
@@ -116,14 +126,14 @@ impl OnDisk {
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        Ok(Some(mark))
+        Ok(Begun::Ours(mark))
     }
 }
 
 #[async_trait]
 impl Ledger for OnDisk {
-    async fn begin(&self, print: &str, again: bool) -> Result<Option<Uuid>> {
-        self.write_down(print, again)
+    async fn begin(&self, print: &str) -> Result<Begun> {
+        self.write_down(print)
             .wrap_err("writing down a paid request")
     }
 
@@ -169,6 +179,8 @@ fn canonical(value: &Value) -> String {
             let parts: Vec<String> = all.iter().map(canonical).collect();
             format!("[{}]", parts.join(","))
         }
+        // `1` and `1.0` ask for the same.
+        Value::Number(n) => n.as_f64().map_or_else(|| n.to_string(), |n| n.to_string()),
         plain => plain.to_string(),
     }
 }
@@ -179,36 +191,45 @@ mod tests {
 
     use super::*;
 
+    fn ours(begun: Result<Begun>) -> Uuid {
+        match begun.unwrap() {
+            Begun::Ours(mark) => mark,
+            Begun::Before(at) => panic!("already down since {at}"),
+        }
+    }
+
+    fn held(begun: Result<Begun>) -> bool {
+        matches!(begun.unwrap(), Begun::Before(_))
+    }
+
     #[tokio::test]
     async fn a_request_is_down_until_its_outcome_is_known() {
         let dir = tempfile::tempdir().unwrap();
         let l = OnDisk::at(dir.path());
-        let first = l.begin("p", false).await.unwrap().unwrap();
-        assert!(l.begin("p", false).await.unwrap().is_none());
-        assert!(l.begin("other", false).await.unwrap().is_some());
+        let first = ours(l.begin("p").await);
+        let Begun::Before(sent) = l.begin("p").await.unwrap() else {
+            panic!("it is down");
+        };
+        assert!((Utc::now() - sent).num_seconds().abs() < 60, "{sent}");
+        ours(l.begin("other").await);
 
-        let again = l.begin("p", true).await.unwrap().unwrap();
+        l.settle("p", Uuid::new_v4()).await.unwrap();
+        assert!(held(l.begin("p").await), "another's end is not this one's");
         l.settle("p", first).await.unwrap();
-        assert!(
-            l.begin("p", false).await.unwrap().is_none(),
-            "the first's end is not the second's"
-        );
-        l.settle("p", again).await.unwrap();
-        assert!(l.begin("p", false).await.unwrap().is_some());
+        ours(l.begin("p").await);
     }
 
     #[tokio::test]
     async fn a_request_outlives_the_process_and_is_let_go_after_a_day() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().join("media/paid");
-        let begun = OnDisk::at(&at).begin("p", false).await.unwrap();
-        assert!(begun.is_some());
+        ours(OnDisk::at(&at).begin("p").await);
         let restarted = OnDisk::at(&at);
-        assert!(restarted.begin("p", false).await.unwrap().is_none());
+        assert!(held(restarted.begin("p").await));
 
         // One that can't be read holds its request back all the same.
         std::fs::write(at.join("p"), "").unwrap();
-        assert!(restarted.begin("p", false).await.unwrap().is_none());
+        assert!(held(restarted.begin("p").await));
 
         let old = std::time::SystemTime::now() - REMEMBERED - Duration::from_secs(60);
         let file = std::fs::File::options()
@@ -216,7 +237,7 @@ mod tests {
             .open(at.join("p"))
             .unwrap();
         file.set_modified(old).unwrap();
-        assert!(restarted.begin("p", false).await.unwrap().is_some());
+        ours(restarted.begin("p").await);
     }
 
     #[tokio::test]
@@ -224,7 +245,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a-file");
         std::fs::write(&file, "").unwrap();
-        assert!(OnDisk::at(&file).begin("p", false).await.is_err());
+        assert!(OnDisk::at(&file).begin("p").await.is_err());
     }
 
     #[test]
@@ -235,5 +256,8 @@ mod tests {
         assert_eq!(print, print_of(&["ann", "studio"], &same));
         assert_ne!(print, print_of(&["anns", "tudio"], &asked));
         assert_ne!(print, print_of(&["ann", "studio"], &json!({ "a": 2 })));
+        let one = |n: Value| print_of(&["ann"], &json!({ "speed": n }));
+        assert_eq!(one(json!(1)), one(json!(1.0)));
+        assert_ne!(one(json!(1)), one(json!(1.1)));
     }
 }

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use tracing::warn;
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use workforce_common::settings::WorkforceConfig;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
-use workforce_skills::adapters::media::ledger::{self, Ledger, REMEMBERED};
+use workforce_skills::adapters::media::ledger::{self, Begun, Ledger, REMEMBERED};
 
 // Own directory, never a subdir of another embed root: refinery's
 // embed_migrations is recursive.
@@ -60,7 +61,7 @@ impl PgMediaStore {
 
 #[async_trait]
 impl Ledger for PgMediaStore {
-    async fn begin(&self, print: &str, again: bool) -> Result<Option<Uuid>> {
+    async fn begin(&self, print: &str) -> Result<Begun> {
         let conn = self.pool.get().await?;
         let kept = REMEMBERED.as_secs() as f64;
         conn.execute(
@@ -69,15 +70,22 @@ impl Ledger for PgMediaStore {
         )
         .await?;
         let mark = Uuid::new_v4();
-        let ours = conn
-            .execute(
-                "INSERT INTO paid_requests (print, mark) VALUES ($1, $2) \
-                 ON CONFLICT (print) DO UPDATE SET mark = EXCLUDED.mark, sent_at = now() \
-                 WHERE $3",
-                &[&print, &mark, &again],
+        // One that is down is left as it is; the update that changes nothing
+        // gives its row back.
+        let row = conn
+            .query_one(
+                "INSERT INTO paid_requests AS p (print, mark) VALUES ($1, $2) \
+                 ON CONFLICT (print) DO UPDATE SET mark = p.mark \
+                 RETURNING mark, sent_at",
+                &[&print, &mark],
             )
             .await?;
-        Ok((ours == 1).then_some(mark))
+        let down: Uuid = row.get(0);
+        let sent: DateTime<Utc> = row.get(1);
+        Ok(match down == mark {
+            true => Begun::Ours(mark),
+            false => Begun::Before(sent),
+        })
     }
 
     async fn settle(&self, print: &str, mark: Uuid) -> Result<()> {
@@ -124,7 +132,7 @@ struct Closed;
 
 #[async_trait]
 impl Ledger for Closed {
-    async fn begin(&self, _: &str, _: bool) -> Result<Option<Uuid>> {
+    async fn begin(&self, _: &str) -> Result<Begun> {
         eyre::bail!("this hub's database for media requests isn't open")
     }
 
@@ -250,9 +258,56 @@ mod tests {
         assert!(failed(&told).contains("may have been made and charged for"));
         assert!(failed(&told).contains("'studio'"));
 
-        let again = hub.run(hub.music.execute(input)).await.unwrap();
-        assert!(failed(&again).contains("wasn't sent again"));
+        refused_since(&hub, input).await;
         assert_eq!(paid(&provider).await, 1);
+    }
+
+    /// `input`, sent just now with no known outcome, is refused, says when
+    /// it was sent, and no argument changes that.
+    async fn refused_since(hub: &Hub, input: serde_json::Value) {
+        let mut insisting = input.clone();
+        insisting["again"] = json!(true);
+        for input in [input, insisting] {
+            let again = hub.run(hub.music.execute(input)).await.unwrap();
+            let said = failed(&again);
+            assert!(said.contains("wasn't sent again"), "{said}");
+            assert!(
+                said.contains("sent at 20") && said.contains("UTC"),
+                "{said}"
+            );
+        }
+    }
+
+    /// The provider answers with an error that leaves it open.
+    async fn an_unknown_outcome(ledger: Arc<dyn Ledger>) {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/music"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&provider)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({ "workspace": "studio", "prompt": "slow piano" });
+        let hub = Hub::starts(dir.path(), &provider, ledger);
+        let first = hub.run(hub.music.execute(input.clone())).await.unwrap();
+        assert!(failed(&first).contains("may have been made and charged for"));
+        refused_since(&hub, input).await;
+        assert_eq!(paid(&provider).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_outcome_is_never_sent_again_without_postgres() {
+        let dir = tempfile::tempdir().unwrap();
+        an_unknown_outcome(Arc::new(OnDisk::at(dir.path()))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_outcome_is_never_sent_again_with_postgres() {
+        with_test_pool(PgMediaStore::build_pool, |pool| async move {
+            let store = PgMediaStore::with_pool(pool).await.unwrap();
+            an_unknown_outcome(Arc::new(store)).await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -277,14 +332,19 @@ mod tests {
         with_test_pool(PgMediaStore::build_pool, |pool| async move {
             let one = PgMediaStore::with_pool(pool.clone()).await.unwrap();
             let two = PgMediaStore::with_pool(pool).await.unwrap();
-            let first = one.begin("p", false).await.unwrap().unwrap();
-            assert!(two.begin("p", false).await.unwrap().is_none());
-
-            let again = two.begin("p", true).await.unwrap().unwrap();
-            one.settle("p", first).await.unwrap();
-            assert!(one.begin("p", false).await.unwrap().is_none());
-            two.settle("p", again).await.unwrap();
-            assert!(one.begin("p", false).await.unwrap().is_some());
+            let Begun::Ours(first) = one.begin("p").await.unwrap() else {
+                panic!("nothing is down yet");
+            };
+            for store in [&one, &two] {
+                let Begun::Before(sent) = store.begin("p").await.unwrap() else {
+                    panic!("it is down");
+                };
+                assert!((Utc::now() - sent).num_seconds().abs() < 60, "{sent}");
+            }
+            two.settle("p", Uuid::new_v4()).await.unwrap();
+            assert!(matches!(one.begin("p").await, Ok(Begun::Before(_))));
+            two.settle("p", first).await.unwrap();
+            assert!(matches!(one.begin("p").await, Ok(Begun::Ours(_))));
         })
         .await;
     }
@@ -293,7 +353,7 @@ mod tests {
     async fn a_request_a_day_old_is_let_go() {
         with_test_pool(PgMediaStore::build_pool, |pool| async move {
             let store = PgMediaStore::with_pool(pool).await.unwrap();
-            store.begin("p", false).await.unwrap().unwrap();
+            store.begin("p").await.unwrap();
             let conn = store.pool.get().await.unwrap();
             conn.execute(
                 "UPDATE paid_requests SET sent_at = now() - interval '25 hours'",
@@ -302,7 +362,7 @@ mod tests {
             .await
             .unwrap();
             drop(conn);
-            assert!(store.begin("p", false).await.unwrap().is_some());
+            assert!(matches!(store.begin("p").await, Ok(Begun::Ours(_))));
         })
         .await;
     }
