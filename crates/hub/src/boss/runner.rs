@@ -1198,10 +1198,11 @@ impl Runner {
 
     /// Tells `c`'s person of each of `asks` the boss is given up on, where
     /// they asked it, and only then leaves it waiting on them: what fails
-    /// or is cut short, the sweep tries again, saying nothing twice. One the
-    /// person's words wait for is let be until the boss heard them
-    /// ([`super::helpers::words_wait`]): their turn's end looks at it again,
-    /// else the sweep. `c`'s claim is held.
+    /// or is cut short, the sweep tries again, saying nothing twice, and the
+    /// asks after it too while the store is away: `c` isn't held for each to
+    /// wait on it. One the person's words wait for is let be until the boss
+    /// heard them ([`super::helpers::words_wait`]): their turn's end looks at
+    /// it again, else the sweep. `c`'s claim is held.
     async fn give_up(&self, c: &Conversation, asks: Result<Vec<WorkItem>>) {
         let asks = match asks {
             Ok(asks) => asks,
@@ -1231,6 +1232,9 @@ impl Runner {
             };
             if let Err(e) = told.await {
                 tracing::warn!(conversation = %c.id, ask = %ask.id, error = %format!("{e:#}"), "the person couldn't be told of an ask the boss stalled on: the sweep tries again");
+                if workforce_postgres::passes(&e) {
+                    return;
+                }
             }
         }
     }

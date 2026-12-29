@@ -88,5 +88,14 @@ pub use pool::{check_budget, PoolBudget, PoolShare, PostgresPool, IDLE_TIMEOUT};
 /// read-only: for offline readers that must not change a live install.
 pub const READ_ONLY_SESSION: &str = "SET default_transaction_read_only = on";
 
+/// Session statement that has Postgres give up on any one statement of a
+/// connection after `within`, a wait for a lock included: whoever asked is
+/// told so as of any failure that may pass, and what it was writing is
+/// rolled back. Migrations run without it ([`MigrationRunner`]).
+#[cfg(feature = "postgres")]
+pub fn statement_limit(within: std::time::Duration) -> String {
+    format!("SET statement_timeout TO {}", within.as_millis())
+}
+
 #[cfg(feature = "test-support")]
 pub mod test_support;
