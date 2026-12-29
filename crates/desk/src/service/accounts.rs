@@ -1886,6 +1886,8 @@ impl Desk {
                 let mut st = self.0.state.lock();
                 st.switches.remove(&id);
                 st.switch_by.remove(&id);
+                // Moved again: what it runs on is no longer for that.
+                st.off_removed.remove(&id);
                 // Only Desk's own move to where it now goes.
                 st.switch_notes
                     .remove(&id)

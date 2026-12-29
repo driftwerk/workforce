@@ -225,6 +225,18 @@ const HELD_TRIES: u32 = 15;
 /// The first and longest wait before refused writes are tried again.
 const REFUSED_WAITS: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 
+/// Whether a notice refused with `e` may be told later: for a moment's
+/// reason, or once a server out of room (class `53`, a full disk) has some
+/// again. Only a notice waits for that: a write that did would hold the
+/// queue.
+fn told_later(e: &eyre::Report) -> bool {
+    workforce_postgres::passes(e)
+        || e.chain()
+            .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+            .filter_map(tokio_postgres::Error::code)
+            .any(|state| state.code().starts_with("53"))
+}
+
 /// Writes what Desk's changes send, in order.
 pub(super) struct Writer {
     store: Arc<DeskStore>,
@@ -367,7 +379,7 @@ impl Writer {
             if next {
                 match self.store.notice(&change).await {
                     Ok(()) => continue,
-                    Err(e) if !workforce_postgres::passes(&e) => {
+                    Err(e) if !told_later(&e) => {
                         tracing::warn!(
                             session = %id,
                             error = format!("{e:#}"),

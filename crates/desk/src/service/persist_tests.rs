@@ -26,6 +26,8 @@ use crate::store::build_pool;
 const PASSING: &str = "40001";
 /// Refuses what it was asked to write, however often it is asked.
 const REFUSING: &str = "P0001";
+/// Has no room on its disk to write it.
+const FULL: &str = "53100";
 
 /// Has the database refuse every write of a session's record that
 /// [`refuse`] names, and keep the names it was given in `names_written`.
@@ -814,7 +816,7 @@ async fn a_notice_its_inbox_refuses_is_told_later_or_let_go_when_it_never_can_be
         d.store()
             .notice_bosses_with(std::sync::Arc::new(Inbox::default()));
 
-        for (code, waits, told) in [(PASSING, true, 1), (REFUSING, false, 0)] {
+        for (code, waits, told) in [(PASSING, true, 1), (FULL, true, 1), (REFUSING, false, 0)] {
             sql(
                 &pool,
                 &format!("DELETE FROM inbox; INSERT INTO inbox_refusing VALUES ('{code}')"),
@@ -825,7 +827,9 @@ async fn a_notice_its_inbox_refuses_is_told_later_or_let_go_when_it_never_can_be
                 r.last_reply = Some("All green.".into());
             });
             d.change(id, |r, _| r.state = SessionState::Working);
-            assert_eq!(d.flush(Duration::from_secs(5)).await, !waits, "{code}");
+            let (asked, limit) = (std::time::Instant::now(), Duration::from_secs(5));
+            assert_eq!(d.flush(limit).await, !waits, "{code}");
+            assert!(asked.elapsed() < limit, "{code}: a stop waits for it");
             sql(&pool, "DELETE FROM inbox_refusing").await;
             assert!(d.flush(Duration::from_secs(5)).await, "{code}");
             let said: i64 = pool

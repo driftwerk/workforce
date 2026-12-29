@@ -5728,7 +5728,11 @@ async fn a_session_left_on_a_removed_account_starts_on_the_default() {
         store.put_account(&work).await.unwrap();
         let mut ids = Vec::new();
         // A closed one is read only when it is asked for.
-        for state in [SessionState::Stopped, SessionState::Closed] {
+        for state in [
+            SessionState::Stopped,
+            SessionState::Closed,
+            SessionState::Stopped,
+        ] {
             let mut r = crate::store::tests::record_fixture("left");
             r.state = state;
             r.cwd = dir.path().to_string_lossy().into_owned();
@@ -5747,10 +5751,7 @@ async fn a_session_left_on_a_removed_account_starts_on_the_default() {
             .await
             .unwrap();
         let (_, mut events) = d.subscribe();
-        for id in ids {
-            assert_eq!(d.load(id).await.unwrap().account, Some(work.id));
-            // Why it runs on another plan is said as it starts there, once.
-            d.resume(id, None, None).await.unwrap();
+        let mut said = || {
             let mut said = Vec::new();
             while let Ok(e) = events.try_recv() {
                 if let crate::model::DeskEvent::Activity { event } = e {
@@ -5760,9 +5761,38 @@ async fn a_session_left_on_a_removed_account_starts_on_the_default() {
                     }
                 }
             }
-            assert_eq!(said, ["moved left to Work"]);
-            assert!(!d.0.state.lock().off_removed.contains_key(&id));
+            said
+        };
+        let back = ids.pop().unwrap();
+
+        // Nowhere to put its files: it doesn't start, so nothing is said.
+        let (run, aside) = (dir.path().join("run"), dir.path().join("run-aside"));
+        let had = std::fs::rename(&run, &aside).is_ok();
+        std::fs::write(&run, "").unwrap();
+        assert!(d.resume(ids[0], None, None).await.is_err());
+        assert!(said().is_empty(), "it never ran there");
+        std::fs::remove_file(&run).unwrap();
+        if had {
+            std::fs::rename(&aside, &run).unwrap();
         }
+
+        for id in ids {
+            assert_eq!(d.load(id).await.unwrap().account, Some(work.id));
+            // Why it runs on another plan is said as it starts there, once.
+            d.resume(id, None, None).await.unwrap();
+            assert_eq!(said(), ["moved left to Work"]);
+            assert!(!d.0.state.lock().off_removed.contains(&id));
+        }
+
+        // Switched away and back by the person: it is there as they chose.
+        let personal = paste(&d, "Personal", OTHER, false).await;
+        for to in [personal, work.id] {
+            d.switch_account(back, Some(to), Some(crate::crew::By::you()))
+                .await
+                .unwrap();
+        }
+        d.resume(back, None, None).await.unwrap();
+        assert!(said().is_empty(), "the person moved it");
     })
     .await;
 }

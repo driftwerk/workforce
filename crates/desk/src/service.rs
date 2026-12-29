@@ -945,9 +945,9 @@ struct State {
     /// Who asked for each switch in `switches`: who it is said to be by
     /// when it is carried out later, never the person unless they asked.
     switch_by: HashMap<Uuid, By>,
-    /// Sessions whose account was found removed, and the one each goes on
-    /// on instead: said as it next starts there ([`Desk::launch`]).
-    off_removed: HashMap<Uuid, Option<Uuid>>,
+    /// Sessions whose account was found removed, on another instead: said
+    /// once one runs there, unless it was moved again before.
+    off_removed: HashSet<Uuid>,
     /// What each session's process had running when it ended, and when:
     /// told to it, by name where known, when it runs again.
     cut_off: HashMap<Uuid, CutOff>,
@@ -2155,7 +2155,7 @@ impl Desk {
             .collect();
         let mut records = HashMap::new();
         let mut recovered = Vec::new();
-        let mut off_removed = HashMap::new();
+        let mut off_removed = HashSet::new();
         for mut r in store.all().await? {
             let lost = r.state.is_running()
                 && match r.origin {
@@ -2177,7 +2177,7 @@ impl Desk {
                 let account =
                     crate::engine_accounts::still_kept(&engine_accounts, r.engine, r.account);
                 if account != r.account {
-                    off_removed.insert(r.id, account);
+                    off_removed.insert(r.id);
                     r.account = account;
                 }
             }
@@ -5018,6 +5018,7 @@ impl Desk {
             }
         }
         if launched.is_ok() {
+            self.note_off_removed(id);
             self.breaker_launched(id);
             if let Some(p) = &told {
                 // Its first prompt is the resumer's, never the terminal's.
@@ -6558,6 +6559,25 @@ impl Desk {
         Ok(self.0.store.search(filters).await?)
     }
 
+    /// Says that session `id`, just started, runs on another account since
+    /// its own was removed, if it does and that wasn't said yet.
+    fn note_off_removed(&self, id: Uuid) {
+        if !self.0.state.lock().off_removed.remove(&id) {
+            return;
+        }
+        let Ok(view) = self.view(id) else { return };
+        let to = view
+            .account
+            .as_ref()
+            .map_or("this computer's sign-in", |a| a.name.as_str());
+        let text = format!("moved {} to {to}", view.label());
+        self.note(By::desk("the account it was on was removed").event(
+            Kind::Moved,
+            Some(Party::session(&view)),
+            text,
+        ));
+    }
+
     async fn launch(
         &self,
         r: &SessionRecord,
@@ -6589,7 +6609,7 @@ impl Desk {
         let account =
             crate::engine_accounts::still_kept(&self.0.state.lock().accounts, r.engine, r.account);
         if account != r.account {
-            self.0.state.lock().off_removed.insert(r.id, account);
+            self.0.state.lock().off_removed.insert(r.id);
             self.change(r.id, |r, _| r.account = account);
         }
         // Read only now; it reaches the CLI on a descriptor, never in an
@@ -6606,22 +6626,6 @@ impl Desk {
                 None => None,
             },
         };
-        // Not when it was switched to another since.
-        let off_removed = self.0.state.lock().off_removed.remove(&r.id);
-        if off_removed == Some(account) {
-            if let Ok(view) = self.view(r.id) {
-                let to = view
-                    .account
-                    .as_ref()
-                    .map_or("this computer's sign-in", |a| a.name.as_str());
-                let text = format!("moved {} to {to}", view.label());
-                self.note(By::desk("the account it was on was removed").event(
-                    Kind::Moved,
-                    Some(Party::session(&view)),
-                    text,
-                ));
-            }
-        }
         if account_token.is_some() {
             for k in crate::engine_accounts::OUTRANKS_CLAUDE_TOKEN {
                 env.remove(k);

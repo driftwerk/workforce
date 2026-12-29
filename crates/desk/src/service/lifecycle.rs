@@ -485,7 +485,7 @@ impl Desk {
         }
         let account = crate::engine_accounts::still_kept(&st.accounts, kept.engine, kept.account);
         if account != kept.account && !st.records.contains_key(&id) {
-            st.off_removed.insert(id, account);
+            st.off_removed.insert(id);
         }
         kept.account = account;
         Ok(st.records.entry(id).or_insert(kept).clone())
