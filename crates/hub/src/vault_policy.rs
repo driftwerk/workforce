@@ -364,6 +364,13 @@ pub fn is_connection_address(path: &str) -> bool {
     }
 }
 
+/// The words for refusing a write to a workspace's own app by hand.
+pub fn connection_app_rejection_message(path: &str) -> String {
+    format!(
+        "'{path}' is the app a connected workspace signs in on. Desk keeps and removes it with that workspace: change it in Connections."
+    )
+}
+
 /// Whether `path` (shared or under `users/{uid}/`) is the Slack app one
 /// workspace's connection signs in on, however it is spelled.
 pub fn is_connection_app(path: &str) -> bool {

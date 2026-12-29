@@ -691,6 +691,15 @@ impl App {
         )
     }
 
+    /// The words for an app that connection `other` signs in on, given for
+    /// another workspace.
+    fn anothers_app(&self, other: &str) -> String {
+        format!(
+            "That's the {} app '{other}' signs in on. Each workspace needs an app of its own, made in that workspace.",
+            self.service().name
+        )
+    }
+
     /// The words for approving connection `name` again as another account.
     fn not_this(&self, account: &str, name: &str) -> String {
         match self.kind {
@@ -844,29 +853,55 @@ impl Connections {
         })
     }
 
-    /// The name of `person`'s connection of `c` that signs in on app
-    /// `client_id`, unless it is the one called `name`.
-    fn app_used_by_another(
+    /// `person`'s connections of `c` that sign in on app `client_id`, at any
+    /// level, each with the tier it is kept at.
+    fn app_users(&self, c: &Connector, client_id: &str, person: &str) -> Vec<(Conn, VaultSource)> {
+        let mut users = Vec::new();
+        for level in self.levels() {
+            for (key, tier) in self.instances(c, &level, person) {
+                let conn = Conn {
+                    level: level.clone(),
+                    key,
+                };
+                if self.app_id(c, &conn, person).as_deref() == Some(client_id) {
+                    users.push((conn, tier));
+                }
+            }
+        }
+        users
+    }
+
+    /// The name of a connection of `c` that signs in on app `client_id`,
+    /// unless one that does `is` the workspace meant: an app is one
+    /// workspace's, at however many levels that one is connected.
+    fn app_of_another(
         &self,
         c: &Connector,
         client_id: &str,
-        name: &str,
         person: &str,
+        is: impl Fn(&Conn, VaultSource) -> bool,
     ) -> Option<String> {
-        self.levels().into_iter().find_map(|level| {
-            self.instances(c, &level, person)
-                .into_iter()
-                .find_map(|(key, tier)| {
-                    let vault = self.vault_at(tier, &level).ok()?;
-                    let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&key, sub)));
-                    if kept("client_id")? != client_id {
-                        return None;
-                    }
-                    let names = [kept(catalog::LABEL), kept("team")];
-                    let is_it = names.iter().flatten().any(|n| same_name(n, name));
-                    (!is_it).then(|| names.into_iter().flatten().next().unwrap_or(key))
-                })
-        })
+        let users = self.app_users(c, client_id, person);
+        if users.iter().any(|(conn, tier)| is(conn, *tier)) {
+            return None;
+        }
+        let (conn, tier) = users.into_iter().next()?;
+        let (name, _) = self.named_at(c, &conn.level, &conn.key, tier, person);
+        Some(name.unwrap_or(conn.key))
+    }
+
+    /// What connection `conn` of `c`, kept at `tier`, keeps at `sub`.
+    fn kept_at(
+        &self,
+        c: &Connector,
+        conn: &Conn,
+        tier: VaultSource,
+        person: &str,
+        sub: &str,
+    ) -> Option<String> {
+        self.vault_at(tier, &conn.level)
+            .ok()?
+            .get(&key_at(tier, person, &c.at(&conn.key, sub)))
     }
 
     /// Keeps the person's own app for `id`, hub-wide where the adapter
@@ -1022,8 +1057,8 @@ impl Connections {
 
     /// The app a sign-in of a service with one a connection starts on: the
     /// one `given` for it, or, approving connection `own` again, the one it
-    /// keeps. An app another connection signs in on is refused for a new
-    /// one called `name`: it would only open that other workspace again.
+    /// keeps. A given app another workspace signs in on is refused, for
+    /// `own` as for a new one (called `name`, if it has a name yet).
     fn app_for(
         &self,
         person: &str,
@@ -1051,15 +1086,26 @@ impl Connections {
             given.client_id.expose_secret(),
             given.client_secret.expose_secret(),
         )?;
-        if let (None, Some(name)) = (own, name) {
-            if let Some(other) = self.app_used_by_another(c, &creds.id, name, person) {
-                return Err(Refusal::Invalid(format!(
-                    "That's the {} app '{other}' signs in on. '{name}' needs an app of its own, made in that workspace.",
-                    c.name
-                )));
+        let kept = |conn: &Conn, tier, sub: &str| self.kept_at(c, conn, tier, person, sub);
+        let account = own.and_then(|own| {
+            let tier = self.held_at(c, &own.level, &own.key, person)?;
+            kept(own, tier, app.identity)
+        });
+        let other = self.app_of_another(c, &creds.id, person, |conn, tier| match own {
+            Some(own) => {
+                conn == own || (account.is_some() && kept(conn, tier, app.identity) == account)
             }
+            None => name.is_some_and(|name| {
+                [catalog::LABEL, "team"]
+                    .iter()
+                    .filter_map(|sub| kept(conn, tier, sub))
+                    .any(|n| same_name(&n, name))
+            }),
+        });
+        match other {
+            Some(other) => Err(Refusal::Invalid(app.anothers_app(&other))),
+            None => Ok(creds),
         }
-        Ok(creds)
     }
 
     /// [`Self::approve_again_on`], on the app it keeps.
@@ -1179,6 +1225,18 @@ impl Connections {
         };
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
+        }
+        // An app may open more than its own workspace (one that was
+        // distributed does): another's is never kept with this one.
+        if app.per_connection() {
+            let other = self.app_of_another(c, &p.creds.id, &f.person, |conn, tier| {
+                let (level, key) = (&conn.level, conn.key.as_str());
+                self.is_account(c, app, level, key, tier, &f.person, &account)
+                    .unwrap_or(f.again && *level == f.level && Some(key) == f.key.as_deref())
+            });
+            if let Some(other) = other {
+                return self.sign_in_failed(&p.flow, app.anothers_app(&other)).await;
+            }
         }
         let (conn, again) = match (f.again, f.key.clone()) {
             (true, Some(key)) => {

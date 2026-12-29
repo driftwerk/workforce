@@ -293,8 +293,8 @@ async fn freeagent_company(h: HeaderMap) -> Response {
 
 /// Slack's `oauth.v2.access`, as a test has it: a code is the workspace
 /// signed in to (`acme`, `harbor`), `org` an organisation's install and
-/// `used` one already exchanged. An app has its own secret and, never
-/// distributed, signs in to its own workspace alone.
+/// `used` one already exchanged. An app has its own secret and, unless it
+/// was distributed once, signs in to its own workspace alone.
 async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value> {
     let app = SLACK_APPS.iter().find(|(id, secret, _)| {
         form.get("client_id").map(String::as_str) == Some(*id)
@@ -321,7 +321,7 @@ async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value>
                 "refresh_token": "xoxe-1", "expires_in": 43200,
             },
         }),
-        Some(code) if code != *workspace => {
+        Some(code) if code != *workspace && *workspace != "any" => {
             json!({ "ok": false, "error": "invalid_team_for_non_distributed_app" })
         }
         Some(code) => json!({
@@ -4190,6 +4190,256 @@ mod setups {
         assert!(s.next(&lumen).contains("approve"));
     }
 
+    /// The one Slack app an earlier Desk kept for the whole hub.
+    fn keep_hub_app(h: &Hub, app: SlackApp) {
+        for (sub, value) in [("client_id", app.0), ("client_secret", app.1)] {
+            h.global
+                .set(&format!("skills/slack/oauth_client/{sub}"), value)
+                .unwrap();
+        }
+    }
+
+    /// Whether the hub still keeps a Slack app for them all.
+    fn has_hub_app(h: &Hub) -> bool {
+        kept(h).keys().any(|k| k.contains("oauth_client"))
+    }
+
+    /// Ben's vault as the hub sees it: open, or not there.
+    fn bens_vault(h: &Hub, vault: Option<Arc<Vault>>) {
+        let mut agents = h.crew.agents.lock().unwrap();
+        agents.iter_mut().find(|a| a.id == "ben").unwrap().vault = vault;
+    }
+
+    /// Workspace `code` signed in to on `app` in Settings, named `name`.
+    async fn adds(
+        h: &Hub,
+        name: Option<&str>,
+        app: SlackApp,
+        code: &str,
+    ) -> Result<String, String> {
+        let keys = app::AppKeys {
+            client_id: Secret::new(app.0.into()),
+            client_secret: Secret::new(app.1.into()),
+        };
+        let started =
+            h.c.start_on(SARAH, "slack", name, "all", None, Some(keys))
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+        finishes(h, &started, code).await
+    }
+
+    async fn finishes(h: &Hub, started: &Started, code: &str) -> Result<String, String> {
+        let state = state_of(started.url.as_deref().unwrap());
+        let pending = h.c.take_pending(&state).await.unwrap().unwrap();
+        h.c.complete(pending, code).await
+    }
+
+    /// Settings with no name typed: an app another workspace signs in on is
+    /// refused, though it opens the new one too; also where both sign-ins
+    /// started before either was kept.
+    #[tokio::test]
+    async fn an_unnamed_slack_workspace_never_takes_anothers_app() {
+        let (h, _s) = setups().await;
+        let start = || async {
+            let keys = app::AppKeys {
+                client_id: Secret::new(OPEN_APP.0.into()),
+                client_secret: Secret::new(OPEN_APP.1.into()),
+            };
+            h.c.start_on(SARAH, "slack", None, "all", None, Some(keys))
+                .await
+        };
+        let (first, second) = (start().await.unwrap(), start().await.unwrap());
+        finishes(&h, &first, "acme").await.unwrap();
+        let before = kept(&h);
+        let said = finishes(&h, &second, "harbor").await.unwrap_err();
+        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        let said = format!("{:?}", start().await.map(|_| ()).unwrap_err());
+        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Setting Acme up again on the app it keeps, then picking another
+    /// workspace on Slack's page, keeps nothing.
+    #[tokio::test]
+    async fn setting_a_slack_workspace_up_again_never_adds_another_on_its_app() {
+        let (h, s) = setups().await;
+        adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap();
+        let before = kept(&h);
+        let again = s
+            .start(&caller("allan"), "slack", Some("Acme"), None, false)
+            .await
+            .unwrap();
+        let said = approves(&h, &again, "harbor").await.unwrap_err();
+        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// The same workspace, connected for one agent and then another, is on
+    /// its one app for both.
+    #[tokio::test]
+    async fn one_slack_workspace_is_on_its_app_for_two_agents() {
+        let (h, _s) = setups().await;
+        for agent in ["allan", "ben"] {
+            let keys = app::AppKeys {
+                client_id: Secret::new(ACME_APP.0.into()),
+                client_secret: Secret::new(ACME_APP.1.into()),
+            };
+            let started =
+                h.c.start_on(
+                    SARAH,
+                    "slack",
+                    Some("Acme"),
+                    "agent",
+                    Some(agent),
+                    Some(keys),
+                )
+                .await
+                .unwrap();
+            finishes(&h, &started, "acme").await.unwrap();
+        }
+        for vault in [&h.allan, &h.ben] {
+            let kept = keys(vault);
+            assert!(
+                kept.iter().any(|k| k.ends_with("/client_secret")),
+                "{kept:?}"
+            );
+        }
+    }
+
+    /// Approving a workspace again never puts it on another's app.
+    #[tokio::test]
+    async fn approving_a_slack_workspace_again_never_takes_anothers_app() {
+        let (h, _s) = setups().await;
+        let open = || app::AppKeys {
+            client_id: Secret::new(OPEN_APP.0.into()),
+            client_secret: Secret::new(OPEN_APP.1.into()),
+        };
+        adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap();
+        adds(&h, Some("Harbor"), HARBOR_APP, "harbor")
+            .await
+            .unwrap();
+        let before = kept(&h);
+        let harbor = connector(&h.c.list(SARAH).await, "slack")
+            .connections
+            .iter()
+            .find(|c| c.name == "Harbor")
+            .unwrap()
+            .id
+            .clone();
+        let said =
+            h.c.approve_again_on(SARAH, "slack", &harbor, Some(open()))
+                .await
+                .map(|_| ())
+                .unwrap_err();
+        assert!(format!("{said:?}").contains("app 'Acme' signs in on"));
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Two workspaces an earlier Desk signed in to on one app stay as they
+    /// are: each is approved again on it.
+    #[tokio::test]
+    async fn slack_workspaces_that_shared_the_hubs_app_go_on() {
+        let (h, _s) = setups().await;
+        acme_on_the_hubs_app(&h);
+        keep_hub_app(&h, OPEN_APP);
+        for (path, value) in [
+            ("default/client_id", OPEN_APP.0),
+            ("harbor/client_id", OPEN_APP.0),
+            ("harbor/user_token", "xoxp-harbor"),
+            ("harbor/team", "Harbor"),
+            ("harbor/team_id", "T0HARBOR"),
+            ("harbor/label", "Harbor"),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/{path}"));
+            h.global.set(&path, value).unwrap();
+        }
+        for (id, code) in [("all~~default", "acme"), ("all~~harbor", "harbor")] {
+            let again = h.c.approve_again(SARAH, "slack", id).await.unwrap();
+            finishes(&h, &again, code).await.unwrap();
+        }
+        assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
+        assert_eq!(app_of(&h.global, "harbor"), whole(OPEN_APP));
+    }
+
+    /// Removing the last workspace while an agent isn't there leaves the
+    /// hub's app only until that agent is back.
+    #[tokio::test]
+    async fn the_hubs_slack_app_goes_once_no_workspace_is_left() {
+        let (h, _s) = setups().await;
+        acme_on_the_hubs_app(&h);
+        bens_vault(&h, None);
+        h.c.disconnect(SARAH, "slack", "all~~default")
+            .await
+            .unwrap();
+        assert!(has_hub_app(&h), "ben may have a workspace on it");
+        bens_vault(&h, Some(Arc::clone(&h.ben)));
+        h.c.list(SARAH).await;
+        assert!(kept(&h).is_empty(), "{:?}", kept(&h).keys());
+    }
+
+    /// Back on an older Desk, the person made a new secret and approved
+    /// Acme on it: that newer one is the one kept. One given since the hub's
+    /// was kept is newer still, and stays.
+    #[tokio::test]
+    async fn the_newer_slack_secret_is_the_one_kept() {
+        let (h, _s) = setups().await;
+        let secret = mine("skills/slack/workspaces/default/client_secret");
+        acme_on_the_hubs_app(&h);
+        h.global.set(&secret, "an-older-secret").unwrap();
+        keep_hub_app(&h, ACME_APP);
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
+        assert!(!has_hub_app(&h));
+
+        keep_hub_app(&h, (ACME_APP.0, "an-older-secret"));
+        h.global.set(&secret, ACME_APP.1).unwrap();
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
+        assert!(!has_hub_app(&h));
+    }
+
+    /// A move of the hub's app stopped after one workspace took it is
+    /// finished by the next.
+    #[tokio::test]
+    async fn a_slack_app_move_stopped_half_way_is_finished() {
+        let (h, _s) = setups().await;
+        acme_on_the_hubs_app(&h);
+        h.global
+            .set(
+                &mine("skills/slack/workspaces/default/client_secret"),
+                ACME_APP.1,
+            )
+            .unwrap();
+        let bens = mine("skills/slack/workspaces/acme/user_token");
+        h.ben.set(&bens, "xoxp-acme").unwrap();
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
+        assert_eq!(app_of(&h.ben, "acme"), whole(ACME_APP));
+        assert!(!has_hub_app(&h));
+    }
+
+    /// Another hub on the same vault removed the workspace: this one, whose
+    /// copy still has it, doesn't bring its app back.
+    #[tokio::test]
+    async fn a_workspace_another_hub_removed_gets_no_slack_app_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Arc::new(Vault::open(&dir.path().join("v"), "test-key").unwrap());
+        let (h, _s) = setups().await;
+        let (here, there) = (open(), open());
+        let token = mine("skills/slack/workspaces/acme/user_token");
+        here.set(&token, "xoxp-acme").unwrap();
+        there.sync().unwrap();
+        bens_vault(&h, Some(Arc::clone(&here)));
+        keep_hub_app(&h, ACME_APP);
+        there
+            .apply(&[VaultOp::Delete { path: &token }], VaultActor::User(SARAH))
+            .unwrap();
+        h.c.list(SARAH).await;
+        there.sync().unwrap();
+        assert!(keys(&there).is_empty(), "{:?}", keys(&there));
+        assert!(!has_hub_app(&h));
+    }
+
     /// Acme as an earlier Desk kept it: signed in to on the one Slack app
     /// kept for the whole hub.
     fn acme_on_the_hubs_app(h: &Hub) {
@@ -4365,40 +4615,30 @@ mod setups {
             let path = mine(&format!("skills/slack/workspaces/acme/{sub}"));
             h.ben.set(&path, value).unwrap();
         }
-        let bens = |vault: Option<Arc<Vault>>| {
-            let mut agents = h.crew.agents.lock().unwrap();
-            agents.iter_mut().find(|a| a.id == "ben").unwrap().vault = vault;
-        };
-        bens(None);
+        bens_vault(&h, None);
         h.c.list(SARAH).await;
         assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
         assert_eq!(app_of(&h.ben, "acme"), (Some(ACME_APP.0.into()), None));
-        assert!(kept(&h).keys().any(|k| k.contains("oauth_client")));
-        bens(Some(Arc::clone(&h.ben)));
+        assert!(has_hub_app(&h));
+        bens_vault(&h, Some(Arc::clone(&h.ben)));
         h.c.list(SARAH).await;
         assert_eq!(app_of(&h.ben, "acme"), whole(ACME_APP));
-        assert!(!kept(&h).keys().any(|k| k.contains("oauth_client")));
+        assert!(!has_hub_app(&h));
     }
 
     /// An app the hub kept that no connection signed in on is no new
-    /// workspace's: whose it is isn't known.
+    /// workspace's (whose it is isn't known), and goes.
     #[tokio::test]
     async fn a_hub_slack_app_nobody_signed_in_on_is_never_used() {
         let (h, s) = setups().await;
-        h.global
-            .set("skills/slack/oauth_client/client_id", ACME_APP.0)
-            .unwrap();
-        h.global
-            .set("skills/slack/oauth_client/client_secret", ACME_APP.1)
-            .unwrap();
-        let before = kept(&h);
+        keep_hub_app(&h, ACME_APP);
         let started = s
             .start(&caller("allan"), "slack", Some("Harbor"), None, false)
             .await
             .unwrap();
         assert_ne!(started.now.kind, NowKind::Approve);
         assert!(started.steps.iter().any(|x| x.id == "make"));
-        assert_eq!(kept(&h), before);
+        assert!(kept(&h).is_empty(), "{:?}", kept(&h).keys());
     }
 
     /// Two workspaces signed in to at once each finish on their own app;
@@ -5248,8 +5488,11 @@ const ACME_APP: SlackApp = ("1234567890.9876543210", "0123456789abcdef0123456789
 /// Another one made in Acme.
 const ACME_APP_2: SlackApp = ("1234567890.5555555555", "00112233445566778899aabbccddeeff");
 const HARBOR_APP: SlackApp = ("2222222222.3333333333", "fedcba9876543210fedcba9876543210");
+/// One made in Acme and distributed once: any workspace lets it in.
+const OPEN_APP: SlackApp = ("1234567890.7777777777", "99887766554433221100ffeeddccbbaa");
 /// Each app, and the only workspace it signs in to.
-const SLACK_APPS: [(&str, &str, &str); 3] = [
+const SLACK_APPS: [(&str, &str, &str); 4] = [
+    (OPEN_APP.0, OPEN_APP.1, "any"),
     (ACME_APP.0, ACME_APP.1, "acme"),
     (ACME_APP_2.0, ACME_APP_2.1, "acme"),
     (HARBOR_APP.0, HARBOR_APP.1, "harbor"),
@@ -5492,7 +5735,8 @@ mod apps {
             async move {
                 let app = match code {
                     "harbor" => HARBOR_APP,
-                    _ => ACME_APP,
+                    "acme" => ACME_APP,
+                    _ => ACME_APP_2,
                 };
                 let started =
                     h.c.start_on(SARAH, "slack", None, "all", None, Some(app_keys(app)))

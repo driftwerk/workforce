@@ -73,65 +73,98 @@ impl Connections {
     }
 
     /// Gives the one Slack app an earlier Desk kept for the whole hub to
-    /// every connection signed in on it, whoever's it is, then removes it:
-    /// each keeps working without being set up again, and no later workspace
-    /// ever takes it. It stays while an agent isn't there to take it for its
-    /// own connections; one no connection signed in on stays, unused. Runs
-    /// again harmlessly. `person` is who asked.
+    /// every connection signed in on it, whoever's it is, then removes it,
+    /// used or not: each keeps working without being set up again, and no
+    /// later workspace ever takes it. It stays while an agent isn't there to
+    /// take it for its own connections. Stopped half way, the next run
+    /// finishes it. `person` is who asked.
     pub(super) fn adopt_hub_app(&self, person: &str) {
         let Some(global) = self.global.as_ref() else {
             return;
         };
-        let [Some(id), Some(secret)] = HUB_APP.map(|path| global.get(path)) else {
+        if HUB_APP.iter().all(|path| global.get(path).is_none()) {
             return;
-        };
-        let actor = || VaultActor::User(person);
+        }
         // Asked first: an agent that arrives meanwhile is among `vaults`.
         let complete = self.agents.complete();
-        let vaults: Vec<Arc<Vault>> = std::iter::once(Arc::clone(global))
-            .chain(self.agents.all().into_iter().filter_map(|a| a.vault))
-            .collect();
-        let mut adopted = 0;
-        for vault in &vaults {
+        let mut vaults: Vec<Arc<Vault>> = vec![Arc::clone(global)];
+        for vault in self.agents.all().into_iter().filter_map(|a| a.vault) {
+            if !vaults.iter().any(|v| Arc::ptr_eq(v, &vault)) {
+                vaults.push(vault);
+            }
+        }
+        if let Err(e) = self.hand_out_hub_app(global, &vaults, person) {
+            warn!(error = %format!("{e:#}"), "the hub's one Slack app didn't reach every connection signed in on it; it stays until it does");
+            return;
+        }
+        if !complete {
+            return;
+        }
+        let gone = HUB_APP.map(|path| VaultOp::Delete { path });
+        match global.apply(&gone, VaultActor::User(person)) {
+            Ok(_) => info!("the hub's one Slack app is gone: each connection keeps its own"),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "the hub's one Slack app stayed beside the connections that took it")
+            }
+        }
+    }
+
+    /// Copies the hub's one Slack app to each connection in `vaults` signed
+    /// in on it: one with the same client id, or that says none.
+    fn hand_out_hub_app(
+        &self,
+        global: &Vault,
+        vaults: &[Arc<Vault>],
+        person: &str,
+    ) -> eyre::Result<()> {
+        // What another hub on these vaults changed meanwhile is seen first.
+        for vault in vaults {
+            vault.sync()?;
+        }
+        let [Some(id), Some(secret)] = HUB_APP.map(|path| global.get_entry(path)) else {
+            return Ok(());
+        };
+        let actor = || VaultActor::User(person);
+        for vault in vaults {
             for dir in slack_connections(vault) {
                 let (id_at, secret_at) = (format!("{dir}client_id"), format!("{dir}client_secret"));
-                let kept = vault.get(&id_at);
-                if kept.as_ref().is_some_and(|kept| *kept != id) {
+                let kept_id = vault.get(&id_at);
+                if kept_id.as_ref().is_some_and(|kept| *kept != id.value) {
                     continue;
                 }
-                adopted += 1;
-                if kept.is_some() && vault.get(&secret_at).is_some() {
+                // Its own secret for this app stays unless the hub's is
+                // newer: an older Desk, gone back to, kept one there.
+                let has_it = kept_id.is_some()
+                    && vault.get_entry(&secret_at).is_some_and(|kept| {
+                        kept.value == secret.value || kept.updated_at >= secret.updated_at
+                    });
+                if has_it {
                     continue;
                 }
                 let own = [
                     VaultOp::Set {
                         path: &id_at,
-                        value: &id,
+                        value: &id.value,
                     },
                     VaultOp::Set {
                         path: &secret_at,
-                        value: &secret,
+                        value: &secret.value,
                     },
                 ];
-                if let Err(e) = vault.apply(&own, actor()) {
-                    warn!(error = %format!("{e:#}"), "a Slack connection didn't take the hub's app; the app stays until it does");
-                    return;
+                vault.apply(&own, actor())?;
+                // Another hub may have removed this workspace since it was
+                // read: its app doesn't come back without it.
+                vault.sync()?;
+                if vault
+                    .get(&format!("{dir}{}", slack().primary_sub))
+                    .is_none()
+                {
+                    let gone = [&id_at, &secret_at].map(|path| VaultOp::Delete { path });
+                    vault.apply(&gone, actor())?;
                 }
             }
         }
-        if adopted == 0 || !complete {
-            return;
-        }
-        let gone = HUB_APP.map(|path| VaultOp::Delete { path });
-        match global.apply(&gone, actor()) {
-            Ok(_) => info!(
-                connections = adopted,
-                "the hub's one Slack app went to the connections signed in on it"
-            ),
-            Err(e) => {
-                warn!(error = %format!("{e:#}"), "the hub's one Slack app stayed beside the connections that took it")
-            }
-        }
+        Ok(())
     }
 
     /// The Slack workspaces `person` signed in to that `agent` reaches (its
