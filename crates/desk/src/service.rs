@@ -996,6 +996,10 @@ struct State {
     relogged: HashSet<Uuid>,
     /// Sessions asked to close or stop whose process hasn't ended yet.
     end_asked: HashMap<Uuid, end_asked::EndAsked>,
+    /// The sessions this hub let go of as it stopped, by the holder's
+    /// terminal each runs in: it still answers for a while, and one of them
+    /// can still be asked to stop.
+    let_go: HashMap<Uuid, Option<Uuid>>,
     /// The CLI sign-ins the person said are none of their accounts.
     own_none: HashSet<String>,
     /// Whether the CLI's own sign-in was read yet: until it is, its
@@ -2475,6 +2479,13 @@ impl Desk {
     fn shutdown(&self) {
         let (live, terminals): (Vec<_>, Vec<_>) = {
             let mut st = self.0.state.lock();
+            let let_go = st
+                .live
+                .iter()
+                .filter(|(_, l)| l.terminal.is_none())
+                .map(|(id, l)| (*id, l.pty.held_as()))
+                .collect();
+            st.let_go = let_go;
             (
                 st.live.drain().collect(),
                 st.terminal_ptys.drain().collect(),
@@ -4716,23 +4727,35 @@ impl Desk {
     /// Stops a running session: kept as asked before its process is told to
     /// end, so it is stopped even when the hub restarts before it has.
     pub fn stop(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        self.stop_as(id, by, true)
+        self.stop_as(id, by, true).map(|(view, _)| view)
+    }
+
+    /// [`Self::stop`], answered once what was asked is saved (or that was
+    /// waited for long enough): a hub gone right after still leaves it asked.
+    pub async fn stop_saved(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        let (view, saved) = self.stop_as(id, by, true)?;
+        if let Some(saved) = saved {
+            let _ = saved.await;
+        }
+        Ok(view)
     }
 
     /// Stops `id` only to start it again: not kept, so a hub that restarts
     /// in between brings it back.
     fn stop_to_start_again(&self, id: Uuid) -> Result<SessionView, DeskError> {
-        self.stop_as(id, None, false)
+        self.stop_as(id, None, false).map(|(view, _)| view)
     }
 
-    fn stop_as(&self, id: Uuid, by: Option<By>, keep: bool) -> Result<SessionView, DeskError> {
-        let (pty, kept) = {
-            let mut guard = self.0.state.lock();
-            let st = &mut *guard;
-            let live = st
-                .live
-                .get_mut(&id)
-                .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+    fn stop_as(
+        &self,
+        id: Uuid,
+        by: Option<By>,
+        keep: bool,
+    ) -> Result<(SessionView, Option<oneshot::Receiver<()>>), DeskError> {
+        let not_running = || DeskError::Conflict("session is not running".into());
+        let mut guard = self.0.state.lock();
+        let st = &mut *guard;
+        let saved = if let Some(live) = st.live.get_mut(&id) {
             if live.terminal.is_some() {
                 return Err(DeskError::Conflict(
                     "this session runs in a terminal; end it there, or interrupt its turn (desk.interrupt)"
@@ -4745,15 +4768,23 @@ impl Desk {
                 st.acted.insert(id);
             }
             let kept = keep.then(|| self.ask_end(st, id, false, pty.held_as()));
-            (pty, kept)
-        };
-        match kept {
-            Some(kept) => self.end_once_kept(id, pty, kept),
-            None => {
-                pty.kill();
-                self.stop_firmly(id, &pty);
+            drop(guard);
+            match kept {
+                Some(kept) => Some(self.end_once_kept(id, pty, kept)),
+                None => {
+                    pty.kill();
+                    self.stop_firmly(id, &pty);
+                    None
+                }
             }
-        }
+        } else {
+            // Let go of as this hub stops: the next one records it stopped.
+            let terminal = st.let_go.get(&id).copied().filter(|_| keep);
+            let terminal = terminal.ok_or_else(not_running)?;
+            let kept = self.ask_end(st, id, false, terminal);
+            drop(guard);
+            Some(self.end_let_go(id, terminal, kept))
+        };
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(
@@ -4762,7 +4793,7 @@ impl Desk {
                 format!("stopped {}", view.label()),
             ));
         }
-        Ok(view)
+        Ok((view, saved))
     }
 
     /// After Stop's SIGHUP (the PTY's, which a program may handle and

@@ -152,17 +152,51 @@ impl Desk {
 
     /// Ends `id`'s process once what was asked is saved. By itself: a caller
     /// that goes away leaves no session asked to end and never told.
-    pub(super) fn end_once_kept(&self, id: Uuid, pty: Arc<Pty>, kept: oneshot::Receiver<bool>) {
+    /// What it returns is told once the wait is over.
+    pub(super) fn end_once_kept(
+        &self,
+        id: Uuid,
+        pty: Arc<Pty>,
+        kept: oneshot::Receiver<bool>,
+    ) -> oneshot::Receiver<()> {
+        let (told, waited) = oneshot::channel();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             pty.kill();
-            return;
+            return waited;
         };
         let desk = self.clone();
         rt.spawn(async move {
             until_kept(id, kept).await;
+            let _ = told.send(());
             pty.kill();
             desk.stop_firmly(id, &pty);
         });
+        waited
+    }
+
+    /// [`Self::end_once_kept`] for a session this stopping hub has let go
+    /// of, whose process the holder may still run in `terminal`. The next
+    /// hub records it.
+    pub(super) fn end_let_go(
+        &self,
+        id: Uuid,
+        terminal: Option<Uuid>,
+        kept: oneshot::Receiver<bool>,
+    ) -> oneshot::Receiver<()> {
+        let (told, waited) = oneshot::channel();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return waited;
+        };
+        let desk = self.clone();
+        rt.spawn(async move {
+            until_kept(id, kept).await;
+            let _ = told.send(());
+            let Some(terminal) = terminal else { return };
+            if let Err(e) = desk.end_held_in(id, Some(terminal)).await {
+                tracing::warn!(session = %id, error = %e, "a session stopped as the hub stops wasn't ended; left for the next hub");
+            }
+        });
+        waited
     }
 
     /// Keeps that `id` was asked to close, for the process the holder runs
@@ -191,11 +225,17 @@ impl Desk {
     /// `id` is about to be started again: what was asked of its process
     /// before is not asked of the next.
     pub(super) async fn end_asked_over(&self, id: Uuid) {
+        if self.0.state.lock().end_asked.contains_key(&id) {
+            self.end_asked_settled(id).await;
+        }
+    }
+
+    /// Nothing is asked of `id` any more: returns once that is saved, and so
+    /// is every save of Desk's before it.
+    pub(super) async fn end_asked_settled(&self, id: Uuid) {
         let kept = {
             let mut st = self.0.state.lock();
-            if st.end_asked.remove(&id).is_none() {
-                return;
-            }
+            st.end_asked.remove(&id);
             let (done, kept) = oneshot::channel();
             self.save_end_asked(&st, Some(done));
             kept

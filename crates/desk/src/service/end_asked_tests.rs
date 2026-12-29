@@ -177,7 +177,7 @@ async fn first_hub(
         for (id, _) in &sessions[..asked] {
             let answer = match ask {
                 Ask::Close => first.end(*id, Some(By::you())).await,
-                Ask::Stop => first.stop(*id, Some(By::you())),
+                Ask::Stop => first.stop_saved(*id, Some(By::you())).await,
             };
             if let Err(e) = answer {
                 panic!("a stopping hub refused it: {e}");

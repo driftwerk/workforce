@@ -898,7 +898,9 @@ impl Desk {
             None => {}
         }
         if !held_here {
-            self.end_asked_done(id, |_| true);
+            // Nothing is asked of it any more; answered once that, and its
+            // close before it, is saved.
+            self.end_asked_settled(id).await;
         }
         let busy = matches!(
             r.state,
