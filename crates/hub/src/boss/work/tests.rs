@@ -2209,6 +2209,82 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
     }
 }
 
+/// Main telling the person of a session's ended work, naming one request,
+/// is a reply on the ones it names, a helper's too, but on no other of that
+/// work's a helper holds: that one comes back for main to name.
+pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: Arc<dyn BossStore>) {
+    use crate::boss::closing::BossTurn;
+    let c = conversation(store.as_ref()).await;
+    let named = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
+    let unnamed = asked(store.as_ref(), &c, "m2", "and the docs build?").await;
+    let session = Uuid::new_v4().to_string();
+    let (given, _) = given_words(store.as_ref(), &c, &["m1", "m2"]).await;
+    waits::set_going(store.as_ref(), &given, waits::Going::of(&session, None)).await;
+    let helps = |ask: Uuid, row: &'static str| {
+        let (store, c) = (Arc::clone(&store), c.clone());
+        async move {
+            let helper = store
+                .ensure_helper(Uuid::new_v4(), &c, ask, row)
+                .await
+                .unwrap();
+            assert!(store.hand(ask, helper.id).await.unwrap());
+        }
+    };
+    helps(unnamed.id, "row-1").await;
+    let tells = |turn: Arc<BossTurn>, ask: Uuid, session: String| {
+        let (store, c) = (Arc::clone(&store), c.clone());
+        async move {
+            let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+            let give = turn.id().to_string();
+            hears(store.as_ref(), &turn, &c, &end, &give).await;
+            let about = format!("session:{session}");
+            let (kept, at) = (Arc::clone(&store), c.clone());
+            in_turn(&turn, async move {
+                waits::told(
+                    kept.as_ref(),
+                    &at,
+                    ("The build finished green.", None, false),
+                    (&[ask], true),
+                    None,
+                    Some(&about),
+                )
+                .await;
+            })
+            .await;
+            settled(store.as_ref(), &turn).await
+        }
+    };
+    let closing = tells(BossTurn::new("t:1".into(), &[]), named.id, session).await;
+    assert!(!closing.contains(&unnamed.id), "{closing:?}");
+    assert!(!asks::unreplied(
+        &store.item(named.id).await.unwrap().unwrap()
+    ));
+    let back = store.item(unnamed.id).await.unwrap().unwrap();
+    assert!(
+        back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
+        "held by a helper and not named: owed back to be named, {back:?}"
+    );
+
+    let held = asked(store.as_ref(), &c, "m3", "is the release out?").await;
+    let session = Uuid::new_v4().to_string();
+    let given = carried_on(store.as_ref(), &c, &[held.id]).await;
+    let turn = BossTurn::new("t:2".into(), &given);
+    let (kept, at, going) = (Arc::clone(&store), c.clone(), session.clone());
+    in_turn(&turn, async move {
+        waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
+    })
+    .await;
+    helps(held.id, "row-2").await;
+    assert_eq!(
+        tells(BossTurn::new("t:3".into(), &[]), held.id, session).await,
+        [held.id],
+        "named, a helper's is answered: to be closed as replied"
+    );
+    assert!(!asks::unreplied(
+        &store.item(held.id).await.unwrap().unwrap()
+    ));
+}
+
 /// Of the person's requests a kept turn served more than one with the
 /// work it set going, each it gave any words to, if only to hold them on,
 /// keeps waiting on that work: the one its words named alone is tied to
@@ -3238,6 +3314,7 @@ mod memory {
         work_ended_before_its_call_answered_ends_it,
         work_set_going_for_a_request_come_back_or_helped_holds_it,
         main_telling_unnamed_of_work_held_or_left_replies_to_none,
+        main_naming_requests_of_work_replies_to_those_alone,
         work_set_going_beside_a_request_given_no_words_is_let_go,
         a_request_whose_work_never_ends_comes_back_when_due,
         work_running_past_its_most_comes_back_all_the_same,
@@ -3324,6 +3401,7 @@ mod postgres {
             work_ended_before_its_call_answered_ends_it(Arc::clone(&store)).await;
             work_set_going_for_a_request_come_back_or_helped_holds_it(Arc::clone(&store)).await;
             main_telling_unnamed_of_work_held_or_left_replies_to_none(Arc::clone(&store)).await;
+            main_naming_requests_of_work_replies_to_those_alone(Arc::clone(&store)).await;
             work_set_going_beside_a_request_given_no_words_is_let_go(Arc::clone(&store)).await;
             a_request_whose_work_never_ends_comes_back_when_due(Arc::clone(&store)).await;
             work_running_past_its_most_comes_back_all_the_same(Arc::clone(&store)).await;
