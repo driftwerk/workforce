@@ -538,8 +538,9 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
 /// from `since`: due at `due_at`, or later when it was due later already,
 /// and keeping the ended work that stays ([`stays`]), of that session's
 /// too. Each end heard there ends the first of its work going on
-/// ([`heard`]); past [`RUNS_MOST`] going on there, it waits on those, the
-/// earliest. None when it doesn't take it on ([`takes`]).
+/// ([`heard`]); with [`RUNS_MOST`] going on there that it keeps, it waits
+/// on those, the earliest, untied, as more may run there than it waits on.
+/// None when it doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
     going: &Going,
@@ -548,11 +549,15 @@ fn work_for(
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
-    let runs = ask
+    let kept: Vec<&Waited> = ask
         .work
         .iter()
-        .filter(|w| w.session == going.session && w.ended.is_none())
-        .count();
+        .filter(|w| {
+            (w.session != going.session || w.ended.is_none() || stays(w)) && (waiting || stays(w))
+        })
+        .collect();
+    let there = |w: &Waited| w.session == going.session && w.ended.is_none();
+    let capped = kept.iter().filter(|w| there(w)).count() >= RUNS_MOST;
     takes(ask).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
         due_at: Some(
@@ -562,15 +567,13 @@ fn work_for(
         ),
         due_told_at: None,
         carry_at: None,
-        work: ask
-            .work
+        work: kept
             .iter()
-            .filter(|w| {
-                (w.session != going.session || w.ended.is_none() || stays(w))
-                    && (waiting || stays(w))
+            .map(|w| Waited {
+                tied: w.tied && !(capped && there(w)),
+                ..(*w).clone()
             })
-            .cloned()
-            .chain((runs < RUNS_MOST).then(|| Waited {
+            .chain((!capped).then(|| Waited {
                 session: going.session.clone(),
                 since,
                 ended: None,
@@ -588,7 +591,8 @@ fn work_for(
 /// of its work there going on ([`reads`]): the turn passed of each that
 /// went in behind it; the first that can end ended, and with it each whose
 /// line message is known to have gone in before ([`ended_by`]); due soon
-/// ([`SKEWED_DUE`]) when one went in too near `n` to tell. As it is when
+/// ([`SKEWED_DUE`]) when one went in too near `n` to tell, that one untied,
+/// as a later end may be taken for its. As it is when
 /// `n`, given again, ended its work already, its outcome still owed. None
 /// when `n` changes none of it.
 fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<WorkWait> {
@@ -603,27 +607,33 @@ fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<
     if !work_waited(ask) {
         return None;
     }
-    let reads: Vec<Reads> = ask
+    let readings: Vec<Reads> = ask
         .work
         .iter()
         .map(|w| reads(w, session, n, went_in))
         .collect();
-    let first = reads.iter().position(|r| matches!(r, Reads::Ends { .. }));
+    let first = readings
+        .iter()
+        .position(|r| matches!(r, Reads::Ends { .. }));
     let work: Vec<Waited> = ask
         .work
         .iter()
-        .zip(&reads)
+        .zip(&readings)
         .enumerate()
         .map(|(at, (w, read))| match read {
             Reads::Passes => Waited {
                 behind: Some(Behind::Passed(end.clone())),
                 ..w.clone()
             },
+            Reads::Near => Waited {
+                tied: false,
+                ..w.clone()
+            },
             Reads::Ends { lined } if *lined || first == Some(at) => ended_by(w, end),
             _ => w.clone(),
         })
         .collect();
-    let soon = Some(n.recorded_at + SKEWED_DUE).filter(|_| reads.contains(&Reads::Near));
+    let soon = Some(n.recorded_at + SKEWED_DUE).filter(|_| readings.contains(&Reads::Near));
     let due_at = match (ask.due_at, soon) {
         (Some(due), Some(soon)) => Some(due.min(soon)),
         (due, _) => due,
@@ -656,22 +666,21 @@ enum Reads {
 }
 
 /// What `n`, the end of `session`'s work, is to `w`, as `went_in` has when
-/// its line message went in, the one not there still to ([`Reads`]).
+/// its line message went in, the one not there still to ([`Reads`]). When
+/// that is known it tells more than that `w` went in behind a turn.
 fn reads(w: &Waited, session: &str, n: &Notice, went_in: &WentIn) -> Reads {
     if w.session != session || w.ended.is_some() || n.recorded_at < w.since {
         return Reads::Not;
     }
-    let went = w.line.and_then(|line| went_in.get(&line));
-    match went {
+    match w.line.and_then(|line| went_in.get(&line)) {
         Some(None) => Reads::Not,
         Some(Some(went)) if *went > n.notice.at => Reads::Not,
         Some(Some(went)) if *went + LINE_SKEW >= n.notice.at => Reads::Near,
-        _ => match &w.behind {
+        Some(Some(_)) => Reads::Ends { lined: true },
+        None => match &w.behind {
             Some(Behind::Turn) => Reads::Passes,
             Some(Behind::Passed(passed)) if *passed == n.notice.dedupe => Reads::Not,
-            _ => Reads::Ends {
-                lined: went.is_some(),
-            },
+            _ => Reads::Ends { lined: false },
         },
     }
 }
@@ -842,21 +851,24 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
     };
     let (since, due_at) = (going.since.unwrap_or(now), now + carry_wait(CARRIES_MAX));
     let tied = asks.len() == 1;
+    let run = Run {
+        session: going.session.clone(),
+        since,
+    };
     let mut left = Vec::new();
     for ask in asks {
         let set = rewaited(store, ask, |item| {
             work_for(item, &going, tied, since, due_at)
         })
         .await;
-        if logged(ask, set).flatten().is_some() {
+        if logged(ask, set)
+            .flatten()
+            .is_some_and(|(_, now)| now.work.iter().any(|w| run.going(w)))
+        {
             left.push((ask, tied));
         }
     }
     if let Some(turn) = crate::boss::hands::boss_turn() {
-        let run = Run {
-            session: going.session.clone(),
-            since,
-        };
         turn.work(|w| w.set_to_work(run, left));
     }
 }
