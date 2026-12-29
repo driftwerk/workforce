@@ -10,10 +10,12 @@
 //! starts an agent, a shell or another server calls [`restore_in`] on the
 //! command. A child nobody does that for runs with the raised limit, which
 //! is why [`SERVER`] is a modest number: some programs do work for every
-//! descriptor they might have.
+//! descriptor they might have. The shells of Desk's terminals are such
+//! children: portable-pty starts them, with no hook to restore the limit in.
 
-/// The soft limit a hub asks for: many times what a busy one holds, and no
-/// more than any macOS or Linux allows (macOS's own `OPEN_MAX`).
+/// The soft limit a long-running server (a hub, Desk's PTY holder) asks for:
+/// many times what a busy one holds, and no more than any macOS or Linux
+/// allows (macOS's own `OPEN_MAX`).
 pub const SERVER: u64 = 10_240;
 
 /// The soft limit before and after [`raise`].
