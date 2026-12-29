@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
 use super::media::tools::{finish, given, needed, object, text, Connector, Spec};
-use super::media::Kind;
+use super::media::{speech_fits, Kind};
 use super::utils::wrap_fields_in_place;
 use crate::definition::SkillDefinition;
 
@@ -145,6 +145,10 @@ async fn speech(access: Access, input: Value) -> Result<Value> {
     if !["mp3", "wav"].contains(&format) {
         bail!("format is mp3 or wav");
     }
+    // Fish's usual rates: 128 kilobits, or 44,100 samples of two bytes.
+    let bytes_a_second = if format == "wav" { 88_200 } else { 16_000 };
+    let speed = input["speed"].as_f64().unwrap_or(1.0);
+    speech_fits(&said, speed, bytes_a_second)?;
     let model = access.choose("speech", text(&input, "model")).await?;
     let mut body = given(&input, &["text", "temperature"]);
     body.insert("format".into(), json!(format));

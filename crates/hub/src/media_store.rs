@@ -93,7 +93,8 @@ impl Ledger for PgMediaStore {
 
 /// Opens the store once when the hub has Postgres, and hands it to the
 /// media tools. When it can't be opened they are given one that refuses, as
-/// a request that couldn't be written down is not sent.
+/// a request that couldn't be written down is not sent. A hub with no
+/// Postgres keeps them in files ([`ledger::OnDisk`]).
 pub async fn install(config: &WorkforceConfig) {
     static OPENED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     OPENED
@@ -134,9 +135,142 @@ impl Ledger for Closed {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use workforce_agent::artifacts::store::FsArtifactStore;
+    use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_ARTIFACT_STORE, CURRENT_USER_ID};
+    use workforce_agent::tools::{Tool, ToolResult};
+    use workforce_agent::turn_journal::{ToolCall, TurnJournal};
+    use workforce_common::session::{JsonlSessionStore, SessionStore};
     use workforce_postgres::test_support::with_test_pool;
+    use workforce_skills::adapters::elevenlabs;
+    use workforce_skills::adapters::media::account::Net;
+    use workforce_skills::adapters::media::ledger::{OnDisk, LEDGER};
+    use workforce_skills::adapters::media::tools::MediaSkill;
 
     use super::*;
+    use crate::turn_journal::SessionJournal;
+    use crate::vault::Vault;
+
+    /// One run of the hub on what `dir` keeps, with `ledger`.
+    struct Hub {
+        sessions: Arc<dyn SessionStore>,
+        ledger: Arc<dyn Ledger>,
+        files: Arc<FsArtifactStore>,
+        music: Arc<dyn Tool>,
+    }
+
+    impl Hub {
+        fn starts(dir: &Path, provider: &MockServer, ledger: Arc<dyn Ledger>) -> Self {
+            let vault = Vault::open(&dir.join("vault"), "test-key").unwrap();
+            let account = "skills/elevenlabs/workspaces/studio";
+            vault.set(&format!("{account}/api_key"), "fake").unwrap();
+            vault
+                .set(&format!("{account}/music_model"), "song_2")
+                .unwrap();
+            let net = Net::fake(&provider.uri()).unwrap();
+            let skill = MediaSkill::with_store(&elevenlabs::CONNECTOR, Arc::new(vault), None, net);
+            let mut tools = skill.tools().into_iter();
+            Self {
+                sessions: Arc::new(JsonlSessionStore::new(&dir.join("sessions")).unwrap()),
+                ledger,
+                files: FsArtifactStore::new(dir.join("files")).unwrap(),
+                music: tools.find(|t| t.name() == "elevenlabs.music").unwrap(),
+            }
+        }
+
+        async fn run<F: std::future::Future>(&self, work: F) -> F::Output {
+            let work = CURRENT_ARTIFACT_STORE.scope(self.files.clone(), work);
+            let work = CURRENT_USER_ID.scope("robin".into(), work);
+            let work = CURRENT_AGENT_ID.scope("composer".into(), work);
+            LEDGER.scope(Arc::clone(&self.ledger), work).await
+        }
+    }
+
+    async fn paid(provider: &MockServer) -> usize {
+        let all = provider.received_requests().await.unwrap();
+        all.iter().filter(|r| r.method.as_str() == "POST").count()
+    }
+
+    fn failed(result: &ToolResult) -> &str {
+        assert!(!result.success, "{:?}", result.output);
+        result.error.as_deref().unwrap_or_default()
+    }
+
+    /// The hub goes down while the provider is still making the music. The
+    /// turn taken up again is told so, and nothing is paid for twice.
+    async fn a_restart_midway(before: Arc<dyn Ledger>, after: Arc<dyn Ledger>) {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/music"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&provider)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let input = json!({ "workspace": "studio", "prompt": "slow piano" });
+
+        let hub = Hub::starts(dir.path(), &provider, before);
+        let mut session = hub
+            .sessions
+            .get_or_create("c", "robin", "composer")
+            .unwrap();
+        session.add_user_message("write me some music", None);
+        hub.sessions.save(&session).unwrap();
+        let (journal, _) = SessionJournal::open(Arc::clone(&hub.sessions), &mut session, None);
+        let asked = input.clone();
+        let turn = tokio::spawn(async move {
+            let journal: Arc<dyn TurnJournal> = journal;
+            let call = ToolCall::new(Some(journal), asked.clone());
+            hub.run(call.scope(hub.music.execute(asked))).await
+        });
+        let sent = async {
+            while paid(&provider).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), sent)
+            .await
+            .expect("the request is sent");
+        turn.abort();
+        assert!(turn.await.is_err());
+
+        let hub = Hub::starts(dir.path(), &provider, after);
+        let mut session = hub.sessions.get(&session.id).unwrap().expect("kept");
+        let (_, left) = SessionJournal::open(Arc::clone(&hub.sessions), &mut session, None);
+        assert_eq!(left.len(), 1, "the resumed turn is shown the call");
+        assert_eq!(left[0].tool, "elevenlabs.music");
+        let collected = hub
+            .music
+            .collect(left[0].input.clone(), left[0].plan.clone(), None);
+        let told = hub.run(collected).await.unwrap();
+        assert!(failed(&told).contains("may have been made and charged for"));
+        assert!(failed(&told).contains("'studio'"));
+
+        let again = hub.run(hub.music.execute(input)).await.unwrap();
+        assert!(failed(&again).contains("wasn't sent again"));
+        assert_eq!(paid(&provider).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_restart_midway_never_pays_twice_without_postgres() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = || Arc::new(OnDisk::at(dir.path().join("paid"))) as Arc<dyn Ledger>;
+        a_restart_midway(ledger(), ledger()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_midway_never_pays_twice_with_postgres() {
+        with_test_pool(PgMediaStore::build_pool, |pool| async move {
+            let before = PgMediaStore::with_pool(pool.clone()).await.unwrap();
+            let after = PgMediaStore::with_pool(pool).await.unwrap();
+            a_restart_midway(Arc::new(before), Arc::new(after)).await;
+        })
+        .await;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_paid_request_is_down_for_every_instance_until_its_outcome_is_known() {

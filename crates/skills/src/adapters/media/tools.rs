@@ -6,18 +6,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use eyre::{bail, eyre, Result};
+use eyre::{bail, eyre, Report, Result};
 use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 use workforce_agent::llm::environment::{resolve_instance, InstanceSource};
+use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
-use super::ledger;
+use super::ledger::{self, Ledger};
 use super::stage::{self, Media};
 use crate::adapters::utils::{
-    unknown_instance, LiveInstances, WorkspacesTool, LIVE_INSTANCE_DESCRIPTION,
+    unknown_instance, wrap_fields_in_place, LiveInstances, WorkspacesTool,
+    LIVE_INSTANCE_DESCRIPTION,
 };
 use crate::definition::{
     CredentialRequirement, SkillDefinition, SkillPolicy, SkillRequirements, SkillTool,
@@ -130,6 +134,8 @@ pub async fn models_answer(access: &Access, refresh: bool) -> Result<Value> {
         .map(|(makes, _)| (makes.to_string(), json!(access.default_model(makes))))
         .collect();
     out["defaults"] = Value::Object(chosen);
+    // It may quote the provider.
+    wrap_fields_in_place(&mut out, &["stale"], access.service.id);
     Ok(out)
 }
 
@@ -247,13 +253,24 @@ pub fn finish(
     Ok(out)
 }
 
-/// What tells this request from every other, for [`ledger`].
-fn print_of(tool: &str, account: &str, input: &Value) -> String {
+/// What tells this request from every other, for [`ledger`]. Spacing, and
+/// naming the model it would use anyway, make no other request of it.
+fn print_of(tool: &str, access: &Access, input: &Value) -> String {
     use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let mut asked = input.clone();
     if let Some(map) = asked.as_object_mut() {
-        for key in ["again", "workspace", "deliver", "title"] {
-            map.remove(key);
+        map.retain(|key, value| {
+            let word = value.as_str().map(str::trim);
+            let usual = key == "model"
+                && word.is_none_or(|m| m.is_empty() || access.defaults().values().any(|d| d == m));
+            !usual
+                && !value.is_null()
+                && !["again", "workspace", "deliver", "title"].contains(&key.as_str())
+        });
+        for value in map.values_mut() {
+            if let Some(words) = value.as_str() {
+                *value = json!(words.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
         }
     }
     let who = |local: &'static tokio::task::LocalKey<String>| {
@@ -264,7 +281,7 @@ fn print_of(tool: &str, account: &str, input: &Value) -> String {
             &who(&CURRENT_AGENT_ID),
             &who(&CURRENT_USER_ID),
             tool,
-            account,
+            &access.account,
         ],
         &asked,
     )
@@ -319,14 +336,16 @@ impl MediaTool {
             return (self.spec.run)(access, input).await;
         }
         stage::ready()?;
-        let print = print_of(self.spec.name, &account.name, &input);
-        let ledger = ledger::ledger();
+        let print = print_of(self.spec.name, &access, &input);
+        let unwritten =
+            |e: Report| eyre!("nothing was sent, as it couldn't be written down first: {e:#}");
+        let ledger = ledger::ledger().map_err(unwritten)?;
         // Down before it is sent: a turn stopped while it waits, or a hub
         // that goes down, leaves it there.
         let mark = ledger
             .begin(&print, input["again"] == true)
             .await
-            .map_err(|e| eyre!("nothing was sent, as it couldn't be written down first: {e:#}"))?;
+            .map_err(unwritten)?;
         let Some(mark) = mark else {
             bail!(
                 "This same request was sent before and may have been made and charged for, or is \
@@ -334,16 +353,49 @@ impl MediaTool {
                  it, pass `again`: true."
             );
         };
+        // And in the turn's own record, so that a turn taken up again after
+        // a restart is told of it, whatever words it would use next.
+        if let Some(call) = ToolCall::current() {
+            let plan = json!({ "account": account.name });
+            if let Err(e) = call.pending(self.spec.name, plan).await {
+                self.settle(ledger.as_ref(), &print, mark).await;
+                return Err(unwritten(e));
+            }
+        }
         let done = (self.spec.run)(access, input).await;
         let unclear = done
             .as_ref()
             .is_err_and(|e| matches!(e.downcast_ref(), Some(Trouble::Unclear(_))));
         if !unclear {
-            if let Err(e) = ledger.settle(&print, mark).await {
-                tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't written down");
-            }
+            self.settle(ledger.as_ref(), &print, mark).await;
         }
         done
+    }
+
+    async fn settle(&self, ledger: &dyn Ledger, print: &str, mark: Uuid) {
+        if let Err(e) = ledger.settle(print, mark).await {
+            tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't written down");
+        }
+    }
+
+    /// Why a call failed, as the agent is told it: a provider's own words
+    /// are fenced, as any from outside are.
+    fn failed(&self, e: &Report, took: u64) -> ToolResult {
+        let result = ToolResult::from_report(e, took);
+        let quotes = e.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref(),
+                Some(Trouble::Refused { .. } | Trouble::Limited(_))
+            )
+        });
+        if !quotes {
+            return result;
+        }
+        let told = wrap_external_content(&format!("{e:#}"), self.service.id).wrapped_content;
+        ToolResult {
+            error: Some(told),
+            ..result
+        }
     }
 }
 
@@ -373,8 +425,29 @@ impl Tool for MediaTool {
             Ok(output) => ToolResult::success(output, took),
             Err(e) => {
                 tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "media tool failed");
-                ToolResult::from_report(&e, took)
+                self.failed(&e, took)
             }
         })
+    }
+
+    /// A restart ended the call after its request was written down, and so
+    /// perhaps after it was sent. Nothing is sent here.
+    async fn collect(
+        &self,
+        _input: Value,
+        plan: Value,
+        _checkpoint: Option<String>,
+    ) -> Result<ToolResult> {
+        Ok(ToolResult::failure(
+            format!(
+                "The hub restarted while {} was making this on account '{}', and how it ended \
+                 isn't known. It may have been made and charged for, and it was not sent again. \
+                 Tell the person, and make it again, in these words or others, only if they say \
+                 so.",
+                self.service.name,
+                plan["account"].as_str().unwrap_or("unknown"),
+            ),
+            0,
+        ))
     }
 }

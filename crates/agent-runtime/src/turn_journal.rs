@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -56,6 +57,8 @@ pub struct ToolCall {
     id: String,
     input: serde_json::Value,
     journal: Option<Arc<dyn TurnJournal>>,
+    /// When whoever made the call stops waiting for it, where that is known.
+    waits_until: Option<Instant>,
 }
 
 tokio::task_local! {
@@ -74,7 +77,27 @@ impl ToolCall {
         journal: Option<Arc<dyn TurnJournal>>,
         input: serde_json::Value,
     ) -> Self {
-        Self { id, input, journal }
+        Self {
+            id,
+            input,
+            journal,
+            waits_until: None,
+        }
+    }
+
+    /// This call, made now by a client that gives up on it after `patience`.
+    pub fn given_up_after(self, patience: Duration) -> Self {
+        Self {
+            waits_until: Instant::now().checked_add(patience),
+            ..self
+        }
+    }
+
+    /// How long whoever made the call will still wait for it; `None` where
+    /// nothing says they ever stop.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.waits_until
+            .map(|until| until.saturating_duration_since(Instant::now()))
     }
 
     /// The call the running tool was invoked in; `None` outside a turn.
