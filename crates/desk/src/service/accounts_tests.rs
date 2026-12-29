@@ -6094,6 +6094,185 @@ async fn a_yes_given_mid_turn_outlasts_a_stop_on_the_login_it_leaves() {
     .await;
 }
 
+/// A Desk with Work, Next and Spare, the last two with room, and a session
+/// of Work's that Desk moves to Next once the turn it is in ends.
+async fn moving_to_next(
+    pool: workforce_postgres::PostgresPool,
+    dir: &Path,
+    keys: Arc<MemoryKeys>,
+) -> (Desk, [Uuid; 3], Uuid) {
+    let (d, _) = reading_desk(pool, key_options(dir, keys)).await;
+    assert!(d.auto_switch());
+    let work = paste(&d, "Work", GOOD, true).await;
+    let next = paste(&d, "Next", USAGE, false).await;
+    let spare = paste(&d, "Spare", OTHER, false).await;
+    let id = d.create(session(dir, None), None).await.unwrap().id;
+    started(dir, id, 0).await;
+    d.change(id, |r, _| r.state = SessionState::Working);
+    let by = crate::crew::By::desk("a move");
+    let v = d.switch_account(id, Some(next), Some(by)).await.unwrap();
+    assert_eq!(v.switching_to.map(|to| to.id), Some(next));
+    (d, [work, next, spare], id)
+}
+
+#[tokio::test]
+async fn a_waiting_move_never_lands_on_a_login_that_filled_up_meanwhile() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::default());
+        let (d, [_, next, spare], id) = moving_to_next(pool, dir.path(), keys).await;
+        reports(&d, next, 100.0, 50.0);
+        let calls = probes_on(dir.path(), USAGE);
+        stops_on_its_limit(&d, id);
+        let (env, _) = started(dir.path(), id, 1).await;
+        assert_eq!(env["TOKEN_ON_FD"], OTHER, "to another with room");
+        assert_eq!(login_of(&d, id), Some(spare));
+        assert_eq!(probes_on(dir.path(), USAGE), calls);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_waiting_move_no_login_has_room_for_stays_until_one_does() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::default());
+        let (d, [work, next, spare], id) = moving_to_next(pool, dir.path(), keys).await;
+        reports(&d, next, 100.0, 50.0);
+        reports(&d, spare, 100.0, 50.0);
+        stops_on_its_limit(&d, id);
+        until(|| d.view(id).unwrap().switching_to.is_none().then_some(())).await;
+        assert_eq!(login_of(&d, id), Some(work), "left where it was");
+        assert_eq!(starts(dir.path(), id), 1);
+        // Next is heard to have room again.
+        reports(&d, next, 10.0, 50.0);
+        assert_eq!(started(dir.path(), id, 1).await.0["TOKEN_ON_FD"], USAGE);
+        assert_eq!(login_of(&d, id), Some(next));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_waiting_move_whose_sign_in_is_gone_goes_to_another_login() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(MemoryKeys::default());
+        let (d, [_, next, spare], id) = moving_to_next(pool, dir.path(), keys.clone()).await;
+        keys.delete(next).unwrap();
+        stops_on_its_limit(&d, id);
+        assert_eq!(started(dir.path(), id, 1).await.0["TOKEN_ON_FD"], OTHER);
+        assert_eq!(login_of(&d, id), Some(spare));
+        let problems = d.sign_in_problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].account, next);
+        // Looked at again the once, not over and over.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(starts(dir.path(), id), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_older_apps_waiting_move_lands_only_past_the_limit_it_was_checked_at() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        reports(&d, extra, 100.0, 50.0);
+        let [a, b] = two_idle(&d, dir.path()).await;
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        for (id, to) in [(a, extra), (b, next)] {
+            d.change(id, |r, _| r.state = SessionState::Working);
+            let uri = format!("/api/desk/sessions/{id}/account");
+            let to = serde_json::json!({ "account": to });
+            let (code, said) = api(&app, "POST", &uri, Some(to)).await;
+            assert_eq!(code, 200, "{said}");
+        }
+        // Next had room when it was asked for, and none now.
+        reports(&d, next, 100.0, 50.0);
+        for id in [a, b] {
+            d.change(id, |r, _| {
+                r.state = SessionState::Done;
+                r.last_reply = Some("Fixed the race.".into());
+            });
+        }
+        assert_eq!(started(dir.path(), a, 1).await.0["TOKEN_ON_FD"], EXTRA);
+        until(|| d.view(b).unwrap().switching_to.is_none().then_some(())).await;
+        assert_eq!(login_of(&d, b), Some(work));
+        assert_eq!(starts(dir.path(), b), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_removed_accounts_session_waits_for_a_login_with_room() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let old = paste(&d, "Old", OTHER, false).await;
+        let on_old = session(dir.path(), Some(Some(old)));
+        let id = d.create(on_old, None).await.unwrap().id;
+        started(dir.path(), id, 0).await;
+        d.change(id, |r, _| r.state = SessionState::Working);
+        reports(&d, work, 100.0, 50.0);
+        d.remove_account(old).await.unwrap();
+        d.change(id, |r, _| {
+            r.state = SessionState::Done;
+            r.last_reply = Some("Fixed the race.".into());
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(starts(dir.path(), id), 1, "Work is at its limit");
+        let waits_for = d.view(id).unwrap().switching_to.map(|to| to.id);
+        assert_eq!(waits_for, Some(work));
+        // Another is signed in, and its first read shows room: it goes there.
+        let spare = paste(&d, "Spare", USAGE, false).await;
+        reports(&d, spare, 10.0, 50.0);
+        assert_eq!(started(dir.path(), id, 1).await.0["TOKEN_ON_FD"], USAGE);
+        assert_eq!(login_of(&d, id), Some(spare));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_goes_on_at_its_own_logins_limit_only_on_the_persons_yes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        stops_on_its_limit(&d, a);
+        let by = crate::crew::By::manager("boss", "Boss", "carry on");
+        let again = d.switch_account(a, Some(work), Some(by)).await;
+        assert!(matches!(again, Err(DeskError::AtLimit(_))), "{again:?}");
+        assert_eq!(starts(dir.path(), a), 1);
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let uri = format!("/api/desk/sessions/{a}/account");
+        let agreed = serde_json::json!({ "account": work, "mayCost": true });
+        let (code, said) = api(&person, "POST", &uri, Some(agreed)).await;
+        assert_eq!(code, 200, "{said}");
+        let (_, args) = started(dir.path(), a, 1).await;
+        assert!(args.trim_end().ends_with("Continue"), "{args}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_read_on_focus_that_finds_a_login_full_moves_its_sessions_past_one_at_its_limit() {
     with_test_pool(build_pool, |pool| async move {

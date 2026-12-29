@@ -1058,6 +1058,9 @@ struct State {
     /// Sessions the person moved to a login at its limit, warned that it may
     /// use extra usage: to which, and until when Desk doesn't move them off.
     kept_at_limit: HashMap<Uuid, (Option<Uuid>, DateTime<Utc>)>,
+    /// Waiting switches the person asked for by hand from an app that can't
+    /// warn them, to a login at its limit where a check served: to which.
+    older_moves: HashMap<Uuid, Option<Uuid>>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -5292,6 +5295,7 @@ impl Desk {
             st.deps.remove(&id);
             st.switch_by.remove(&id);
             st.switch_notes.remove(&id);
+            st.older_moves.remove(&id);
             st.live.remove(&id)
         };
         if let Some(live) = &live {

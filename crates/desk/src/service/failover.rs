@@ -211,7 +211,7 @@ impl Desk {
     }
 
     /// The plan limit Claude login `side` may be at now.
-    fn limit_on(&self, side: Option<Uuid>) -> Option<accounts::Full> {
+    pub(super) fn limit_on(&self, side: Option<Uuid>) -> Option<accounts::Full> {
         let st = self.0.state.lock();
         Self::standing_of(&st, Self::canonical(&st, side)).at_limit(Utc::now())
     }
@@ -220,27 +220,15 @@ impl Desk {
     /// to: refused, saying why and when it was last read, unless the person
     /// said it `may` cost. Then its sign-in is read, nothing is
     /// called, and it is until when what moves there is left there.
-    async fn past_limit(
+    pub(super) async fn past_limit(
         &self,
         side: Option<Uuid>,
         full: accounts::Full,
         may: MayCost,
     ) -> Result<Option<DateTime<Utc>>, DeskError> {
-        let (now, tz) = (Utc::now(), self.timezone());
+        let now = Utc::now();
         if may != MayCost::PersonSaidYes {
-            let st = self.0.state.lock();
-            let standing = Self::standing_of(&st, Self::canonical(&st, side));
-            let until = full
-                .until
-                .map(|u| format!(" until {}", when(u, tz)))
-                .unwrap_or_default();
-            return Err(DeskError::AtLimit(format!(
-                "{} is at its {}{until}. {}. A move there may use extra usage, which is charged, \
-                 so nothing was moved to it: only the person can choose to",
-                opening(&Self::login_called(&st, side)),
-                full.window_name(),
-                last_heard(&standing, tz)
-            )));
+            return Err(self.at_limit_said(side, full));
         }
         if let Some(id) = side {
             let a = self.account_on(id, Engine::Claude)?;
@@ -253,6 +241,69 @@ impl Desk {
             self.read_token(&a).await?;
         }
         Ok(Some(full.until.unwrap_or(now + KEPT_AT_LIMIT_FOR)))
+    }
+
+    /// Why nothing moves to Claude login `side`, at its limit as `full`
+    /// says, and when it was last read.
+    pub(super) fn at_limit_said(&self, side: Option<Uuid>, full: accounts::Full) -> DeskError {
+        let tz = self.timezone();
+        let st = self.0.state.lock();
+        let standing = Self::standing_of(&st, Self::canonical(&st, side));
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, tz)))
+            .unwrap_or_default();
+        DeskError::AtLimit(format!(
+            "{} is at its {}{until}. {}. A move there may use extra usage, which is charged, \
+             so nothing was moved to it: only the person can choose to",
+            opening(&Self::login_called(&st, side)),
+            full.window_name(),
+            last_heard(&standing, tz)
+        ))
+    }
+
+    /// The limit that keeps session `id` from being carried over to `to`
+    /// now, whatever was so when the move was asked for: what runs there may
+    /// be charged. None when the person's own yes was to this login, or
+    /// their move by hand there went past its limit, as an older app's does.
+    pub(super) fn bars_landing(
+        st: &super::State,
+        id: Uuid,
+        engine: Engine,
+        to: Option<Uuid>,
+    ) -> Option<accounts::Full> {
+        if engine != Engine::Claude {
+            return None;
+        }
+        let now = Utc::now();
+        let side = Self::canonical(st, to);
+        // Until the limit they knew of is over, as `at_limit` counts it.
+        let said_yes = st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
+            now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
+        });
+        if said_yes || st.older_moves.get(&id) == Some(&to) {
+            return None;
+        }
+        Self::standing_of(st, side).at_limit(now)
+    }
+
+    /// Another Claude login for a session whose own was removed, when the
+    /// one it was to move to can't take it: with room, and found serving.
+    /// One that isn't is marked so, and the next is tried.
+    pub(super) async fn room_instead(&self) -> Option<Uuid> {
+        for _ in 0..MOVES_AT_MOST {
+            let to = Self::first_with_room(&self.0.state.lock(), None)?;
+            match self
+                .verify_login(Engine::Claude, Some(to), MayCost::No)
+                .await
+            {
+                Ok(_) => return Some(to),
+                Err(e) => {
+                    tracing::warn!(login = %to, error = %e, "a login wasn't moved to: it can't serve");
+                }
+            }
+        }
+        None
     }
 
     /// Whether the person moved session `id` to the login it is on knowing

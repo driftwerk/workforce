@@ -1652,6 +1652,7 @@ impl Desk {
             let by = By::desk(&format!("{} was removed", a.name));
             {
                 let mut st = self.0.state.lock();
+                st.older_moves.remove(&s);
                 st.switches.insert(s, to);
                 st.switch_by.insert(s, by.clone());
             }
@@ -1773,9 +1774,17 @@ impl Desk {
         let mut kept = None;
         if r.account != to {
             kept = self.verify_login(r.engine, to, may).await?;
-        } else if let Some(to) = to {
-            let a = self.account(to)?;
-            self.read_token(&a).await?;
+        } else {
+            if let Some(to) = to {
+                let a = self.account(to)?;
+                self.read_token(&a).await?;
+            }
+            // Going on where it stopped takes their yes as a move there does.
+            if may == MayCost::PersonSaidYes && r.engine == Engine::Claude {
+                if let Some(full) = self.limit_on(to) {
+                    kept = self.past_limit(to, full, may).await?;
+                }
+            }
         }
         {
             let mut st = self.0.state.lock();
@@ -1783,6 +1792,10 @@ impl Desk {
                 Some(until) => st.kept_at_limit.insert(id, (to, until)),
                 None => st.kept_at_limit.remove(&id),
             };
+            st.older_moves.remove(&id);
+            if may == MayCost::OlderApp && Self::bars_landing(&st, id, r.engine, to).is_some() {
+                st.older_moves.insert(id, to);
+            }
             st.switches.insert(id, to);
             // Said to be by whoever asked for it, when it is carried out.
             match &by {
@@ -1853,11 +1866,7 @@ impl Desk {
             // stopped it.
             let held = !live && (r.account != to || limited) && self.held_untaken(id).await;
             if r.account == to && !hit_limit && !held {
-                let mut st = self.0.state.lock();
-                st.switches.remove(&id);
-                st.switch_by.remove(&id);
-                st.switch_notes.remove(&id);
-                drop(st);
+                Self::forget_switch(&mut self.0.state.lock(), id);
                 return self.view(id);
             }
             let when = match (held, r.state) {
@@ -1887,30 +1896,35 @@ impl Desk {
                     Err(e) => Err(e),
                 };
                 if let Err(e) = read {
-                    let mut st = self.0.state.lock();
-                    st.switches.remove(&id);
-                    st.switch_by.remove(&id);
-                    st.switch_notes.remove(&id);
-                    drop(st);
-                    if let Ok(view) = self.view(id) {
-                        self.announce(DeskEvent::Session {
-                            session: Box::new(view),
-                        });
+                    if self.didnt_land(id, &r, Some(to)).await {
+                        continue;
                     }
                     return Err(e);
                 }
             }
             let from = r.account;
             // Why Desk moved it, when it did: told as it goes on.
-            let note = {
+            let landing = {
                 let mut st = self.0.state.lock();
-                st.switches.remove(&id);
-                st.switch_by.remove(&id);
-                // Only Desk's own move to where it now goes.
-                st.switch_notes
-                    .remove(&id)
-                    .filter(|(for_to, _)| *for_to == to)
-                    .map(|(_, note)| note)
+                // Its limit is looked at again as the move is made: it may
+                // have filled up while the move waited.
+                match Self::bars_landing(&st, id, r.engine, to) {
+                    Some(full) => Err(full),
+                    // Only Desk's own move to where it now goes.
+                    None => Ok(Self::forget_switch(&mut st, id)
+                        .filter(|(for_to, _)| *for_to == to)
+                        .map(|(_, note)| note)),
+                }
+            };
+            let note = match landing {
+                Ok(note) => note,
+                Err(full) => {
+                    let why = self.at_limit_said(to, full);
+                    if self.didnt_land(id, &r, to).await {
+                        continue;
+                    }
+                    return Err(why);
+                }
             };
             self.change(id, |r, _| r.account = to);
             let restarted = match when {
@@ -1959,6 +1973,120 @@ impl Desk {
             }
             // A switch asked for while it restarted: carried out next.
         }
+    }
+
+    /// Session `id`'s switch is over: what it was to be told of it, and for
+    /// a move to which login.
+    fn forget_switch(st: &mut super::State, id: Uuid) -> Option<(Option<Uuid>, String)> {
+        st.switches.remove(&id);
+        st.switch_by.remove(&id);
+        st.older_moves.remove(&id);
+        st.switch_notes.remove(&id)
+    }
+
+    /// Session `r` couldn't be carried over to `to` as its switch was made:
+    /// it is left where it is, and the needs are looked at again, so that
+    /// Desk moves it on if its own login can't serve. That never comes back
+    /// to `to`: a login full, or whose sign-in couldn't be read, is offered
+    /// to no move until it is heard to be otherwise.
+    ///
+    /// One whose own login was removed has none to be left on, and no need
+    /// says so: it goes to another with room (true: carry that out), or its
+    /// switch waits for the next change of the logins
+    /// ([`Self::drive_off_removed`]). True too when another switch was asked
+    /// for meanwhile.
+    async fn didnt_land(
+        &self,
+        id: Uuid,
+        r: &crate::model::SessionRecord,
+        to: Option<Uuid>,
+    ) -> bool {
+        let (removed, asked_since) = {
+            let st = self.0.state.lock();
+            (Self::on_removed(&st, r), st.switches.get(&id) != Some(&to))
+        };
+        if asked_since {
+            return true;
+        }
+        if removed {
+            if r.engine != Engine::Claude {
+                return false;
+            }
+            let Some(other) = self.room_instead().await else {
+                return false;
+            };
+            let mut st = self.0.state.lock();
+            // Unless another was asked for meanwhile.
+            if st.switches.get(&id) == Some(&to) {
+                st.switches.insert(id, Some(other));
+            }
+            return true;
+        }
+        Self::forget_switch(&mut self.0.state.lock(), id);
+        if let Ok(view) = self.view(id) {
+            self.announce(DeskEvent::Session {
+                session: Box::new(view),
+            });
+        }
+        let desk = self.clone();
+        tokio::spawn(async move { desk.accounts_moved().await });
+        false
+    }
+
+    /// Whether the account session `r` runs on was removed.
+    fn on_removed(st: &super::State, r: &crate::model::SessionRecord) -> bool {
+        r.account
+            .is_some_and(|on| !st.accounts.iter().any(|a| a.id == on))
+    }
+
+    /// Carries out the switches still waiting of sessions whose account was
+    /// removed, their turns over: no login could take them until now.
+    fn drive_off_removed(&self) {
+        let waiting: Vec<Uuid> = {
+            let st = self.0.state.lock();
+            st.switches
+                .keys()
+                .filter_map(|id| st.records.get(id))
+                .filter(|r| {
+                    Self::on_removed(&st, r)
+                        && !matches!(
+                            r.state,
+                            SessionState::Starting | SessionState::Working | SessionState::Blocked
+                        )
+                })
+                .map(|r| r.id)
+                .collect()
+        };
+        for id in waiting {
+            self.drive_waiting_switch(id);
+        }
+    }
+
+    /// The first Claude account a move may go to now, the default before the
+    /// rest and one well under its plan before one nearly full, `besides`
+    /// apart.
+    pub(super) fn first_with_room(st: &super::State, besides: Option<Uuid>) -> Option<Uuid> {
+        let now = Utc::now();
+        let mut ordered: Vec<&accounts::Account> = st
+            .accounts
+            .iter()
+            .filter(|a| a.engine == Engine::Claude)
+            .collect();
+        ordered.sort_by_key(|a| !a.is_default);
+        let room: Vec<Option<Uuid>> = ordered
+            .iter()
+            .filter(|a| {
+                Some(a.id) != besides
+                    && st.signed_in_accounts.contains(&a.id)
+                    && !st.sign_in_problems.contains_key(&a.id)
+                    && !Self::refused_now(st, a.id, now)
+                    && !Self::unchecked_now(st, Some(a.id))
+                    && Self::standing_of(st, Some(a.id)).held(now).is_none()
+            })
+            .map(|a| Some(a.id))
+            .collect();
+        let used = Self::plans_used(&Self::effective_standing(st), now);
+        accounts::with_headroom(&room, &used).flatten()
     }
 }
 
@@ -2111,34 +2239,13 @@ fn sign_in_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
 /// why, and the account Desk uses meanwhile (the first, the default first,
 /// signed in and neither turned away nor full).
 fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
-    let mut ordered: Vec<&accounts::Account> = st
-        .accounts
-        .iter()
-        .filter(|a| a.engine == Engine::Claude)
-        .collect();
-    ordered.sort_by_key(|a| !a.is_default);
-    let now = Utc::now();
-    let used = Desk::plans_used(&Desk::effective_standing(st), now);
     let mut out: Vec<accounts::AccountNeed> = st
         .refused
         .iter()
         .filter_map(|(id, refused)| {
             let account = st.accounts.iter().find(|a| a.id == *id)?;
-            let room: Vec<Option<Uuid>> = ordered
-                .iter()
-                .filter(|a| {
-                    a.id != *id
-                        && st.signed_in_accounts.contains(&a.id)
-                        && !st.sign_in_problems.contains_key(&a.id)
-                        && !Desk::refused_now(st, a.id, now)
-                        && !Desk::unchecked_now(st, Some(a.id))
-                        && Desk::standing_of(st, Some(a.id)).held(now).is_none()
-                })
-                .map(|a| Some(a.id))
-                .collect();
-            let using = accounts::with_headroom(&room, &used)
-                .flatten()
-                .and_then(|to| ordered.iter().find(|a| a.id == to))
+            let using = Desk::first_with_room(st, Some(*id))
+                .and_then(|to| st.accounts.iter().find(|a| a.id == to))
                 .map(|a| accounts::Side {
                     id: Some(a.id),
                     name: a.name.clone(),
@@ -2491,6 +2598,7 @@ impl Desk {
         if self.0.opts.account_keys.is_none() {
             return;
         }
+        self.drive_off_removed();
         // One at a time: two reports close together never move the same
         // sessions twice.
         let Ok(_one) = self.0.accounts_moving.try_lock() else {
