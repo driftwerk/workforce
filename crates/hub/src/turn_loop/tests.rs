@@ -3516,3 +3516,15 @@ fn a_turn_s_context_is_sized_by_its_named_parts() {
     );
     assert_eq!(super::context_parts(&[]), "");
 }
+
+#[test]
+fn a_dm_is_waited_for_while_another_turn_or_a_busy_store_has_it() {
+    use crate::turn_loop::next_turn::may_come;
+    use workforce_postgres::PostgresError;
+
+    let starved = PostgresError::Starved("none given back in time".into());
+    assert!(may_come(&crate::hub_core::live_turns::TurnBusy.into()));
+    assert!(may_come(&eyre::Report::new(starved).wrap_err("claiming")));
+    let refused = PostgresError::Query("no such table".into());
+    assert!(!may_come(&refused.into()));
+}

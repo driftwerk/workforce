@@ -301,6 +301,12 @@ fn dm_of(sessions: &Arc<dyn SessionStore>, agent: &str, owner: &str) -> eyre::Re
     sessions.get_or_create(workforce_common::channels::DESK_CHANNEL, owner, agent)
 }
 
+/// Whether a DM that couldn't be claimed for `error` is tried again: another
+/// turn has it, or the store gave no connection in time to ask.
+pub(crate) fn may_come(error: &eyre::Report) -> bool {
+    held(error) || workforce_postgres::starved(error)
+}
+
 /// `owner`'s DM with `agent` as it stands once claimed. None when it can't
 /// be within [`WAIT`], or the hub stops first.
 async fn claimed_dm(
@@ -322,7 +328,7 @@ async fn claimed_dm(
     loop {
         match claim() {
             Ok(claimed) => return Some(claimed),
-            Err(e) if held(&e) => {}
+            Err(e) if may_come(&e) => {}
             Err(e) => {
                 tracing::warn!(agent, error = %format!("{e:#}"), "a DM couldn't be claimed for its follow-ups");
                 return None;
