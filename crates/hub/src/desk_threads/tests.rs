@@ -1224,6 +1224,21 @@ async fn a_summary_that_failed_is_never_tried_again() {
     }
 }
 
+/// Waits for a listing to be due no summary and show `want`.
+async fn settled(r: &Reading<'_>, want: Option<&str>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (got, due) = listed_due(r);
+            if due.is_empty() && got.threads[0].summary.as_deref() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("settled");
+}
+
 /// A listing never waits on a summary: it is marked tried at once, so no
 /// read meanwhile asks for it again, and shown on a read after it is
 /// written.
@@ -1245,25 +1260,9 @@ async fn a_listing_never_waits_on_a_summary() {
     });
     let (_, due) = listed_due(&r);
     summary::begin(Arc::clone(&store), write, due);
-    let settled = |want: Option<&str>| {
-        let r = &r;
-        async move {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    let (got, due) = listed_due(r);
-                    if due.is_empty() && got.threads[0].summary.as_deref() == want {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("settled");
-        }
-    };
-    settled(None).await;
+    settled(&r, None).await;
     go.notify_one();
-    settled(Some("Planning the offsite")).await;
+    settled(&r, Some("Planning the offsite")).await;
 }
 
 /// No summary is begun while a turn runs in its thread, and one written
