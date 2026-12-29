@@ -2129,6 +2129,8 @@ impl Setup {
         crate::agent_talks::install(config).await;
         #[cfg(feature = "postgres")]
         crate::email_journal::install(config).await;
+        #[cfg(feature = "postgres")]
+        crate::media_store::install(config).await;
         workforce_agent::security::monitor::know(crate::monitor::scope::knowledge());
         let effective_memory = resolved_at_build.memory.clone();
 
