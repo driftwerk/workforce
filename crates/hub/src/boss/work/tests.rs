@@ -3667,8 +3667,8 @@ mod table {
         /// The boss closes a request.
         Close(usize),
         /// A call sets session `s` to work, by a line message the hub reads
-        /// when `line`.
-        SendTo { s: usize, line: bool },
+        /// when `line`, behind the turn it is in when `behind`.
+        SendTo { s: usize, line: bool, behind: bool },
         /// The line message last sent session `s` goes in.
         GoesIn(usize),
         /// That message goes in as the next event happens, too near it to
@@ -3841,13 +3841,14 @@ mod table {
                     let now = store.now().await.unwrap();
                     assert!(store.close_item(&ask, "done", now).await.unwrap());
                 }
-                SendTo { s, line } => {
+                SendTo { s, line, behind } => {
                     let line = line.then(Uuid::new_v4);
                     if let Some(line) = line {
                         self.lines.insert(s, line);
                         self.went_in.insert(line, None);
                     }
-                    let going = waits::Going::of(&self.sessions[s], None).map(|g| g.line(line));
+                    let going = waits::Going::of(&self.sessions[s], None)
+                        .map(|g| g.line(line).behind(behind));
                     let (kept, at) = (Arc::clone(&self.store), self.c.clone());
                     in_turn(&self.turn, async move {
                         waits::set_going(kept.as_ref(), &at, going).await;
@@ -3988,7 +3989,27 @@ mod table {
     };
 
     const fn send(s: usize) -> Event {
-        SendTo { s, line: false }
+        SendTo {
+            s,
+            line: false,
+            behind: false,
+        }
+    }
+
+    const fn lined(s: usize) -> Event {
+        SendTo {
+            s,
+            line: true,
+            behind: false,
+        }
+    }
+
+    const fn behind(s: usize) -> Event {
+        SendTo {
+            s,
+            line: false,
+            behind: true,
+        }
     }
 
     /// DW-1308: each row's events, run by the code the runner and the crew
@@ -4357,21 +4378,14 @@ mod table {
             ),
             (
                 "M-a: steered into a turn that ends with no call, that end is not its",
-                &[
-                    given(&[0]),
-                    SendTo { s: 0, line: true },
-                    TurnEnd,
-                    NOTICES,
-                    End(0),
-                    TurnEnd,
-                ],
+                &[given(&[0]), lined(0), TurnEnd, NOTICES, End(0), TurnEnd],
                 &[Became::Waits],
             ),
             (
                 "M-a: the end of the turn it went in at the idle is",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     TurnEnd,
                     NOTICES,
                     End(0),
@@ -4386,7 +4400,7 @@ mod table {
                 "M-a: what went in before its turn ended counts that end",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     GoesIn(0),
                     TurnEnd,
                     NOTICES,
@@ -4605,10 +4619,10 @@ mod table {
                 "a session sent again while at work: the first run's end, untold, is owed",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     GoesIn(0),
                     Gives(&[1]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     tell(&[1], true, HOLDING, None),
                     TurnEnd,
                     NOTICES,
@@ -4623,13 +4637,27 @@ mod table {
                 &[Became::Back(None), Became::Closes],
             ),
             (
-                "a session sent again into the turn it is in: the second run waits till due",
+                "a session sent again into the turn it is in: that turn's end is both's",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     GoesIn(0),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     GoesIn(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "a session sent again into the turn it is in, unlined: the second waits till due",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(0),
                     TurnEnd,
                     NOTICES,
                     End(0),
@@ -4641,6 +4669,86 @@ mod table {
                     },
                 ],
                 &[Became::Back(Some(green))],
+            ),
+            (
+                "sent again behind the turn it runs: each turn's end told, it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    behind(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, pass),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "sent again behind the turn it runs: the second turn's end untold, owed",
+                &[
+                    given(&[0]),
+                    send(0),
+                    behind(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(green))],
+            ),
+            (
+                "letting go of a run keeps the request's other run of that session",
+                &[
+                    given(&[0, 1]),
+                    send(0),
+                    send(1),
+                    TurnEnd,
+                    Turn {
+                        given: &[2],
+                        carried: &[0],
+                    },
+                    send(0),
+                    tell(&[2], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    TurnEnd,
+                ],
+                &[
+                    Became::Back(Some(green)),
+                    Became::Back(Some(green)),
+                    Became::Closes,
+                ],
+            ),
+            (
+                "a session sent again and again waits on its earliest runs",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(0),
+                    send(0),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    End(0),
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
             ),
             (
                 "told in a turn that then fails, its end lost: a later end is untold",
@@ -4731,7 +4839,7 @@ mod table {
                 "an end too near its line message to tell: due soon, it comes back",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     TurnEnd,
                     NOTICES,
                     GoesInNext(0),
@@ -4748,7 +4856,7 @@ mod table {
                 "an end too near its line message to tell, its session at work: it waits",
                 &[
                     given(&[0]),
-                    SendTo { s: 0, line: true },
+                    lined(0),
                     TurnEnd,
                     NOTICES,
                     GoesInNext(0),

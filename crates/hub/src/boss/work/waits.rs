@@ -52,6 +52,11 @@ const TOLD_MOST: usize = 400;
 /// by different clocks.
 const LINE_SKEW: Duration = Duration::seconds(2);
 
+/// The most runs of one session a request waits on at once ([`work_for`]):
+/// a session sent again and again while it runs is waited on for the
+/// earliest, each end heard ending one.
+const RUNS_MOST: usize = 3;
+
 /// How soon a request whose end its line message went in too near to tell
 /// is due, so that whether its session is at work is asked then.
 const SKEWED_DUE: Duration = Duration::minutes(3);
@@ -357,10 +362,10 @@ impl TurnWork {
             .collect()
     }
 
-    /// Notes the work a call of it set going for `asks`, in `session`.
-    fn set_to_work(&mut self, session: String, asks: Vec<(Uuid, bool)>) {
+    /// Notes the work a call of it set going for `asks`, as `run`.
+    fn set_to_work(&mut self, run: Run, asks: Vec<(Uuid, bool)>) {
         if !asks.is_empty() {
-            self.working.push(Working { session, asks });
+            self.working.push(Working { run, asks });
         }
     }
 
@@ -399,7 +404,7 @@ impl TurnWork {
     /// what answers it, those it gave no words at all are let go of it.
     fn ending_of(
         &self,
-        Working { session, asks }: &Working,
+        Working { run, asks }: &Working,
         now: DateTime<Utc>,
     ) -> Vec<(Uuid, Change)> {
         let ids = || asks.iter().map(|(ask, _)| *ask);
@@ -412,12 +417,12 @@ impl TurnWork {
         let tied = alone.or(by_name);
         let lets_go = tied.is_some() || ids().any(|ask| self.answered.contains(&ask));
         by_name
-            .map(|ask| (ask, Change::Tie(session.clone())))
+            .map(|ask| (ask, Change::Tie(run.clone())))
             .into_iter()
             .chain(
                 ids()
                     .filter(|ask| lets_go && Some(*ask) != tied && !self.worded.contains(ask))
-                    .map(|ask| (ask, Change::LetGo(session.clone(), now))),
+                    .map(|ask| (ask, Change::LetGo(run.clone(), now))),
             )
             .collect()
     }
@@ -533,7 +538,8 @@ fn reworked(ask: &WorkItem, each: impl Fn(&Waited) -> Waited) -> Option<WorkWait
 /// from `since`: due at `due_at`, or later when it was due later already,
 /// and keeping the ended work that stays ([`stays`]), of that session's
 /// too. Each end heard there ends the first of its work going on
-/// ([`heard`]). None when it doesn't take it on ([`takes`]).
+/// ([`heard`]); past [`RUNS_MOST`] going on there, it waits on those, the
+/// earliest. None when it doesn't take it on ([`takes`]).
 fn work_for(
     ask: &WorkItem,
     going: &Going,
@@ -542,6 +548,11 @@ fn work_for(
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
+    let runs = ask
+        .work
+        .iter()
+        .filter(|w| w.session == going.session && w.ended.is_none())
+        .count();
     takes(ask).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
         due_at: Some(
@@ -559,7 +570,7 @@ fn work_for(
                     && (waiting || stays(w))
             })
             .cloned()
-            .chain(std::iter::once(Waited {
+            .chain((runs < RUNS_MOST).then(|| Waited {
                 session: going.session.clone(),
                 since,
                 ended: None,
@@ -573,71 +584,108 @@ fn work_for(
     })
 }
 
-/// `ask` once the end `n` of `session`'s work is heard: the first of its
-/// work there going on ended, what the person was told of it kept only
-/// when that was of `n`, or, when it went in behind the turn `n` ends, that
-/// turn passed; as it is when `n`, given again, ended it already, its
-/// outcome still owed. None when it ended otherwise, or `n` is of work
-/// before it: from before it was set going, or before its own line message
-/// went in, as `went_in` has when each did, the one not there still to;
-/// due soon ([`SKEWED_DUE`]) when that went in too near `n` to tell.
+/// `ask` once the end `n` of `session`'s work is heard, as `n` is to each
+/// of its work there going on ([`reads`]): the turn passed of each that
+/// went in behind it; the first that can end ended, and with it each whose
+/// line message is known to have gone in before ([`ended_by`]); due soon
+/// ([`SKEWED_DUE`]) when one went in too near `n` to tell. As it is when
+/// `n`, given again, ended its work already, its outcome still owed. None
+/// when `n` changes none of it.
 fn heard(ask: &WorkItem, session: &str, n: &Notice, went_in: &WentIn) -> Option<WorkWait> {
     let end = &n.notice.dedupe;
-    let of = |w: &&Waited| w.session == session;
     if let Some(was) = ask
         .work
         .iter()
-        .filter(of)
-        .find(|w| w.ended.as_ref() == Some(end))
+        .find(|w| w.session == session && w.ended.as_ref() == Some(end))
     {
         return (n.gives > 1 && was.told.is_none()).then(|| ask.work_wait());
     }
-    let at = ask
-        .work
-        .iter()
-        .position(|w| w.session == session && w.ended.is_none())?;
-    let was = &ask.work[at];
-    if !work_waited(ask) || n.recorded_at < was.since {
+    if !work_waited(ask) {
         return None;
     }
-    match was.line.and_then(|line| went_in.get(&line)) {
-        Some(None) => return None,
-        Some(Some(went)) if *went > n.notice.at => return None,
-        Some(Some(went)) if *went + LINE_SKEW >= n.notice.at => {
-            let soon = n.recorded_at + SKEWED_DUE;
-            return (ask.due_at > Some(soon)).then(|| WorkWait {
-                due_at: Some(soon),
-                ..ask.work_wait()
-            });
-        }
-        _ => {}
-    }
-    let now = match &was.behind {
-        Some(Behind::Turn) => Waited {
-            behind: Some(Behind::Passed(end.clone())),
-            ..was.clone()
-        },
-        Some(Behind::Passed(passed)) if passed == end => return None,
-        _ => Waited {
-            ended: Some(end.clone()),
-            told: was
-                .told
-                .clone()
-                .filter(|_| was.told_end.as_ref() == Some(end)),
-            told_end: was.told_end.clone().filter(|told| told == end),
-            ..was.clone()
-        },
-    };
-    let work = ask
+    let reads: Vec<Reads> = ask
         .work
         .iter()
+        .map(|w| reads(w, session, n, went_in))
+        .collect();
+    let first = reads.iter().position(|r| matches!(r, Reads::Ends { .. }));
+    let work: Vec<Waited> = ask
+        .work
+        .iter()
+        .zip(&reads)
         .enumerate()
-        .map(|(i, w)| match i == at {
-            true => now.clone(),
-            false => w.clone(),
+        .map(|(at, (w, read))| match read {
+            Reads::Passes => Waited {
+                behind: Some(Behind::Passed(end.clone())),
+                ..w.clone()
+            },
+            Reads::Ends { lined } if *lined || first == Some(at) => ended_by(w, end),
+            _ => w.clone(),
         })
         .collect();
-    Some(settled(ask.work_wait(), work, ask.due_at))
+    let soon = Some(n.recorded_at + SKEWED_DUE).filter(|_| reads.contains(&Reads::Near));
+    let due_at = match (ask.due_at, soon) {
+        (Some(due), Some(soon)) => Some(due.min(soon)),
+        (due, _) => due,
+    };
+    (work != ask.work || due_at != ask.due_at).then(|| {
+        settled(
+            WorkWait {
+                due_at,
+                ..ask.work_wait()
+            },
+            work,
+            ask.due_at,
+        )
+    })
+}
+
+/// What the end `n` of `session`'s work is to `w`, work of a request
+/// ([`heard`]).
+#[derive(Debug, PartialEq)]
+enum Reads {
+    /// Nothing: other work, or work from after it, or ended already.
+    Not,
+    /// The turn it went in behind passed.
+    Passes,
+    /// Too near when its line message went in to tell.
+    Near,
+    /// Its end, though only the first such counts unless `lined`, its line
+    /// message known to have gone in before.
+    Ends { lined: bool },
+}
+
+/// What `n`, the end of `session`'s work, is to `w`, as `went_in` has when
+/// its line message went in, the one not there still to ([`Reads`]).
+fn reads(w: &Waited, session: &str, n: &Notice, went_in: &WentIn) -> Reads {
+    if w.session != session || w.ended.is_some() || n.recorded_at < w.since {
+        return Reads::Not;
+    }
+    let went = w.line.and_then(|line| went_in.get(&line));
+    match went {
+        Some(None) => Reads::Not,
+        Some(Some(went)) if *went > n.notice.at => Reads::Not,
+        Some(Some(went)) if *went + LINE_SKEW >= n.notice.at => Reads::Near,
+        _ => match &w.behind {
+            Some(Behind::Turn) => Reads::Passes,
+            Some(Behind::Passed(passed)) if *passed == n.notice.dedupe => Reads::Not,
+            _ => Reads::Ends {
+                lined: went.is_some(),
+            },
+        },
+    }
+}
+
+/// `w` ended by `end`, what the person was told of it kept unless that
+/// was of another end.
+fn ended_by(w: &Waited, end: &str) -> Waited {
+    let same = w.told_end.as_deref().is_none_or(|told| told == end);
+    Waited {
+        ended: Some(end.to_string()),
+        told: w.told.clone().filter(|_| same),
+        told_end: w.told_end.clone().filter(|_| same),
+        ..w.clone()
+    }
 }
 
 /// `ask` with the work of `ended` going on again, what the person was told
@@ -681,26 +729,26 @@ fn unended(ask: &WorkItem, ended: &[&Released]) -> Option<WorkWait> {
     })
 }
 
-/// `ask` no longer waiting on the work going on in `session` that isn't
-/// tied to it: with none of its work left going on, owed back to the boss
-/// at `now` unless it is already. None when it waits on none such.
-fn unworked(ask: &WorkItem, session: &str, now: DateTime<Utc>) -> Option<WorkWait> {
+/// `ask` no longer waiting on `run` while it goes on untied to it: with
+/// none of its work left going on, owed back to the boss at `now` unless it
+/// is already. None when it waits on no such run.
+fn unworked(ask: &WorkItem, run: &Run, now: DateTime<Utc>) -> Option<WorkWait> {
     let work: Vec<Waited> = ask
         .work
         .iter()
-        .filter(|w| w.session != session || w.ended.is_some() || w.tied)
+        .filter(|w| !run.going(w) || w.tied)
         .cloned()
         .collect();
     (work_waited(ask) && work != ask.work)
         .then(|| settled(ask.work_wait(), work, ask.carry_at.or(Some(now))))
 }
 
-/// `ask` with the work going on in `session` tied to it. Work there that
-/// ended before is left untied: it brings its request back once more,
-/// never closes it unanswered.
-fn tie(ask: &WorkItem, session: &str) -> Option<WorkWait> {
+/// `ask` with `run`, going on still, tied to it. Its other work is left as
+/// it is: ended before, it brings its request back once more, never closes
+/// it unanswered.
+fn tie(ask: &WorkItem, run: &Run) -> Option<WorkWait> {
     reworked(ask, |w| Waited {
-        tied: w.tied || (w.session == session && w.ended.is_none()),
+        tied: w.tied || run.going(w),
         ..w.clone()
     })
 }
@@ -724,11 +772,10 @@ fn told_of(ask: &WorkItem, session: &str, end: &str, said: &str) -> Option<WorkW
 /// A change of one request's work wait that its turn's words or end make.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Change {
-    /// The work going on in the session tied to it ([`tie`]).
-    Tie(String),
-    /// Let go of the work going on in the session, as at the time
-    /// ([`unworked`]).
-    LetGo(String, DateTime<Utc>),
+    /// The run tied to it ([`tie`]).
+    Tie(Run),
+    /// Let go of the run, as at the time ([`unworked`]).
+    LetGo(Run, DateTime<Utc>),
     /// The person told what its work in a session, ended by an end, came
     /// to ([`told_of`]).
     ToldOf {
@@ -742,8 +789,8 @@ impl Change {
     /// `ask` as it makes it, when that changes it.
     fn of(&self, ask: &WorkItem) -> Option<WorkWait> {
         match self {
-            Self::Tie(session) => tie(ask, session),
-            Self::LetGo(session, now) => unworked(ask, session, *now),
+            Self::Tie(run) => tie(ask, run),
+            Self::LetGo(run, now) => unworked(ask, run, *now),
             Self::ToldOf { session, end, said } => told_of(ask, session, end, said),
         }
     }
@@ -806,7 +853,11 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
         }
     }
     if let Some(turn) = crate::boss::hands::boss_turn() {
-        turn.work(|w| w.set_to_work(going.session.clone(), left));
+        let run = Run {
+            session: going.session.clone(),
+            since,
+        };
+        turn.work(|w| w.set_to_work(run, left));
     }
 }
 
@@ -826,13 +877,28 @@ async fn served(store: &dyn BossStore, c: &Conversation) -> Result<BTreeSet<Uuid
     })
 }
 
-/// The work a call of a running turn set going ([`set_going`]): its
-/// session, and the requests it left waiting on it, each with whether it
-/// was the one it served.
+/// The work a call of a running turn set going ([`set_going`]): its run,
+/// and the requests it left waiting on it, each with whether it was the
+/// one it served.
 #[derive(Debug, Clone)]
 pub(crate) struct Working {
-    session: String,
+    run: Run,
     asks: Vec<(Uuid, bool)>,
+}
+
+/// The work one call set going in a session, as each request it serves
+/// waits on it: in that session, counted from `since`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Run {
+    session: String,
+    since: DateTime<Utc>,
+}
+
+impl Run {
+    /// Whether `w` is this run's, going on still.
+    fn going(&self, w: &Waited) -> bool {
+        w.session == self.session && w.since == self.since && w.ended.is_none()
+    }
 }
 
 /// Settles what `turn` heard end and set going of the person's requests'
@@ -1404,6 +1470,28 @@ mod tests {
             None,
             "only a session's id is waited on"
         );
+    }
+
+    #[test]
+    fn an_end_keeps_what_was_told_of_it_or_of_an_end_never_kept() {
+        let told = |told_end: Option<&str>| Waited {
+            session: "s".into(),
+            since: Utc::now(),
+            ended: None,
+            told: Some("green".into()),
+            told_end: told_end.map(Into::into),
+            behind: None,
+            tied: true,
+            line: None,
+        };
+        let after = |w: Waited, end: &str| ended_by(&w, end).told;
+        assert_eq!(after(told(Some("e1")), "e1").as_deref(), Some("green"));
+        assert_eq!(
+            after(told(None), "e1").as_deref(),
+            Some("green"),
+            "told before ends were kept with it"
+        );
+        assert_eq!(after(told(Some("e1")), "e2"), None, "of another end");
     }
 
     /// DW-1308: a word to the person tells of an end a follow-up gave only

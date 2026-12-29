@@ -501,17 +501,22 @@ fn owed_runs(session: &str, work: &[Waited]) -> String {
         .filter(|w| w.session == session && w.ended.is_some())
         .collect();
     let owed = runs.iter().filter(|w| super::waits::owed(w)).count();
+    let told = runs.iter().filter(|w| w.told.is_some()).count();
     let earlier = |runs: usize| match runs {
         1 => "an earlier run".to_string(),
         runs => format!("{runs} earlier runs"),
     };
+    let earlier_told = match told {
+        1 => "an earlier run was told",
+        _ => "the earlier runs were told",
+    };
     match (
-        runs.iter().any(|w| w.told.is_some()),
+        told > 0,
         runs.last().is_some_and(|w| super::waits::owed(w)),
         owed,
     ) {
         (false, ..) => session.to_string(),
-        (true, true, 1) => format!("the latest run of {session} (an earlier run was told)"),
+        (true, true, 1) => format!("the latest run of {session} ({earlier_told})"),
         (true, true, owed) => format!(
             "the latest run and {} of {session} (the rest were told)",
             earlier(owed - 1)

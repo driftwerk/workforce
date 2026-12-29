@@ -746,8 +746,7 @@ pub struct WorkItem {
 
 /// A session set to work for a work item, as the hub names it
 /// (`machine/id` for one on a machine), since when; the key of the end its
-/// work ended by, and what the person was told it came to, as they were,
-/// with the key of the end that was of.
+/// work ended by, and what the person was told it came to, as they were.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waited {
     pub session: String,
