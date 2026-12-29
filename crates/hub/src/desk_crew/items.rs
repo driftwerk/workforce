@@ -62,6 +62,7 @@ use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
 use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
+use crate::desk_phones::reach::Unreached;
 use crate::hub_core::live_turns::TurnBusy;
 
 pub const ASK: &str = "crew.ask_person";
@@ -1888,8 +1889,10 @@ impl CrewHub {
     /// into the turn running in its DM, as their follow-ups do, else as the
     /// DM's next turn once any other turn there lets go, and is noted on
     /// the item as delivered (a turn of its own, once it has kept it). One already in the DM, before the offer or
-    /// after it (taken in by a turn whose reply was late), isn't said again. One that can't get there is
-    /// [`Self::answer_lost`]; one settled meanwhile goes no further.
+    /// after it (taken in by a turn whose reply was late), isn't said again.
+    /// Given from a phone, it is said only while that phone reaches the boss,
+    /// as a message of its is. One that can't get there is
+    /// [`Self::answer_unsaid`]; one settled meanwhile goes no further.
     pub(super) async fn answer_delivered(
         &self,
         service: &Arc<crate::serve::AgentService>,
@@ -1913,7 +1916,7 @@ impl CrewHub {
                 // have done.
                 let phone = speaker();
                 let steers = match phone {
-                    Some(phone) => me.phone_runs(phone).await == Ok(true),
+                    Some(phone) => me.phone_reaches(service, phone).await?.may_run,
                     None => true,
                 };
                 let id = answer_id(closed).to_string();
@@ -1930,10 +1933,18 @@ impl CrewHub {
                     return Ok(true);
                 }
                 let (asked, kept) = tokio::sync::oneshot::channel();
-                let turn = super::deliver::told_when_asked(
-                    asked,
-                    me.run_dm_turn(service, owner, message, 0, None, Some(Speaker::you())),
-                );
+                let turn = super::deliver::told_when_asked(asked, async {
+                    match phone {
+                        Some(_) => {
+                            let id = answer_id(closed).to_string();
+                            me.run_dm_turn_as(service, owner, message, id).await
+                        }
+                        None => {
+                            let you = Some(Speaker::you());
+                            me.run_dm_turn(service, owner, message, 0, None, you).await
+                        }
+                    }
+                });
                 let noted = async {
                     if kept.await.is_ok() {
                         me.noted_delivered(closed).await;
@@ -1946,7 +1957,8 @@ impl CrewHub {
             Ok(true) => self.noted_delivered(closed).await,
             Err(e) if !super::deliver::stopped(&e) => {
                 tracing::warn!(agent_id = %service.agent_id, error = %e, "the person's answer didn't reach the boss");
-                self.answer_lost(service, owner, closed).await;
+                let refused = e.downcast_ref::<Unreached>();
+                self.answer_unsaid(service, owner, closed, refused).await;
             }
             Ok(false) | Err(_) => {}
         }
@@ -1961,7 +1973,9 @@ impl CrewHub {
 
     /// Offers `message`, the person's own, to the turn running in
     /// `service`'s DM with `owner`, as a follow-up they type there is, under
-    /// `id`: whether it took it in.
+    /// `id`: whether it has it. A phone's is looked at again as that turn's
+    /// run takes it in ([`super::phone_intake`]), and is in a boss's picture
+    /// only then.
     pub(super) async fn offered(
         &self,
         service: &crate::serve::AgentService,
@@ -1983,7 +1997,7 @@ impl CrewHub {
             .await
             .applied();
         let agent = service.agent_id.as_str();
-        if taken && self.overseer_named(agent).is_some() {
+        if taken && phone_of(id).is_none() && self.overseer_named(agent).is_some() {
             self.picture_person_told(agent, message);
         }
         taken
@@ -2052,6 +2066,18 @@ impl CrewHub {
         owner: &str,
         closed: &OpenItem,
     ) {
+        self.answer_unsaid(service, owner, closed, None).await;
+    }
+
+    /// [`Self::answer_lost`], telling the person it was `refused`, when the
+    /// phone they gave it from didn't reach the boss.
+    async fn answer_unsaid(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        closed: &OpenItem,
+        refused: Option<&Unreached>,
+    ) {
         if !self.still_owed(closed).await {
             tracing::info!(item = %closed.id, "an answer that didn't reach its boss was settled meanwhile");
             return;
@@ -2062,16 +2088,19 @@ impl CrewHub {
             .item_reopen(closed.id)
             .await
             .unwrap_or(false);
-        let text = match reopened {
-            true => format!(
-                "Your answer to “{}” didn't reach {} just now, so it is still open: answer it again.",
-                crew::one_line(&closed.text, 200),
-                super::name_of(service)
+        let (asked, name) = (crew::one_line(&closed.text, 200), super::name_of(service));
+        let text = match (refused, reopened) {
+            (Some(why), true) => format!(
+                "Your answer to “{asked}” from your phone wasn't given to {name}, so it is still open. {why}"
             ),
-            false => format!(
-                "Your answer to “{}” didn't reach {} just now: say it again in this chat.",
-                crew::one_line(&closed.text, 200),
-                super::name_of(service)
+            (Some(why), false) => format!(
+                "Your answer to “{asked}” from your phone wasn't given to {name}. {why}"
+            ),
+            (None, true) => format!(
+                "Your answer to “{asked}” didn't reach {name} just now, so it is still open: answer it again."
+            ),
+            (None, false) => format!(
+                "Your answer to “{asked}” didn't reach {name} just now: say it again in this chat."
             ),
         };
         let target =
