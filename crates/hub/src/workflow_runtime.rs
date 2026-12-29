@@ -1488,7 +1488,8 @@ fn failure_card(
         .join("\n")
 }
 
-/// Refuses to start or move a run on when the turn in scope is a talk's.
+/// Refuses to start a run, move one on or change what it does next, and to
+/// save a workflow, when the turn in scope is a talk's.
 fn held_to_a_talk() -> Result<()> {
     workforce_agent::talk::lasting_refusal().map_or(Ok(()), |why| Err(eyre!(why)))
 }
@@ -1779,7 +1780,14 @@ impl WorkflowRuntime {
     /// calls converge on one job per trigger instead of accumulating a fresh
     /// row each time. Safe to call repeatedly (startup, hot-reload, explicit
     /// `save`). Returns the number of schedule triggers registered.
+    ///
+    /// Inside a talk it leaves every job as it is; the next reload outside one
+    /// syncs them.
     pub async fn sync_schedule_triggers(&self) -> Result<usize> {
+        if held_to_a_talk().is_err() {
+            debug!("Schedule sync left to the next reload outside a talk");
+            return Ok(0);
+        }
         let Some(scheduler) = self.service.scheduler.as_ref() else {
             return Ok(0);
         };
@@ -3387,6 +3395,7 @@ impl WorkflowRuntime {
         run_as: RunAsWrite,
         edit: workforce_orchestrator::workflow_store::EditContext<'_>,
     ) -> Result<Vec<String>> {
+        held_to_a_talk()?;
         // Validate the TOML parses correctly
         let def = WorkflowDefinition::from_toml(toml_content).wrap_err("Invalid workflow TOML")?;
 
@@ -7868,6 +7877,7 @@ impl WorkflowRuntime {
         key: &str,
         value: &str,
     ) -> Result<()> {
+        held_to_a_talk()?;
         if key.starts_with('_') {
             return Err(eyre::eyre!(
                 "'{key}' is set by the workflow engine and cannot be edited"
@@ -9825,7 +9835,7 @@ mod tests {
         );
     }
 
-    use super::testing::RecordingSurface;
+    use super::testing::{assert_held, in_a_talk, RecordingSurface};
     use super::*;
     use workforce_common::channels::SurfaceKey;
     use workforce_orchestrator::workflow::definition::is_valid_http_trigger_id;
@@ -12901,20 +12911,6 @@ mod tests {
             .contains(&queued));
     }
 
-    /// Runs `turn` as a talk's.
-    async fn in_a_talk<T>(turn: impl std::future::Future<Output = T>) -> T {
-        workforce_agent::runner::CURRENT_SESSION_KEY
-            .scope(workforce_agent::talk::testing::new_channel("sam"), turn)
-            .await
-    }
-
-    /// Asserts that `call` was refused in the words a talk is.
-    async fn assert_held<T>(call: &str, made: Result<T>) {
-        let why = in_a_talk(async { workforce_agent::talk::lasting_refusal() }).await;
-        assert!(why.is_some());
-        assert_eq!(made.err().map(|e| e.to_string()).as_deref(), why, "{call}");
-    }
-
     /// Every run `runtime` keeps, whole.
     fn kept_runs(runtime: &WorkflowRuntime) -> Vec<serde_json::Value> {
         let rows = runtime.list_instances(None, None).unwrap();
@@ -12935,20 +12931,30 @@ mod tests {
         runtime
     }
 
-    /// [`runtime_ending_at_once`], with a failed run of `smoke`.
-    async fn runtime_with_failed_run() -> (Arc<WorkflowRuntime>, String) {
+    /// [`runtime_ending_at_once`], with a run of `smoke` as `stopped` leaves it.
+    async fn runtime_with_run(
+        stopped: impl FnOnce(&mut WorkflowInstance),
+    ) -> (Arc<WorkflowRuntime>, String) {
         let runtime = runtime_ending_at_once().await;
         let mut run = WorkflowExecutor::start(&requiring_def(1), webhook_trigger(), None).unwrap();
-        WorkflowExecutor::fail(&mut run, "boom");
+        stopped(&mut run);
         runtime.save_instance(&run).unwrap();
         (runtime, run.id)
     }
 
-    /// Whatever tool asks, a talk starts no run and moves none on: the run
-    /// would carry on after the talk.
+    async fn runtime_with_paused_run() -> (Arc<WorkflowRuntime>, String) {
+        runtime_with_run(|run| run.status = InstanceStatus::Paused).await
+    }
+
+    async fn runtime_with_failed_run() -> (Arc<WorkflowRuntime>, String) {
+        runtime_with_run(|run| WorkflowExecutor::fail(run, "boom")).await
+    }
+
+    /// None of these calls starts a run or moves one on in a talk: the run
+    /// would carry on after it.
     #[tokio::test]
     async fn a_talk_starts_and_moves_no_workflow() {
-        let (runtime, occupant) = runtime_with_occupant(1).await;
+        let (runtime, paused) = runtime_with_paused_run().await;
         let before = kept_runs(&runtime);
         let by = Steer::hub();
 
@@ -12962,15 +12968,17 @@ mod tests {
         ))
         .await;
         assert_held("start_workflow_from_trigger", started).await;
-        let resumed =
-            in_a_talk(runtime.resume_workflow(&occupant, None, None, None, None, &by)).await;
-        assert_held("resume_workflow", resumed).await;
-        let moved = in_a_talk(runtime.goto_step(&occupant, "run", &by)).await;
+        let resume = || runtime.resume_workflow(&paused, None, None, None, None, &by);
+        assert_held("resume_workflow", in_a_talk(resume()).await).await;
+        let moved = in_a_talk(runtime.goto_step(&paused, "run", &by)).await;
         assert_held("goto_step", moved).await;
-        let skipped = in_a_talk(runtime.skip_step(&occupant, &by)).await;
+        let skipped = in_a_talk(runtime.skip_step(&paused, &by)).await;
         assert_held("skip_step", skipped).await;
 
         assert_eq!(kept_runs(&runtime), before);
+
+        resume().await.unwrap();
+        assert!(settled(&runtime, &paused).await.is_terminal());
     }
 
     #[tokio::test]
@@ -13038,6 +13046,96 @@ mod tests {
         let rejected = settled(&runtime, &run).await;
         assert_eq!(rejected.variables["_rejection_reason"], "not yet");
         assert_eq!(rejected.variables["_human_feedback"], "add tests");
+    }
+
+    #[tokio::test]
+    async fn a_talk_sets_no_variable_of_a_run() {
+        let (runtime, run) = runtime_with_paused_run().await;
+        let before = kept_runs(&runtime);
+        let operator = TurnPrincipal::default();
+        let set = || runtime.set_operator_variable(&operator, &run, "region", "emea");
+
+        assert_held("set_operator_variable", in_a_talk(async { set() }).await).await;
+        assert_eq!(kept_runs(&runtime), before);
+
+        set().unwrap();
+        let kept = runtime.load_instance(&run).unwrap();
+        assert_eq!(kept.variables["region"], "emea");
+    }
+
+    /// The source of a workflow `id` that runs every morning.
+    fn every_morning(id: &str) -> String {
+        format!(
+            "[workflow]\nid = \"{id}\"\nname = \"Report\"\n\n\
+             [[step]]\nid = \"run\"\nname = \"R\"\ntask = \"go\"\nexit = true\n\n\
+             [[trigger]]\ntype = \"schedule\"\ncron = \"0 8 * * *\"\n"
+        )
+    }
+
+    /// Saves the workflow [`every_morning`] gives for `id`.
+    async fn save_every_morning(runtime: &WorkflowRuntime, id: &str) -> Result<Vec<String>> {
+        runtime
+            .save_definition_source(
+                id,
+                &every_morning(id),
+                None,
+                Visibility::Global,
+                RunAsWrite::Unchanged,
+                workforce_orchestrator::workflow_store::EditContext::new("test", None),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_talk_saves_no_workflow() {
+        let runtime = test_runtime().await;
+        let file = runtime.workflows_dir.join("report.toml");
+
+        let saved = in_a_talk(save_every_morning(&runtime, "report")).await;
+        assert_held("save_definition_source", saved).await;
+        assert!(!file.exists());
+        assert!(runtime.get_definition("report").await.is_none());
+
+        save_every_morning(&runtime, "report").await.unwrap();
+        assert!(file.exists());
+        assert!(runtime.get_definition("report").await.is_some());
+    }
+
+    /// A reload in a talk arms no schedule and drops none; the next one
+    /// outside it catches up.
+    #[tokio::test]
+    async fn a_talk_leaves_the_schedules_of_workflows_as_they_are() {
+        let (runtime, scheduler) = super::testing::scheduling_runtime().await;
+        runtime.set_agent_registry(Arc::new(crate::agent_registry::AgentRegistry::from_parts(
+            HashMap::from([("default".to_string(), Arc::clone(&runtime.service))]),
+            "default".into(),
+        )));
+        let armed = || async {
+            let jobs = scheduler.list_jobs().await.into_iter();
+            let mut armed: Vec<(String, String)> = jobs
+                .filter(|job| job.name.starts_with(SCHEDULE_JOB_PREFIX))
+                .map(|job| (job.name, job.id))
+                .collect();
+            armed.sort();
+            armed
+        };
+        save_every_morning(&runtime, "report").await.unwrap();
+        let before = armed().await;
+        assert_eq!(before.len(), 1);
+
+        std::fs::write(
+            runtime.workflows_dir.join("second.toml"),
+            every_morning("second"),
+        )
+        .unwrap();
+        let reloaded = in_a_talk(runtime.reload_definitions()).await.unwrap();
+        assert_eq!(reloaded, 2);
+        assert_eq!(armed().await, before, "the schedules stay as they were");
+
+        runtime.reload_definitions().await.unwrap();
+        let after = armed().await;
+        assert_eq!(after.len(), 2);
+        assert!(after.contains(&before[0]));
     }
 
     /// Aborting the occupant frees its slot, so the queue drains without
@@ -14790,6 +14888,29 @@ pub(crate) mod testing {
         let workflows_dir = tmp.path().join("workflows");
         std::mem::forget(tmp);
         (cfg, workflows_dir)
+    }
+
+    /// Runs `turn` as a talk's.
+    pub(crate) async fn in_a_talk<T>(turn: impl std::future::Future<Output = T>) -> T {
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(workforce_agent::talk::testing::new_channel("sam"), turn)
+            .await
+    }
+
+    /// The words a talk is refused in.
+    pub(crate) async fn talk_refusal() -> &'static str {
+        in_a_talk(async { workforce_agent::talk::lasting_refusal() })
+            .await
+            .expect("a talk is refused")
+    }
+
+    /// Asserts that `call` was refused in the words a talk is.
+    pub(crate) async fn assert_held<T, E: std::fmt::Display>(
+        call: &str,
+        made: std::result::Result<T, E>,
+    ) {
+        let refused = made.err().map(|e| e.to_string());
+        assert_eq!(refused.as_deref(), Some(talk_refusal().await), "{call}");
     }
 
     /// Alice owns the workflow and starts runs of it, Bob is another member,
