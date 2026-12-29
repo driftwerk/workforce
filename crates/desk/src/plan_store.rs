@@ -19,6 +19,7 @@ use crate::board::{Ticket, TicketState};
 use crate::engine::{Engine, View};
 use crate::goal::{Met, MetBy};
 use crate::plan::{Change, Paused, Plan, PlanState, Revision};
+use crate::pool::Watch;
 use crate::store::DeskStore;
 
 pub(crate) const PLAN: &str =
@@ -300,6 +301,7 @@ const PLAN_WRITES_WAIT: &str = "30s";
 /// the lock never stays held.
 pub struct PlanWrites {
     held: Option<HeldTransaction>,
+    _watch: Watch,
 }
 
 impl Drop for PlanWrites {
@@ -324,8 +326,9 @@ impl DeskStore {
     /// read, so two hubs writing one at once would undo one another. Given
     /// up while it waits, it leaves no connection inside a transaction.
     pub async fn hold_plan_writes(&self) -> Result<PlanWrites> {
+        let (conn, watch) = self.pool().get().await?.into_parts();
         let held = HeldTransaction::begin(
-            self.pool().get().await?,
+            conn,
             &format!(
                 "BEGIN; SET LOCAL lock_timeout = '{PLAN_WRITES_WAIT}'; \
                  SELECT pg_advisory_xact_lock(hashtext('desk_plan_writes'))"
@@ -333,7 +336,10 @@ impl DeskStore {
         )
         .await
         .context("holding plan writes")?;
-        Ok(PlanWrites { held: Some(held) })
+        Ok(PlanWrites {
+            held: Some(held),
+            _watch: watch,
+        })
     }
 
     /// Writes `p` whole, new or changed.
