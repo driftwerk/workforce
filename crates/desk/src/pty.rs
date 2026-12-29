@@ -16,11 +16,12 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use eyre::{Context, Result};
-use parking_lot::Mutex;
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use parking_lot::{Condvar, Mutex};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
@@ -687,6 +688,8 @@ impl Pty {
         Ok(())
     }
 
+    /// Tells it to hang up, and returns at once: what of its session hasn't
+    /// left a few seconds later is killed.
     pub fn kill(&self) {
         self.io.kill();
     }
@@ -846,13 +849,141 @@ impl Drop for Viewer {
     }
 }
 
+/// How long what runs in a terminal told to hang up has to leave before it
+/// is killed. Longer than a stopped session is given between its hang-up,
+/// its SIGTERM and its SIGKILL (3 s each, `service::end_firmly`), so this
+/// never cuts those short; shorter than the 10 s Desk's helper waits for a
+/// stopping holder.
+const HANG_UP_FOR: Duration = Duration::from_secs(7);
+/// How long after that what was killed is waited on.
+const KILLED_FOR: Duration = Duration::from_secs(1);
+/// Within this, a terminal told to hang up has ended ([`Pty::reaped`]).
+pub(crate) const ENDED_WITHIN: Duration = Duration::from_millis(8500);
+
+/// The process a terminal was started with, which leads its session: told
+/// to hang up once, then killed with whatever is left of its session.
+///
+/// A single hang-up isn't enough: bash can take one as it starts, and wait
+/// at its first prompt all the same (DW-1323).
+///
+/// Its number, which is its session's too, is signalled only while it can't
+/// be another's: until it is reaped, which waits for the ending to be over.
+struct Shell {
+    pid: libc::pid_t,
+    state: Mutex<ShellState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ShellState {
+    /// Told to hang up.
+    closing: bool,
+    /// It has exited, reaped or not.
+    left: bool,
+    /// Its session was seen out ([`Shell::see_out`]).
+    ended: bool,
+    reaped: bool,
+}
+
+impl Shell {
+    /// Tells it to hang up, and sees to it from a thread that it ends. Once
+    /// only, and never after it was reaped.
+    fn hang_up(self: &Arc<Self>) {
+        let mut state = self.state.lock();
+        if state.closing || state.reaped {
+            return;
+        }
+        state.closing = true;
+        // SAFETY: a signal to the child, not reaped while this is locked.
+        unsafe { libc::kill(self.pid, libc::SIGHUP) };
+        let shell = Arc::clone(self);
+        let seen_out = std::thread::Builder::new()
+            .name("desk-pty-end".into())
+            .spawn(move || shell.see_out());
+        if let Err(e) = seen_out {
+            tracing::warn!(pid = self.pid, error = %e, "a closed terminal can't be seen out; killing its shell");
+            // SAFETY: as above.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            state.ended = true;
+        }
+    }
+
+    /// Waits for it and the rest of its session to leave, and kills what
+    /// hasn't in time.
+    fn see_out(&self) {
+        let deadline = Instant::now() + HANG_UP_FOR;
+        let mut left = {
+            let mut state = self.state.lock();
+            while !state.left && !self.changed.wait_until(&mut state, deadline).timed_out() {}
+            state.left
+        };
+        loop {
+            // Not reaped before `ended`: the number is still its own here.
+            let others = crate::leader::session_of(self.pid);
+            if left && others.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline + KILLED_FOR {
+                tracing::warn!(
+                    pid = self.pid,
+                    left,
+                    ?others,
+                    "a closed terminal still has processes"
+                );
+                break;
+            }
+            if now >= deadline {
+                if !left {
+                    // SAFETY: a signal to the child, not reaped yet.
+                    unsafe { libc::kill(self.pid, libc::SIGKILL) };
+                }
+                for pid in others {
+                    crate::leader::kill_in_session(pid, self.pid);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            left = self.state.lock().left;
+        }
+        self.state.lock().ended = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits for it to exit, leaving it unreaped: its exit code, 1 when a
+    /// signal ended it (as portable-pty has it).
+    fn exited(&self) -> Exit {
+        const CLD_EXITED: libc::c_int = 1;
+        let id = libc::id_t::try_from(self.pid).ok()?;
+        loop {
+            // SAFETY: all zeroes is a valid siginfo_t.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: waitid writes one siginfo_t into `info`.
+            let waited =
+                unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if waited == 0 {
+                // SAFETY: waitid filled it in for a child that exited.
+                let status = unsafe { info.si_status() };
+                return match info.si_code {
+                    CLD_EXITED => u32::try_from(status & 0xff).ok(),
+                    _ => Some(1),
+                };
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                tracing::warn!(pid = self.pid, error = %e, "a terminal's process can't be waited for");
+                return None;
+            }
+        }
+    }
+}
+
 /// The hub's own child in a PTY; killed when dropped.
 pub(crate) struct Local {
     master: Mutex<Box<dyn MasterPty + Send>>,
     /// To the thread that writes to the terminal, so a terminal that isn't
     /// reading never blocks whoever types into it.
     input: std::sync::mpsc::Sender<Vec<u8>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    shell: Arc<Shell>,
     pub(crate) pid: Option<u32>,
 }
 
@@ -882,7 +1013,13 @@ impl Local {
             .map_err(failed(&format!("starting {}", spec.program.display())))?;
         drop(pair.slave);
         let pid = child.process_id();
-        let killer = child.clone_killer();
+        let shell = Arc::new(Shell {
+            pid: pid
+                .and_then(|p| libc::pid_t::try_from(p).ok())
+                .ok_or_else(|| eyre::eyre!("{} has no process id", spec.program.display()))?,
+            state: Default::default(),
+            changed: Condvar::new(),
+        });
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -929,23 +1066,46 @@ impl Local {
             .context("starting the terminal reader")?;
 
         let (exit_tx, exit_rx) = oneshot::channel();
-        let ended = Arc::clone(&screen);
+        let (ended, waited) = (Arc::clone(&screen), Arc::clone(&shell));
         std::thread::Builder::new()
             .name("desk-pty-wait".into())
             .spawn(move || {
-                let code = child
-                    .wait()
-                    .ok()
-                    .map(|s: portable_pty::ExitStatus| s.exit_code());
-                *ended.reaped.lock() = Some(std::time::Instant::now());
+                let mut reap = || {
+                    let code = child
+                        .wait()
+                        .ok()
+                        .map(|s: portable_pty::ExitStatus| s.exit_code());
+                    *ended.reaped.lock() = Some(Instant::now());
+                    code
+                };
+                let mut code = waited.exited();
+                let closing = {
+                    let mut state = waited.state.lock();
+                    state.left = true;
+                    waited.changed.notify_all();
+                    if !state.closing {
+                        code = reap();
+                        state.reaped = true;
+                    }
+                    state.closing
+                };
                 // The child can be reaped before the reader has taken its
                 // last output; announcing the end first would cut that
                 // output off for anyone who stops listening at the end. A
                 // descendant holding the terminal open must not hold this
                 // up for long, so the wait is bounded.
-                let _ = drained_rx.recv_timeout(std::time::Duration::from_secs(2));
+                let _ = drained_rx.recv_timeout(Duration::from_secs(2));
                 ended.exited();
                 let _ = exit_tx.send(code);
+                // What it left running is still being ended, by its number.
+                if closing {
+                    let mut state = waited.state.lock();
+                    while !state.ended {
+                        waited.changed.wait(&mut state);
+                    }
+                    reap();
+                    state.reaped = true;
+                }
             })
             .context("starting the exit watcher")?;
 
@@ -953,7 +1113,7 @@ impl Local {
             Self {
                 master: Mutex::new(pair.master),
                 input,
-                killer: Mutex::new(killer),
+                shell,
                 pid,
             },
             screen,
@@ -977,7 +1137,7 @@ impl Io for Local {
     }
 
     fn kill(&self) {
-        let _ = self.killer.lock().kill();
+        self.shell.hang_up();
     }
 }
 
@@ -1057,7 +1217,6 @@ fn size(cols: u16, rows: u16) -> PtySize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::time::Duration;
 
     pub(crate) fn sh(script: &str) -> Spawn {
         Spawn {

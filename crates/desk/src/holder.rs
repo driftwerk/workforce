@@ -272,6 +272,11 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
         "PTY holder stopping; ending its terminals"
     );
     ptys.iter().for_each(|p| p.kill());
+    // This process ends next, and what sees them out with it.
+    let until = tokio::time::Instant::now() + crate::pty::ENDED_WITHIN;
+    while ptys.iter().any(|p| !p.reaped()) && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(pid_file);
     Ok(())
@@ -588,6 +593,11 @@ async fn forward(
                     }
                 }
                 if out.send(encode(&Msg::Exited { id, code }, &[])).await.is_ok() {
+                    // Kept while what it left running is being ended, so a
+                    // stopping holder waits for that too.
+                    while !pty.reaped() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                     state.ptys.lock().remove(&id);
                 }
                 return;
