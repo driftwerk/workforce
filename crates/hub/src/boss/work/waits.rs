@@ -274,11 +274,12 @@ impl TurnWork {
     /// session's ended work came to. Gives the changes that makes: each
     /// request released for it that it answers, or whose work it heard end
     /// in that session, told of that work, and so given words, as it read
-    /// that end ([`told_in`]); those of a follow-up's it holds.
+    /// that end ([`told_in`]); those of a follow-up's it holds. None of
+    /// `uncounted`, on which its word is no reply.
     fn said(
         &mut self,
         (to, named): (&[Uuid], bool),
-        answers: &[Uuid],
+        (answers, uncounted): (&[Uuid], &BTreeSet<Uuid>),
         said: &str,
         about: Option<&str>,
     ) -> Vec<(Uuid, Change)> {
@@ -295,6 +296,7 @@ impl TurnWork {
         self.released
             .iter_mut()
             .filter(|r| answers.contains(&r.ask) || session.as_ref() == Some(&r.session))
+            .filter(|r| !uncounted.contains(&r.ask))
             .filter_map(|r| {
                 let reading = told_in(follow_ups, untaken, &r.give);
                 if reading == Told::Unread {
@@ -337,12 +339,13 @@ impl TurnWork {
     /// them it was for names it ([`answering`]): the changes that makes.
     fn replied(&mut self, to: &[Uuid], said: &str) -> Vec<(Uuid, Change)> {
         let outcome = tells_outcome(said, None, false);
-        self.said(
-            (to, false),
-            answering(outcome, false, false, to),
-            said,
-            None,
-        )
+        let answers = answering(outcome, false, false, to);
+        self.said((to, false), (answers, &BTreeSet::new()), said, None)
+    }
+
+    /// The requests whose work it heard end.
+    fn released_asks(&self) -> BTreeSet<Uuid> {
+        self.released.iter().map(|r| r.ask).collect()
     }
 
     /// The person's requests the work a call it makes sets going may serve,
@@ -1103,7 +1106,7 @@ fn answering(outcome: bool, named: bool, of_session: bool, to: &[Uuid]) -> &[Uui
 /// work came to, it answers them ([`answering`]); `about` a session, it
 /// tells what the ended work of that session came to, so that each request
 /// it ended for, the person told of it, may be closed without telling them
-/// again.
+/// again: none main's word naming none is no reply on ([`uncounted`]).
 pub(crate) async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -1131,7 +1134,11 @@ pub(crate) async fn told(
         let of_session = turn.work(|w| w.of_session(asks, about));
         let answers = answering(outcome, named, of_session, &to);
         let about = about.filter(|_| outcome);
-        let changes = turn.work(|w| w.said((&to, named), answers, text, about));
+        let no_reply = match named || c.child.is_some() {
+            true => BTreeSet::new(),
+            false => uncounted(store, c, turn.work(|w| w.released_asks())).await?,
+        };
+        let changes = turn.work(|w| w.said((&to, named), (answers, &no_reply), text, about));
         let heard: Vec<Uuid> = noted(store, &changes).await.into_iter().collect();
         match heard.is_empty() {
             true => Ok(()),
@@ -1141,6 +1148,27 @@ pub(crate) async fn told(
     if let Err(e) = noting.await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a tell did for the person's requests wasn't noted: those whose work ended come back to the boss");
     }
+}
+
+/// Those of `asks` a word of main's `c` naming none is no reply on, as
+/// [`asks::replied`] counts one: held by a helper, or of words said to
+/// another. Told of their work, they come back for it to name them.
+async fn uncounted(
+    store: &dyn BossStore,
+    c: &Conversation,
+    asks: BTreeSet<Uuid>,
+) -> Result<BTreeSet<Uuid>> {
+    let mut uncounted = BTreeSet::new();
+    for id in asks {
+        if store
+            .item(id)
+            .await?
+            .is_some_and(|i| i.held_by.is_some() || asks::asked_of(c, &i).is_none())
+        {
+            uncounted.insert(id);
+        }
+    }
+    Ok(uncounted)
 }
 
 /// Whether `about`, what a word to the person is about, names a session.
@@ -1533,7 +1561,12 @@ mod tests {
         work.handed(give);
         let about = format!("session:{session}");
         let tells = |work: &mut TurnWork| {
-            let now = work.said((&[], false), &[], "The tests passed.", Some(&about));
+            let now = work.said(
+                (&[], false),
+                (&[], &BTreeSet::new()),
+                "The tests passed.",
+                Some(&about),
+            );
             (now.len(), work.held.len())
         };
         assert_eq!(

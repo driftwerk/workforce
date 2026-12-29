@@ -261,7 +261,7 @@ pub async fn untaken(store: &dyn BossStore, c: &Conversation, dedupes: &[String]
 
 /// Where the person's words `item` is the ask of were said, when they were
 /// said to `c`.
-fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
+pub(super) fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     let dedupe = item.source.as_deref()?.strip_prefix(SOURCE)?;
     match item.id == ask_id(c.id, dedupe) {
         true => Via::of_dedupe(dedupe).map(|(via, _)| via),

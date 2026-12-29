@@ -391,7 +391,7 @@ async fn settled_in(
         .collect();
     tx.execute(
         "UPDATE work_items SET state = 'open', evidence = NULL, done_at = NULL, \
-             replied_at = NULL, updated_at = now() WHERE id = ANY($1)",
+             replied_at = NULL, work_rev = work_rev + 1, updated_at = now() WHERE id = ANY($1)",
         &[&unanswered],
     )
     .await?;

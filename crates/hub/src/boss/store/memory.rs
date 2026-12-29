@@ -154,6 +154,7 @@ impl Rows {
             if let Some(ask) = self.items.get_mut(&id) {
                 ask.state = ItemState::Open;
                 (ask.evidence, ask.done_at, ask.replied_at) = (None, None, None);
+                ask.work_rev += 1;
                 ask.updated_at = now;
             }
         }

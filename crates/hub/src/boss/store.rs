@@ -1139,7 +1139,8 @@ pub trait BossStore: Send + Sync {
     /// one, so they are owed until they are answered: one dropped, or
     /// closed by what answered them or by another that had it, is told main
     /// no more, and one it marked done any other way is opened again,
-    /// unreplied;
+    /// unreplied, at its next revision, its work wait kept as it was, as
+    /// that work may still go on;
     /// what it holds handed back to main with the sessions on it, and every
     /// notice of its not done left done with `note`. The helper as it is now
     /// and whether main was told or asked anything, or `None` when it was
