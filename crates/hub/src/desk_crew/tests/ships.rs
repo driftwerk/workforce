@@ -1469,6 +1469,48 @@ async fn a_clean_review_github_never_answers_about_is_given_up_on_in_time() {
     .await;
 }
 
+/// VEL-88: nor does the read before it, of the head a review is recorded
+/// at, wait longer on a GitHub that never answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_github_never_answers_about_is_given_up_on_in_time() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/web/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(&gh.server)
+            .await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let (service, _) = crew.overseer_named("desk").unwrap();
+        let within = super::super::github::READ_WITHIN + Duration::from_secs(10);
+        let read = crew.record_of(&service, "desk", review.id);
+        let unread = tokio::time::timeout(within, read)
+            .await
+            .expect("answered though GitHub isn't")
+            .unwrap_err();
+        assert!(
+            unread.to_string().contains("didn't answer within"),
+            "{unread:?}"
+        );
+    })
+    .await;
+}
+
 /// VEL-88: a session the person drives as its CI goes green isn't taken as
 /// told: it is once they hand it back.
 #[tokio::test(flavor = "multi_thread")]

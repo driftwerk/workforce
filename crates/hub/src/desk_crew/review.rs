@@ -509,7 +509,7 @@ impl CrewHub {
         if v.state.busy() {
             return Err("It's still reviewing: record its verdict once its turn has ended.".into());
         }
-        let head = Self::head_of(&self.pull_now(service, &pr).await?)?;
+        let head = Self::head_of(&github::in_time(self.pull_now(service, &pr)).await?)?;
         let folder = match workspace::workspace_of(&v.cwd).await {
             Workspace::Repo(r) => r.head,
             _ => None,
