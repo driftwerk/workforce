@@ -2608,6 +2608,20 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         "{}",
         owed.text
     );
+    let again = asks::carry_notice(
+        &ask(vec![
+            waited("s1", Some("green")),
+            waited("s1", Some("green")),
+            waited("s2", None),
+        ]),
+        now,
+    );
+    assert_eq!(
+        again.text.matches("s1: green").count(),
+        1,
+        "what was told of a session once: {}",
+        again.text
+    );
     let rerun = asks::carry_notice(
         &ask(vec![waited("s1", Some("green")), waited("s1", None)]),
         now,
@@ -4872,6 +4886,67 @@ mod table {
                     TurnEnd,
                 ],
                 &[Became::Back(Some(green)), Became::Back(None)],
+            ),
+            (
+                "sent twice behind its turn, each of three ends told: it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    behind(0),
+                    behind(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "sent twice behind its turn, two of three ends told: it waits",
+                &[
+                    given(&[0]),
+                    send(0),
+                    behind(0),
+                    behind(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Waits],
+            ),
+            (
+                "sent three times, two of its ends told: it waits",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(0),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Waits],
             ),
             (
                 "told in a turn that then fails, its end lost: a later end is untold",

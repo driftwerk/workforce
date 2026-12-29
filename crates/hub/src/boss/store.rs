@@ -766,7 +766,9 @@ pub struct Waited {
     #[serde(default)]
     pub tied: bool,
     /// Whether an end came too near its line message going in to tell
-    /// whose it was, so it is never tied, and never closes its item.
+    /// whose it was, so it is never tied: a tell about its session never
+    /// closes its item, though an answer by name, or a later run of it told
+    /// of, may.
     #[serde(default)]
     pub unclear: bool,
     /// The line message that set it to work, when the hub can read when it

@@ -410,6 +410,7 @@ impl TurnWork {
             _ => None,
         };
         let tied = alone.or(by_name);
+        // As its words named them, though a tie made no change to an unclear run.
         let lets_go = tied.is_some() || ids().any(|ask| self.answered.contains(&ask));
         by_name
             .map(|ask| (ask, Change::Tie(run.clone())))
@@ -839,10 +840,6 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
     };
     let (since, due_at) = (going.since.unwrap_or(now), now + carry_wait(CARRIES_MAX));
     let tied = asks.len() == 1;
-    let run = Run {
-        session: going.session.clone(),
-        since,
-    };
     let mut left = Vec::new();
     for ask in asks {
         let set = rewaited(store, ask, |item| {
@@ -854,6 +851,10 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
         }
     }
     if let Some(turn) = crate::boss::hands::boss_turn() {
+        let run = Run {
+            session: going.session.clone(),
+            since,
+        };
         turn.work(|w| w.set_to_work(run, left));
     }
 }

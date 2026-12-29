@@ -536,7 +536,15 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let told: Vec<String> = item
         .work
         .iter()
-        .filter_map(|w| w.told.as_ref().map(|told| format!("{}: {told}", w.session)))
+        .filter_map(|w| Some((w.session.as_str(), w.told.as_deref()?)))
+        .fold(Vec::new(), |mut told, said| {
+            if !told.contains(&said) {
+                told.push(said);
+            }
+            told
+        })
+        .into_iter()
+        .map(|(session, told)| format!("{session}: {told}"))
         .collect();
     let owed: Vec<String> = item
         .work
