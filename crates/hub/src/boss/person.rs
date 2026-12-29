@@ -20,7 +20,7 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
-use workforce_desk::phone::speaker;
+use workforce_desk::phone::{speaker, PhoneRefused};
 
 use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
@@ -250,9 +250,11 @@ pub(crate) async fn given(
     }
     let hears = match words.via {
         Via::Thread(parent) => {
-            let helpers = here.is_some()
-                && !super::remote::is_remote(service, &main)
-                && lets_work(here).await;
+            let lets = match lets_work(here).await {
+                Ok(lets) => lets,
+                Err(refused) => return Some(Err(refused.said().into())),
+            };
+            let helpers = here.is_some() && !super::remote::is_remote(service, &main) && lets;
             let opened = beside(
                 &bosses,
                 service,
@@ -455,7 +457,8 @@ pub(crate) struct Waited {
 /// Gives the person's `words`, which `waited`, to `c`, which its boss runs
 /// as one conversation ([`take_after`]), their go-on lifting what holds it
 /// back the first time they are kept when its boss is of this hub's Desk
-/// (`crew`): else what they are answered with.
+/// (`crew`): else what they are answered with. From a phone that may do
+/// nothing now, they aren't given.
 pub(crate) async fn spoke_after(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
@@ -464,11 +467,13 @@ pub(crate) async fn spoke_after(
     words: Words<'_>,
     waited: Waited,
 ) -> Result<(), String> {
+    let lets = lets_work(crew)
+        .await
+        .map_err(|refused| refused.said().to_string())?;
     if let Some(crew) = crew {
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let lets = lets_work(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -490,12 +495,13 @@ pub(crate) async fn spoke_after(
 
 /// Whether the person's words may let work go on, lifting what holds a
 /// boss back or starting a helper: a phone's do only while that phone may
-/// run things, when its boss is of this hub's Desk (`crew`).
-async fn lets_work(crew: Option<&CrewHub>) -> bool {
+/// run things, when its boss is of this hub's Desk (`crew`). An error says
+/// why that phone may do nothing at all.
+async fn lets_work(crew: Option<&CrewHub>) -> Result<bool, PhoneRefused> {
     match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
+        (None, _) => Ok(true),
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await,
+        (Some(_), None) => Ok(false),
     }
 }
 

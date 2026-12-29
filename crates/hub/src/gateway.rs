@@ -4964,9 +4964,10 @@ pub(crate) fn chat_progress_to_broadcast(
         }
         ChatProgress::Route { line } => Some(BroadcastMessage::route(session_id, line)),
         ChatProgress::Done { .. } => None,
-        ChatProgress::Error { message } => {
-            Some(BroadcastMessage::new(session_id, "error", message))
-        }
+        ChatProgress::Error { message, about } => Some(BroadcastMessage {
+            id: about,
+            ..BroadcastMessage::new(session_id, "error", message)
+        }),
         ChatProgress::RateLimited { wait_secs, attempt } => Some(BroadcastMessage::new(
             session_id,
             "rate_limited",

@@ -173,6 +173,9 @@ pub struct Heard {
 #[derive(Debug, Clone, Default)]
 pub struct HeardLog {
     heard: Arc<Mutex<Vec<Heard>>>,
+    untaken: Untaken,
+    /// Whether the turn may have a message, by its id, of those looked at.
+    lets: Arc<Mutex<HashMap<String, bool>>>,
     kept: Arc<Kept>,
 }
 
@@ -223,6 +226,13 @@ impl Untaken {
         waiting.drain(..taken);
     }
 
+    fn without(&self, id: &str) {
+        let is = |heard: &Heard| heard.external_id.as_deref() == Some(id);
+        self.0
+            .lock()
+            .retain(|heard| !heard.as_ref().is_some_and(is));
+    }
+
     /// The person's words waiting on the turn now, oldest first.
     pub fn waiting(&self) -> Vec<Heard> {
         self.0.lock().iter().flatten().cloned().collect()
@@ -250,6 +260,28 @@ impl HeardLog {
     fn ids(&self) -> Vec<String> {
         let heard = self.heard.lock();
         heard.iter().filter_map(|h| h.external_id.clone()).collect()
+    }
+
+    /// What has arrived so far.
+    pub fn so_far(&self) -> Vec<Heard> {
+        self.heard.lock().clone()
+    }
+
+    /// Notes whether the turn may have the message `id`. One it may not is
+    /// no longer among what arrived, nor among what waits on the turn.
+    pub fn judged(&self, id: &str, lets: bool) {
+        let mut heard = self.heard.lock();
+        self.lets.lock().insert(id.to_string(), lets);
+        if !lets {
+            heard.retain(|h| h.external_id.as_deref() != Some(id));
+            self.untaken.without(id);
+        }
+    }
+
+    /// Whether the turn may have the message `id`, as last noted
+    /// ([`Self::judged`]).
+    pub fn lets(&self, id: &str) -> Option<bool> {
+        self.lets.lock().get(id).copied()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -517,7 +549,7 @@ impl LiveTurns {
             inject,
             opening: opening.map(Arc::from),
             heard: heard.clone(),
-            untaken: Untaken::default(),
+            untaken: heard.untaken.clone(),
             desk: desk.map(|desk| {
                 Arc::new(DeskLive {
                     place: desk.turn.place.clone(),
@@ -574,6 +606,12 @@ impl LiveTurns {
             .get(session_id)
             .map(|entry| entry.heard.ids())
             .unwrap_or_default()
+    }
+
+    /// What the turn live for `session_id` on this instance has heard.
+    pub fn heard(&self, session_id: &str) -> Option<HeardLog> {
+        let turns = self.turns.lock();
+        turns.get(session_id).map(|entry| entry.heard.clone())
     }
 
     /// Once the turn live now for `session_id` on this instance ends: at
@@ -971,6 +1009,54 @@ mod tests {
             Applied::Injected,
             "a stale unregister does not evict the live turn"
         );
+    }
+
+    /// Once a live turn's inbox is closed, a follow-up isn't taken: what the
+    /// turn heard is what came before.
+    #[tokio::test]
+    async fn a_closed_inbox_takes_no_more_follow_ups() {
+        let turns = LiveTurns::new("allan");
+        let (_turn, inbox) = begin(&turns, "s1").await;
+        let first = turns.apply("s1", follow_up("and main")).await;
+        assert_eq!(first, Applied::Injected);
+        let heard = inbox.heard.clone().unwrap();
+        drop(inbox);
+        let late = turns.apply("s1", follow_up("and docs")).await;
+        assert_eq!(late, Applied::NotLive);
+        let heard: Vec<_> = heard.take().into_iter().map(|h| h.text).collect();
+        assert_eq!(heard, ["and main"]);
+    }
+
+    /// A message the turn may not have is neither heard nor waiting, and
+    /// what waits is still counted off in order.
+    #[tokio::test]
+    async fn a_message_the_turn_may_not_have_leaves_what_it_heard_and_what_waits() {
+        let turns = LiveTurns::new("allan");
+        let (turn, inbox) = begin(&turns, "s1").await;
+        for id in ["c-1", "c-2", "c-3"] {
+            let said = InjectedMessage::UserMessage {
+                text: format!("said as {id}"),
+                user: "u1".into(),
+                external_id: Some(id.into()),
+            };
+            let taken = turns.apply("s1", Control::Inject(said)).await;
+            assert_eq!(taken, Applied::Injected);
+        }
+        let log = turns.heard("s1").expect("live");
+        assert_eq!(log.lets("c-2"), None);
+        log.judged("c-1", true);
+        log.judged("c-2", false);
+        assert_eq!(
+            (log.lets("c-1"), log.lets("c-2")),
+            (Some(true), Some(false))
+        );
+        turn.watch()
+            .note(&ProgressEvent::InjectedMessage { count: 1 });
+        let ids = |heard: Vec<Heard>| -> Vec<_> {
+            heard.into_iter().filter_map(|h| h.external_id).collect()
+        };
+        assert_eq!(ids(turn.untaken().waiting()), ["c-3"]);
+        assert_eq!(ids(inbox.heard.unwrap().take()), ["c-1", "c-3"]);
     }
 
     #[tokio::test]

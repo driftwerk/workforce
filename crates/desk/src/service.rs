@@ -1039,6 +1039,11 @@ struct State {
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
+    /// When the app last said its window is in front of the person
+    /// (`/api/desk/presence`); none once it said it isn't. Only Desk's main
+    /// window says so (a detached grid's window doesn't, nor does a phone),
+    /// and the last to say wins.
+    attended_at: Option<DateTime<Utc>>,
     /// This computer's Codex plan as Desk last read it.
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
@@ -6864,7 +6869,7 @@ impl Desk {
                         .await;
                 }
                 self.claude_ended(r.id);
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };

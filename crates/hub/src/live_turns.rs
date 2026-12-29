@@ -39,10 +39,12 @@ impl Conducted {
             .collect(),
             Ending::Finished(Err(e)) => vec![ChatProgress::Error {
                 message: format!("Agent error: {e}"),
+                about: None,
             }],
             Ending::Stopped => Vec::new(),
             Ending::Failed(e) => vec![ChatProgress::Error {
                 message: format!("Agent task failed: {e}"),
+                about: None,
             }],
         }
     }

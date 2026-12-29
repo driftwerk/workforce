@@ -90,6 +90,7 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
+pub(crate) mod phone_intake;
 pub(crate) mod phone_said;
 pub(crate) mod phone_words;
 mod picture;

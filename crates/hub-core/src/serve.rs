@@ -153,6 +153,18 @@ pub fn save_refreshing_archiving(
     })
 }
 
+/// [`save_refreshing_archiving`] of what a turn that kept nothing leaves,
+/// which no one gives again: a busy pool is waited out as at a turn's end.
+pub fn save_left_archiving(
+    sessions: &Arc<dyn workforce_common::session::SessionStore>,
+    session: &mut workforce_common::session::Session,
+    archive: impl std::ops::RangeBounds<usize>,
+) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
+    saved_with(session, archive, |session| {
+        sessions.save_turn_end(session, &[])
+    })
+}
+
 /// `session` saved by `save`, and its messages in `archive` before it as it
 /// holds them after: a save merged into another write puts what was stored
 /// ahead of them, and leaves out any that write took out.
