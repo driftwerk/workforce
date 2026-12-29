@@ -462,8 +462,9 @@ impl PlanGuard {
 
     /// Whether the freshest reading of `login`'s plan, from any instance,
     /// was taken after `noted` with room at `now` in every plan window, one
-    /// whose reset passed since begun again ([`usage::Window::as_of`]): what
-    /// ends a cooldown whose refusal was heard at `noted`. A ChatGPT
+    /// whose reset passed [`usage::RESET_GRACE`] ago begun again, as reads
+    /// wait for the provider: what ends a cooldown whose refusal was heard
+    /// at `noted`. A ChatGPT
     /// workspace's members each have limits of their own, so only the
     /// login's own readings say.
     pub fn room_since(&self, login: &Login, noted: DateTime<Utc>, now: DateTime<Utc>) -> bool {
@@ -471,8 +472,9 @@ impl PlanGuard {
             Credential::ChatGpt(_) => vec![login_key(login)],
             Credential::Token(_) | Credential::Pooled(_) => Self::keys_of(login),
         };
+        let settled = now - usage::RESET_GRACE;
         self.freshest(&keys)
-            .is_some_and(|book| book.at > noted && has_room(&usage::as_of(&book.windows, now)))
+            .is_some_and(|book| book.at > noted && has_room(&usage::as_of(&book.windows, settled)))
     }
 
     /// Where `login`'s plan stands at `now`: its fullest live window, if it

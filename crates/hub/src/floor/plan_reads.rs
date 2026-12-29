@@ -143,9 +143,10 @@ fn unread(error: &UsageError) -> Unread {
 }
 
 /// What reading the login named `name` found, as Check now says it at
-/// `now`: a window past its reset as begun again.
+/// `now`: a window whose reset passed [`usage::RESET_GRACE`] ago as begun
+/// again, as reads wait for the provider.
 fn check(name: String, read: Result<Vec<Window>, Unread>, now: DateTime<Utc>) -> UsageCheck {
-    let read = read.map(|windows| usage::as_of(&windows, now));
+    let read = read.map(|windows| usage::as_of(&windows, now - usage::RESET_GRACE));
     let (state, said, until) = match &read {
         Err((state, why)) => (*state, format!("{name} couldn't be read: {why}"), None),
         Ok(windows) if has_room(windows) => (
@@ -705,6 +706,16 @@ mod tests {
                 Some(reset),
                 "ChatGPT plan · agents is full: 5-hour 100%, weekly 40%"
             )
+        );
+        let on_the_reset = check(
+            "ChatGPT plan · agents".into(),
+            Ok(vec![window(100.0, 300, Some(reset))]),
+            reset,
+        );
+        assert_eq!(
+            on_the_reset.state,
+            CheckState::Full,
+            "a moment for the provider first"
         );
         let reset_since = check(
             "ChatGPT plan · agents".into(),

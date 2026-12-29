@@ -41,12 +41,11 @@ pub struct Window {
 }
 
 impl Window {
-    /// The window as it stands at `now`: once its reset passed
-    /// [`RESET_GRACE`] ago it has begun again, nothing known used in it
-    /// until it is read again. Its reset is kept, so a reader can tell it
-    /// reset since it was read.
+    /// The window as it stands at `now`: once its reset has passed it has
+    /// begun again, nothing known used in it until it is read again. Its
+    /// reset is kept, so a reader can tell it reset since it was read.
     pub fn as_of(&self, now: DateTime<Utc>) -> Window {
-        match self.resets_at.is_some_and(|r| r + RESET_GRACE <= now) {
+        match self.resets_at.is_some_and(|r| r <= now) {
             true => Window {
                 used_percent: 0.0,
                 ..self.clone()
@@ -602,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_past_its_reset_and_its_grace_reads_as_begun_again() {
+    fn a_window_past_its_reset_reads_as_begun_again() {
         let now = DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
             .unwrap()
             .to_utc();
@@ -611,7 +610,7 @@ mod tests {
             resets_at: resets,
             minutes: FIVE_HOUR,
         };
-        let passed = Some(now - RESET_GRACE);
+        let passed = Some(now - chrono::TimeDelta::minutes(1));
         let ahead = Some(now + chrono::TimeDelta::minutes(1));
         assert_eq!(
             as_of(&[w(100.0, passed), w(70.0, ahead), w(40.0, None)], now),
@@ -619,8 +618,8 @@ mod tests {
         );
         assert_eq!(
             w(90.0, Some(now)).as_of(now),
-            w(90.0, Some(now)),
-            "on the reset, a moment for the provider first"
+            w(0.0, Some(now)),
+            "on the reset"
         );
     }
 
