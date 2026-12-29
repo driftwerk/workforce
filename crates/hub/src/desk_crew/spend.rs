@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde_json::{json, Value};
-use workforce_common::usage::{account_key, LoginRef, PlanKind, Reading, Window};
+use workforce_common::usage::{account_key, as_of, LoginRef, PlanKind, Reading, Window};
 use workforce_desk::engine::{Engine, SignIn};
 use workforce_desk::ledger::{Period, SpendBy, SpendRow, SpendView, Totals};
 use workforce_desk::ledger_store::Filter;
@@ -237,8 +237,8 @@ impl CrewHub {
     }
 
     /// This computer's latest reading of the Claude plan it is signed in
-    /// to, and what Desk's sessions on that account spent in each window it
-    /// reports. None where the account can't be matched to a reading.
+    /// to, a window past its reset as begun again, and what Desk's sessions
+    /// on that account spent in each window it reports. None where the account can't be matched to a reading.
     async fn claude_windows(
         &self,
         now: DateTime<Utc>,
@@ -266,6 +266,10 @@ impl CrewHub {
         };
         let Some(reading) = reading else {
             return Ok((None, Vec::new()));
+        };
+        let reading = Reading {
+            windows: as_of(&reading.windows, now),
+            ..reading
         };
         let mut windows = Vec::new();
         for w in &reading.windows {

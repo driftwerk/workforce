@@ -1,11 +1,12 @@
-//! Desk reads its logins' plans itself (DW-976): an idle login that is full
-//! or nearly full and unheard of for a while, or whose reset has passed, is
-//! read with the probe a move makes ([`Desk::read_claude`]), which keeps its
-//! windows as any reading is and lifts a stop or refusal from before when it
-//! serves. A full login's probe is refused, so costs nothing. This
-//! computer's Codex is read through its own `account/rateLimits/read`.
+//! Desk reads its logins' plans itself (DW-976): an idle login unread for
+//! half an hour, one full or nearly full and unheard of for a quarter of
+//! an hour, or one whose reset has passed, is read with the probe a move
+//! makes ([`Desk::read_claude`]), which keeps its windows as any reading is
+//! and lifts a stop or refusal from before when it serves. A full login's
+//! probe is refused, so costs nothing; one with room is a one-word call.
+//! This computer's Codex is read through its own `account/rateLimits/read`.
 //! Reads that fail wait longer each time; Check now reads every login at
-//! once.
+//! once. A window past its reset is said as begun again.
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -59,7 +60,7 @@ fn opening(name: &str) -> String {
 }
 
 /// How `name` stands as `standing` and `refused` say at `now`, the windows
-/// `windows`.
+/// `windows` as they stand then.
 fn standing_check(
     kind: PlanKind,
     name: &str,
@@ -70,6 +71,7 @@ fn standing_check(
     tz: chrono_tz::Tz,
 ) -> UsageCheck {
     let named = opening(name);
+    let windows: Vec<LimitWindow> = windows.iter().map(|w| w.as_of(now)).collect();
     let (state, said, until) = match (refused, standing.full_by(now)) {
         (Some(why), _) => (
             CheckState::Refused,
@@ -473,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_read_again_only_when_nearly_full_and_after_an_answer_waits() {
+    fn codex_is_read_on_a_steady_cadence_sooner_when_nearly_full_and_after_an_answer_waits() {
         let now = Utc::now();
         let mins = chrono::Duration::minutes;
         let mut st = State::default();
@@ -498,8 +500,59 @@ mod tests {
         );
         st.codex.windows = vec![window(30.0, 300, Some(now + mins(120)))];
         assert!(
+            !Desk::read_due(&st, ReadOf::Codex, now + mins(30)),
+            "room: not yet half an hour since the answer"
+        );
+        assert!(
+            Desk::read_due(&st, ReadOf::Codex, now + mins(40)),
+            "room: half an hour since the answer"
+        );
+        st.usage_tries.insert(
+            ReadOf::Codex,
+            Tried {
+                at: now + mins(40),
+                failures: 2,
+            },
+        );
+        assert!(
             !Desk::read_due(&st, ReadOf::Codex, now + mins(60)),
-            "room: left alone"
+            "a failed read waits out its backoff"
+        );
+        assert!(Desk::read_due(&st, ReadOf::Codex, now + mins(70)));
+    }
+
+    #[test]
+    fn a_window_past_its_reset_is_said_as_begun_again() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let tz = chrono_tz::Europe::London;
+        let reset = Standing {
+            windows: vec![
+                window(100.0, 300, Some(now - mins(5))),
+                window(40.0, 10_080, Some(now + mins(600))),
+            ],
+            read_at: Some(now - mins(60)),
+            ..Default::default()
+        };
+        let c = standing_check(
+            PlanKind::Claude,
+            "work",
+            &reset,
+            None,
+            reset.windows.clone(),
+            now,
+            tz,
+        );
+        assert_eq!(
+            (c.state, c.said.as_str()),
+            (CheckState::Room, "Work has room: 5-hour 0%, weekly 40%")
+        );
+        assert_eq!(
+            c.windows,
+            [
+                window(0.0, 300, Some(now - mins(5))),
+                window(40.0, 10_080, Some(now + mins(600)))
+            ]
         );
     }
 

@@ -96,6 +96,7 @@ fn due(
     waits_until.is_none_or(|until| until <= now)
         && usage::read_due(
             kept.map(|r| r.observed_at),
+            kept.map(|r| r.observed_at),
             kept.map_or(&[], |r| &r.windows),
             cooling,
             now,
@@ -141,11 +142,13 @@ fn unread(error: &UsageError) -> Unread {
     }
 }
 
-/// What reading the login named `name` found, as Check now says it.
-fn check(name: String, read: Result<Vec<Window>, Unread>) -> UsageCheck {
+/// What reading the login named `name` found, as Check now says it at
+/// `now`: a window past its reset as begun again.
+fn check(name: String, read: Result<Vec<Window>, Unread>, now: DateTime<Utc>) -> UsageCheck {
+    let read = read.map(|windows| usage::as_of(&windows, now));
     let (state, said, until) = match &read {
         Err((state, why)) => (*state, format!("{name} couldn't be read: {why}"), None),
-        Ok(windows) if has_room(windows) => (
+        Ok(windows) if has_room(windows, now) => (
             CheckState::Room,
             format!("{name} has room: {}", windows_said(windows)),
             None,
@@ -294,7 +297,7 @@ impl PlanReads {
                     None if !self.backend.enabled() => Err(SWITCHED_OFF),
                     None => self.read(&login, now).await,
                 };
-                check(name_of(&login), read)
+                check(name_of(&login), read, now)
             })
             .buffered(AT_ONCE)
             .collect()
@@ -314,7 +317,7 @@ impl PlanReads {
         match read {
             Ok((plan, windows)) if !windows.is_empty() => {
                 login.observe_usage(plan.as_deref(), windows.clone());
-                if has_room(&windows) {
+                if has_room(&windows, now) {
                     CooldownStore::global().clear_since(&login.key, began);
                 }
                 self.waits.lock().remove(&login.key);
@@ -396,7 +399,15 @@ mod tests {
             }],
             ..stale.clone()
         };
-        assert!(!due(Some(&roomy), None, None, now), "room, left alone");
+        assert!(
+            !due(Some(&roomy), None, None, now),
+            "room, a quarter of an hour on"
+        );
+        let idle = Reading {
+            observed_at: now - usage::IDLE_READ_EVERY,
+            ..roomy.clone()
+        };
+        assert!(due(Some(&idle), None, None, now), "room, half an hour on");
         assert!(
             due(Some(&roomy), Some(now + mins(60)), None, now),
             "cooling on a call's refusal"
@@ -667,9 +678,11 @@ mod tests {
             resets_at,
             minutes,
         };
+        let now = at("2026-12-22T12:00:00Z");
         let room = check(
             "ChatGPT plan · agents".into(),
             Ok(vec![window(12.4, 300, None), window(40.0, 10_080, None)]),
+            now,
         );
         assert_eq!(room.state, CheckState::Room);
         assert_eq!(
@@ -683,6 +696,7 @@ mod tests {
                 window(100.0, 300, Some(reset)),
                 window(40.0, 10_080, None),
             ]),
+            now,
         );
         assert_eq!(
             (full.state, full.until, full.said.as_str()),
@@ -692,5 +706,21 @@ mod tests {
                 "ChatGPT plan · agents is full: 5-hour 100%, weekly 40%"
             )
         );
+        let reset_since = check(
+            "ChatGPT plan · agents".into(),
+            Ok(vec![
+                window(100.0, 300, Some(reset)),
+                window(40.0, 10_080, None),
+            ]),
+            reset,
+        );
+        assert_eq!(
+            (reset_since.state, reset_since.said.as_str()),
+            (
+                CheckState::Room,
+                "ChatGPT plan · agents has room: 5-hour 0%, weekly 40%"
+            )
+        );
+        assert_eq!(reset_since.windows[0].used_percent, 0.0);
     }
 }

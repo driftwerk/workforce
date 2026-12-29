@@ -461,17 +461,17 @@ impl PlanGuard {
     }
 
     /// Whether the freshest reading of `login`'s plan, from any instance,
-    /// was taken after `noted` with room in every plan window: what ends a
-    /// cooldown whose refusal was heard at `noted`. A ChatGPT workspace's
-    /// members each have limits of their own, so only the login's own
-    /// readings say.
-    pub fn room_since(&self, login: &Login, noted: DateTime<Utc>) -> bool {
+    /// was taken after `noted` with room at `now` in every plan window: what
+    /// ends a cooldown whose refusal was heard at `noted`. A ChatGPT
+    /// workspace's members each have limits of their own, so only the
+    /// login's own readings say.
+    pub fn room_since(&self, login: &Login, noted: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         let keys = match login.credential {
             Credential::ChatGpt(_) => vec![login_key(login)],
             Credential::Token(_) | Credential::Pooled(_) => Self::keys_of(login),
         };
         self.freshest(&keys)
-            .is_some_and(|book| book.at > noted && has_room(&book.windows))
+            .is_some_and(|book| book.at > noted && has_room(&book.windows, now))
     }
 
     /// Where `login`'s plan stands at `now`: its fullest live window, if it
@@ -693,11 +693,12 @@ impl PlanGuard {
     }
 }
 
-/// Whether `windows` have room in every window of the plan's own (a week
-/// or shorter), and say at least one.
-pub fn has_room(windows: &[Window]) -> bool {
+/// Whether `windows` have room at `now` in every window of the plan's own
+/// (a week or shorter), one past its reset begun again, and say at least
+/// one.
+pub fn has_room(windows: &[Window], now: DateTime<Utc>) -> bool {
     let plan: Vec<&Window> = windows.iter().filter(|w| w.minutes <= SEVEN_DAY).collect();
-    !plan.is_empty() && plan.iter().all(|w| w.used_percent < 100.0)
+    !plan.is_empty() && plan.iter().all(|w| w.as_of(now).used_percent < 100.0)
 }
 
 /// The key a login's readings are kept under.
@@ -1534,13 +1535,16 @@ mod tests {
         let l = login(&format!("room-since-{}", uuid::Uuid::new_v4()));
         let noted = Utc::now();
         let minutes = chrono::Duration::minutes;
-        assert!(!b.room_since(&l, noted), "nothing read");
+        assert!(!b.room_since(&l, noted, Utc::now()), "nothing read");
         a.observe(
             &l,
             &[week(40.0, "2099-11-23T09:00:00Z")],
             noted - minutes(1),
         );
-        assert!(!a.room_since(&l, noted), "read before the refusal");
+        assert!(
+            !a.room_since(&l, noted, Utc::now()),
+            "read before the refusal"
+        );
         a.observe(
             &l,
             &[week(100.0, "2099-11-23T09:00:00Z")],
@@ -1548,7 +1552,10 @@ mod tests {
         );
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
-        assert!(!fresh.room_since(&l, noted), "read since, still full");
+        assert!(
+            !fresh.room_since(&l, noted, Utc::now()),
+            "read since, still full"
+        );
         a.observe(
             &l,
             &[
@@ -1564,14 +1571,38 @@ mod tests {
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
         assert!(
-            fresh.room_since(&l, noted),
+            fresh.room_since(&l, noted, Utc::now()),
             "room in every plan window since"
         );
         assert!(
-            !fresh.room_since(&l, noted + minutes(2)),
+            !fresh.room_since(&l, noted + minutes(2), Utc::now()),
             "not taken after it"
         );
-        assert!(!has_room(&[]), "a reading of no window says nothing");
+        assert!(
+            !has_room(&[], Utc::now()),
+            "a reading of no window says nothing"
+        );
+        let full = |resets_at| Window {
+            used_percent: 100.0,
+            resets_at,
+            minutes: 300,
+        };
+        let now = Utc::now();
+        assert!(
+            has_room(&[full(Some(now - minutes(1)))], now),
+            "a full window past its reset has begun again"
+        );
+        assert!(!has_room(&[full(Some(now + minutes(1)))], now));
+        assert!(!has_room(&[full(None)], now), "full, no reset said");
+        a.observe(&l, &[full(Some(noted + minutes(4)))], noted + minutes(3));
+        assert!(
+            !a.room_since(&l, noted, noted + minutes(3)),
+            "full until its reset"
+        );
+        assert!(
+            a.room_since(&l, noted, noted + minutes(5)),
+            "its window reset since"
+        );
     }
 
     #[test]

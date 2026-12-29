@@ -40,6 +40,26 @@ pub struct Window {
     pub minutes: u32,
 }
 
+impl Window {
+    /// The window as it stands at `now`: once its reset has passed it has
+    /// begun again, nothing known used in it until it is read again. Its
+    /// reset is kept, so a reader can tell it reset since it was read.
+    pub fn as_of(&self, now: DateTime<Utc>) -> Window {
+        match self.resets_at.is_some_and(|r| r <= now) {
+            true => Window {
+                used_percent: 0.0,
+                ..self.clone()
+            },
+            false => self.clone(),
+        }
+    }
+}
+
+/// `windows` as they stand at `now` ([`Window::as_of`]).
+pub fn as_of(windows: &[Window], now: DateTime<Utc>) -> Vec<Window> {
+    windows.iter().map(|w| w.as_of(now)).collect()
+}
+
 /// A plan's windows as read at `at`, kept under `key`: a login, or the
 /// plan's account.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +78,9 @@ pub const SEVEN_DAY: u32 = 10_080;
 /// How long nothing may be heard of a full or nearly full login before its
 /// plan is read again: a provider may start its windows over early.
 pub const READ_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// How long a login with room goes unread: what is used of its plan
+/// elsewhere (another terminal, another computer) shows within it.
+pub const IDLE_READ_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// How long after a reset a login is read: the provider has begun its
 /// window again by then.
 pub const RESET_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
@@ -68,18 +91,19 @@ pub const READ_BACKOFF_MAX: chrono::TimeDelta = chrono::TimeDelta::hours(4);
 pub const NEARLY_FULL: f64 = 80.0;
 
 /// Whether a login's plan is read at `now`, last heard of at `heard`, its
-/// plan as last read `windows`, a stop on it lasting until `stopped`:
-/// nothing ever heard; a full or nearly full window, or a stop, with
+/// plan last read at `read` as `windows`, a stop on it lasting until
+/// `stopped`: nothing ever heard or read; nothing read for
+/// [`IDLE_READ_EVERY`]; a full or nearly full window, or a stop, with
 /// nothing heard for [`READ_EVERY`]; or a reset of either passed
-/// [`RESET_GRACE`] ago with nothing heard since. A login with room is left
-/// alone: its windows only empty as they reset.
+/// [`RESET_GRACE`] ago with nothing heard since.
 pub fn read_due(
     heard: Option<DateTime<Utc>>,
+    read: Option<DateTime<Utc>>,
     windows: &[Window],
     stopped: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> bool {
-    let Some(heard) = heard else {
+    let (Some(heard), Some(read)) = (heard, read) else {
         return true;
     };
     let nearly_full = || {
@@ -93,7 +117,7 @@ pub fn read_due(
         .filter_map(|w| w.resets_at)
         .chain(stopped)
         .any(|reset| reset > heard && reset + RESET_GRACE <= now);
-    (holds && now - heard >= READ_EVERY) || reset_since
+    now - read >= IDLE_READ_EVERY || (holds && now - heard >= READ_EVERY) || reset_since
 }
 
 /// How long a login waits for its next read once `failures` reads of it in
@@ -425,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_full_or_nearly_full_login_or_one_past_a_reset_is_read_again() {
+    fn a_login_is_read_on_a_steady_cadence_and_sooner_when_nearly_full_or_past_a_reset() {
         let now = DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
             .unwrap()
             .to_utc();
@@ -435,60 +459,97 @@ mod tests {
             resets_at: resets,
             minutes: FIVE_HOUR,
         };
+        let due = |heard: Option<DateTime<Utc>>, windows: &[Window], stopped| {
+            read_due(heard, heard, windows, stopped, now)
+        };
         let later = Some(now + mins(60));
-        assert!(read_due(None, &[], None, now), "nothing ever heard");
+        assert!(due(None, &[], None), "nothing ever heard");
+        assert!(
+            read_due(Some(now - mins(1)), None, &[], None, now),
+            "heard of, never read"
+        );
         let stale = Some(now - READ_EVERY);
         assert!(
-            !read_due(stale, &[w(40.0, later)], None, now),
-            "room, however long since"
+            !due(stale, &[w(40.0, later)], None),
+            "room, a quarter of an hour on"
         );
         assert!(
-            !read_due(stale, &[], None, now),
-            "heard of, no windows said"
+            !due(
+                Some(now - IDLE_READ_EVERY + mins(1)),
+                &[w(40.0, later)],
+                None
+            ),
+            "room, not yet half an hour on"
         );
+        let idle = Some(now - IDLE_READ_EVERY);
+        assert!(due(idle, &[w(40.0, later)], None), "room, half an hour on");
+        assert!(due(idle, &[], None), "no windows said, half an hour on");
         assert!(
-            read_due(stale, &[w(85.0, later)], None, now),
+            !read_due(Some(now - mins(1)), idle, &[w(40.0, later)], None, now),
+            "a call served lately says nothing of its windows"
+        );
+        assert!(!due(stale, &[], None), "heard of, no windows said");
+        assert!(
+            due(stale, &[w(85.0, later)], None),
             "nearly full, a quarter of an hour on"
         );
+        assert!(due(stale, &[w(100.0, None)], None), "full, no reset said");
         assert!(
-            read_due(stale, &[w(100.0, None)], None, now),
-            "full, no reset said"
-        );
-        assert!(
-            !read_due(Some(now - mins(5)), &[w(100.0, later)], None, now),
+            !due(Some(now - mins(5)), &[w(100.0, later)], None),
             "full, heard lately"
         );
-        assert!(read_due(stale, &[], later, now), "stopped");
+        assert!(
+            !read_due(Some(now - mins(5)), stale, &[w(100.0, later)], None, now),
+            "full, a call served on it lately"
+        );
+        assert!(due(stale, &[], later), "stopped");
         let heard = Some(now - mins(10));
         assert!(
-            read_due(heard, &[w(100.0, Some(now - mins(2)))], None, now),
+            due(heard, &[w(100.0, Some(now - mins(2)))], None),
             "its window reset two minutes ago"
         );
         assert!(
-            !read_due(
+            !due(
                 heard,
                 &[w(100.0, Some(now - chrono::TimeDelta::seconds(20)))],
-                None,
-                now
+                None
             ),
             "a moment for the provider first"
         );
         assert!(
-            !read_due(heard, &[w(30.0, Some(now - mins(2)))], None, now),
-            "a window with room reset: nothing to free"
+            !due(heard, &[w(30.0, Some(now - mins(2)))], None),
+            "a window with room reset: read on its cadence"
         );
         assert!(
-            !read_due(
-                Some(now - mins(5)),
-                &[w(100.0, Some(now - mins(8)))],
-                None,
-                now
-            ),
+            !due(Some(now - mins(5)), &[w(100.0, Some(now - mins(8)))], None),
             "heard since it reset"
         );
         assert!(
-            read_due(heard, &[], Some(now - mins(3)), now),
+            due(heard, &[], Some(now - mins(3))),
             "the reset its stop said passed"
+        );
+    }
+
+    #[test]
+    fn a_window_past_its_reset_reads_as_begun_again() {
+        let now = DateTime::parse_from_rfc3339("2026-12-22T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let w = |used: f64, resets: Option<DateTime<Utc>>| Window {
+            used_percent: used,
+            resets_at: resets,
+            minutes: FIVE_HOUR,
+        };
+        let passed = Some(now - chrono::TimeDelta::minutes(1));
+        let ahead = Some(now + chrono::TimeDelta::minutes(1));
+        assert_eq!(
+            as_of(&[w(100.0, passed), w(70.0, ahead), w(40.0, None)], now),
+            [w(0.0, passed), w(70.0, ahead), w(40.0, None)]
+        );
+        assert_eq!(
+            w(90.0, Some(now)).as_of(now),
+            w(0.0, Some(now)),
+            "on the reset"
         );
     }
 

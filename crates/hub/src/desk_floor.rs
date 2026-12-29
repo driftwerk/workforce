@@ -20,7 +20,7 @@ use uuid::Uuid;
 use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurnContext};
 use workforce_common::channels::{is_platform, DESK_CHANNEL};
 use workforce_common::subscription::{is_automated_source, split_per_user_key, SubscriptionKind};
-use workforce_common::usage::{LoginRef, PlanKind, Reading, Window};
+use workforce_common::usage::{as_of, LoginRef, PlanKind, Reading, Window};
 use workforce_core::policy::PermissionChoice;
 use workforce_desk::crew::{By, PartyKind};
 use workforce_desk::engine::{Engine, SignIns};
@@ -1416,7 +1416,8 @@ fn signed_in(keys: impl IntoIterator<Item = String>, caller: &FloorCaller) -> Ha
 }
 
 /// What `caller` is shown of their plans: their logins here, this Mac's
-/// sign-ins (`mac`, on their own hub), and each reading of theirs.
+/// sign-ins (`mac`, on their own hub), and each reading of theirs, a
+/// window past its reset as begun again.
 fn usage_of(
     readings: Vec<Reading>,
     held: &HashSet<PlanKind>,
@@ -1461,7 +1462,7 @@ fn usage_of(
                 },
                 account: r.account,
                 plan: r.plan,
-                windows: r.windows,
+                windows: as_of(&r.windows, now),
                 observed_at: r.observed_at,
             })
             .collect(),
@@ -2254,12 +2255,19 @@ mod tests {
         let mac = Reading {
             account: Some("3f1c".into()),
             plan: Some("max".into()),
-            windows: vec![Window {
-                used_percent: 62.0,
-                resets_at: Some(at),
-                minutes: 300,
-            }],
-            observed_at: at,
+            windows: vec![
+                Window {
+                    used_percent: 62.0,
+                    resets_at: Some(at + Duration::hours(3)),
+                    minutes: 300,
+                },
+                Window {
+                    used_percent: 90.0,
+                    resets_at: Some(at - Duration::hours(1)),
+                    minutes: 10_080,
+                },
+            ],
+            observed_at: at - Duration::days(1),
             ..reading(LoginRef::Mac)
         };
         let hub = Reading {
@@ -2300,8 +2308,12 @@ mod tests {
                 ],
                 "readings": [{
                     "kind": "claude", "where": "mac", "account": "3f1c", "login": null, "plan": "max",
-                    "windows": [{"usedPercent": 62.0, "resetsAt": "2026-10-29T16:42:00Z", "minutes": 300}],
-                    "observedAt": "2026-10-29T16:42:00Z"
+                    // The weekly window reset since it was read: begun again.
+                    "windows": [
+                        {"usedPercent": 62.0, "resetsAt": "2026-10-29T19:42:00Z", "minutes": 300},
+                        {"usedPercent": 0.0, "resetsAt": "2026-10-29T15:42:00Z", "minutes": 10_080}
+                    ],
+                    "observedAt": "2026-10-28T16:42:00Z"
                 }, {
                     // The hub's own login, by its key: one card a login.
                     "kind": "claude", "where": "hub", "account": null, "login": "a659", "plan": null,
