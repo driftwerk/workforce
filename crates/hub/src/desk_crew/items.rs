@@ -51,6 +51,7 @@ use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
 use crate::boss::deliver::{card_about, Subject};
+use crate::boss::store::BossStore as _;
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::questions::{self, Question};
@@ -2238,21 +2239,29 @@ impl CrewHub {
     /// for the first time in [`CHECKED_FOR`]: then it is noted, and checked
     /// against the person's instructions before it may be asked. Noted in
     /// the bosses' store, by its hash, so an ask again on another replica
-    /// is not checked twice; in this hub's memory only without one.
+    /// is not checked twice; in this hub's memory alone when it runs no
+    /// bosses, or their store failed.
     async fn first_ask_at_full(&self, matter: &str) -> bool {
-        if let Some(bosses) = self.bosses() {
-            let key = hex::encode(sha2::Sha256::digest(matter.as_bytes()));
-            match bosses.store.check_ask(&key, CHECKED_FOR).await {
-                Ok(first) => return first,
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "an ask at Act fully wasn't noted as checked: noted in this hub only")
-                }
-            }
+        let key = hex::encode(sha2::Sha256::digest(matter.as_bytes()));
+        let kept = match self.bosses() {
+            Some(bosses) => bosses
+                .store
+                .check_ask(&key, CHECKED_FOR)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "an ask at Act fully wasn't noted as checked: noted in this hub only");
+                })
+                .ok(),
+            None => None,
+        };
+        match kept {
+            Some(first) => first,
+            None => self
+                .asks_checked
+                .check_ask(&key, CHECKED_FOR)
+                .await
+                .unwrap_or(true),
         }
-        let now = Utc::now();
-        let mut checked = self.asks_checked.lock();
-        checked.retain(|_, at| (now - *at).to_std().is_ok_and(|age| age < CHECKED_FOR));
-        checked.insert(matter.to_string(), now).is_none()
     }
 
     /// The person's standing orders to `boss` that bear on `session`, as a

@@ -3,6 +3,7 @@
 //! pending notices oldest first, and given what arrives while it runs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
 use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy, WorkItem};
+use super::work::waits;
 use super::{roundup, work, Bosses};
 use crate::agent_turn::kept::OwedAgain;
 use crate::notices::promises::open_lines;
@@ -902,68 +904,74 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
-        self.release(c, &turn, &batch).await;
         turn.began_at(store.now().await?);
-        turn.lays_out(None, words);
-        turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
-        if let Some(len) = boarded {
-            turn.carries_board(len);
-        }
-        timing.begins(&turn);
-        let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timing.ends(how(&ended));
-        if !matches!(ended, Ended::Kept { .. }) {
-            self.unrelease(c, &turn).await;
-            if self.retired_now(c).await? {
+        self.release(c, &turn, &batch, turn.id()).await;
+        let kept = AtomicBool::new(false);
+        let turned = Box::pin(async {
+            turn.lays_out(None, words);
+            turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
+            if let Some(len) = boarded {
+                turn.carries_board(len);
+            }
+            timing.begins(&turn);
+            let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
+            timing.ends(how(&ended));
+            kept.store(matches!(ended, Ended::Kept { .. }), Ordering::Relaxed);
+            if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
                 return Ok(true);
             }
-        }
-        Ok(match &ended {
-            Ended::Kept { closing, .. } => {
-                let stopped = self.closed(c, &turn, closing, gives, work, until).await?;
-                let after = self.hands.context(c).await?;
-                self.hands
-                    .keep_context(c, &Held::kept(&after, given))
-                    .await?;
-                store.set_reseed(c.id, after != mark).await?;
-                if store.succeeded(c.id).await? >= SAY_FAILING_AT {
+            Ok(match &ended {
+                Ended::Kept { closing, .. } => {
+                    let stopped = self.closed(c, &turn, closing, gives, work, until).await?;
+                    let after = self.hands.context(c).await?;
                     self.hands
-                        .say(
-                            c,
-                            Word {
-                                text: "Back: I'm running again.".into(),
-                                thread: None,
-                                saying: Saying::Stopped,
-                                event: format!("back:{}", turn.id()),
-                            },
-                        )
-                        .await;
+                        .keep_context(c, &Held::kept(&after, given))
+                        .await?;
+                    store.set_reseed(c.id, after != mark).await?;
+                    if store.succeeded(c.id).await? >= SAY_FAILING_AT {
+                        self.hands
+                            .say(
+                                c,
+                                Word {
+                                    text: "Back: I'm running again.".into(),
+                                    thread: None,
+                                    saying: Saying::Stopped,
+                                    event: format!("back:{}", turn.id()),
+                                },
+                            )
+                            .await;
+                    }
+                    if let Err(e) = super::channels::settle(&self.bosses, c).await {
+                        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
+                    }
+                    self.left_unserved(c, &turn).await;
+                    self.left_released(c, &turn, true).await;
+                    if !stopped {
+                        self.carry_on(c).await;
+                    }
+                    true
                 }
-                if let Err(e) = super::channels::settle(&self.bosses, c).await {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the channels whose work closed weren't marked done");
+                Ended::Stopped => {
+                    self.stopped(c).await?;
+                    super::helpers::is_helper(c)
                 }
-                match stopped {
-                    true => self.unrelease(c, &turn).await,
-                    false => self.carry_on(c, &turn).await,
+                Ended::Cut | Ended::Unrun => false,
+                Ended::Stalled => self.stalled(c, &turn).await?,
+                // A turn refused for a spent plan pauses until its reset, said as
+                // that, never as failing.
+                Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {
+                    false
                 }
-                true
-            }
-            Ended::Stopped => {
-                self.stopped(c).await?;
-                super::helpers::is_helper(c)
-            }
-            Ended::Cut | Ended::Unrun => false,
-            Ended::Stalled => self.stalled(c, &turn).await?,
-            // A turn refused for a spent plan pauses until its reset, said as
-            // that, never as failing.
-            Ended::Failed(_) if matches!(self.hands.before_round(c).await, Ok(Round::Held)) => {
-                false
-            }
-            Ended::Failed(error) => {
-                self.failed(c, error).await?;
-                super::helpers::is_helper(c)
-            }
+                Ended::Failed(error) => {
+                    self.failed(c, error).await?;
+                    super::helpers::is_helper(c)
+                }
+            })
         })
+        .await;
+        self.left_released(c, &turn, kept.load(Ordering::Relaxed))
+            .await;
+        turned
     }
 
     /// Whether `c` was retired since it was read: how its turn ended is let
@@ -1036,6 +1044,7 @@ impl Runner {
                         .await?
                 }
                 Ended::Kept { .. } | Ended::Unrun => {
+                    self.untaken(c, turn, id).await;
                     let untaken = &turn.given_in(&given_as(id));
                     self.landed(until, "withdraw", move || async move {
                         work::asks::untaken(store, c, untaken).await?;
@@ -1190,50 +1199,70 @@ impl Runner {
             .await;
     }
 
-    /// Hears, for `turn` of `c`, the end of the work `given` tells
-    /// ([`work::asks::work_ended`]): before it runs, so what it tells the
-    /// person settles the asks it releases. Those not released come back
-    /// when they were due.
-    async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) {
-        match work::asks::work_ended(self.bosses.store.as_ref(), c, given).await {
-            Ok(released) => turn.released(released),
+    /// Hears, for `turn` of `c`, the end of the work `given` as `give`
+    /// tells ([`waits::work_ended`]): before it runs, so what it tells the
+    /// person settles the requests it releases. Those not released come
+    /// back when they were due.
+    async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice], give: &str) {
+        match waits::work_ended(self.bosses.store.as_ref(), c, given, give).await {
+            Ok(released) => turn.release_to(released),
             Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks waiting on work a turn heard end weren't released");
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests waiting on work a turn heard end weren't released");
             }
         }
     }
 
-    /// Puts back to wait on their work the asks released for `turn` of `c`,
-    /// which was never kept ([`work::asks::unrelease`]).
-    async fn unrelease(&self, c: &Conversation, turn: &BossTurn) {
-        let released = turn.released_asks();
-        if let Err(e) = work::asks::unrelease(self.bosses.store.as_ref(), &released).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't put back to wait on it: they come back when due");
-        }
-    }
-
-    /// Leaves `c`'s work list owing what its kept `turn` left undone: the
-    /// asks released for it settled by what it told the person
-    /// ([`work::asks::settle`]), and the rest
-    /// as [`work::asks::after_turn`] has it; and gives up on each ask the
-    /// boss stalled on.
-    async fn carry_on(&self, c: &Conversation, turn: &BossTurn) {
-        if c.child.is_none() {
-            self.hands.keep_up(c).await;
+    /// Settles the requests released for `turn` of `c` by what it told the
+    /// person ([`waits::settle`]), when it was `kept`; else puts back to
+    /// wait on their work those it was given them in ([`waits::unrelease`]).
+    async fn left_released(&self, c: &Conversation, turn: &BossTurn, kept: bool) {
+        let released = turn.take_released(|_| true);
+        if released.is_empty() {
+            return;
         }
         let store = self.bosses.store.as_ref();
-        let settled = async {
+        let left = async {
+            if !kept {
+                return waits::unrelease(store, &released).await;
+            }
             let now = store.now().await?;
-            for ask in work::asks::settle(store, c, &turn.released_asks()).await? {
+            for ask in waits::settle(store, &released).await? {
                 super::reply::closed_as_replied(&self.bosses, c, ask, now).await?;
             }
             eyre::Ok(())
         };
-        if let Err(e) = settled.await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't settled: they come back to it");
+        if let Err(e) = left.await {
+            tracing::warn!(conversation = %c.id, kept, error = %format!("{e:#}"), "the requests a turn heard the work of end weren't settled: they come back when due");
         }
-        let asks = work::asks::after_turn(store, c).await;
-        self.give_up(c, asks).await;
+    }
+
+    /// Lets go of the work kept `turn` of `c` set going for the requests it
+    /// was not tied to and never replied to ([`waits::unserved`]).
+    async fn left_unserved(&self, c: &Conversation, turn: &BossTurn) {
+        let store = self.bosses.store.as_ref();
+        if let Err(e) = waits::unserved(store, turn.begun(), &turn.take_working()).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests a turn set work going beside weren't let go of it: they come back once it ends");
+        }
+    }
+
+    /// Puts back to wait on their work the requests released for `turn` of
+    /// `c` by `give`, which it never took ([`waits::unrelease`]).
+    async fn untaken(&self, c: &Conversation, turn: &BossTurn, give: &str) {
+        let released = turn.take_released(|r| r.give == give);
+        if let Err(e) = waits::unrelease(self.bosses.store.as_ref(), &released).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests a give never taken released weren't put back to wait on their work: they come back when due");
+        }
+    }
+
+    /// Leaves `c`'s work list owing what its kept turn left undone, as
+    /// [`work::asks::after_turn`] has it, and gives up on each ask the boss
+    /// stalled on.
+    async fn carry_on(&self, c: &Conversation) {
+        if c.child.is_none() {
+            self.hands.keep_up(c).await;
+        }
+        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c).await;
+        Box::pin(self.give_up(c, asks)).await;
     }
 
     /// Tells `c`'s person of each of `asks` the boss is given up on, where
@@ -1494,6 +1523,7 @@ impl Runner {
         );
         turn.followed_up(&given_as(&give), &batch);
         turn.lays_out(Some(&given_as(&give)), words);
+        self.release(&c, &turn, &batch, &give).await;
         let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
         tracing::info!(
             target: super::TIMING,
@@ -1505,11 +1535,9 @@ impl Runner {
             "a boss turn was followed up"
         );
         match taken {
-            true => {
-                self.release(&c, &turn, &batch).await;
-                gives.follow_ups.push(give);
-            }
+            true => gives.follow_ups.push(give),
             false => {
+                self.untaken(&c, &turn, &give).await;
                 store.withdraw(id, &give).await?;
             }
         }

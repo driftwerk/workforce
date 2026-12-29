@@ -319,9 +319,9 @@ pub struct CrewHub {
     /// turn's reply then isn't also kept as a question of its own.
     asked_person: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The asks at Act fully already checked against the person's own
-    /// instructions, by boss and matter, and when: only without the
-    /// bosses' store, which keeps them for every replica.
-    asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// instructions, when the bosses' store can't keep them for every
+    /// replica.
+    asks_checked: crate::boss::store::MemoryBossStore,
     /// The boss turns, by key, that gave a session an instruction having
     /// read outside content, and what they had read: their instructions in
     /// the live picture carry it (`picture_parts`).
@@ -1147,7 +1147,7 @@ impl CrewHub {
             quiet_ends: Mutex::default(),
             turns_begun: std::sync::atomic::AtomicU64::default(),
             asked_person: Mutex::default(),
-            asks_checked: Mutex::default(),
+            asks_checked: crate::boss::store::MemoryBossStore::default(),
             armed_instructions: Mutex::default(),
             turn_acts: Mutex::default(),
             person_turns: Mutex::default(),

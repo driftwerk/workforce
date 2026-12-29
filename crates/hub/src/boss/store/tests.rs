@@ -100,6 +100,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -1058,14 +1059,14 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     let past = exact(Utc::now() - minutes(1));
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert!(
-        !store.carry(ask.id, exact(Utc::now())).await.unwrap(),
+        !store.carry(ask.id, None, exact(Utc::now())).await.unwrap(),
         "owed once until taken"
     );
     let later = store.add_item(&item(c, "Later", 1)).await.unwrap();
     store
-        .carry(later.id, exact(Utc::now() + minutes(30)))
+        .carry(later.id, None, exact(Utc::now() + minutes(30)))
         .await
         .unwrap();
     let owed = store.carried_items(10).await.unwrap();
@@ -1099,7 +1100,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         "the boss's edits never touch how often it came back"
     );
 
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert_eq!(store.fire_carry(ask.id, past, None).await.unwrap(), None);
     let let_be = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(
@@ -1109,7 +1110,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
     );
 
     let left = store.add_item(&item(c, "Left", 2)).await.unwrap();
-    assert!(store.carry(left.id, past).await.unwrap());
+    assert!(store.carry(left.id, None, past).await.unwrap());
     let (at, why) = (exact(Utc::now()), "the person: they were told");
     assert!(
         !store.leave_to_person(left.id, at, why).await.unwrap(),
@@ -1141,7 +1142,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(
-        !store.carry(ask.id, past).await.unwrap(),
+        !store.carry(ask.id, None, past).await.unwrap(),
         "a closed item never comes back"
     );
     let elsewhere = conversation(store, &unique("sam"), "main").await.id;

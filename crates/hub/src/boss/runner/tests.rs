@@ -1360,7 +1360,7 @@ async fn comes_due(store: &dyn BossStore, id: Uuid) {
     let owed = ask.carry_at.expect("owed back to the boss");
     store.fire_carry(ask.id, owed, None).await.unwrap();
     store
-        .carry(ask.id, Utc::now() - chrono::Duration::seconds(1))
+        .carry(ask.id, None, Utc::now() - chrono::Duration::seconds(1))
         .await
         .unwrap();
 }

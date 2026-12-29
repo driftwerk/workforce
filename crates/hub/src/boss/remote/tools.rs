@@ -23,6 +23,7 @@ use crate::boss::roundup;
 use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::updates::{self, Kept};
+use crate::boss::work::waits::{self, Going};
 use crate::boss::work::{self, WorkTool};
 use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
@@ -245,14 +246,24 @@ impl RemoteTool {
             } => {
                 let c = self.conversation().await?;
                 let told = Telling {
-                    text,
+                    text: text.clone(),
                     kind,
                     done,
                     named: &[],
                     answer: None,
                     about: about.as_deref(),
                 };
-                tell(state, self.store.as_ref(), &c, told).await
+                let posted = tell(state, self.store.as_ref(), &c, told).await?;
+                let tell = waits::Tell {
+                    text: &text,
+                    names: &[],
+                    about: about.as_deref(),
+                    kind,
+                    done,
+                    place: None,
+                };
+                waits::told(self.store.as_ref(), &c, &tell).await;
+                Ok(posted)
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
@@ -300,9 +311,28 @@ impl RemoteTool {
             .ok_or("That isn't one of this group's engines: crew.sessions names them.")?;
         let result = state
             .uplinks
-            .reach(state, self.call(link.link_id, tool, input))
+            .reach(state, self.call(link.link_id, tool, input.clone()))
             .await
             .map_err(|u| unreached(&engine, u))?;
+        let going = result
+            .as_ref()
+            .ok()
+            .filter(|done| merge::status(done) == "ok")
+            .and_then(|done| {
+                let body = match &done["body"] {
+                    Value::String(said) => serde_json::from_str(said).unwrap_or_default(),
+                    body => body.clone(),
+                };
+                Going::by_call(tool, &input, &body, Some(engine.as_str()))
+            });
+        if going.is_some() {
+            match self.conversation().await {
+                Ok(c) => waits::set_going(self.store.as_ref(), &c, going).await,
+                Err(why) => {
+                    tracing::warn!(%why, "the requests a session was set to work for weren't left waiting on it")
+                }
+            }
+        }
         Ok(merge::answer(&engine, result))
     }
 

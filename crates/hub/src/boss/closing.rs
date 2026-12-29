@@ -26,7 +26,7 @@ use workforce_common::session::{
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind, WorkItem};
-use super::work::asks;
+use super::work::{asks, waits};
 use crate::desk_crew::conversing::{route, Call};
 use crate::hub_core::live_turns::Heard as LiveHeard;
 use crate::live_turns::{Beat, Handover};
@@ -104,10 +104,13 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
-    /// The asks whose work it heard end, released for it to answer
-    /// ([`asks::work_ended`]): shared with the turn given to answer for it,
-    /// whose follow-ups may hear more.
-    released: Arc<Mutex<Vec<asks::Released>>>,
+    /// The person's requests whose work it heard end ([`waits::work_ended`]),
+    /// those it left waiting on work it set going ([`waits::set_going`]),
+    /// and those come back to carry on it was given: shared with the turn
+    /// given to answer for it.
+    released: Arc<Mutex<Vec<waits::Released>>>,
+    working: Arc<Mutex<Vec<waits::Working>>>,
+    carried_on: Arc<Mutex<Vec<Uuid>>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -241,6 +244,8 @@ impl BossTurn {
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
             released: Arc::default(),
+            working: Arc::default(),
+            carried_on: Arc::default(),
         }
     }
 
@@ -257,6 +262,8 @@ impl BossTurn {
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
             released: Arc::clone(&unanswered.released),
+            working: Arc::clone(&unanswered.working),
+            carried_on: Arc::clone(&unanswered.carried_on),
             ..Self::bare(id)
         })
     }
@@ -632,6 +639,19 @@ impl BossTurn {
         if given.iter().any(super::inbox::beside) {
             self.beside.lock().push(follow_up.map(str::to_string));
         }
+        self.carried_on.lock().extend(
+            given
+                .iter()
+                .filter(|n| n.notice.kind == NoticeKind::CarryOn)
+                .filter_map(|n| {
+                    n.notice
+                        .about
+                        .as_deref()?
+                        .strip_prefix("item:")?
+                        .parse()
+                        .ok()
+                }),
+        );
     }
 
     /// Notes what the turn says between its calls from `event`, one of its
@@ -820,19 +840,14 @@ impl BossTurn {
         *self.begun.lock() = at;
     }
 
-    /// When it began, as [`Self::began_at`] noted it.
-    pub(crate) fn begun(&self) -> DateTime<Utc> {
-        *self.begun.lock()
-    }
-
-    /// Notes `asks`, released for it to answer as it heard their work end.
-    pub(crate) fn released(&self, asks: Vec<asks::Released>) {
+    /// Notes `asks`, whose work it heard end.
+    pub(crate) fn release_to(&self, asks: Vec<waits::Released>) {
         self.released.lock().extend(asks);
     }
 
     /// Notes those of the asks released for it that `answered` names as
     /// answered by what it told the person.
-    pub(crate) fn told_released(&self, answered: &[Uuid]) {
+    pub(crate) fn answers_released(&self, answered: &[Uuid]) {
         self.released
             .lock()
             .iter_mut()
@@ -840,9 +855,43 @@ impl BossTurn {
             .for_each(|r| r.answered = true);
     }
 
-    /// The asks released for it to answer ([`Self::released`]).
-    pub(crate) fn released_asks(&self) -> Vec<asks::Released> {
+    /// The asks released for it ([`Self::release_to`]).
+    pub(crate) fn released_asks(&self) -> Vec<waits::Released> {
         self.released.lock().clone()
+    }
+
+    /// Takes the asks released for it that `of` picks, to settle or put
+    /// back once.
+    pub(crate) fn take_released(
+        &self,
+        of: impl Fn(&waits::Released) -> bool,
+    ) -> Vec<waits::Released> {
+        let mut released = self.released.lock();
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *released)
+            .into_iter()
+            .partition(|r| of(r));
+        *released = kept;
+        taken
+    }
+
+    /// Notes a request it left waiting on work it set going.
+    pub(crate) fn set_to_work(&self, working: waits::Working) {
+        self.working.lock().push(working);
+    }
+
+    /// Takes the requests it left waiting on work it set going.
+    pub(crate) fn take_working(&self) -> Vec<waits::Working> {
+        std::mem::take(&mut *self.working.lock())
+    }
+
+    /// When it began, as [`Self::began_at`] noted it.
+    pub(crate) fn begun(&self) -> DateTime<Utc> {
+        *self.begun.lock()
+    }
+
+    /// The person's requests come back to carry on that it was given.
+    pub(crate) fn carried_on(&self) -> Vec<Uuid> {
+        self.carried_on.lock().clone()
     }
 
     /// Whether it replied to `ask`, or closed it: either since it began.

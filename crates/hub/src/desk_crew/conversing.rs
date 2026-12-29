@@ -37,6 +37,7 @@ use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation, PauseWhy, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
+use crate::boss::work::waits::{self, Going};
 use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{
@@ -757,6 +758,14 @@ impl CrewHub {
                     }
                 }
                 let done = done?;
+                if let Some(bosses) = self.bosses() {
+                    let going = match started {
+                        Some(s) => Going::of(&s.to_string(), None, true),
+                        None => set_to_work(&prepared.action)
+                            .and_then(|s| Going::of(&s.to_string(), None, false)),
+                    };
+                    waits::set_going(bosses.store.as_ref(), c, going).await;
+                }
                 Ok(match (&prepared.action, done.line) {
                     (
                         Action::Nudge {
@@ -794,6 +803,10 @@ impl CrewHub {
                     super::served::ServedStatus::Ok => {
                         if *tool == super::closing::TOOL {
                             self.follow_machine_close(machine, agent, input, &answer.body);
+                        }
+                        if let Some(bosses) = self.bosses() {
+                            let going = Going::by_call(tool, input, &answer.body, Some(machine.as_str()));
+                            waits::set_going(bosses.store.as_ref(), c, going).await;
                         }
                         Ok(Outcome::Done(json!(said)))
                     }
@@ -1685,6 +1698,20 @@ fn verdict(allowed: Allowed, rules: Option<&Gate>) -> Allowed {
         (suggest @ Allowed::Suggest(_), _) => suggest,
         (Allowed::Run, Some(Gate::Suggest(why))) => Allowed::Suggest(why.clone()),
         (Allowed::Run, _) => Allowed::Run,
+    }
+}
+
+/// The session `action` sets to work, when it sends it a message or a
+/// question, resumes or restarts it.
+fn set_to_work(action: &Action) -> Option<Uuid> {
+    match action {
+        Action::Nudge {
+            to: Target::Session(s),
+            ..
+        }
+        | Action::Resume { session: s, .. }
+        | Action::Restart { session: s, .. } => Some(*s),
+        _ => None,
     }
 }
 

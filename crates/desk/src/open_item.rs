@@ -486,15 +486,17 @@ pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")
 }
 
-/// `text` without `line` where a paragraph of it opens with it: a card's
-/// line, shown whole, is not said again behind "more".
+/// `text` without `line` where its first paragraph opens with it, up to a
+/// word's end: a card's line, shown whole, is not said again behind "more".
 fn without_line(text: &str, line: &str) -> String {
-    text.split("\n\n")
-        .map(|p| {
-            p.trim()
-                .strip_prefix(line)
-                .map_or(p.trim(), str::trim_start)
-        })
+    let text = text.trim();
+    let (first, rest) = text.split_once("\n\n").unwrap_or((text, ""));
+    let first = first
+        .strip_prefix(line)
+        .filter(|after| !after.starts_with(char::is_alphanumeric))
+        .map_or(first, str::trim_start);
+    [first, rest.trim()]
+        .into_iter()
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -995,6 +997,24 @@ pub fn listed(items: &[OpenItem], now: DateTime<Utc>, tz: chrono_tz::Tz) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_left_out_of_the_first_paragraph_alone_and_only_whole() {
+        let line = "Ship the release?";
+        assert_eq!(
+            without_line(
+                "Ship the release? It waits on QA.\n\nShip the release? Again.",
+                line
+            ),
+            "It waits on QA.\n\nShip the release? Again."
+        );
+        assert_eq!(without_line("Ship the release?", line), "");
+        let line = "Ship the release";
+        assert_eq!(
+            without_line("Ship the releases now.", line),
+            "Ship the releases now."
+        );
+    }
 
     #[test]
     fn an_answer_wherever_given_settles_and_a_drop_does_not() {

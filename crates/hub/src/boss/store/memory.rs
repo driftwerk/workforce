@@ -12,7 +12,7 @@ use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, ItemState, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
-    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
+    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Waited, Watch, WorkItem,
     CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
@@ -317,7 +317,6 @@ struct Rows {
     fetches: HashMap<i64, i32>,
     update_settings: HashMap<Uuid, UpdateSettings>,
     owed: HashSet<(Uuid, String)>,
-    /// The asks at Act fully checked, by matter, and when last asked.
     asks_checked: HashMap<String, DateTime<Utc>>,
     held: BTreeMap<Uuid, Held>,
     roundups: BTreeMap<Uuid, RoundupSlot>,
@@ -2044,6 +2043,7 @@ impl BossStore for MemoryBossStore {
             held_by: item
                 .parent
                 .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+            work: Vec::new(),
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
@@ -2073,6 +2073,7 @@ impl BossStore for MemoryBossStore {
             carries: kept.carries,
             carry_at: kept.carry_at,
             replied_at: kept.replied_at,
+            work: kept.work.clone(),
             created_at: kept.created_at,
             updated_at: Utc::now(),
             held_by: kept.held_by,
@@ -2175,18 +2176,24 @@ impl BossStore for MemoryBossStore {
         Ok(seq)
     }
 
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool> {
         Ok(self
             .rows
             .lock()
             .items
             .get_mut(&id)
-            .filter(|i| i.state.is_open() && i.carry_at.is_none())
+            .filter(|i| i.state.is_open() && i.carry_at == was)
             .map(|i| i.carry_at = Some(at))
             .is_some())
     }
 
-    async fn wait_on_work(&self, id: Uuid, waits_on: &str, due_at: DateTime<Utc>) -> Result<bool> {
+    async fn work_for(
+        &self,
+        id: Uuid,
+        session: &str,
+        waits_on: &str,
+        due_at: DateTime<Utc>,
+    ) -> Result<bool> {
         Ok(self
             .rows
             .lock()
@@ -2195,36 +2202,91 @@ impl BossStore for MemoryBossStore {
             .filter(|i| {
                 i.state.is_open()
                     && i.holder == Holder::Boss
-                    && i.waits_on.is_none()
-                    && i.due_at.is_none()
                     && i.watch.is_none()
+                    && match i.waits_on.as_deref() {
+                        None => i.due_at.is_none(),
+                        Some(w) => w == waits_on,
+                    }
             })
             .map(|i| {
+                let waiting = i.waits_on.is_some();
+                i.work.retain(|w| waiting && w.session != session);
+                i.work.push(Waited {
+                    session: session.to_string(),
+                    ended: false,
+                    told: false,
+                });
+                i.due_at = i.due_at.filter(|_| i.waits_on.is_some()).or(Some(due_at));
                 i.waits_on = Some(waits_on.to_string());
-                i.due_at = Some(due_at);
                 i.due_told_at = None;
                 i.carry_at = None;
+                i.updated_at = Utc::now();
             })
             .is_some())
     }
 
-    async fn rewait_on_work(&self, id: Uuid, was: &str, waits_on: &str) -> Result<bool> {
+    async fn end_work(&self, id: Uuid, session: &str, waits_on: &str) -> Result<Option<WorkItem>> {
         Ok(self
             .rows
             .lock()
             .items
             .get_mut(&id)
-            .filter(|i| i.state.is_open() && i.waits_on.as_deref() == Some(was))
-            .map(|i| i.waits_on = Some(waits_on.to_string()))
+            .filter(|i| {
+                i.state.is_open()
+                    && i.waits_on.as_deref() == Some(waits_on)
+                    && i.work.iter().any(|w| w.session == session && !w.ended)
+            })
+            .map(|i| {
+                i.work
+                    .iter_mut()
+                    .filter(|w| w.session == session)
+                    .for_each(|w| w.ended = true);
+                if i.work.iter().all(|w| w.ended) {
+                    i.carry_at = i.due_at;
+                    i.waits_on = None;
+                    i.due_at = None;
+                    i.due_told_at = None;
+                }
+                i.updated_at = Utc::now();
+                i.clone()
+            }))
+    }
+
+    async fn unend_work(
+        &self,
+        id: Uuid,
+        sessions: &[String],
+        waits_on: &str,
+        due_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| {
+                i.state.is_open()
+                    && match i.waits_on.as_deref() {
+                        Some(w) => w == waits_on,
+                        None => i.due_at.is_none() && i.carry_at == Some(due_at),
+                    }
+            })
+            .map(|i| {
+                i.work
+                    .iter_mut()
+                    .filter(|w| sessions.contains(&w.session))
+                    .for_each(|w| w.ended = false);
+                if i.waits_on.is_none() {
+                    i.carry_at = None;
+                }
+                i.due_at = i.due_at.or(Some(due_at));
+                i.waits_on = Some(waits_on.to_string());
+                i.updated_at = Utc::now();
+            })
             .is_some())
     }
 
-    async fn back_from_work(
-        &self,
-        id: Uuid,
-        waits_on: &str,
-        carry_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    async fn unwork(&self, id: Uuid, sessions: &[String], waits_on: &str) -> Result<bool> {
         Ok(self
             .rows
             .lock()
@@ -2232,22 +2294,56 @@ impl BossStore for MemoryBossStore {
             .get_mut(&id)
             .filter(|i| i.state.is_open() && i.waits_on.as_deref() == Some(waits_on))
             .map(|i| {
-                i.waits_on = None;
-                i.due_at = None;
-                i.due_told_at = None;
-                i.carry_at = Some(carry_at);
+                i.work.retain(|w| !sessions.contains(&w.session));
+                if i.work.iter().all(|w| w.ended) {
+                    i.waits_on = None;
+                    i.due_at = None;
+                    i.due_told_at = None;
+                }
+                i.updated_at = Utc::now();
             })
             .is_some())
     }
 
-    async fn carry_again(&self, id: Uuid, was: DateTime<Utc>, at: DateTime<Utc>) -> Result<bool> {
+    async fn tell_work(&self, id: Uuid, sessions: &[String]) -> Result<()> {
+        if let Some(i) = self
+            .rows
+            .lock()
+            .items
+            .get_mut(&id)
+            .filter(|i| i.state.is_open())
+        {
+            i.work
+                .iter_mut()
+                .filter(|w| w.ended && sessions.contains(&w.session))
+                .for_each(|w| w.told = true);
+        }
+        Ok(())
+    }
+
+    async fn back_from_work(
+        &self,
+        id: Uuid,
+        waits_on: &str,
+        due_at: DateTime<Utc>,
+        carry_at: DateTime<Utc>,
+    ) -> Result<bool> {
         Ok(self
             .rows
             .lock()
             .items
             .get_mut(&id)
-            .filter(|i| i.state.is_open() && i.carry_at == Some(was))
-            .map(|i| i.carry_at = Some(at))
+            .filter(|i| {
+                i.state.is_open()
+                    && i.waits_on.as_deref() == Some(waits_on)
+                    && i.due_at == Some(due_at)
+            })
+            .map(|i| {
+                i.waits_on = None;
+                i.due_at = None;
+                i.due_told_at = None;
+                i.carry_at = Some(carry_at);
+            })
             .is_some())
     }
 

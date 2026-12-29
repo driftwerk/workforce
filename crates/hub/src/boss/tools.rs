@@ -19,7 +19,7 @@ use workforce_core::scope::Scope;
 use workforce_desk::crew::Turn;
 
 use super::store::{BossStore, Conversation};
-use super::work::WorkTool;
+use super::work::{waits, WorkTool};
 use super::BossKey;
 use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, REWORDED};
 use crate::desk_crew::CrewHub;
@@ -149,7 +149,17 @@ impl BossTool {
                     answer: None,
                     about: about.as_deref(),
                 };
-                crew.tell_person(&b, &c, told).await
+                let posted = crew.tell_person(&b, &c, told).await?;
+                let tell = waits::Tell {
+                    text: &text,
+                    names: &asks,
+                    about: about.as_deref(),
+                    kind,
+                    done,
+                    place: thread.as_deref(),
+                };
+                waits::told(self.store.as_ref(), &c, &tell).await;
+                Ok(posted)
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;

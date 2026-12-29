@@ -730,6 +730,9 @@ pub struct WorkItem {
     /// When the boss last replied to the person where they asked it, once
     /// it was on the list: the person's ask is answered only once it has.
     pub replied_at: Option<DateTime<Utc>>,
+    /// The sessions at work for it, kept by [`BossStore::work_for`] and the
+    /// calls after it alone.
+    pub work: Vec<Waited>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
@@ -737,6 +740,18 @@ pub struct WorkItem {
     /// when the main one does. Set when it is added and by
     /// [`BossStore::hand`] alone.
     pub held_by: Option<Uuid>,
+}
+
+/// A session set to work for a work item, as the hub names it
+/// (`machine/id` for one on a machine): whether its work ended, and whether
+/// the person was told what it came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    pub session: String,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub told: bool,
 }
 
 impl WorkItem {
@@ -1388,28 +1403,54 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Option<i64>>;
 
     /// Has the open item come back to the boss to carry on at `at`, unless
-    /// it is owed already; whether this call owed it.
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the open item the boss holds, waiting on nothing, wait on
-    /// `waits_on`, due at `due_at` should that never come, and owed at no
-    /// time meanwhile; whether it was still so.
-    async fn wait_on_work(&self, id: Uuid, waits_on: &str, due_at: DateTime<Utc>) -> Result<bool>;
-    /// Has the open item waiting on `was` wait on `waits_on` instead, as it
-    /// was due; whether it still waited on `was`, so one call of any
-    /// replica's does.
-    async fn rewait_on_work(&self, id: Uuid, was: &str, waits_on: &str) -> Result<bool>;
-    /// Has the open item waiting on `waits_on` wait on nothing, due at no
-    /// time, and come back to the boss at `carry_at`; whether it still
-    /// waited on it, so one call of any replica's does.
+    /// it is owed at another time than `was` (at none, for none); whether
+    /// this call owed it, so one call of any replica's does.
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool>;
+    /// Has the open item the boss holds wait on `waits_on` while `session`
+    /// works for it, as one more of its work, its outcome still to come;
+    /// when it waited on nothing, on that alone, due at `due_at` should it
+    /// never end. Owed at no time meanwhile; let be when it waits on, or is
+    /// watched for, anything else. Whether it was so.
+    async fn work_for(
+        &self,
+        id: Uuid,
+        session: &str,
+        waits_on: &str,
+        due_at: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Has `session` of the open item waiting on `waits_on` end its work;
+    /// once all its work ended, it waits on nothing, due at no time, and is
+    /// owed back to the boss when it was due. The item as it is then, when
+    /// this call ended it, so of replicas hearing it at once one does.
+    async fn end_work(&self, id: Uuid, session: &str, waits_on: &str) -> Result<Option<WorkItem>>;
+    /// Has the work of `sessions` of the open item not ended after all, so
+    /// it waits on `waits_on` again, due at `due_at` when that was let go
+    /// and it is owed back at it still; whether it was so.
+    async fn unend_work(
+        &self,
+        id: Uuid,
+        sessions: &[String],
+        waits_on: &str,
+        due_at: DateTime<Utc>,
+    ) -> Result<bool>;
+    /// Has the open item waiting on `waits_on` no longer wait on the work
+    /// of `sessions`, which was never for it: with none of its work left
+    /// going on, it waits on nothing and is due at no time. Whether it was
+    /// so.
+    async fn unwork(&self, id: Uuid, sessions: &[String], waits_on: &str) -> Result<bool>;
+    /// Notes that the person was told what the ended work of `sessions` of
+    /// the open item came to.
+    async fn tell_work(&self, id: Uuid, sessions: &[String]) -> Result<()>;
+    /// Has the open item waiting on `waits_on`, due at `due_at`, wait on
+    /// nothing, due at no time, and come back to the boss at `carry_at`;
+    /// whether it still was so, so one call of any replica's does.
     async fn back_from_work(
         &self,
         id: Uuid,
         waits_on: &str,
+        due_at: DateTime<Utc>,
         carry_at: DateTime<Utc>,
     ) -> Result<bool>;
-    /// Has the open item owed back to the boss at `was` owed at `at`
-    /// instead; whether it still was, so one call of any replica's does.
-    async fn carry_again(&self, id: Uuid, was: DateTime<Utc>, at: DateTime<Utc>) -> Result<bool>;
     /// Has the open item the boss holds, owed at `carry_at`, wait on the
     /// person for `waits_on`, come back no times yet and owed at no time:
     /// should it stall again, it comes back afresh. Whether it was still so.
