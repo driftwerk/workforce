@@ -39,8 +39,9 @@ use crate::user_config::LayeredUserVault;
 
 const EVERY: Duration = Duration::from_secs(3);
 const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
-/// How many jobs one instance follows at once.
-const AT_ONCE: usize = 4;
+/// How many jobs one instance follows at once: each may hold a whole video in
+/// memory.
+const AT_ONCE: usize = 2;
 /// The longest one step may take, a large file's download included, and how
 /// long a claim lasts: longer, so no other instance takes a job on while
 /// this one still works at it.
@@ -51,6 +52,11 @@ const REMEMBERED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// After how many failed looks in a row the person hears of it: about a
 /// quarter of an hour.
 const WARN_AFTER: u32 = 6;
+/// How often a video whose address ran out is looked up again for a new one.
+const GONE_TRIES: u32 = 4;
+/// After how many failed tries to post a video, about seven hours, the person
+/// is told in words alone: it is kept for a day.
+const UNPOSTED_AFTER: u32 = 20;
 /// After how many failed tries, about two days, telling is given up. The
 /// job's state still says how it ended.
 const TELL_TRIES: u32 = 100;
@@ -63,6 +69,8 @@ pub enum News {
     Unknown(String),
     /// It can't be checked for now, and is tried on.
     Stuck(String),
+    /// It was made, and the file can't be posted where it was asked for.
+    Unposted,
 }
 
 impl News {
@@ -73,12 +81,21 @@ impl News {
             News::Failed(_) => 2,
             News::Unknown(_) => 3,
             News::Stuck(_) => 4,
+            News::Unposted => 5,
         };
         Uuid::from_u128(job.as_u128() ^ n)
     }
 
-    fn text(&self, job: &Held) -> String {
+    /// Its words for the person. `kept`, where they are saved as the
+    /// agent's own in a conversation it reads on, holds none of what a
+    /// provider said, which could pass for the agent's: the job's status
+    /// gives the reason, fenced.
+    fn text(&self, job: &Held, kept: bool) -> String {
         let (model, account) = (&job.model, &job.account);
+        let line = |why: &str| match kept {
+            true => format!("ask me why, about job {}", job.id),
+            false => line(why),
+        };
         match self {
             News::Made(_) => format!(
                 "Your video is ready, made with {model} on account '{account}'. It is kept here \
@@ -99,12 +116,16 @@ impl News {
                  on account '{account}': {}. I keep trying, and it arrives here if it is made.",
                 line(why)
             ),
+            News::Unposted => format!(
+                "Your video was made with {model} on account '{account}', and charged for, but \
+                 it can't be posted here. Ask me for job {} today: it is kept for a day.",
+                job.id
+            ),
         }
     }
 }
 
-/// A provider's words as one short line: it can't pass for more than that
-/// in the conversation an agent reads too.
+/// A provider's words as one short line.
 fn line(why: &str) -> String {
     let words: Vec<&str> = why.split_whitespace().collect();
     let short: String = words.join(" ").chars().take(300).collect();
@@ -202,6 +223,11 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
             let why = format!("it was made, but couldn't be fetched yet: {e:#}");
             return trouble(store, around, job, why).await;
         }
+        // The next look gives its address anew.
+        Err(Unfetched::Gone(e)) if job.tries < GONE_TRIES => {
+            let why = format!("it was made, but its address ran out: {e:#}");
+            return trouble(store, around, job, why).await;
+        }
         Err(Unfetched::Gone(e)) => {
             let why = format!("it was made and charged for, but its address ran out: {e:#}");
             return fail(store, job, why).await;
@@ -218,6 +244,7 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
     let held = store.made(job, &made).await?;
     job.state = State::Made;
     job.made = Some(made);
+    job.tries = 0;
     Ok(held)
 }
 
@@ -225,6 +252,7 @@ async fn fail(store: &PgMediaStore, job: &mut Held, why: String) -> Result<bool>
     let held = store.ended(job, &why).await?;
     job.state = State::Failed;
     job.why = Some(why);
+    job.tries = 0;
     Ok(held)
 }
 
@@ -256,6 +284,7 @@ async fn tell(store: &PgMediaStore, around: &dyn Around, job: &Held) -> Result<(
     let why = || job.why.clone().unwrap_or_else(|| "no reason given".into());
     let news = match (job.state, &job.made) {
         (State::Made, Some(_)) if !job.deliver => None,
+        (State::Made, Some(_)) if job.tries >= UNPOSTED_AFTER => Some(News::Unposted),
         (State::Made, Some(made)) => Some(News::Made(made.clone())),
         (State::Unknown, _) => Some(News::Unknown(why())),
         _ => Some(News::Failed(why())),
@@ -397,7 +426,7 @@ impl Around for Hub {
 
     async fn tell(&self, job: &Held, news: &News) -> Result<()> {
         let service = self.service(job)?;
-        let text = news.text(job);
+        let text = news.text(job, job.place.channel.is_none());
         let made = match news {
             News::Made(made) => Some((ArtifactId::parse(&made.id)?, made)),
             _ => None,
@@ -502,9 +531,12 @@ mod tests {
     use serde_json::{json, Value};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+    use workforce_agent::artifacts::store::{set_global_store, FsArtifactStore};
     use workforce_common::channels::desk::{DeskPlace, DeskTarget, DESK_CHANNEL};
-    use workforce_common::session::Session;
+    use workforce_common::channels::{ChannelCapabilities, ChannelSurface, Reaction, SurfaceKey};
+    use workforce_common::session::{files_by_message, Session};
     use workforce_skills::adapters::media::jobs::Place;
+    use workforce_skills::adapters::utils::resolve_staged_file;
 
     use super::*;
     use crate::media_jobs::tests::{asked, begun, is_held_back, pass, standing, stored};
@@ -602,7 +634,7 @@ mod tests {
                 *deaf -= 1;
                 return Err(eyre!("nobody can be told"));
             }
-            let said = (news.message(job.id), news.text(job));
+            let said = (news.message(job.id), news.text(job, false));
             self.heard.lock().push(said);
             Ok(())
         }
@@ -773,6 +805,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_address_that_ran_out_is_looked_up_again() {
+        stored(|one, _| async move {
+            let fake = Fake::new().await;
+            let job = begun(&one, "p").await;
+            jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
+            let url = format!("{}/gone", fake.provider.uri());
+            let task = json!({ "status": "succeeded", "content": { "video_url": url } });
+            fake.stands(task).await;
+            turn(&one, &fake).await;
+            assert_eq!(standing(&one, job.id).await.state, State::Submitted);
+            fake.is_made().await;
+            turn(&one, &fake).await;
+            assert!(fake.heard()[0].contains("ready"));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_that_cant_be_posted_is_told_of_while_it_is_kept() {
+        stored(|one, _| async move {
+            let fake = Fake::new().await;
+            let job = begun(&one, "p").await;
+            jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
+            fake.is_made().await;
+            *fake.deaf.lock() = UNPOSTED_AFTER + 1;
+            let mut waited = Duration::ZERO;
+            for tries in 0..=UNPOSTED_AFTER {
+                turn(&one, &fake).await;
+                assert!(fake.heard().is_empty());
+                waited += backoff(tries);
+            }
+            assert!(waited < Duration::from_secs(12 * 3600), "{waited:?}");
+            turn(&one, &fake).await;
+            assert!(fake.heard()[0].contains("can't be posted"));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_job_its_provider_forgot_ends() {
         stored(|one, _| async move {
             let fake = Fake::new().await;
@@ -833,14 +904,143 @@ mod tests {
             let said = |session: Session| -> Vec<String> {
                 let all = session.messages.into_iter();
                 all.map(|m| m.content)
-                    .filter(|text| text.contains("not allowed"))
+                    .filter(|text| text.contains("wasn't made"))
                     .collect()
             };
             for channel in ["web", DESK_CHANNEL] {
                 let head = sessions.find(channel, "robin").unwrap().expect("a session");
                 let whole = sessions.get(&head.id).unwrap().expect("kept");
-                assert_eq!(said(whole).len(), 1, "{channel}");
+                let said = said(whole);
+                assert_eq!(said.len(), 1, "{channel}");
+                assert!(!said[0].contains("not allowed"), "the provider's words");
             }
+        })
+        .await;
+    }
+
+    /// A Slack that keeps the files it is sent.
+    #[derive(Default)]
+    struct Slack(Mutex<Vec<(String, Vec<u8>, Option<String>)>>);
+
+    #[async_trait]
+    impl ChannelSurface for Slack {
+        fn platform(&self) -> &str {
+            "slack"
+        }
+
+        fn capabilities(&self) -> ChannelCapabilities {
+            ChannelCapabilities::default()
+        }
+
+        async fn add_reaction(&self, _: &Reaction) -> Result<()> {
+            Ok(())
+        }
+
+        async fn remove_reaction(&self, _: &Reaction) -> Result<()> {
+            Ok(())
+        }
+
+        async fn upload_file(
+            &self,
+            channel: &str,
+            _: &str,
+            content: &[u8],
+            _: Option<&str>,
+            thread: Option<&str>,
+        ) -> Result<String> {
+            let sent = (channel.into(), content.to_vec(), thread.map(str::to_string));
+            self.0.lock().push(sent);
+            Ok("F1".into())
+        }
+    }
+
+    /// The hub's own way from a finished video to the person: kept as theirs
+    /// alone, and shown in the web chat, Desk and Slack.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_video_reaches_the_person_as_their_own_file() {
+        stored(|one, _| async move {
+            let dir = tempfile::tempdir().unwrap();
+            set_global_store(FsArtifactStore::new(dir.path().join("files")).unwrap());
+            let service = crate::mcp_turn::testing::service().await;
+            let slack = Arc::new(Slack::default());
+            service.surface_registry.write().await.register(
+                SurfaceKey::workspace("slack", "T1"),
+                Arc::clone(&slack) as Arc<dyn ChannelSurface>,
+            );
+            let agent = service.agent_id.to_string();
+            let sessions = Arc::clone(&service.sessions);
+            let agents = HashMap::from([(agent.clone(), service)]);
+            let registry = Arc::new(AgentRegistry::from_parts(agents, agent.clone()));
+            let hub = Hub {
+                registry: Arc::downgrade(&registry),
+            };
+            let chat = sessions.get_or_create("web", "robin", &agent).unwrap();
+            let target = DeskTarget {
+                place: DeskPlace::Dm { thread: None },
+                channel: DESK_CHANNEL.to_string(),
+                device: None,
+                spoken: false,
+            };
+            let session = Some(chat.id.clone());
+            let places = [
+                Place {
+                    session: session.clone(),
+                    ..Place::default()
+                },
+                Place {
+                    session: session.clone(),
+                    desk: Some(target),
+                    ..Place::default()
+                },
+                Place {
+                    session,
+                    channel: Some("C1".into()),
+                    thread: Some("1.0".into()),
+                    workspace: Some("T1".into()),
+                    ..Place::default()
+                },
+            ];
+            for (print, place) in ["p", "q", "r"].into_iter().zip(places) {
+                let mut job = asked(print);
+                job.agent = agent.clone();
+                job.place = place;
+                jobs::Jobs::begin(&one, &job).await.unwrap();
+            }
+            pass(&one, 1).await;
+            let mut kept = HashMap::new();
+            for job in one.due(5, LEASE).await.unwrap() {
+                let media = Media {
+                    bytes: MP4.to_vec(),
+                    mime: "video/mp4",
+                };
+                let made = hub.keep(&job, media).unwrap();
+                hub.tell(&job, &News::Made(made.clone())).await.unwrap();
+                let read_by = |who: &str| {
+                    CURRENT_USER_ID.sync_scope(who.to_string(), || {
+                        resolve_staged_file(&agent, &made.id).map(|file| file.bytes)
+                    })
+                };
+                assert_eq!(read_by("robin").unwrap(), MP4);
+                assert!(read_by("sam").is_err(), "it is the asker's alone");
+                let place = match (&job.place.channel, &job.place.desk) {
+                    (Some(_), _) => "slack",
+                    (_, Some(_)) => DESK_CHANNEL,
+                    _ => "web",
+                };
+                kept.insert(place, made.id);
+            }
+            for channel in ["web", DESK_CHANNEL] {
+                let head = sessions.find(channel, "robin").unwrap().expect("a session");
+                let whole = sessions.get(&head.id).unwrap().expect("kept");
+                let files: Vec<String> = files_by_message(&whole.messages)
+                    .into_values()
+                    .flatten()
+                    .filter_map(|file| file.artifact_id)
+                    .collect();
+                assert_eq!(files, [kept[channel].clone()], "{channel}");
+            }
+            let sent = slack.0.lock().clone();
+            assert_eq!(sent, [("C1".to_string(), MP4.to_vec(), Some("1.0".into()))]);
         })
         .await;
     }

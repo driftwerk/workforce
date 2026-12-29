@@ -7,7 +7,7 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use workforce_agent::runner::{
-    ToolInvocation, CURRENT_AGENT_ID, CURRENT_SESSION_ID, CURRENT_USER_ID,
+    ToolInvocation, CURRENT_AGENT_ID, CURRENT_CHAT_ORIGIN, CURRENT_SESSION_ID, CURRENT_USER_ID,
 };
 use workforce_agent::tools::ToolResult;
 use workforce_agent::turn_journal::{ToolCall, TurnJournal};
@@ -136,6 +136,7 @@ impl Fake {
     async fn as_robin<T>(&self, doing: impl std::future::Future<Output = T>) -> T {
         let kept: Arc<dyn Jobs> = self.kept.clone();
         let doing = CURRENT_SESSION_ID.scope("s1".to_string(), doing);
+        let doing = CURRENT_CHAT_ORIGIN.scope(true, doing);
         let doing = CURRENT_USER_ID.scope("robin".to_string(), doing);
         CURRENT_AGENT_ID
             .scope(self.agent.clone(), JOBS.scope(kept, doing))
@@ -303,8 +304,15 @@ async fn nothing_is_sent_with_nowhere_to_keep_the_job_or_bring_the_video() {
     let run = CURRENT_USER_ID.scope("robin".into(), JOBS.scope(kept, tool.execute(ask())));
     let done = CURRENT_AGENT_ID.scope(f.agent.clone(), run).await.unwrap();
     assert!(error(&done).contains("no conversation"));
+    // A session no person reads: a scheduled job's, or a sub-agent's.
+    let kept: Arc<dyn Jobs> = f.kept.clone();
+    let run = CURRENT_SESSION_ID.scope("job".into(), tool.execute(ask()));
+    let run = CURRENT_USER_ID.scope("robin".into(), JOBS.scope(kept, run));
+    let done = CURRENT_AGENT_ID.scope(f.agent.clone(), run).await.unwrap();
+    assert!(error(&done).contains("no conversation"));
     // No jobs.
     let run = CURRENT_SESSION_ID.scope("s1".into(), tool.execute(ask()));
+    let run = CURRENT_CHAT_ORIGIN.scope(true, run);
     let run = CURRENT_USER_ID.scope("robin".into(), run);
     let done = CURRENT_AGENT_ID.scope(f.agent.clone(), run).await.unwrap();
     assert!(error(&done).contains("no database"));
@@ -562,4 +570,25 @@ async fn nothing_is_sent_when_the_turns_own_record_is_away() {
         f.wrote().pop(),
         Some(Wrote::Unsent { failed: true, .. })
     ));
+}
+
+/// Asked for in other ways, it is sent and charged for alike.
+#[tokio::test]
+async fn saying_what_it_would_have_used_anyway_sends_nothing_more() {
+    let f = Fake::new().await;
+    f.answers(ResponseTemplate::new(500), 1).await;
+    assert!(!f.call("seedance.video", ask()).await.success);
+    for (key, value) in [
+        ("seconds", json!(USUAL_SECONDS)),
+        ("watermark", json!(false)),
+        ("model", json!("seedance-9")),
+        ("prompt", json!(" A red  kite over hills ")),
+        ("title", json!("another name")),
+        ("images", json!([])),
+    ] {
+        let mut same = ask();
+        same[key] = value;
+        let again = error(&f.call("seedance.video", same).await);
+        assert!(again.contains("wasn't sent again"), "{key}: {again}");
+    }
 }

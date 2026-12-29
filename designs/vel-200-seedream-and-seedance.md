@@ -20,7 +20,7 @@ A row in `media.video_jobs` (Postgres) is written before anything is sent. The k
 
 Telling the person is kept apart from the state, as `told_at`, for every final state. With `deliver: false` a made video is marked told without a message; a failure is still posted.
 
-A database with no journal, or a turn with no person to answer to, is refused before anything is sent.
+A hub with no database, or a turn with nowhere a person reads (a scheduled job or sub-agent with no channel or Desk conversation, unless `deliver` is false), is refused before anything is sent.
 
 ## Surviving a restart
 

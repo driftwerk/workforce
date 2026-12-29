@@ -70,8 +70,14 @@ impl Place {
         }
     }
 
-    fn is_nowhere(&self) -> bool {
-        self.session.is_none() && self.channel.is_none() && self.desk.is_none()
+    /// Whether nobody would read what is posted there. A turn no person
+    /// started (a scheduled job's, a workflow's, a sub-agent's) has a session
+    /// of its own that nobody opens, so it needs a channel or a Desk
+    /// conversation it answers to.
+    fn is_unread(&self, turn: &SessionContext) -> bool {
+        let a_persons = turn.chat && turn.automated_origin.is_none();
+        let chat = self.session.is_some() && a_persons;
+        !chat && self.channel.is_none() && self.desk.is_none()
     }
 }
 
@@ -242,8 +248,11 @@ pub async fn start(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| eyre!("nobody is asking for this, so nothing was sent"))?;
     let place = Place::of(&turn, &person);
-    if place.is_nowhere() {
-        bail!("there is no conversation to bring the result to, so nothing was sent");
+    if deliver && place.is_unread(&turn) {
+        bail!(
+            "there is no conversation here for a person to get the result in, so nothing was \
+             sent. Ask for it from a chat, or pass `deliver`: false and fetch it by its job"
+        );
     }
     let access = &planned.access;
     let job = NewJob {
@@ -300,7 +309,7 @@ async fn run(
     // In the turn's own record too, so that a turn taken up again after a
     // restart is told of the job, whatever words it would use next.
     if let Some(call) = call {
-        let plan = json!({ "account": job.account, "job": id });
+        let plan = json!({ "account": job.account, "job": id, "deliver": job.deliver });
         if let Err(e) = call.pending(&job.tool, plan).await {
             let why = "nothing was sent, as it couldn't be written down first";
             let save = || jobs.unsent(begun, true, why, true);

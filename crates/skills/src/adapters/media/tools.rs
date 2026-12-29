@@ -297,7 +297,6 @@ pub fn finish_all(
 /// schema), make no other request of it; nor does an argument the tool
 /// doesn't have, which changes nothing it sends.
 fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
-    use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let mut asked = input.clone();
     if let Some(map) = asked.as_object_mut() {
         map.retain(|key, value| {
@@ -315,6 +314,30 @@ fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
             }
         }
     }
+    print_as_asked(spec.name, &access.account, &asked)
+}
+
+/// What tells what a job is about to send from every other: the request
+/// itself, so that however it was asked for, what is sent and charged alike
+/// is one.
+fn print_of_sent(spec: &Spec, planned: &Planned) -> String {
+    let sent = one_spaced(planned.body.clone());
+    print_as_asked(spec.name, &planned.access.account, &sent)
+}
+
+/// `value`, every text in it with single spaces.
+fn one_spaced(value: Value) -> Value {
+    match value {
+        Value::String(s) => json!(s.split_whitespace().collect::<Vec<_>>().join(" ")),
+        Value::Array(all) => all.into_iter().map(one_spaced).collect(),
+        Value::Object(map) => map.into_iter().map(|(k, v)| (k, one_spaced(v))).collect(),
+        plain => plain,
+    }
+}
+
+/// The print of `asked` by the current person through the current agent.
+fn print_as_asked(tool: &str, account: &str, asked: &Value) -> String {
+    use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let who = |local: &'static tokio::task::LocalKey<String>| {
         local.try_with(Clone::clone).unwrap_or_default()
     };
@@ -322,10 +345,10 @@ fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
         &[
             &who(&CURRENT_AGENT_ID),
             &who(&CURRENT_USER_ID),
-            spec.name,
-            &access.account,
+            tool,
+            account,
         ],
-        &asked,
+        asked,
     )
 }
 
@@ -381,8 +404,8 @@ impl MediaTool {
             Does::Starts(plan) => {
                 let access = self.account(&input)?.access()?;
                 stage::ready()?;
-                let print = print_of(&self.spec, &access, &input);
                 let planned = plan(access, input.clone()).await?;
+                let print = print_of_sent(&self.spec, &planned);
                 let stem = stem(&input, &planned.asked);
                 let deliver = input["deliver"] != false;
                 jobs::start(planned, self.spec.name, print, stem, deliver).await
@@ -499,11 +522,14 @@ impl Tool for MediaTool {
     ) -> Result<ToolResult> {
         if let Some(job) = plan["job"].as_str() {
             let service = self.service;
+            let comes = match plan["deliver"] == false {
+                true => "It isn't shown when it is done.",
+                false => "What comes of it is told in this conversation by itself.",
+            };
             return Ok(ToolResult::failure(
                 format!(
-                    "The hub restarted while {} was being asked for this. It is job {job}, and \
-                     what comes of it is told in this conversation by itself. Don't ask for it \
-                     again: {}.status says where it stands.",
+                    "The hub restarted while {} was being asked for this. It is job {job}. \
+                     {comes} Don't ask for it again: {}.status says where it stands.",
                     service.name, service.id,
                 ),
                 0,
