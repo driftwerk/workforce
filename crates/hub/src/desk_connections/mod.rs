@@ -2291,7 +2291,7 @@ impl Connections {
         match c.sign_in {
             SignIn::Github => self.start_github(person, c, level, key, name).await,
             SignIn::App => {
-                self.begin_app(person, c, level, key, name, false, app)
+                self.begin_app(person, c, level, key, name, None, false, app)
                     .await
             }
             SignIn::Fields => Err(Refusal::Invalid(format!(

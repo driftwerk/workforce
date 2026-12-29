@@ -758,7 +758,8 @@ const SEND_IT: &str = "Ask the person to send it themselves with `cmd: secret <n
 const GIVE_A_KEY: &str = "A key never passes through you. If the person has it already, mark the key step waiting (connections.step {setup, step: \"key\", state: \"waiting\"}): the card asks them to send it with `cmd: secret <service>_key <key>`, and the setup waits for it across turns: Desk keeps it, checks it and turns it on once it arrives, and tells you how that went. One sent already is kept with connections.keep, its [[secret:<name>]] marker as the value. Otherwise read it off the service's page with browser.capture_key.";
 
 /// The step the person does: what to do and where, in the hub's words,
-/// `<email>`, `<uri>` and `<name>` filled in when the card is shown.
+/// `<email>`, `<uri>`, `<name>` and `<workspace>` (the one to pick on
+/// Slack's pages) filled in when the card is shown.
 fn app_step(id: &'static str, label: &str, url: Option<&str>, instruction: &str) -> Step {
     Step {
         instruction: Some(instruction.to_string()),
@@ -798,7 +799,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             match service {
                 "freeagent" => "Sign in to FreeAgent's Developer Dashboard in this window, or sign up there for free. Desk never reads or types your password.",
-                "slack" => "Sign in to Slack in this window, to the <name> workspace. Desk never reads or types your password.",
+                "slack" => "Sign in to Slack in this window, to <workspace>. Desk never reads or types your password.",
                 _ => "Sign in to Google in this window. Desk never reads or types your password.",
             },
         )
@@ -810,7 +811,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             &match service {
                 "freeagent" => "On the app's page, read the OAuth identifier with browser.capture_key {connector: \"freeagent\", field: \"client_id\", selector: <the element showing it>}, then the OAuth secret with field: \"client_secret\" and its own element's selector. The two look alike, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot. They never come back to you.".to_string(),
-                "slack" => "On the <name> app's Basic Information page, under App Credentials, read the Client ID with browser.capture_key {connector: \"slack\", field: \"client_id\", selector: <the element showing it>}, then click Show beside Client Secret and read it with field: \"client_secret\" and its own element's selector. The Signing Secret beside it looks the same, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot, never the Signing Secret's. They never come back to you.".to_string(),
+                "slack" => "On the Basic Information page of the app in <workspace>, under App Credentials, read the Client ID with browser.capture_key {connector: \"slack\", field: \"client_id\", selector: <the element showing it>}, then click Show beside Client Secret and read it with field: \"client_secret\" and its own element's selector. The Signing Secret beside it looks the same, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot, never the Signing Secret's. They never come back to you.".to_string(),
                 _ => "On the dialog that shows the new client, read the Client ID with browser.capture_key {connector: \"google\", field: \"client_id\"}, then the Client secret with field: \"client_secret\", each with no selector: Desk finds them, and they never come back to you.".to_string(),
             },
         )
@@ -834,9 +835,9 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             sign_in(),
             app_step(
                 "make",
-                "Make Desk's Slack app in <name>",
+                "Make Desk's Slack app in <workspace>",
                 Some(SLACK_APPS),
-                "On Create an app, pick the <name> workspace, never another, and click Next. Slack shows the app Desk filled in (named Desk, with what it reads): click Next, then Create. Each workspace has an app of its own: one made in another workspace can't be used for <name>. If https://api.slack.com/apps lists an app named Desk in <name> already, open that one instead of making another.",
+                "On Create an app, pick <workspace>, never another, and click Next. If you can't tell which one that is, ask the person. Slack shows the app Desk filled in (named Desk, with what it reads): click Next, then Create. Each workspace has an app of its own: one made in another workspace can't be used for this one. If https://api.slack.com/apps lists an app named Desk in that workspace already, open that one instead of making another.",
             ),
             key(),
             approve,
@@ -922,6 +923,12 @@ struct Setup {
     conversation: Option<String>,
     service: &'static str,
     name: String,
+    /// The name it was asked for by, whole, where that says which
+    /// workspace it is; never shown.
+    asked: Option<String>,
+    /// What Slack calls the workspace, where it is connected already:
+    /// `name` may be the person's own for it.
+    team: Option<String>,
     key: String,
     level: Level,
     /// The agent it is to be turned on for.
@@ -1155,15 +1162,16 @@ impl Setup {
                     .find(|(_, x)| x.state == StepState::Waiting);
                 match waiting {
                     Some((_, x)) if x.id == "approve" => Now {
-                        detail: Some(match (service, self.named()) {
+                        detail: Some(match (service, self.team.as_deref().or(self.named())) {
                             ("Google", _) => "It's your own app, so Google may say it hasn't verified it: click Advanced, then Go to Desk. Desk carries on as soon as you allow it.".to_string(),
+                            ("Slack", Some(name)) if self.team.is_none() => format!("Slack's page should ask to let Desk into the workspace you're adding as {name}. Slack may show its own name for it. If it's another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
                             ("Slack", Some(name)) => format!("Slack's page should ask to let Desk into {name}. If it names another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
                             (_, Some(name)) => format!("On {service}'s page, sign in as {name}, then approve. Desk carries on as soon as you do."),
                             _ => "Desk carries on as soon as you approve.".to_string(),
                         }),
                         url: self.approve_url.clone(),
                         action: Some("open_approve"),
-                        ..now(NowKind::Approve, match (service, self.named()) {
+                        ..now(NowKind::Approve, match (service, self.team.as_deref().or(self.named())) {
                             ("Slack", Some(name)) => format!("Approve Desk on Slack for {name}"),
                             _ => format!("Approve Desk on {service}"),
                         })
@@ -1258,6 +1266,11 @@ impl Setup {
     /// Its steps, their words filled in: the account's email, this hub's
     /// address and the connection's name.
     fn filled_steps(&self) -> Vec<Step> {
+        // A new one's name may be the person's own for it, not Slack's.
+        let workspace = match &self.team {
+            Some(team) => format!("the {team} workspace"),
+            None => format!("the workspace being added as {}", self.name),
+        };
         let fill = |text: &str| {
             text.replace(
                 "<email>",
@@ -1269,7 +1282,14 @@ impl Setup {
                 "<uri>",
                 self.redirect.as_deref().unwrap_or("Desk's address"),
             )
-            .replace("<name>", self.named().unwrap_or("your business"))
+            .replace("<workspace>", &workspace)
+            .replace(
+                "<name>",
+                self.team
+                    .as_deref()
+                    .or(self.named())
+                    .unwrap_or("your business"),
+            )
         };
         self.steps
             .iter()
@@ -1561,23 +1581,30 @@ impl Setups {
                 (Level::Agent(agent.clone()), Some(agent))
             }
         };
-        // A name an agent chose reaches other agents' words about their
-        // connections: plain characters only.
-        let name: Option<String> = name.map(|n| {
-            n.chars()
-                .filter(|ch| ch.is_alphanumeric() || " .-_'&()@".contains(*ch))
-                .collect::<String>()
-        });
+        // Which workspace it is goes by the whole name; what is shown and
+        // kept of it is plain.
+        let asked = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && super::app::of(c.id).is_some_and(|a| a.per_connection()))
+            .map(str::to_string);
+        let name = name.map(super::app::plain);
         let name = Connections::name(c, name.as_deref())
             .map_err(refused)?
             .unwrap_or_else(|| c.name.to_string());
         // Each Slack workspace has its own app and card, which name it.
-        if c.id == "slack" && name.eq_ignore_ascii_case(c.name) {
+        // One whose name has no plain character is known only once connected.
+        let known = || {
+            let asked = asked.as_deref()?;
+            self.connections
+                .conn_called(c, &level, asked, &caller.person)
+                .filter(|_| !asked.eq_ignore_ascii_case(c.name))
+        };
+        if c.id == "slack" && name.eq_ignore_ascii_case(c.name) && known().is_none() {
             return Err("Say which Slack workspace this is: call connections.setup again with `name`, the workspace's name as Slack shows it. Ask the person if you can't tell.".into());
         }
         // The one under way here already, for the same connection: the
         // same card. Another of the service here is replaced by this one.
-        if let Some(view) = self.again(caller, c.id, &name, &for_agent, write) {
+        if let Some(view) = self.again(caller, c, &name, asked.as_deref(), &for_agent, write) {
             return Ok(view);
         }
         // Room for it, before anything starts (GitHub's sign-in).
@@ -1623,9 +1650,13 @@ impl Setups {
         };
         // A connection with an app of its own, set up again by its name, is
         // approved on that app; any other workspace needs one made in it.
-        let own_app = self
-            .connections
-            .app_called(c, &level, &name, &caller.person);
+        let own_app = self.connections.app_called(
+            c,
+            &level,
+            asked.as_deref().unwrap_or(&name),
+            &caller.person,
+        );
+        let team = known().and_then(|conn| conn.team);
         let app = match own_app {
             Some(_) => Some(super::app::AppState::Ready),
             None => self.connections.app_state(c),
@@ -1649,6 +1680,8 @@ impl Setups {
             conversation: caller.session_key.clone(),
             service: c.id,
             name,
+            asked,
+            team,
             key,
             level,
             for_agent,
@@ -1717,13 +1750,14 @@ impl Setups {
         self.with(caller, &id, |s| Ok(s.view()))
     }
 
-    /// The setup of `service` under way in `caller`'s conversation, when
+    /// The setup of `c` under way in `caller`'s conversation, when
     /// it is for the same connection; any other of it there is replaced.
     fn again(
         &self,
         caller: &Caller,
-        service: &str,
+        c: &Connector,
         name: &str,
+        asked: Option<&str>,
         for_agent: &Option<String>,
         write: bool,
     ) -> Option<SetupView> {
@@ -1735,7 +1769,7 @@ impl Setups {
             s.person == caller.person
                 && s.by == caller.agent
                 && s.session == caller.session
-                && s.service == service
+                && s.service == c.id
                 && s.ended.is_none()
         }) {
             s.sync(&self.connections);
@@ -1744,7 +1778,22 @@ impl Setups {
                 continue;
             }
             let failed = s.steps.iter().any(|x| x.state == StepState::Failed);
-            let alike = s.name == name && &s.for_agent == for_agent && s.write == write;
+            let named = match (asked, s.asked.as_deref()) {
+                (Some(asked), Some(before)) => {
+                    let conn = |name: &str| {
+                        self.connections
+                            .conn_called(c, &s.level, name, &caller.person)
+                            .map(|x| x.conn)
+                    };
+                    match (conn(asked), conn(before)) {
+                        // New: the same name, or the plain one its card shows.
+                        (None, None) => asked == before || asked == s.name,
+                        (now, then) => now == then,
+                    }
+                }
+                _ => s.name == name,
+            };
+            let alike = named && &s.for_agent == for_agent && s.write == write;
             // One Desk is checking and turning on is left to finish.
             if s.finishing && !failed {
                 if same.is_none() && alike {
@@ -1908,17 +1957,27 @@ impl Setups {
                 Ok(())
             })?;
         }
-        let (level, key, name) = self.with(caller, id, |s| {
+        let (level, key, name, asked) = self.with(caller, id, |s| {
             Ok((
                 s.level.clone(),
                 s.key.clone(),
                 s.named().map(str::to_string),
+                s.asked.clone(),
             ))
         })?;
         let c = catalog::find(service).expect("in the catalog");
         let started = self
             .connections
-            .begin_app(&caller.person, c, level, Some(key), name, false, given)
+            .begin_app(
+                &caller.person,
+                c,
+                level,
+                Some(key),
+                name,
+                asked,
+                false,
+                given,
+            )
             .await
             .map_err(|r| fail(refused(r)))?;
         self.with(caller, id, |s| {

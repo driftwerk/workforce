@@ -245,6 +245,10 @@ pub struct Pending {
     redirect: String,
     /// The app it started on: the one its code is exchanged with.
     creds: Creds,
+    /// The name of the connection it was asked for, whole: its flow's may
+    /// be in plain characters only.
+    #[serde(default)]
+    called: Option<String>,
 }
 
 /// What a sign-in's code was exchanged for: what is kept of its tokens,
@@ -253,6 +257,17 @@ struct Grant {
     tokens: Vec<(&'static str, String)>,
     scopes: String,
     account: Account,
+}
+
+/// The connection a name means.
+pub(super) struct Called {
+    pub conn: Conn,
+    /// Its name that fitted, as it is kept.
+    name: String,
+    /// What the service calls its workspace, whatever it is called in Desk.
+    pub team: Option<String>,
+    /// Whose it is: its workspace's id.
+    identity: Option<String>,
 }
 
 /// Who signed in.
@@ -770,7 +785,8 @@ impl App {
     }
 
     /// The words for approving connection `name` again as another account.
-    fn not_this(&self, account: &str, name: &str) -> String {
+    /// Slack's page shows its own name for the workspace, `team`.
+    fn not_this(&self, account: &str, name: &str, team: Option<&str>) -> String {
         match self.kind {
             Kind::Google => format!(
                 "That's {account}, but this connection is '{name}'. Sign in with that Google account, then allow."
@@ -779,7 +795,8 @@ impl App {
                 "That's {account}, but this connection is '{name}'. On FreeAgent's page, sign in as {name}, then approve."
             ),
             Kind::Slack => format!(
-                "That's {account}, but this connection is '{name}'. On Slack's page, choose the {name} workspace, then allow."
+                "That's {account}, but this connection is '{name}'. On Slack's page, choose the {} workspace, then allow.",
+                team.unwrap_or(name)
             ),
         }
     }
@@ -876,32 +893,51 @@ impl Connections {
         })
     }
 
-    /// The connection of `c` called `name` (its own name, or its account's)
-    /// at every agent's level or `level`.
-    fn conn_called(&self, c: &Connector, level: &Level, name: &str, person: &str) -> Option<Conn> {
+    /// The connection of `c`, a service with an app a connection, that
+    /// `name` means, at every agent's level or `level`: the closest fit
+    /// ([`fit`]), and none where that is several workspaces'.
+    pub(super) fn conn_called(
+        &self,
+        c: &Connector,
+        level: &Level,
+        name: &str,
+        person: &str,
+    ) -> Option<Called> {
+        let app = of(c.id).filter(|app| app.per_connection())?;
         let mut levels = vec![Level::All];
         if *level != Level::All {
             levels.push(level.clone());
         }
-        levels.into_iter().find_map(|level| {
-            self.instances(c, &level, person)
-                .into_iter()
-                .find(|(key, tier)| {
-                    let label = self.named_at(c, &level, key, *tier, person).0;
-                    let team = self
-                        .vault_at(*tier, &level)
-                        .ok()
-                        .and_then(|v| v.get(&key_at(*tier, person, &c.at(key, "team"))));
-                    [label, team]
-                        .into_iter()
-                        .flatten()
-                        .any(|n| same_name(&n, name))
-                })
-                .map(|(key, _)| Conn {
-                    level: level.clone(),
-                    key,
-                })
-        })
+        let mut fits: Vec<(Fit, Called)> = Vec::new();
+        for level in levels {
+            for (key, tier) in self.instances(c, &level, person) {
+                let Ok(vault) = self.vault_at(tier, &level) else {
+                    continue;
+                };
+                let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&key, sub)));
+                let (label, team) = (kept(catalog::LABEL), kept("team"));
+                if let Some((fit, name)) = fit(name, label.as_deref(), team.as_deref()) {
+                    let called = Called {
+                        name: name.to_string(),
+                        team: team.clone(),
+                        identity: kept(app.identity),
+                        conn: Conn {
+                            level: level.clone(),
+                            key,
+                        },
+                    };
+                    fits.push((fit, called));
+                }
+            }
+        }
+        let closest = fits.iter().map(|(fit, _)| *fit).min()?;
+        fits.retain(|(fit, _)| *fit == closest);
+        // One workspace may be connected at both levels.
+        let whose = |x: &Called| x.identity.clone().unwrap_or_else(|| x.conn.id());
+        let first = whose(&fits[0].1);
+        fits.iter()
+            .all(|(_, x)| whose(x).eq_ignore_ascii_case(&first))
+            .then(|| fits.swap_remove(0).1)
     }
 
     /// The app the connection of `c` called `name` signs in on already, for
@@ -914,7 +950,7 @@ impl Connections {
         person: &str,
     ) -> Option<AppKeys> {
         of(c.id).filter(|app| app.per_connection())?;
-        let conn = self.conn_called(c, level, name, person)?;
+        let conn = self.conn_called(c, level, name, person)?.conn;
         let Creds { id, secret, .. } = self.own_app(c, &conn, person)?;
         Some(AppKeys {
             client_id: Secret::new(id),
@@ -1121,7 +1157,8 @@ impl Connections {
     /// `key` (`None`: named after its account once signed in) at `level`.
     /// `again` signs connection `key` in again, keeping its name. `given`
     /// is the app of a connection that has its own; approving one again
-    /// needs none while it keeps it.
+    /// needs none while it keeps it. `asked` is the name an agent gave it,
+    /// whole, where `name` is that in plain characters.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_app(
         &self,
@@ -1130,6 +1167,7 @@ impl Connections {
         level: Level,
         key: Option<String>,
         name: Option<String>,
+        asked: Option<String>,
         again: bool,
         given: Option<AppKeys>,
     ) -> Result<Started, Refusal> {
@@ -1137,13 +1175,19 @@ impl Connections {
             Refusal::Invalid(format!("{} doesn't sign in on an app of yours", c.name))
         })?;
         let redirect = app.redirect(&self.gateway, &self.services);
+        let called = asked.or_else(|| name.clone()).map(|name| {
+            match self.conn_called(c, &level, &name, person) {
+                Some(called) => called.name,
+                None => name,
+            }
+        });
         let creds = match app.per_connection() {
             true => {
                 let own = again.then_some(key.as_ref()).flatten().map(|key| Conn {
                     level: level.clone(),
                     key: key.clone(),
                 });
-                self.app_for(person, c, app, own.as_ref(), name.as_deref(), given)
+                self.app_for(person, c, app, own.as_ref(), called.as_deref(), given)
                     .await?
             }
             false => match self.app_state(c) {
@@ -1169,6 +1213,7 @@ impl Connections {
             verifier: web.verifier,
             redirect,
             creds,
+            called,
         };
         if let Err(e) = self.pending.put(&web.state, &pending).await {
             self.settle(
@@ -1267,7 +1312,7 @@ impl Connections {
             .ok_or_else(|| {
                 Refusal::NotFound(format!("That {} connection isn't there any more", c.name))
             })?;
-        self.begin_app(person, c, conn.level, Some(conn.key), None, true, app)
+        self.begin_app(person, c, conn.level, Some(conn.key), None, None, true, app)
             .await
     }
 
@@ -1375,13 +1420,10 @@ impl Connections {
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
         }
+        let called = p.called.as_deref().or(f.name.as_deref());
         // The person named a workspace that is on this app, then picked
         // another on the service's page: said so, whatever that other is.
-        if let Some(name) = f
-            .name
-            .as_deref()
-            .filter(|_| app.per_connection() && !f.again)
-        {
+        if let Some(name) = called.filter(|_| app.per_connection() && !f.again) {
             let others = beside.as_deref().unwrap_or_default();
             let named: Vec<(AppUser, bool)> = self
                 .app_users(c, &p.creds.id, &f.person, others)
@@ -1395,7 +1437,8 @@ impl Connections {
                 })
                 .collect();
             if let Some((meant, _)) = named.first().filter(|_| !named.iter().any(|(_, is)| *is)) {
-                let said = app.not_this(&account.name, &meant.name());
+                let said =
+                    app.not_this(&account.name, &meant.name(), meant.kept("team").as_deref());
                 return self.sign_in_failed(&p.flow, said).await;
             }
         }
@@ -1411,9 +1454,12 @@ impl Connections {
                 });
                 match is {
                     Some(false) => {
-                        return self
-                            .sign_in_failed(&p.flow, app.not_this(&account.name, &name()))
-                            .await
+                        let team = held.and_then(|tier| {
+                            let vault = self.vault_at(tier, &f.level).ok()?;
+                            vault.get(&key_at(tier, &f.person, &c.at(&key, "team")))
+                        });
+                        let said = app.not_this(&account.name, &name(), team.as_deref());
+                        return self.sign_in_failed(&p.flow, said).await;
                     }
                     // It kept no account: it takes this one only when no
                     // other connection is this account.
@@ -1450,10 +1496,14 @@ impl Connections {
                         && self
                             .app_id(c, &conn, &f.person)
                             .is_some_and(|own| own != p.creds.id);
-                    let meant = f
-                        .name
-                        .as_deref()
-                        .is_some_and(|n| same_name(n, &kept) || same_name(n, &account.name));
+                    let meant = called.is_some_and(|name| {
+                        match self.conn_called(c, &f.level, name, &f.person) {
+                            Some(named) => named
+                                .identity
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&account.identity)),
+                            None => same_name(name, &account.name),
+                        }
+                    });
                     if other_app && !meant {
                         return self
                             .sign_in_failed(&p.flow, app.connected_already(&account.name, &kept))
@@ -1757,6 +1807,50 @@ impl Connections {
 /// Whether two names the person reads are the same one.
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// `name` in plain characters only. One an agent chose reaches other
+/// agents' words about their connections.
+pub(super) fn plain(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || " .-_'&()@".contains(*ch))
+        .collect();
+    plain.trim().to_string()
+}
+
+/// How a name fits a workspace, the closest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    /// It is the service's own name for it.
+    Service,
+    /// It is the name it was given in Desk.
+    Given,
+    /// Only [`plain`] makes them one.
+    Plain,
+}
+
+/// How `name` fits a connection labelled `label` of the workspace the
+/// service calls `team`, and which of the two it fits. A name that isn't
+/// plain itself says which workspace it is, so it never fits another's
+/// `team` for being alike.
+fn fit<'a>(name: &str, label: Option<&'a str>, team: Option<&'a str>) -> Option<(Fit, &'a str)> {
+    if let Some(team) = team.filter(|team| same_name(team, name)) {
+        return Some((Fit::Service, team));
+    }
+    // A label that is `team`, or that in plain characters, says no more.
+    let given = label.filter(|label| {
+        !team.is_some_and(|team| same_name(label, team) || same_name(label, &plain(team)))
+    });
+    if let Some(given) = given.filter(|given| same_name(given, name)) {
+        return Some((Fit::Given, given));
+    }
+    let bare = plain(name);
+    let alike = |kept: &&str| !bare.is_empty() && same_name(&plain(kept), &bare);
+    given
+        .filter(alike)
+        .or_else(|| team.filter(alike).filter(|_| same_name(&bare, name)))
+        .map(|kept| (Fit::Plain, kept))
 }
 
 /// Completes a sign-in Connections started, when `state` is one of its:

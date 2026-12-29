@@ -5038,7 +5038,10 @@ mod setups {
         let ids: Vec<&str> = started.steps.iter().map(|x| x.id).collect();
         assert_eq!(ids, ["page", "sign_in", "make", "key", "approve", "check"]);
         let told = format!("{} {started:?}", s.next(&started));
-        assert!(told.contains("pick the Harbor workspace"), "{told}");
+        assert!(
+            told.contains("pick the workspace being added as Harbor"),
+            "{told}"
+        );
         assert!(!told.to_lowercase().contains("distribut"), "{told}");
         let approving = s
             .paste_app(
@@ -5285,6 +5288,239 @@ mod setups {
             1
         );
         assert!(keys(&h.allan).is_empty(), "{:?}", keys(&h.allan));
+    }
+
+    /// Workspace `key` as Slack calls it, `team`, connected on `app` and
+    /// labelled `label`.
+    fn keep_workspace(h: &Hub, key: &str, label: &str, team: &str, app: SlackApp) {
+        for (sub, value) in [
+            ("user_token", format!("xoxp-{key}").as_str()),
+            ("label", label),
+            ("team", team),
+            ("team_id", format!("T0{}", key.to_uppercase()).as_str()),
+            ("client_id", app.0),
+            ("client_secret", app.1),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/{key}/{sub}"));
+            h.global.set(&path, value).unwrap();
+        }
+    }
+
+    /// Whether `view` goes straight to approving, on `app`.
+    fn approves_on(view: &setup::SetupView, app: SlackApp) -> bool {
+        view.steps.iter().map(|x| x.id).eq(["approve", "check"])
+            && view.now.url.as_deref().is_some_and(|u| u.contains(app.0))
+    }
+
+    /// A workspace set up again by its name as Slack shows it, or by that
+    /// in plain characters, is the connection it has: on the app it keeps,
+    /// or on a new one where that is lost. What agents read stays plain.
+    #[tokio::test]
+    async fn a_slack_workspace_is_known_by_its_whole_name() {
+        for (team, label, plain) in [
+            ("Acme, Inc.", "Acme Inc.", "Acme Inc."),
+            ("Acme, Inc.", "Acme, Inc.", "Acme Inc."),
+            ("Acme 🚀", "Acme", "Acme"),
+            ("Acme/Labs", "AcmeLabs", "AcmeLabs"),
+            // The person's own name for it.
+            ("Lumen", "Day job!", "Day job"),
+            ("🚀", "🚀", "Slack"),
+        ] {
+            for asked in [team, label, plain] {
+                if asked == "Slack" {
+                    continue;
+                }
+                let (h, s) = setups().await;
+                keep_workspace(&h, "acme", label, team, ACME_APP);
+                let allan = caller("allan");
+                let again = s
+                    .start(&allan, "slack", Some(asked), None, false)
+                    .await
+                    .unwrap();
+                assert!(approves_on(&again, ACME_APP), "{asked} of {team}");
+                let shown = [plain, team].contains(&again.name.as_str());
+                assert!(shown && app::plain(&again.name) == again.name, "{asked}");
+                s.stop_for(SARAH, &again.id).unwrap();
+
+                let secret = mine("skills/slack/workspaces/acme/client_secret");
+                h.global
+                    .apply(
+                        &[VaultOp::Delete { path: &secret }],
+                        VaultActor::User(SARAH),
+                    )
+                    .unwrap();
+                let view = to_approve(&s, &allan, asked, ACME_APP_2).await.unwrap();
+                approves(&h, &view, "acme").await.unwrap();
+                assert_eq!(app_of(&h.global, "acme"), whole(ACME_APP_2), "{asked}");
+                assert!(keys(&h.allan).is_empty(), "{:?}", keys(&h.allan));
+            }
+        }
+    }
+
+    /// The card of a workspace connected already goes by the name Slack
+    /// shows for it, not the person's own, as does what it says of another.
+    #[tokio::test]
+    async fn slacks_card_names_a_renamed_workspace_as_slack_does() {
+        let (h, s) = setups().await;
+        keep_workspace(&h, "acme", "Day job", "Acme, Inc.", OPEN_APP);
+        let allan = caller("allan");
+        let view = s
+            .start(&allan, "slack", Some("Day job"), None, false)
+            .await
+            .unwrap();
+        let detail = view.now.detail.clone().unwrap();
+        assert!(detail.contains("let Desk into Acme, Inc.."), "{detail}");
+        assert!(!detail.contains("Day job"), "{detail}");
+        assert_eq!(view.now.title, "Approve Desk on Slack for Acme, Inc.");
+        assert_eq!(view.steps[0].label, view.now.title);
+        let said = approves(&h, &view, "harbor").await.unwrap_err();
+        assert!(said.contains("choose the Acme, Inc. workspace"), "{said}");
+        let again =
+            h.c.approve_again(SARAH, "slack", "all~~acme")
+                .await
+                .unwrap();
+        let said = finishes(&h, &again, "harbor").await.unwrap_err();
+        assert!(said.contains("choose the Acme, Inc. workspace"), "{said}");
+
+        // Its app lost: a new one is made in the workspace Slack lists.
+        let secret = mine("skills/slack/workspaces/acme/client_secret");
+        h.global
+            .apply(
+                &[VaultOp::Delete { path: &secret }],
+                VaultActor::User(SARAH),
+            )
+            .unwrap();
+        let view = s
+            .start(&caller("ben"), "slack", Some("Day job"), None, false)
+            .await
+            .unwrap();
+        let steps = format!("{:?}", view.steps);
+        assert!(steps.contains("pick the Acme, Inc. workspace"), "{steps}");
+        assert!(!steps.contains("Day job"), "{steps}");
+    }
+
+    /// A new workspace's name may be the person's own for it, so neither
+    /// the card nor the agent's steps hold Slack's pages to it.
+    #[tokio::test]
+    async fn a_nickname_for_a_new_slack_workspace_never_misleads() {
+        let (_h, s) = setups().await;
+        let allan = caller("allan");
+        let started = s
+            .start(&allan, "slack", Some("Day job"), None, false)
+            .await
+            .unwrap();
+        let steps = format!("{:?}", started.steps);
+        for wrong in ["the Day job workspace", "app in Day job"] {
+            assert!(!steps.contains(wrong), "{steps}");
+        }
+        assert!(
+            steps.contains("pick the workspace being added as Day job"),
+            "{steps}"
+        );
+        assert!(!steps.contains("<workspace>"), "{steps}");
+        let view = to_approve(&s, &allan, "Day job", HARBOR_APP).await.unwrap();
+        let detail = view.now.detail.clone().unwrap();
+        assert!(!detail.contains("names another"), "{detail}");
+        assert!(
+            detail.contains("adding as Day job. Slack may show its own name"),
+            "{detail}"
+        );
+    }
+
+    /// Two workspaces whose names differ only in characters agents aren't
+    /// shown are each its own, however they are labelled.
+    #[tokio::test]
+    async fn slack_workspaces_with_names_alike_are_never_mixed_up() {
+        for (acme, harbor) in [("Acme, Inc.", "Acme Inc."), ("Acme 🚀", "Acme")] {
+            let (h, s) = setups().await;
+            keep_workspace(&h, "acme", &app::plain(acme), acme, ACME_APP);
+            keep_workspace(&h, "harbor", harbor, harbor, HARBOR_APP);
+            let allan = caller("allan");
+            let mut cards = Vec::new();
+            for (name, app) in [(acme, ACME_APP), (harbor, HARBOR_APP)] {
+                let view = s
+                    .start(&allan, "slack", Some(name), None, false)
+                    .await
+                    .unwrap();
+                assert!(approves_on(&view, app), "{name}");
+                cards.push(view.id);
+            }
+            assert_ne!(cards[0], cards[1], "each has its own card");
+            s.stop_for(SARAH, &cards[1]).unwrap();
+            // Harbor's app is lost, and the new one was made in Acme.
+            let secret = mine("skills/slack/workspaces/harbor/client_secret");
+            h.global
+                .apply(
+                    &[VaultOp::Delete { path: &secret }],
+                    VaultActor::User(SARAH),
+                )
+                .unwrap();
+            let before = kept(&h);
+            let view = to_approve(&s, &allan, harbor, ACME_APP_2).await.unwrap();
+            let said = approves(&h, &view, "acme").await.unwrap_err();
+            assert!(said.contains("connected already"), "{said}");
+            assert_eq!(kept(&h), before);
+        }
+    }
+
+    /// A name that could be either of two workspaces, or that says it is
+    /// another than the one connected, takes neither's app.
+    #[tokio::test]
+    async fn a_slack_name_that_could_be_anothers_takes_no_app() {
+        let cases: [(&[(&str, &str)], &str); 3] = [
+            (&[("acme", "Work 🚀"), ("harbor", "Work/")], "Work"),
+            (&[("acme", "Acme")], "Acme 🚀"),
+            (&[("acme", "Acme 🚀")], "Acme/"),
+        ];
+        for (connected, asked) in cases {
+            let (h, s) = setups().await;
+            for ((key, team), app) in connected.iter().zip([ACME_APP, HARBOR_APP]) {
+                keep_workspace(&h, key, &app::plain(team), team, app);
+            }
+            h.c.list(SARAH).await;
+            let before = kept(&h);
+            let view = to_approve(&s, &caller("allan"), asked, ACME_APP_2)
+                .await
+                .unwrap();
+            assert!(view.steps.len() > 2, "{asked} is asked for its own app");
+            let said = approves(&h, &view, "acme").await.unwrap_err();
+            assert!(said.contains("connected already"), "{asked}: {said}");
+            assert_eq!(kept(&h), before);
+        }
+    }
+
+    /// A new workspace is kept by its name in plain characters, and known
+    /// again by what the agent called it. Its setup under way is the same
+    /// card by either, and never another workspace's.
+    #[tokio::test]
+    async fn a_new_slack_workspace_is_kept_by_its_plain_name() {
+        let (h, s) = setups().await;
+        let allan = caller("allan");
+        let starts = |name: &'static str| {
+            let (s, allan) = (&s, &allan);
+            async move {
+                s.start(allan, "slack", Some(name), None, false)
+                    .await
+                    .unwrap()
+            }
+        };
+        let rocket = starts("Work 🚀").await;
+        assert_eq!(rocket.name, "Work");
+        assert_eq!(starts("Work").await.id, rocket.id);
+        assert_ne!(starts("Work 🎉").await.id, rocket.id);
+
+        let view = to_approve(&s, &allan, "Work, Ltd", HARBOR_APP)
+            .await
+            .unwrap();
+        approves(&h, &view, "harbor").await.unwrap();
+        card_shows(&s, &view.id, NowKind::Connected).await;
+        let labels: Vec<String> = kept(&h)
+            .into_iter()
+            .filter(|(path, _)| path.ends_with("/label"))
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(labels, ["Work Ltd"]);
+        assert!(approves_on(&starts("Work, Ltd").await, HARBOR_APP));
     }
 
     /// A step the agent can't do is the person's, exactly as the agent was
