@@ -750,9 +750,11 @@ async fn what_a_session_wasnt_told_reaches_its_conversation_boss_or_the_person()
         let why = "it couldn't be sent";
         let clean = async |plan: Option<uuid::Uuid>, said: &str| {
             let review = uuid::Uuid::new_v4();
-            b.crew
+            let left = b
+                .crew
                 .clean_untold("desk", plan, review, s.id, said, why)
                 .await;
+            assert!(left, "{said}");
         };
 
         let id = proposed(&b.d, &base, 2).await.summary.plan.id;
@@ -774,6 +776,12 @@ async fn what_a_session_wasnt_told_reaches_its_conversation_boss_or_the_person()
         assert!(raised[0].contains("acme/web#8 is clean"), "{raised:?}");
         assert!(raised[0].contains("Tell web"), "{raised:?}");
 
+        // Of a plan that isn't there to be run either.
+        let gone = Some(uuid::Uuid::new_v4());
+        clean(gone, "Desk's review of acme/web#9 is clean").await;
+        let raised = todos().await;
+        assert_eq!(raised.len(), 2, "{raised:?}");
+
         let h = Hold {
             session: s.id,
             boss: "desk".into(),
@@ -782,15 +790,80 @@ async fn what_a_session_wasnt_told_reaches_its_conversation_boss_or_the_person()
             question: uuid::Uuid::new_v4(),
             until: Until::DirectiveWithdrawn,
         };
-        b.crew.hold_untold(&h, why).await;
+        assert!(b.crew.hold_untold(&h, why).await);
         let raised = todos().await;
-        assert_eq!(raised.len(), 2, "{raised:?}");
+        assert_eq!(raised.len(), 3, "{raised:?}");
         assert!(
             raised
                 .iter()
                 .any(|t| t.contains("The hold on web is over") && t.contains("Tell web")),
             "{raised:?}"
         );
+    })
+    .await;
+}
+
+/// VEL-88: a hold that is over whose session can't be told so, under a boss
+/// that runs as one conversation, is kept until the person's to-do to tell
+/// it is: neither is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_that_is_over_is_kept_until_the_person_is_asked_to_say_so() {
+    use workforce_desk::{charge::How, crew::Party, open_item::NewItem};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let sql = pool.clone();
+        // Its boss may message no session.
+        let acts = "nudge = false";
+        let b = Boss::stopped(&base, pool, store, &conversing("act", acts)).await;
+        b.open_dm();
+        let s = new_session(&b.d, &base, "web").await;
+        let boss = Party::manager("desk", "Desk");
+        b.d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        let ask = NewItem::ask("desk", OpenKind::Ask, Some(s.id), "Merge it now?");
+        let h = Hold {
+            session: s.id,
+            boss: "desk".into(),
+            owner: "you".into(),
+            // One that stands no longer.
+            directive_id: uuid::Uuid::new_v4(),
+            question: b.d.store().item_open(&ask).await.unwrap().item().id,
+            until: Until::DirectiveWithdrawn,
+        };
+        b.d.store().hold_put(&h).await.unwrap();
+        let run = async |statement: &str| {
+            let client = sql.get().await.unwrap();
+            client.batch_execute(statement).await.unwrap();
+        };
+        run(
+            "CREATE FUNCTION refuse_todo() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+             CREATE TRIGGER refuse_todo BEFORE INSERT ON boss_open_items FOR EACH ROW \
+             WHEN (NEW.dedupe_key LIKE 'unheld:%') EXECUTE FUNCTION refuse_todo();",
+        )
+        .await;
+        let kept = async || b.d.store().hold_of(s.id).await.unwrap();
+        eventually("Desk to give up on telling it", async || {
+            b.crew.sweep_holds().await;
+            (b.crew.plan_watch.lock().tries(h.question) == 5).then_some(())
+        })
+        .await;
+        assert_eq!(kept().await.as_ref(), Some(&h), "nobody was asked yet");
+
+        run("DROP TRIGGER refuse_todo ON boss_open_items").await;
+        eventually("the hold dropped", async || {
+            b.crew.sweep_holds().await;
+            kept().await.is_none().then_some(())
+        })
+        .await;
+        let open = b.d.store().items_not_closed(Some("desk")).await.unwrap();
+        let asked = open.iter().filter(|i| i.session == Some(s.id));
+        let asked: Vec<_> = asked.map(|i| (i.kind, i.text.as_str())).collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, OpenKind::Todo, "{asked:?}");
+        assert!(asked[0].1.contains("Tell web it may go on"), "{asked:?}");
     })
     .await;
 }

@@ -31,6 +31,7 @@ use workforce_desk::plan::PrRef;
 use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
 use super::super::hold::{Hold, Until};
+use super::super::plan_watch::Untold;
 use super::super::review::{tests::github, NO_VERDICT, RECORD, UNPASSED};
 use super::act_fully::{git, repo};
 use super::decides_at_once::calls_about;
@@ -1209,7 +1210,8 @@ async fn a_session_waiting_on_its_review_is_told_once_that_it_is_clean() {
         // Nor while a question about it waits on the person.
         let ask = NewItem::ask("desk", OpenKind::Ask, Some(first.id), "Merge it now?");
         let asked = d.store().item_open(&ask).await.unwrap().item().id;
-        assert!(tell(MERGED).await.is_err());
+        let untold = tell(MERGED).await;
+        assert!(matches!(untold, Err(Untold::Person(_))), "{untold:?}");
         let answered = d
             .store()
             .item_close(asked, ClosedBy::Person, "You answered: Yes");
@@ -1235,9 +1237,50 @@ async fn a_session_waiting_on_its_review_is_told_once_that_it_is_clean() {
     .await;
 }
 
+/// Waits for enough looks that Desk would have given up on what it tries a
+/// few times: 1, 2, 4 and 8 minutes apart, with looks a minute apart or more.
+async fn past_its_tries(crew: &CrewHub) {
+    let looks = || crew.plan_watch.lock().looks;
+    let from = looks();
+    eventually("looks past its last try", async || {
+        (looks() >= from + 25).then_some(())
+    })
+    .await;
+}
+
+/// Has Postgres refuse to `doing` (`INSERT`, `UPDATE` or `DELETE`) the rows
+/// of `table` that are `when`, till [`allowed`].
+async fn refused(pool: &workforce_postgres::PostgresPool, doing: &str, table: &str, when: &str) {
+    let sql = format!(
+        "CREATE FUNCTION refuse_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$; \
+         CREATE TRIGGER refuse_{table} BEFORE {doing} ON {table} FOR EACH ROW \
+         WHEN ({when}) EXECUTE FUNCTION refuse_{table}();"
+    );
+    let client = pool.get().await.unwrap();
+    client.batch_execute(&sql).await.unwrap();
+}
+
+/// Ends what [`refused`] started on `table`.
+async fn allowed(pool: &workforce_postgres::PostgresPool, table: &str) {
+    let sql = format!("DROP TRIGGER refuse_{table} ON {table}");
+    let client = pool.get().await.unwrap();
+    client.batch_execute(&sql).await.unwrap();
+}
+
+/// Waits for the boss to be asked something that says `words`.
+async fn boss_told(llm: &MockServer, words: &str) {
+    eventually(&format!("its boss told “{words}”"), async || {
+        let asked = llm.received_requests().await.unwrap_or_default();
+        let told = |r: &Request| String::from_utf8_lossy(&r.body).contains(words);
+        asked.iter().any(told).then_some(())
+    })
+    .await;
+}
+
 /// VEL-88: a clean review its session can't be told of, as the person
-/// drives it, stays unrecorded and is told once they hand it back, with no
-/// plan to pass it on.
+/// drives it, stays unrecorded and is told once they hand it back, however
+/// long they drive it, with no plan to pass it on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand_back() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1264,11 +1307,10 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
-        eventually("Desk to try to tell it", async || {
-            (crew.plan_watch.lock().tries(review.id) > 0).then_some(())
-        })
-        .await;
-        // At once: it is given up on after a few tries.
+        past_its_tries(&crew).await;
+        assert_eq!(crew.plan_watch.lock().tries(review.id), 0, "none spent");
+        assert!(!recorded().await);
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
         d.hand_back(web.id).await.unwrap();
         told_of(&d, web.id, "is clean").await;
         eventually("its review recorded", async || {
@@ -1276,6 +1318,64 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         })
         .await;
         assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// VEL-88: a clean review its session can't be told of is left to its boss
+/// after a few tries, once: with that not kept yet, only keeping it is
+/// tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_left_to_its_boss_is_tried_again_only_to_be_kept() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool.clone(), &gh.server).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let web = implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        let recorded = async || {
+            let link = d.store().pr_review_of(review.id).await.unwrap();
+            link.unwrap().recorded
+        };
+        refused(
+            &pool,
+            "INSERT",
+            "line_messages",
+            "NEW.text LIKE '%is clean%'",
+        )
+        .await;
+        let kept = "NEW.recorded_at IS NOT NULL";
+        refused(&pool, "UPDATE", "pr_review_sessions", kept).await;
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        boss_told(&llm, "is clean, and Desk couldn't tell").await;
+        past_its_tries(&crew).await;
+        let told = asked_with(&llm, &["is clean, and Desk couldn't tell"]).await;
+        assert_eq!(told, 1, "once");
+        assert_eq!(
+            crew.plan_watch.lock().tries(review.id),
+            5,
+            "not begun again"
+        );
+        assert!(!recorded().await);
+
+        allowed(&pool, "pr_review_sessions").await;
+        eventually("its review recorded", async || {
+            recorded().await.then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
     })
     .await;
 }
@@ -1389,10 +1489,10 @@ async fn hold_dropped(d: &Desk, h: &Hold) {
 
 /// VEL-88: a session held on a directive the person withdrew is told once
 /// that its hold is over, with what it may do now, once they no longer
-/// drive it, and never by a hub started again; its question is closed. One
-/// the person had answered is dropped with nothing said, as what their
-/// answer means is its boss's to say; so is one of a session that is gone,
-/// once its directive is withdrawn too.
+/// drive it, however long they do, and never by a hub started again; its
+/// question is closed. One the person had answered is dropped with nothing
+/// said, as what their answer means is its boss's to say; so is one of a
+/// session that is gone, once its directive is withdrawn too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_over() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1407,11 +1507,9 @@ async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_ov
         let over = hold_said(h.directive_id);
         assert_eq!(d.merging(first.id, "desk").await, Merging::Held);
         withdrawn(&d, &h).await;
-        eventually("Desk to try to tell it", async || {
-            (crew.plan_watch.lock().tries(h.question) > 0).then_some(())
-        })
-        .await;
-        // At once: it is given up on after a few tries.
+        past_its_tries(&crew).await;
+        assert_eq!(crew.plan_watch.lock().tries(h.question), 0, "none spent");
+        assert_eq!(d.store().hold_of(first.id).await.unwrap(), Some(h.clone()));
         d.hand_back(first.id).await.unwrap();
         let told = told_of(&d, first.id, &over).await;
         assert!(told.contains("Merge your own pull request"), "{told}");
@@ -1505,7 +1603,7 @@ async fn a_session_that_still_reads_as_held_isnt_told_its_hold_is_over() {
         d.store().hold_put(&new).await.unwrap();
         withdrawn(&d, &old).await;
 
-        let untold = crew.hold_over_said(&old).await.unwrap_err();
+        let untold = crew.hold_over_said(&old).await.unwrap_err().to_string();
         assert!(untold.contains("still reads as held"), "{untold}");
         let over = hold_said(old.directive_id);
         assert_eq!(told_times(&d, first.id, &over).await, 0);
@@ -1515,8 +1613,10 @@ async fn a_session_that_still_reads_as_held_isnt_told_its_hold_is_over() {
 }
 
 /// VEL-88: a session that can't be told its hold is over is tried a few
-/// times, twice as long apart each time; then its boss is told to, and the
-/// person when that boss isn't on here.
+/// times, twice as long apart each time; then its boss is told to, once,
+/// and its question closed before the hold is dropped, however long that
+/// takes to keep. The person is told when that boss isn't on here, by the
+/// main boss when its group has none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_whose_session_cant_be_told_it_is_over_is_left_to_its_boss_or_the_person() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1524,12 +1624,18 @@ async fn a_hold_whose_session_cant_be_told_it_is_over_is_left_to_its_boss_or_the
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
-        let (_overseer, crew, d, llm, first) = a_plan_of_two(&base, pool, &gh).await;
-        d.drive(first.id).await.unwrap();
+        let (_overseer, crew, d, llm, first) = a_plan_of_two(&base, pool.clone(), &gh).await;
+        let note = "NEW.text LIKE '%The hold Desk kept on you%'";
+        refused(&pool, "INSERT", "line_messages", note).await;
+        refused(&pool, "DELETE", "boss_holds", "true").await;
         let h = held_on(&d, first.id, "desk", Until::DirectiveWithdrawn).await;
         let began = std::time::Instant::now();
         withdrawn(&d, &h).await;
-        hold_dropped(&d, &h).await;
+        eventually("its question closed", async || {
+            let asked = d.store().open_item(h.question).await.unwrap().unwrap();
+            (asked.state == OpenState::Closed).then_some(())
+        })
+        .await;
         // 1, 2, 4 and 8 minutes between its five tries.
         assert!(
             began.elapsed() >= crew.timing.minute * 15,
@@ -1538,27 +1644,38 @@ async fn a_hold_whose_session_cant_be_told_it_is_over_is_left_to_its_boss_or_the
         );
         let over = hold_said(h.directive_id);
         assert_eq!(told_times(&d, first.id, &over).await, 0);
-        eventually("its boss told", async || {
-            llm.received_requests()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|r| {
-                    String::from_utf8_lossy(&r.body)
-                        .contains("the directive it was for was withdrawn")
-                })
-                .then_some(())
-        })
-        .await;
+        boss_told(&llm, "the directive it was for was withdrawn").await;
+        past_its_tries(&crew).await;
+        let told = asked_with(&llm, &["the directive it was for was withdrawn"]).await;
+        assert_eq!(told, 1, "once");
+        assert_eq!(
+            crew.plan_watch.lock().tries(h.question),
+            5,
+            "not begun again"
+        );
+        assert_eq!(d.store().hold_of(first.id).await.unwrap(), Some(h.clone()));
+        allowed(&pool, "boss_holds").await;
+        hold_dropped(&d, &h).await;
 
         let beside = new_session(&d, &base.join("web"), "beside").await;
+        // In a group whose boss isn't on here either.
+        d.change_layout(|l| {
+            let beside = workforce_desk::session_item(beside.id);
+            l.create("acme", "Acme", &[], None)?
+                .put(&beside, "acme", None)
+        })
+        .await
+        .unwrap();
+        d.bound_groups_read(["acme".to_string()], chrono::Utc::now());
+        assert!(crew.overseer_of_session(beside.id).is_none());
         let h = held_on(&d, beside.id, "elsewhere", Until::DirectiveWithdrawn).await;
-        crew.hold_untold(&h, "its boss isn't running here").await;
+        assert!(crew.hold_untold(&h, "its boss isn't running here").await);
         let theirs = d.store().items_not_closed(Some("desk")).await.unwrap();
         assert!(
             theirs.iter().any(|i| i.kind == OpenKind::Todo
                 && i.session == Some(beside.id)
-                && i.text.contains("Tell beside it may go on")),
+                && i.text
+                    .contains("Tell beside it may go on, within your rules on merging")),
             "{theirs:?}"
         );
     })

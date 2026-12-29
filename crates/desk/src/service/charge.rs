@@ -1170,10 +1170,11 @@ impl Desk {
     /// on merging, and their directives, preferences and open orders that
     /// speak of merging or reviews. One whose hold ended with the person's
     /// answer goes by their rules: what they answered is for its boss to
-    /// say. A boss served from another computer keeps them there: they are the person's rules then, as they are when
-    /// they can't be read; a hold kept here is read first either way. A
-    /// group's boss is read with its own preferences alone, not the main
-    /// boss's, as everywhere: one of those only misses the stricter words.
+    /// say. A boss served from another computer keeps them there: they are
+    /// the person's rules then, as they are when they can't be read; a hold
+    /// kept here is read first either way. A group's boss is read with its
+    /// own preferences alone, not the main boss's, as everywhere: one of
+    /// those only misses the stricter words.
     pub async fn merging(&self, session: Uuid, boss: &str) -> Merging {
         let read = match self.store().hold_standing(session).await {
             Ok(Some(_)) => return Merging::Held,
