@@ -7,7 +7,7 @@ use workforce_agent::tools::ToolResult;
 
 use super::*;
 use crate::adapters::media::account::{Access, Net};
-use crate::adapters::media::ledger::{OnDisk, LEDGER};
+use crate::adapters::media::ledger::{Ledger, OnDisk, LEDGER};
 use crate::adapters::media::tools::{tool_names, MediaSkill};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
 
@@ -201,4 +201,46 @@ async fn a_key_is_checked_for_free_and_must_be_able_to_speak() {
 fn every_tool_is_defined_and_sorted() {
     assert_read_write_partition(tool_names(&CONNECTOR), READ_TOOLS, WRITE_TOOLS);
     assert!(definition().validate().is_ok());
+}
+
+/// Spelling out what Fish would use anyway is the same request; a value of
+/// one's own is another.
+#[tokio::test]
+async fn naming_a_usual_value_sends_nothing_more() {
+    let server = provider(&["s9"]).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/tts"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let skill = skill(&server);
+    let tools = skill.tools();
+    let speech = tools.iter().find(|t| t.name() == "fish_audio.speech");
+    let speech = speech.unwrap();
+    let paid = tempfile::tempdir().unwrap();
+    let ledger: std::sync::Arc<dyn Ledger> = std::sync::Arc::new(OnDisk::at(paid.path()));
+    let agent = fresh_agent_id("fish");
+    let ask = |also: Value| {
+        let mut input = json!({ "text": "Hi", "voice_id": "voice1" });
+        for (key, value) in also.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        let doing = LEDGER.scope(ledger.clone(), speech.execute(input));
+        CURRENT_AGENT_ID.scope(agent.clone(), doing)
+    };
+    let said = |result: ToolResult| result.error.expect("refused or failed");
+    assert!(said(ask(json!({})).await.unwrap()).contains("may have been made"));
+    for usual in [
+        json!({ "format": "mp3" }),
+        json!({ "speed": 1 }),
+        json!({ "speed": 1.0 }),
+        json!({ "temperature": 0.7 }),
+        json!({ "format": "mp3", "speed": 1, "temperature": 0.7, "model": "s9" }),
+    ] {
+        let again = said(ask(usual.clone()).await.unwrap());
+        assert!(again.contains("wasn't sent again"), "{usual}: {again}");
+    }
+    let other = said(ask(json!({ "format": "wav" })).await.unwrap());
+    assert!(!other.contains("wasn't sent again"), "{other}");
 }

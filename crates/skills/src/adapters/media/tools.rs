@@ -3,7 +3,7 @@
 //! `deliver`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use eyre::{bail, eyre, Report, Result};
@@ -287,7 +287,8 @@ fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
             let usual = key == "model"
                 && word.is_none_or(|m| m.is_empty() || access.defaults().values().any(|d| d == m));
             let has = spec.schema["properties"].get(key);
-            let usual = usual || has.is_some_and(|p| p.get("default") == Some(&*value));
+            let default = has.and_then(|p| p.get("default"));
+            let usual = usual || word == Some("") || default.is_some_and(|d| same(d, value));
             let sent = key == "model" || has.is_some();
             sent && !usual && !value.is_null()
         });
@@ -309,6 +310,14 @@ fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
         ],
         &asked,
     )
+}
+
+/// Whether two values say the same: 1 is 1.0, and " mp3" is "mp3".
+fn same(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b || (a.is_string() && a.as_str().map(str::trim) == b.as_str().map(str::trim)),
+    }
 }
 
 /// `spec`'s inputs with the ones every tool of its kind has.
@@ -370,9 +379,15 @@ impl MediaTool {
             Begun::Before(sent) => bail!(
                 "This same request was sent at {} and may have been made and charged for, or is \
                  still being made, so it wasn't sent again, and nothing you can pass will send \
-                 it. Tell the person and ask what they want. Making it in other words is a new \
-                 request, charged for again: do that only if they say so.",
-                sent.format("%Y-%m-%d %H:%M UTC")
+                 it. It can be asked for again after {}. Tell the person, and that the usage page \
+                 of the {} account '{}' shows whether it was charged for: they should look there \
+                 first. Making it in other words is a new request, charged for again: do that \
+                 only if they say so.",
+                sent.format("%Y-%m-%d %H:%M UTC"),
+                // A minute on, as the seconds aren't said.
+                (sent + ledger::REMEMBERED + Duration::from_secs(60)).format("%Y-%m-%d %H:%M UTC"),
+                self.service.name,
+                account.name
             ),
         };
         // And in the turn's own record, so that a turn taken up again after
