@@ -119,6 +119,7 @@ const ROUTES: &[Route] = &[
     never("GET", "/api/desk/accounts"),
     never("POST", "/api/desk/accounts"),
     never("PUT", "/api/desk/accounts/auto-switch"),
+    never("POST", "/api/desk/accounts/check"),
     never("POST", "/api/desk/accounts/needs/{id}/put-off"),
     never("PUT", "/api/desk/accounts/own-sign-in"),
     never("POST", "/api/desk/accounts/problems/{id}/dismiss"),

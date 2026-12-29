@@ -5592,17 +5592,253 @@ async fn a_switch_never_calls_a_login_at_its_limit_to_check_it() {
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| r.state = SessionState::Idle);
-        let DeskError::Conflict(why) = d.switch_account(s.id, Some(extra), None).await.unwrap_err()
+        let DeskError::AtLimit(why) = d.switch_account(s.id, Some(extra), None).await.unwrap_err()
         else {
             panic!("moved onto a login at its limit");
         };
-        assert!(why.contains("at its plan's limit"), "{why}");
+        assert!(
+            why.starts_with("Extra is at its 5-hour limit until ")
+                && why.contains("may use extra usage, which is charged"),
+            "{why}"
+        );
         assert_eq!(probes_on(dir.path(), EXTRA), 0);
         assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
         assert!(
             Desk::unchecked_now(&d.0.state.lock(), Some(extra)),
             "Desk's own moves try the next login"
         );
+    })
+    .await;
+}
+
+/// `account` stopped on a limit six hours ago, neither its window nor its
+/// reset said.
+fn stopped_with_no_reset_said(d: &Desk, account: Uuid) {
+    let mut st = d.0.state.lock();
+    let s = st.standing.entry(Some(account)).or_default();
+    *s = crate::engine_accounts::Standing {
+        hit_at: Some(chrono::Utc::now() - chrono::Duration::hours(6)),
+        ..Default::default()
+    };
+}
+
+#[tokio::test]
+async fn the_person_warned_moves_a_session_to_a_login_at_its_limit_and_it_stays_there() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        assert!(d.auto_switch());
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        reports(&d, extra, 100.0, 50.0);
+        // Known as full, so Desk would move what runs on it.
+        d.0.state
+            .lock()
+            .standing
+            .get_mut(&Some(extra))
+            .unwrap()
+            .ok_at = None;
+        let s = d.create(session(dir.path(), None), None).await.unwrap();
+        started(dir.path(), s.id, 0).await;
+        d.change(s.id, |r, _| r.state = SessionState::Idle);
+        let person = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
+        let uri = format!("/api/desk/sessions/{}/account", s.id);
+        let asked = serde_json::json!({ "account": extra });
+        let agreed = serde_json::json!({ "account": extra, "mayCost": true });
+
+        // Warned first: nothing moves until they say yes.
+        let (code, said) = api(&person, "POST", &uri, Some(asked)).await;
+        assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+        assert!(
+            said["error"]
+                .as_str()
+                .is_some_and(|w| w.contains("may use extra usage, which is charged")),
+            "{said}"
+        );
+        // Nobody else's yes counts.
+        let (code, said) = api(&other, "POST", &uri, Some(agreed.clone())).await;
+        assert_eq!(code, 403, "{said}");
+        let all = serde_json::json!({ "from": work, "to": extra, "mayCost": true });
+        let (code, said) = api(&other, "POST", "/api/desk/accounts/switch-all", Some(all)).await;
+        assert_eq!(code, 403, "{said}");
+        assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
+
+        let (code, said) = api(&person, "POST", &uri, Some(agreed)).await;
+        assert_eq!(code, 200, "{said}");
+        let (env, _) = started(dir.path(), s.id, 1).await;
+        assert_eq!(env["TOKEN_ON_FD"], EXTRA);
+        assert_eq!(
+            probes_on(dir.path(), EXTRA),
+            0,
+            "nothing called to check it"
+        );
+        until(|| d.view(s.id).ok().filter(|v| v.live).map(drop)).await;
+        d.change(s.id, |r, _| r.state = SessionState::Idle);
+
+        // Work has room, but Desk leaves it where the person put it, until
+        // the limit they knew of has reset.
+        {
+            let mut st = d.0.state.lock();
+            st.unchecked.clear();
+            let s = st.standing.get_mut(&Some(extra)).unwrap();
+            (s.ok_at, s.started_at) = (None, None);
+            assert!(s.full(chrono::Utc::now()).is_some());
+        }
+        d.fail_over().await;
+        assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(extra));
+        {
+            let st = d.0.state.lock();
+            let now = chrono::Utc::now();
+            assert!(Desk::kept_at_limit(&st, s.id, now));
+            assert!(!Desk::kept_at_limit(
+                &st,
+                s.id,
+                now + chrono::Duration::hours(3)
+            ));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn nothing_but_the_persons_yes_moves_or_reads_a_login_at_its_limit() {
+    use crate::crew::By;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.read_usage_every = Some(Duration::from_millis(50));
+        let (d, _) = reading_desk(pool, o).await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        // Its first read is served at its limit.
+        until(|| {
+            let st = d.0.state.lock();
+            st.standing.get(&Some(extra)).and_then(|s| s.read_at)
+        })
+        .await;
+        let s = d.create(session(dir.path(), None), None).await.unwrap();
+        started(dir.path(), s.id, 0).await;
+        d.change(s.id, |r, _| r.state = SessionState::Idle);
+        // A limit whose reset is known, then one with none said: the ways
+        // the person has past each are nobody else's.
+        for reset_said in [true, false] {
+            if !reset_said {
+                stopped_with_no_reset_said(&d, extra);
+            }
+            {
+                let mut st = d.0.state.lock();
+                st.usage_tries.clear();
+                st.unchecked.clear();
+                st.verified.clear();
+                let s = st.standing.get_mut(&Some(extra)).unwrap();
+                s.read_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+            }
+            // The timer, and Desk coming back in front of the person.
+            d.attended(false);
+            d.attended(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // A boss's move, and Desk's own.
+            for by in [
+                By::manager("boss", "Boss", "it has room"),
+                By::desk("a move"),
+            ] {
+                let one = d.switch_account(s.id, Some(extra), Some(by.clone())).await;
+                assert!(matches!(one, Err(DeskError::AtLimit(_))), "{one:?}");
+                let all = d
+                    .switch_all(Engine::Claude, Some(work), Some(extra), by)
+                    .await;
+                assert!(matches!(all, Err(DeskError::AtLimit(_))), "{all:?}");
+            }
+            // Desk's own way off a full login.
+            d.0.state.lock().unchecked.clear();
+            stops_on_its_limit(&d, s.id);
+            d.fail_over().await;
+            assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
+            d.change(s.id, |r, _| r.state = SessionState::Idle);
+            // Check now, with no yes to a charge.
+            d.check_usage(None).await;
+            assert_eq!(probes_on(dir.path(), EXTRA), 1, "only its first read");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_move_whose_check_is_served_on_extra_usage_is_refused() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            account_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let s = d.create(session(dir.path(), None), None).await.unwrap();
+        started(dir.path(), s.id, 0).await;
+        d.change(s.id, |r, _| r.state = SessionState::Idle);
+        // Nothing known of it: checked once, never again.
+        for _ in 0..2 {
+            let moved = d.switch_account(s.id, Some(extra), None).await;
+            assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+            assert_eq!(probes_on(dir.path(), EXTRA), 1);
+        }
+        assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_with_no_reset_said_is_read_again_only_on_the_persons_yes() {
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", USAGE, true).await;
+        stopped_with_no_reset_said(&d, work);
+        let checks = d.check_usage(None).await;
+        let c = checked(&checks, "Work");
+        assert_eq!(c.state, CheckState::Full, "{c:?}");
+        assert_eq!(
+            serde_json::to_value(c).unwrap()["askAnyway"],
+            serde_json::json!({ "account": work }),
+            "the person can be asked"
+        );
+        assert_eq!(probes_on(dir.path(), USAGE), 0);
+
+        let person = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
+        let uri = "/api/desk/accounts/check";
+        let agreed = serde_json::json!({ "account": work, "mayCost": true });
+        let (code, said) = api(&other, "POST", uri, Some(agreed.clone())).await;
+        assert_eq!(code, 403, "{said}");
+        let unsaid = serde_json::json!({ "account": work });
+        let (code, said) = api(&person, "POST", uri, Some(unsaid)).await;
+        assert_eq!(code, 400, "{said}");
+        assert_eq!(probes_on(dir.path(), USAGE), 0);
+
+        let (code, said) = api(&person, "POST", uri, Some(agreed.clone())).await;
+        assert_eq!((code, &said["state"]), (200, &"room".into()), "{said}");
+        assert_eq!(probes_on(dir.path(), USAGE), 1);
+        assert_eq!(work_standing(&d, work).at_limit(chrono::Utc::now()), None);
+
+        // A reset that is known is waited for, whatever they say.
+        reports(&d, work, 100.0, 40.0);
+        let checks = d.check_usage(None).await;
+        assert!(checked(&checks, "Work").ask_anyway.is_none(), "{checks:?}");
+        let (code, said) = api(&person, "POST", uri, Some(agreed)).await;
+        assert_eq!(code, 409, "{said}");
+        assert_eq!(probes_on(dir.path(), USAGE), 1);
     })
     .await;
 }

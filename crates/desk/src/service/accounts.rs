@@ -13,7 +13,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::failover::Probing;
-use super::{Desk, DeskError, SIGN_IN_WAIT};
+use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
 use crate::crew::{self, By};
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
@@ -1736,6 +1736,19 @@ impl Desk {
         to: Option<Uuid>,
         by: Option<By>,
     ) -> Result<SessionView, DeskError> {
+        self.switch_account_as(id, to, by, MayCost::No).await
+    }
+
+    /// [`Self::switch_account`]; to a login at its limit too once the person,
+    /// warned that it may use extra usage, said yes: nothing is called to
+    /// check it, and Desk leaves the session there until the limit resets.
+    pub(crate) async fn switch_account_as(
+        &self,
+        id: Uuid,
+        to: Option<Uuid>,
+        by: Option<By>,
+        may: MayCost,
+    ) -> Result<SessionView, DeskError> {
         let r = self.record(id)?;
         if engine::caps(r.engine, r.view).accounts != AccountsVia::Token {
             return Err(DeskError::Invalid(format!(
@@ -1755,14 +1768,19 @@ impl Desk {
         }
         // Never onto a login that can't serve: probed first. Staying on its
         // own, its sign-in is still read.
+        let mut kept = None;
         if r.account != to {
-            self.verify_login(r.engine, to).await?;
+            kept = self.verify_login(r.engine, to, may).await?;
         } else if let Some(to) = to {
             let a = self.account(to)?;
             self.read_token(&a).await?;
         }
         {
             let mut st = self.0.state.lock();
+            match kept {
+                Some(until) => st.kept_at_limit.insert(id, (to, until)),
+                None => st.kept_at_limit.remove(&id),
+            };
             st.switches.insert(id, to);
             // Said to be by whoever asked for it, when it is carried out.
             match &by {
@@ -2209,6 +2227,19 @@ impl Desk {
             &used,
             now,
         );
+        // Those the person moved there knowing it is at its limit stay.
+        let needs = needs
+            .into_iter()
+            .filter_map(|mut n| {
+                if let accounts::AccountNeed::Limit { sessions, .. } = &mut n {
+                    sessions.retain(|id| !Self::kept_at_limit(&st, *id, now));
+                    if sessions.is_empty() {
+                        return None;
+                    }
+                }
+                Some(n)
+            })
+            .collect();
         let needs = Self::ask_which_sign_in(&st, own_on_plan, needs);
         let mut seen = std::collections::HashSet::new();
         needs
@@ -2495,6 +2526,18 @@ impl Desk {
         to: Option<Uuid>,
         by: By,
     ) -> Result<SwitchedAll, DeskError> {
+        self.switch_all_as(engine, from, to, by, MayCost::No).await
+    }
+
+    /// [`Self::switch_all`], as [`Self::switch_account_as`] moves each.
+    pub(crate) async fn switch_all_as(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+        may: MayCost,
+    ) -> Result<SwitchedAll, DeskError> {
         if from == to {
             return Err(DeskError::Invalid("they are the same account".into()));
         }
@@ -2502,7 +2545,7 @@ impl Desk {
             self.account_for(engine, Some(Some(to)))?;
         }
         // It must serve before any session is stopped: probed first.
-        self.verify_login(engine, to).await?;
+        self.verify_login(engine, to, may).await?;
         let (ids, full) = {
             let st = self.0.state.lock();
             let ids: Vec<(Uuid, bool, bool)> = st
@@ -2530,7 +2573,7 @@ impl Desk {
                 done.in_terminals.push(id);
                 continue;
             }
-            match self.switch_account(id, to, Some(by.clone())).await {
+            match self.switch_account_as(id, to, Some(by.clone()), may).await {
                 Ok(v) if v.switching_to.is_some() => done.after_turn.push(id),
                 Ok(_) if live => done.now.push(id),
                 Ok(_) => done.next_start.push(id),

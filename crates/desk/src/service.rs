@@ -306,6 +306,11 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// A move to a login that may be at its plan's limit, where it could use
+    /// extra usage: answered as a 409 with its own `code`, so a client warns
+    /// the person and asks again with their yes ([`MayCost::PersonSaidYes`]).
+    #[error("{0}")]
+    AtLimit(String),
     /// `session`, started for a ticket, runs, though what was asked with it
     /// wasn't all done.
     #[error("{why}")]
@@ -316,6 +321,15 @@ pub enum DeskError {
     TooLong { most: u32, why: String },
     #[error(transparent)]
     Internal(#[from] eyre::Report),
+}
+
+/// Whether what is asked for may use extra usage, which is charged. Only the
+/// person's own yes, given once warned, makes it so: what Desk, an agent or
+/// a boss asks for never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayCost {
+    No,
+    PersonSaidYes,
 }
 
 type Answer = oneshot::Sender<Value>;
@@ -1037,6 +1051,9 @@ struct State {
     /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
     /// and their names: left out of moves for a while.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
+    /// Sessions the person moved to a login at its limit, warned that it may
+    /// use extra usage: to which, and until when Desk doesn't move them off.
+    kept_at_limit: HashMap<Uuid, (Option<Uuid>, DateTime<Utc>)>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -8824,6 +8841,8 @@ impl Desk {
             identities::Waiting::Hit(id, hit.cloned(), now).wait(st);
             return None;
         }
+        // It can't go on there, whatever the person said yes to.
+        st.kept_at_limit.remove(&id);
         // Only the plan's own window fills the account. A model's weekly
         // window holds that model alone; extra usage or credits spent stops
         // no plan session.

@@ -3,7 +3,9 @@
 //! and lifts a stop or refusal from before when it serves. A login that may
 //! be at its limit ([`Standing::at_limit`]) is never read, Check now
 //! included: with extra usage on, the probe would be charged. It is said as
-//! last heard until its reset, or until a session on it reports room. Desk
+//! last heard until its reset, or until a session on it reports room; when
+//! no reset was said, the person can have it read all the same, warned that
+//! it may be charged ([`Desk::check_anyway`]), and nothing else can. Desk
 //! can't know this of a login never read, signed in again, or used up
 //! elsewhere since it read with room: one such read may still be charged,
 //! and shows the limit that stops the next.
@@ -28,7 +30,7 @@ use super::{Desk, DeskError, State};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, Probe, Standing};
 use crate::model::SessionState;
-use crate::usage::{CheckState, LimitWindow, LocalPlan, UsageCheck};
+use crate::usage::{AskAnyway, CheckState, LimitWindow, LocalPlan, UsageCheck};
 
 /// How recently a login's plan must have been read for Check now to report
 /// it as it stands instead of reading it again.
@@ -118,6 +120,7 @@ fn standing_check(
         said,
         windows,
         until,
+        ask_anyway: None,
     }
 }
 
@@ -138,6 +141,7 @@ fn unread(kind: PlanKind, name: &str, why: String) -> UsageCheck {
         said: why,
         windows: Vec::new(),
         until: None,
+        ask_anyway: None,
     }
 }
 
@@ -227,6 +231,37 @@ impl Desk {
         };
         let read = self.read_all(stale).await;
         fresh.into_iter().chain(read).chain(signed_out).collect()
+    }
+
+    /// Reads Claude login `side` though it may be at its limit, as the person,
+    /// warned that it may use extra usage, asked: only while no reset is
+    /// known, when nothing else would end the wait. What it finds says when
+    /// it resets, or that it has room.
+    pub(crate) async fn check_anyway(&self, side: Option<Uuid>) -> Result<UsageCheck, DeskError> {
+        let _round = self.0.usage_reads.lock().await;
+        let of = ReadOf::Claude(side);
+        let (name, full) = {
+            let st = self.0.state.lock();
+            let name = self
+                .usage_logins(&st)
+                .into_iter()
+                .find_map(|(login, name)| (login == of).then_some(name))
+                .filter(|_| self.0.plans.is_some())
+                .ok_or_else(|| {
+                    DeskError::Invalid(
+                        "Desk can't read that login's plan: it isn't signed in".into(),
+                    )
+                })?;
+            (name, Self::standing_for(&st, of).at_limit(Utc::now()))
+        };
+        if let Some(until) = full.and_then(|f| f.until) {
+            return Err(DeskError::Conflict(format!(
+                "{} resets {}: Desk reads it again after that",
+                opening(&name),
+                when(until, self.timezone())
+            )));
+        }
+        Ok(self.read_one(of, &name, Probing::Anyway).await)
     }
 
     /// The logins whose plans Desk can read, by name: each Claude account
@@ -348,7 +383,7 @@ impl Desk {
     /// Reads each of `logins`, [`READS_AT_ONCE`] at a time, in order.
     async fn read_all(&self, logins: Vec<(ReadOf, String)>) -> Vec<UsageCheck> {
         futures::stream::iter(logins)
-            .map(|(of, name)| async move { self.read_one(of, &name).await })
+            .map(|(of, name)| async move { self.read_one(of, &name, Probing::Usage).await })
             .buffered(READS_AT_ONCE)
             .collect()
             .await
@@ -357,13 +392,16 @@ impl Desk {
     /// Reads login `of`, called `name`, and keeps when, and whether it
     /// failed: a failure waits longer each time, an answer ends the wait.
     /// A Claude login that may be at its limit isn't read: it is said as
-    /// last heard, and that it wasn't checked.
-    async fn read_one(&self, of: ReadOf, name: &str) -> UsageCheck {
-        if let Some(unasked) = self.unasked(of, name) {
-            return unasked;
+    /// last heard, and that it wasn't checked; unless `by` is the person's
+    /// yes to it ([`Probing::Anyway`]).
+    async fn read_one(&self, of: ReadOf, name: &str, by: Probing) -> UsageCheck {
+        if by != Probing::Anyway {
+            if let Some(unasked) = self.unasked(of, name) {
+                return unasked;
+            }
         }
         let check = match of {
-            ReadOf::Claude(side) => self.read_claude_check(side, name).await,
+            ReadOf::Claude(side) => self.read_claude_check(side, name, by).await,
             ReadOf::Codex => self.read_codex_check().await,
         };
         let mut st = self.0.state.lock();
@@ -393,7 +431,7 @@ impl Desk {
             ReadOf::Claude(_) => Self::standing_for(&st, of),
             ReadOf::Codex => return None,
         };
-        standing.at_limit(now)?;
+        let full = standing.at_limit(now)?;
         let mut check = Self::as_stands(&st, of, name, now, tz);
         check.said.push_str(
             ". Desk didn't check it now, because at its limit a check could be charged as extra \
@@ -404,12 +442,15 @@ impl Desk {
                 .said
                 .push_str(&format!(". Its plan was last read {}", when(read, tz)));
         }
+        if let (None, ReadOf::Claude(account)) = (full.until, of) {
+            check.ask_anyway = Some(AskAnyway { account });
+        }
         Some(check)
     }
 
-    async fn read_claude_check(&self, side: Option<Uuid>, name: &str) -> UsageCheck {
+    async fn read_claude_check(&self, side: Option<Uuid>, name: &str, by: Probing) -> UsageCheck {
         let tz = self.timezone();
-        match self.read_claude(side, Probing::Usage).await {
+        match self.read_claude(side, by).await {
             Ok(Read {
                 name,
                 said: Probe::Failed(why),
