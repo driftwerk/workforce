@@ -104,6 +104,8 @@ struct Fake {
     saying: Notify,
     /// A word said once can't be posted.
     unsayable: Mutex<bool>,
+    /// The next word said once is cut off by the network.
+    cut_saying: Mutex<bool>,
     /// How many times a word said once was tried.
     tries: Mutex<usize>,
     /// Saying a word once waits at `say_gate` until the test opens it.
@@ -156,6 +158,7 @@ impl Fake {
             stops_saying: Mutex::default(),
             saying: Notify::new(),
             unsayable: Mutex::new(false),
+            cut_saying: Mutex::new(false),
             tries: Mutex::new(0),
             holds_saying: Mutex::new(false),
             say_gate: Notify::new(),
@@ -367,6 +370,9 @@ impl Hands for Fake {
         self.stop_if(Said::NotYet).await;
         if *self.unsayable.lock() {
             eyre::bail!("the DM can't be written");
+        }
+        if std::mem::take(&mut *self.cut_saying.lock()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
         }
         let row = deliver::once_row(c, word);
         if self.dm.lock().insert((row, word.thread.clone())) {
@@ -4109,6 +4115,23 @@ async fn the_answering_run_s_settling_has_its_own_time() {
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
 }
 
+/// DW-1311: an ask whose word fails on its way, while the store answers,
+/// holds up none after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_given_up_ask_that_cant_be_told_holds_up_none_after_it() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    let r = runner(&store, &fake);
+    let ask = store.item(id).await.unwrap().unwrap();
+    *fake.tries.lock() = 0;
+    *fake.cut_saying.lock() = true;
+    assert_eq!(r.give_up(&c, Ok(vec![ask; 2])).await, 0, "none is skipped");
+    assert_eq!(*fake.tries.lock(), 2, "each is tried");
+    the_persons(store.as_ref(), id).await;
+    assert_eq!(stalls_said(&fake), 1);
+}
+
 /// DW-1311: a statement of the store's that hangs, as one does on a lock
 /// that is never let go, fails in time, and the conversation goes on.
 #[cfg(feature = "postgres")]
@@ -4141,6 +4164,30 @@ mod hangs {
         workforce_postgres::HeldTransaction::begin(conn, &lock)
             .await
             .unwrap()
+    }
+
+    /// The statement that has waited longest on a table [`hung`], once it is
+    /// one that `is` so: its process, and when it began.
+    async fn waiting(
+        other: &PostgresPool,
+        is: impl Fn(&Option<(i32, String)>) -> bool,
+    ) -> Option<(i32, String)> {
+        let conn = other.get().await.unwrap();
+        let longest = "SELECT pid, query_start::text FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             ORDER BY query_start LIMIT 1";
+        tokio::time::timeout(FREED, async {
+            loop {
+                let row = conn.query_opt(longest, &[]).await.unwrap();
+                let found = row.map(|r| (r.get(0), r.get(1)));
+                if is(&found) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it comes to wait so")
     }
 
     /// What `woken`, running, comes to, which it must by [`FREED`].
@@ -4235,7 +4282,9 @@ mod hangs {
 
             let hang = hung(&other, "inbox").await;
             fake.open();
-            tokio::time::sleep(LIMIT * 2).await;
+            // The table is locked still, so a try that waits no more failed.
+            let first = waiting(&other, Option::is_some).await;
+            waiting(&other, |now| *now != first).await;
             assert!(!turn.is_finished(), "it is tried again");
             hang.rollback().await.unwrap();
             freed(turn).await.unwrap();
@@ -4257,11 +4306,10 @@ mod hangs {
             let ask = store.item(id).await.unwrap().unwrap();
 
             let hang = hung(&other, "inbox").await;
-            let began = std::time::Instant::now();
-            tokio::time::timeout(FREED, r.give_up(&c, Ok(vec![ask; 10])))
+            let skipped = tokio::time::timeout(FREED, r.give_up(&c, Ok(vec![ask; 10])))
                 .await
                 .expect("it gives up on the store");
-            assert!(began.elapsed() < LIMIT * 5, "{:?}", began.elapsed());
+            assert_eq!(skipped, 9, "one is tried");
             untold(store.as_ref(), &fake, id, "the store hangs").await;
 
             hang.rollback().await.unwrap();
@@ -4310,10 +4358,10 @@ mod hangs {
         .await;
     }
 
-    /// A turn goes on without its open promises while they can't be read,
-    /// and has them again once they can.
+    /// What a turn reads its open promises with answers in time, with none,
+    /// while they can't be read, and with them again once they can.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_notices_store_hanging_leaves_a_turn_its_promises_as_they_were() {
+    async fn promised_gives_none_while_the_notices_store_hangs_and_them_all_after() {
         use crate::notices::postgres::PostgresNotices;
         use crate::notices::{promises::Condition, Limits, Made, NewPromise, NoticeStore};
 
@@ -4358,7 +4406,7 @@ mod hangs {
             let hang = workforce_postgres::HeldTransaction::begin(conn, lock)
                 .await
                 .unwrap();
-            assert_eq!(given().await.expect("the turn goes on"), None);
+            assert_eq!(given().await.expect("it answers in time"), None);
 
             hang.rollback().await.unwrap();
             let again = given().await.unwrap().flatten().expect("it waits still");
@@ -4367,14 +4415,19 @@ mod hangs {
         .await;
     }
 
-    /// The store as the hub opens it.
+    /// The store as the hub opens it, and as the identity lifecycle does.
     #[tokio::test]
-    async fn the_boss_store_limits_its_statements() {
+    async fn the_boss_store_limits_its_statements_but_not_the_identity_lifecycles() {
         with_test_database(|config| async move {
-            let pool = PostgresBossStore::build_pool(&config).unwrap();
-            let conn = pool.get().await.unwrap();
-            let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
-            assert_eq!(row.get::<_, &str>(0), "30s");
+            let limit = async |pool: &PostgresPool| {
+                let conn = pool.get().await.unwrap();
+                let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                row.get::<_, String>(0)
+            };
+            let store = PostgresBossStore::new(&config).await.unwrap();
+            assert_eq!(limit(store.pool()).await, "30s");
+            let kept = PostgresBossStore::existing(&config).await.unwrap();
+            assert_eq!(limit(kept.expect("it is there").pool()).await, "0");
         })
         .await;
     }

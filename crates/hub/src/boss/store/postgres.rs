@@ -112,6 +112,12 @@ impl PostgresBossStore {
         Ok(there.then_some(Self { pool }))
     }
 
+    /// The pool it asks, for a test to look at.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PostgresPool {
+        &self.pool
+    }
+
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
         MigrationRunner::run(
             &pool,

@@ -62,6 +62,22 @@ pub fn passes(_error: &eyre::Report) -> bool {
     false
 }
 
+/// Whether `error`, or what caused it, is a store's own failure that may
+/// pass: as [`passes`], but not a network's that isn't Postgres's.
+#[cfg(feature = "postgres")]
+pub fn store_away(error: &eyre::Report) -> bool {
+    error
+        .chain()
+        .any(|cause| !cause.is::<std::io::Error>() && is_transient(cause))
+}
+
+/// Whether `error` is a store's own failure that may pass: only a Postgres
+/// store's do.
+#[cfg(not(feature = "postgres"))]
+pub fn store_away(_error: &eyre::Report) -> bool {
+    false
+}
+
 /// Whether `error`, or what caused it, is a pool giving no connection in
 /// time.
 #[cfg(feature = "postgres")]
@@ -91,10 +107,11 @@ pub const READ_ONLY_SESSION: &str = "SET default_transaction_read_only = on";
 /// Session statement that has Postgres give up on any one statement of a
 /// connection after `within`, a wait for a lock included: whoever asked is
 /// told so as of any failure that may pass, and what it was writing is
-/// rolled back. Migrations run without it ([`MigrationRunner`]).
+/// rolled back. Migrations run without it ([`MigrationRunner`]). Never less
+/// than a millisecond: to Postgres, 0 is no limit at all.
 #[cfg(feature = "postgres")]
 pub fn statement_limit(within: std::time::Duration) -> String {
-    format!("SET statement_timeout TO {}", within.as_millis())
+    format!("SET statement_timeout TO {}", within.as_millis().max(1))
 }
 
 /// Lifts [`statement_limit`] for the transaction it is run in alone, however
@@ -104,3 +121,34 @@ pub const UNLIMITED: &str = "SET LOCAL statement_timeout = 0";
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+#[cfg(all(test, feature = "postgres"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_statement_limit_is_never_none() {
+        for (within, millis) in [
+            (Duration::ZERO, 1),
+            (Duration::from_micros(999), 1),
+            (Duration::from_secs(30), 30_000),
+        ] {
+            assert_eq!(
+                statement_limit(within),
+                format!("SET statement_timeout TO {millis}")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_store_is_away() {
+        let store = eyre::Report::new(PostgresError::Interrupted("cut".into()));
+        assert!(store_away(&store.wrap_err("reading it")));
+        let network = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let network = eyre::Report::new(network);
+        assert!(passes(&network) && !store_away(&network));
+        assert!(!store_away(&eyre::eyre!("refused")));
+    }
+}
