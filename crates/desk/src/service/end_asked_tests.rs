@@ -1,5 +1,6 @@
 //! A close or a stop asked for as the hub stops, before the session's
-//! process has ended: the next hub still does it.
+//! process has ended or once the hub has let go of it: the next hub still
+//! does it.
 
 use super::tests::{eventually, new_session, options};
 use super::*;
@@ -19,6 +20,9 @@ enum Ends {
     WhileAway,
     /// It is deaf to the hang-up, and still there when the next hub starts.
     NotByItself,
+    /// As deaf, and asked only once the stopping hub had let go of its
+    /// sessions, while it still answered. It is gone once that is answered.
+    AskedLate,
 }
 
 /// Two hubs over one holder: what `ask` asked of the first `asked` sessions
@@ -82,7 +86,7 @@ async fn restarted(config: PostgresConfig, asked: usize, ask: Ask, ends: Ends) -
         let (config, opts, at) = (config.clone(), opts.clone(), dir.path().to_path_buf());
         move || {
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let sessions = runtime.block_on(first_hub(config, opts, &at, asked, ask));
+            let sessions = runtime.block_on(first_hub(config, opts, &at, asked, ask, ends));
             runtime.shutdown_background();
             sessions
         }
@@ -95,7 +99,10 @@ async fn restarted(config: PostgresConfig, asked: usize, ask: Ask, ends: Ends) -
         .await
         .unwrap();
     for (_, pid) in &sessions {
-        assert!(runs(*pid), "it ended before the hub had stopped");
+        assert!(
+            ends == Ends::AskedLate || runs(*pid),
+            "it ended before the hub had stopped"
+        );
         if ends == Ends::WhileAway {
             std::fs::write(dir.path().join(format!("leave.{pid}")), "").unwrap();
         }
@@ -128,13 +135,15 @@ async fn restarted(config: PostgresConfig, asked: usize, ask: Ask, ends: Ends) -
 }
 
 /// Starts `asked` sessions and one more, asks the first ones to end, and
-/// stops once each has been hung up on: every session, the last left alone.
+/// stops once each has been hung up on (or stops first, and is gone once it
+/// has answered): every session, the last left alone.
 async fn first_hub(
     config: PostgresConfig,
     opts: Options,
     dir: &Path,
     asked: usize,
     ask: Ask,
+    ends: Ends,
 ) -> Vec<(Uuid, u32)> {
     let pool = build_pool(&config).unwrap();
     DeskStore::migrate(&pool).await.unwrap();
@@ -159,6 +168,23 @@ async fn first_hub(
         sessions.push((s.id, pid));
     }
     first.persisted().await;
+    if ends == Ends::AskedLate {
+        cancel.cancel();
+        eventually("the first hub letting go", async || {
+            first.0.state.lock().live.is_empty().then_some(())
+        })
+        .await;
+        for (id, _) in &sessions[..asked] {
+            let answer = match ask {
+                Ask::Close => first.end(*id, Some(By::you())).await,
+                Ask::Stop => first.stop(*id, Some(By::you())),
+            };
+            if let Err(e) = answer {
+                panic!("a stopping hub refused it: {e}");
+            }
+        }
+        return sessions;
+    }
     for (id, _) in &sessions[..asked] {
         let (first, id) = (first.clone(), *id);
         // Each by itself, as they come: a close waits for its process.
@@ -205,9 +231,12 @@ impl Restarted {
         let (other, pid) = self.other;
         assert!(d.view(other).unwrap().live, "the other was taken back");
         assert_eq!(d.attach(other).unwrap().pid(), Some(pid), "as it was");
-        let held = self.holder.list().await.unwrap();
-        let running: Vec<_> = held.iter().filter(|h| !h.exited).map(|h| h.pid).collect();
-        assert_eq!(running, [Some(pid)], "and is all that runs");
+        eventually("the other being all that runs", async || {
+            let held = self.holder.list().await.unwrap();
+            let running: Vec<_> = held.iter().filter(|h| !h.exited).map(|h| h.pid).collect();
+            (running == [Some(pid)]).then_some(())
+        })
+        .await;
         self.stop_holder.cancel();
     }
 }
@@ -249,6 +278,28 @@ async fn a_stop_whose_process_ends_while_the_hub_is_away_is_a_stop() {
 async fn a_stop_whose_process_is_still_there_at_the_next_start_is_a_stop() {
     with_test_database(|config| async move {
         restarted(config, 1, Ask::Stop, Ends::NotByItself)
+            .await
+            .ended_as(SessionState::Stopped)
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_close_asked_of_a_hub_that_let_go_of_its_sessions_is_a_close() {
+    with_test_database(|config| async move {
+        restarted(config, 1, Ask::Close, Ends::AskedLate)
+            .await
+            .ended_as(SessionState::Closed)
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_asked_of_a_hub_that_let_go_of_its_sessions_is_a_stop() {
+    with_test_database(|config| async move {
+        restarted(config, 1, Ask::Stop, Ends::AskedLate)
             .await
             .ended_as(SessionState::Stopped)
             .await;
