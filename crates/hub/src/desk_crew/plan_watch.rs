@@ -1467,6 +1467,9 @@ impl CrewHub {
                 self.close_settled(service, o, &r, &l.pr, head).await;
                 continue;
             }
+            if self.clean_waits(service, o, &l, head, r.updated_at).await {
+                continue;
+            }
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
                     if let (false, Some((id, key)), Some(work)) = (done.clean, &plan, l.for_session)
@@ -1585,6 +1588,27 @@ impl CrewHub {
                 }
             }
         }
+    }
+
+    /// Whether review `l` of `head` needn't be read again yet: kept as clean
+    /// since its session last `moved`, and its work's session told only once
+    /// Act fully is in force again. It is read afresh then.
+    async fn clean_waits(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        l: &ReviewLink,
+        head: &str,
+        moved: DateTime<Utc>,
+    ) -> bool {
+        let Some(work) = l.for_session else {
+            return false;
+        };
+        if self.told_of_clean(service, o, work).is_ok() {
+            return false;
+        }
+        let kept = self.desk.store().pr_review_by(l.session, &l.pr, head).await;
+        matches!(kept, Ok(Some(k)) if k.clean && moved <= k.at)
     }
 
     /// The session whose work review `l` of `head` read, when that review

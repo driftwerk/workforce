@@ -1438,6 +1438,114 @@ async fn a_clean_review_that_can_never_be_read_again_is_left_to_its_boss() {
     .await;
 }
 
+/// VEL-88: while Act fully's budget is spent, a clean review that is kept
+/// isn't read again at each look: only once it is in force again, and then
+/// its session is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let budgeted = UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        let (overseer, crew, d, _llm) = shipping_with(&base, pool, &gh.server, &budgeted).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let web = implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        crew.pin_spent_today("desk", 500.0);
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        let kept = async || d.store().pr_review_by(review.id, &pr, &head).await.unwrap();
+        // Each read keeps it anew, at its own time.
+        let first = eventually("its verdict kept", kept).await;
+        assert!(first.clean);
+        past_its_tries(&crew).await;
+        let waiting = kept().await.unwrap().at;
+        past_its_tries(&crew).await;
+        assert_eq!(kept().await.unwrap().at, waiting, "not read again");
+        gh.down.store(true, Ordering::SeqCst);
+        past_its_tries(&crew).await;
+        assert_eq!(crew.plan_watch.lock().tries(review.id), 0, "nor tried");
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
+
+        gh.down.store(false, Ordering::SeqCst);
+        crew.pin_spent_today("desk", 0.0);
+        told_of(&d, web.id, "is clean").await;
+        eventually("its review recorded", async || {
+            let link = d.store().pr_review_of(review.id).await.unwrap();
+            link.unwrap().recorded.then_some(())
+        })
+        .await;
+        assert!(kept().await.unwrap().at > waiting, "read afresh");
+        assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// VEL-88: a clean review kept while Act fully's budget is spent is read
+/// again when its reviewer answers again: the changes it asks for by then
+/// aren't missed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_that_changes_its_verdict_is_read_while_act_fullys_budget_is_spent() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let budgeted = UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        let (overseer, crew, d, _llm) = shipping_with(&base, pool, &gh.server, &budgeted).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        crew.pin_spent_today("desk", 500.0);
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        let kept = async || d.store().pr_review_by(review.id, &pr, &head).await.unwrap();
+        let first = eventually("its verdict kept", kept).await;
+        assert!(first.clean);
+        past_its_tries(&crew).await;
+
+        claude.asked("Look at the picker once more.").await;
+        claude
+            .replies(
+                &d,
+                review.id,
+                &format!("One bug.\n\nREVIEW: changes {head}"),
+            )
+            .await;
+        eventually("its new verdict kept", async || {
+            kept().await.filter(|r| !r.clean)
+        })
+        .await;
+    })
+    .await;
+}
+
 /// VEL-88: a clean review its session can't be told of is left to its boss
 /// after a few tries, once: with that not kept yet, only keeping it is
 /// tried again.
