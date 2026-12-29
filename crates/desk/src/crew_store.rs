@@ -525,6 +525,10 @@ impl DeskStore {
                 ))
             })
             .collect::<Result<_>>()?;
+        // Not held while the cards' rows are read on others: as many page
+        // reads at once as the pool has connections would each wait for
+        // another's.
+        drop(client);
         self.decisions_now(&mut out).await;
         self.items_now(&mut out).await;
         self.forms_now(&mut out).await;
