@@ -597,7 +597,7 @@ fn work_of<S: AsRef<str>>(sessions: &[S]) -> String {
 /// work.
 pub(crate) async fn wait_on_work(
     store: &dyn BossStore,
-    asks: &[WorkItem],
+    asks: &[Uuid],
     sessions: &[String],
 ) -> Result<()> {
     if sessions.is_empty() {
@@ -606,7 +606,7 @@ pub(crate) async fn wait_on_work(
     let waits_on = work_of(sessions);
     let due_at = store.now().await? + carry_wait(CARRIES_MAX);
     for ask in asks {
-        store.wait_on_work(ask.id, &waits_on, due_at).await?;
+        store.wait_on_work(*ask, &waits_on, due_at).await?;
     }
     Ok(())
 }
@@ -682,26 +682,32 @@ pub(crate) async fn work_ended(
     Ok(released)
 }
 
-/// Settles each of `released` the turn that heard its work end left open
-/// and waiting on nothing: closed as replied when main holds it and that
-/// turn told the person what answers it ([`Released::answered`]); else
-/// back to the boss in its time, still owed its answer.
-pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Result<()> {
+/// Settles each of `released` the turn of `c` that heard its work end left
+/// open and waiting on nothing: those that turn told the person what
+/// answers ([`Released::answered`]), held by main or by `c` itself, to be
+/// closed as replied, which it gives; the rest back to the boss in their
+/// time, still owed their answer.
+pub(crate) async fn settle(
+    store: &dyn BossStore,
+    c: &Conversation,
+    released: &[Released],
+) -> Result<Vec<WorkItem>> {
     let now = store.now().await?;
+    let mut answered = Vec::new();
     for r in released {
         let Some(ask) = store.item(r.ask).await?.filter(stalled) else {
             continue;
         };
         let back = owed_at(&ask, now);
-        if r.answered && ask.held_by.is_none() {
-            close(store, ask, REPLIED, now).await?;
+        if r.answered && (ask.held_by.is_none() || ask.held_by == c.holds()) {
+            answered.push(ask);
         } else if let Some(was) = ask.carry_at {
             store.carry_again(ask.id, was, back).await?;
         } else {
             store.carry(ask.id, back).await?;
         }
     }
-    Ok(())
+    Ok(answered)
 }
 
 /// Puts each of `released` back to wait on its work as it did, when the

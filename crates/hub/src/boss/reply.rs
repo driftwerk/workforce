@@ -375,17 +375,7 @@ pub(crate) async fn close_replied(
             .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask))
             .collect();
         for ask in closing {
-            let (id, name) = (ask.id, work::name_of(&ask));
-            if asks::close(store, ask, asks::REPLIED, now).await? && super::helpers::is_helper(c) {
-                super::channels::tell_main(
-                    bosses,
-                    c,
-                    super::channels::Event::Answered,
-                    &id.to_string(),
-                    &name,
-                )
-                .await?;
-            }
+            closed_as_replied(bosses, c, ask, now).await?;
         }
         eyre::Ok(())
     };
@@ -394,11 +384,38 @@ pub(crate) async fn close_replied(
     }
 }
 
-/// Leaves the person's asks `turn` of `c` heard, which it left `result`
-/// on, waiting on the sessions it left at work ([`left_at_work`]) when it
-/// replied to them and `c` holds them open with nothing they wait on, so
-/// none comes back to be answered again while that work goes on
-/// ([`asks::wait_on_work`]).
+/// Closes `ask`, one `c`'s turn answered, as replied ([`asks::REPLIED`]) at
+/// `now`: main is told of each a helper closed, as of one it said it
+/// finished.
+pub(crate) async fn closed_as_replied(
+    bosses: &super::Bosses,
+    c: &Conversation,
+    ask: WorkItem,
+    now: chrono::DateTime<chrono::Utc>,
+) -> eyre::Result<()> {
+    let (id, name) = (ask.id, work::name_of(&ask));
+    if asks::close(bosses.store.as_ref(), ask, asks::REPLIED, now).await?
+        && super::helpers::is_helper(c)
+    {
+        super::channels::tell_main(
+            bosses,
+            c,
+            super::channels::Event::Answered,
+            &id.to_string(),
+            &name,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Leaves waiting on the sessions `turn` of `c`, which left `result`, left
+/// at work ([`left_at_work`]), so none comes back to be answered again
+/// while that work goes on ([`asks::wait_on_work`]): the person's asks it
+/// heard that it replied to, `c` holding them open with nothing they wait
+/// on, and those released for it ([`asks::work_ended`]) whose work it set
+/// going again in one of their own sessions, which still owe what that
+/// work comes to.
 pub(crate) async fn left_waiting(
     store: &dyn BossStore,
     c: &Conversation,
@@ -410,7 +427,7 @@ pub(crate) async fn left_waiting(
         return;
     }
     let begun = turn.begun();
-    let waiting: Vec<WorkItem> = owed(store, c, turn, result)
+    let replied = owed(store, c, turn, result)
         .await
         .into_iter()
         .filter_map(|o| o.ask)
@@ -419,7 +436,13 @@ pub(crate) async fn left_waiting(
                 && asks::replied_since(ask)
                 && ask.replied_at.is_some_and(|at| at >= begun)
         })
-        .collect();
+        .map(|ask| ask.id);
+    let going_again = turn
+        .released_asks()
+        .into_iter()
+        .filter(|r| r.sessions().any(|s| sessions.iter().any(|left| left == s)))
+        .map(|r| r.ask);
+    let waiting: Vec<Uuid> = replied.chain(going_again).collect();
     if let Err(e) = asks::wait_on_work(store, &waiting, &sessions).await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn replied to weren't left waiting on its work");
     }
@@ -429,8 +452,9 @@ pub(crate) async fn left_waiting(
 /// released for it ([`asks::work_ended`]) that it told the person what
 /// answers: its reply to them, or a tell that says how work came out
 /// ([`Said::outcome`]) naming that ask, or about it or one of the sessions
-/// whose work it waited on. Any other word, however it reached them, leaves
-/// it owed its answer.
+/// whose work it waited on, or, of a helper, naming nothing of the ask it
+/// helps with. Any other word, however it reached them, leaves it owed its
+/// answer.
 pub(crate) async fn answered_released(
     store: &dyn BossStore,
     c: &Conversation,
@@ -450,12 +474,13 @@ pub(crate) async fn answered_released(
         }
     };
     let said = said_of(result);
+    let helps = c.child.as_ref().and_then(|k| k.helps());
     let replied = told
         .filter(|reply| !crate::quick_reply::holds_off(&reply.text))
         .map_or(&[][..], |reply| reply.answers.as_slice());
     let answered: Vec<Uuid> = released
         .iter()
-        .filter(|r| replied.contains(&r.ask) || said.iter().any(|s| s.tells_of(r, &items)))
+        .filter(|r| replied.contains(&r.ask) || said.iter().any(|s| s.tells_of(r, &items, helps)))
         .map(|r| r.ask)
         .collect();
     turn.told_released(&answered);
@@ -806,20 +831,20 @@ impl Said {
     /// out: it may say so, holds them off in no way
     /// ([`crate::quick_reply::holds_off`]), and names that ask, or is about
     /// it or one of the sessions it waited on ([`asks::session_key`]), one
-    /// of `items`.
-    fn tells_of(&self, released: &asks::Released, items: &[WorkItem]) -> bool {
+    /// of `items`; or, naming nothing, it is the ask a helper `helps` with.
+    fn tells_of(&self, released: &asks::Released, items: &[WorkItem], helps: Option<Uuid>) -> bool {
         let of_ask = |said: &str| work::resolved(items, said).is_ok_and(|id| id == released.ask);
         let of_session = |said: &str| {
             let key = asks::session_key(said);
             released.sessions().any(|s| s == key)
         };
-        self.outcome
-            && !crate::quick_reply::holds_off(&self.text)
-            && (self.names.iter().any(|n| of_ask(n))
-                || self
-                    .about
-                    .as_deref()
-                    .is_some_and(|a| of_ask(a) || of_session(a)))
+        let of_it = match (self.names.as_slice(), self.about.as_deref()) {
+            ([], None) => helps == Some(released.ask),
+            (names, about) => {
+                names.iter().any(|n| of_ask(n)) || about.is_some_and(|a| of_ask(a) || of_session(a))
+            }
+        };
+        self.outcome && !crate::quick_reply::holds_off(&self.text) && of_it
     }
 
     /// Whether it answered `owed`, one of `asks`, so `closing`, the turn's
@@ -2057,6 +2082,90 @@ mod tests {
         assert_eq!(unheard.waits_on, None, "never heard by the turn: let be");
     }
 
+    /// A store whose person's ask, replied to by a turn that left a session
+    /// at work, was released as a turn heard that session's turn end: the
+    /// ask, the session and what was released.
+    async fn work_ended_for_a_reply() -> (
+        Arc<dyn BossStore>,
+        Conversation,
+        Uuid,
+        Uuid,
+        Vec<asks::Released>,
+    ) {
+        let (store, c, _) = heard(&["dm:m1"]).await;
+        let id = ask_of(&c, "dm:m1");
+        asks::replied(store.as_ref(), &c, None).await.unwrap();
+        let session = Uuid::new_v4();
+        asks::wait_on_work(store.as_ref(), &[id], &[session.to_string()])
+            .await
+            .unwrap();
+        let end = Notice {
+            notice: NewNotice {
+                kind: NoticeKind::TurnEnd,
+                about: Some(format!("session:{session}")),
+                dedupe: format!("turn_end:{session}:{}", Uuid::new_v4()),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let released = asks::work_ended(store.as_ref(), &c, &[end]).await.unwrap();
+        assert_eq!(released.len(), 1);
+        (store, c, id, session, released)
+    }
+
+    /// DW-1302 §7.2: a turn that heard a request's work end and set that
+    /// session going again leaves the request waiting on it, though it told
+    /// the person of a problem with it: what that work comes to is still
+    /// owed. Work set going in another session leaves it to be settled.
+    #[tokio::test]
+    async fn a_request_whose_work_is_set_going_again_waits_on_it_again() {
+        let (store, c, id, session, released) = work_ended_for_a_reply().await;
+        let left = |to: Uuid| {
+            closing(
+                "Rerunning it.",
+                vec![
+                    tell(json!({
+                        "text": "The nightly build failed on a flaky test.",
+                        "about": session.to_string(),
+                        "kind": "problem",
+                    })),
+                    tool_call(
+                        SEND,
+                        json!({ "session_id": to.to_string(), "message": "Rerun it." }),
+                        true,
+                    ),
+                ],
+            )
+        };
+        let elsewhere = BossTurn::new("t:2".into(), &[]);
+        elsewhere.released(released.clone());
+        let other = left(Uuid::new_v4());
+        answered_released(store.as_ref(), &c, &elsewhere, &other, None).await;
+        left_waiting(store.as_ref(), &c, &elsewhere, &other).await;
+        let ask = store.item(id).await.unwrap().unwrap();
+        assert_eq!(ask.waits_on, None, "another session's work: settled");
+
+        let again = BossTurn::new("t:3".into(), &[]);
+        again.released(released);
+        let rerun = left(session);
+        answered_released(store.as_ref(), &c, &again, &rerun, None).await;
+        left_waiting(store.as_ref(), &c, &again, &rerun).await;
+        let ask = store.item(id).await.unwrap().unwrap();
+        assert!(
+            ask.state.is_open()
+                && ask
+                    .waits_on
+                    .as_deref()
+                    .is_some_and(|w| w.ends_with(&session.to_string()))
+                && ask.carry_at.is_none(),
+            "{ask:?}"
+        );
+        assert!(asks::settle(store.as_ref(), &c, &again.released_asks())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     /// DW-1302 §7.2: of the words a turn that heard a request's work end
     /// told the person, only those that answer that request settle it: its
     /// reply to it, or a tell naming it, or about it or the session it
@@ -2065,25 +2174,7 @@ mod tests {
     /// another session leaves it owed its answer.
     #[tokio::test]
     async fn only_words_that_answer_a_request_whose_work_ended_settle_it() {
-        let (store, c, _) = heard(&["dm:m1"]).await;
-        let id = ask_of(&c, "dm:m1");
-        asks::replied(store.as_ref(), &c, None).await.unwrap();
-        let session = Uuid::new_v4();
-        let ask = store.item(id).await.unwrap().unwrap();
-        asks::wait_on_work(store.as_ref(), &[ask], &[session.to_string()])
-            .await
-            .unwrap();
-        let end = Notice {
-            notice: NewNotice {
-                kind: NoticeKind::TurnEnd,
-                about: Some(format!("session:{session}")),
-                dedupe: format!("turn_end:{session}:1"),
-                ..said_in("unused").notice
-            },
-            ..said_in("unused")
-        };
-        let released = asks::work_ended(store.as_ref(), &c, &[end]).await.unwrap();
-        assert_eq!(released.len(), 1);
+        let (store, c, id, session, released) = work_ended_for_a_reply().await;
         let answers = |calls: Vec<ToolInvocation>, told: Option<Reply>| {
             let (store, c, released) = (&store, &c, released.clone());
             async move {

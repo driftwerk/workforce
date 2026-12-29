@@ -1222,8 +1222,15 @@ impl Runner {
             self.hands.keep_up(c).await;
         }
         let store = self.bosses.store.as_ref();
-        if let Err(e) = work::asks::settle(store, &turn.released_asks()).await {
-            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't settled");
+        let settled = async {
+            let now = store.now().await?;
+            for ask in work::asks::settle(store, c, &turn.released_asks()).await? {
+                super::reply::closed_as_replied(&self.bosses, c, ask, now).await?;
+            }
+            eyre::Ok(())
+        };
+        if let Err(e) = settled.await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the asks a turn heard the work of end weren't settled: they come back to it");
         }
         let asks = work::asks::after_turn(store, c).await;
         self.give_up(c, asks).await;

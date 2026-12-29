@@ -1123,8 +1123,7 @@ async fn waiting_on(
         .replied(&[ask.id], store.now().await.unwrap())
         .await
         .unwrap();
-    let replied = store.item(ask.id).await.unwrap().unwrap();
-    asks::wait_on_work(store, &[replied], sessions)
+    asks::wait_on_work(store, &[ask.id], sessions)
         .await
         .unwrap();
     store.item(ask.id).await.unwrap().unwrap()
@@ -1258,7 +1257,10 @@ pub(super) async fn a_replied_ask_comes_back_only_once_its_work_ends_unanswered(
         "once, the end heard again"
     );
 
-    asks::settle(store.as_ref(), &released).await.unwrap();
+    assert!(asks::settle(store.as_ref(), &watch, &released)
+        .await
+        .unwrap()
+        .is_empty());
     let owed = store.item(waiting.id).await.unwrap().unwrap();
     assert!(owed.state.is_open());
     assert!(
@@ -1306,12 +1308,13 @@ pub(super) async fn a_replied_ask_whose_work_ended_closes_once_its_answer_is_tol
         "its other session still runs: it waits on that one alone, {narrowed:?}"
     );
     released.iter_mut().for_each(|r| r.answered = true);
-    asks::settle(store.as_ref(), &released).await.unwrap();
-    let closed = store.item(told_of.id).await.unwrap().unwrap();
+    let answered = asks::settle(store.as_ref(), &watch, &released)
+        .await
+        .unwrap();
     assert_eq!(
-        (closed.state, closed.evidence.as_deref()),
-        (ItemState::Done, Some(asks::REPLIED)),
-        "its answer told: closed as replied"
+        answered.iter().map(|a| a.id).collect::<Vec<_>>(),
+        [told_of.id],
+        "its answer told: to be closed as replied"
     );
 
     let heard = ended(store.as_ref(), c.id, NoticeKind::Failed, &three).await;
@@ -1326,7 +1329,10 @@ pub(super) async fn a_replied_ask_whose_work_ended_closes_once_its_answer_is_tol
         &[closed_by_tell.id],
     )
     .await;
-    asks::settle(store.as_ref(), &released).await.unwrap();
+    assert!(asks::settle(store.as_ref(), &c, &released)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(
         store.item(closed_by_tell.id).await.unwrap().unwrap().state,
         ItemState::Done,
