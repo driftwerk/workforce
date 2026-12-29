@@ -40,7 +40,8 @@ use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, 
 use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{
-    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, Call, PLANNED,
+    all_in_its_words, cleans_up, in_its_words, plainly, route, schema, schema_served, Call,
+    REWORDED,
 };
 
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
@@ -94,8 +95,8 @@ pub(crate) enum Doing {
         input: Value,
     },
     /// A crew tool whose own code does it, once its level is weighed: a
-    /// new board, a Desk plan or a change of one of its tickets, a folder
-    /// or a check on one of the person's machines.
+    /// new board, a Desk plan or a change of one of its tickets, a held
+    /// order let go, a folder or a check on one of the person's machines.
     Tool { tool: &'static str, input: Value },
 }
 
@@ -217,6 +218,12 @@ impl CrewHub {
             super::plan::BOARD_CREATE => Some(Acting::Ticket(Ticket::Write)),
             super::machines::MAKE_FOLDER => Some(Acting::MakeFolder),
             super::machines::RUN => Some(Acting::MachineRun),
+            // A held order let go is sent to its session.
+            super::assignments::CLOSE => Some(Acting::Send {
+                to: Recipient::Session,
+                answer: false,
+                urgent: false,
+            }),
             _ => None,
         };
         if let Some(acting) = acting {
@@ -824,6 +831,7 @@ impl CrewHub {
         match tool {
             super::machines::RUN => self.machine_run_tool(b, input, Some((gate, c))).await,
             super::machines::MAKE_FOLDER => self.machine_tool(tool, b, input).await,
+            super::assignments::CLOSE => self.assignment_tool(b, input).await,
             super::tickets::EDIT => self.edit_by_plan(b, input).await?.ok_or_else(|| {
                 "Not changed: its plan finished meanwhile. Read the ticket again and change it on its board.".into()
             }),
