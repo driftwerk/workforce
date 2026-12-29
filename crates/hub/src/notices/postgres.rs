@@ -617,10 +617,10 @@ impl NoticeStore for PostgresNotices {
     }
 
     async fn held(&self, owner: &str) -> Result<u64> {
-        let held: i64 = self
-            .pool
-            .get()
-            .await?
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let held: i64 = tx
             .query_one(
                 "SELECT (SELECT count(*) FROM notices WHERE owner = $1) \
                    + (SELECT count(*) FROM notice_prefs WHERE owner = $1) \

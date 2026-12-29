@@ -625,7 +625,23 @@ async fn pruning_merging_and_forgetting_outlast_the_statement_limit() {
                 .unwrap();
             assert_eq!(store.prune(Utc::now()).await.unwrap(), 0);
             store.reassign("old", "new").await.unwrap();
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute(
+                "ALTER TABLE notices.notices RENAME TO kept; \
+                 CREATE VIEW notices.notices AS \
+                 WITH slow AS MATERIALIZED (SELECT pg_sleep(1)) \
+                 SELECT k.* FROM notices.kept k, slow",
+            )
+            .await
+            .unwrap();
+            let count = "SELECT count(*) FROM notices WHERE owner = 'new'";
+            assert!(conn.query_one(count, &[]).await.is_err(), "slow enough");
             assert_eq!(store.held("new").await.unwrap(), 1);
+            conn.batch_execute(
+                "DROP VIEW notices.notices; ALTER TABLE notices.kept RENAME TO notices",
+            )
+            .await
+            .unwrap();
             store.forget("new").await.unwrap();
             assert_eq!(store.held("new").await.unwrap(), 0);
         },

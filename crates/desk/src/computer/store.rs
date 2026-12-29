@@ -562,8 +562,10 @@ impl DeskStore {
     /// with how many rows each (activity and grants): what the identity
     /// lifecycle diffs against the people it knows.
     pub async fn access_people(&self) -> Result<Vec<(String, u64)>> {
-        let client = self.pool().get().await?;
-        let rows = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let rows = tx
             .query(
                 "SELECT person, count(*) FROM (
                      SELECT person FROM access_activity WHERE person IS NOT NULL
@@ -584,8 +586,10 @@ impl DeskStore {
     /// How many rows [`Self::erase_access_person`] would erase of `person`:
     /// their activity and their grants.
     pub async fn access_of(&self, person: &str) -> Result<u64> {
-        let client = self.pool().get().await?;
-        let held: i64 = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let held: i64 = tx
             .query_one(
                 "SELECT (SELECT count(*) FROM access_activity WHERE person = $1)
                       + (SELECT count(*) FROM access_grants WHERE person = $1)",
@@ -598,8 +602,10 @@ impl DeskStore {
 
     /// How many rows of activity name `person`.
     pub async fn activity_of(&self, person: &str) -> Result<u64> {
-        let client = self.pool().get().await?;
-        let held: i64 = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let held: i64 = tx
             .query_one(
                 "SELECT count(*) FROM access_activity WHERE person = $1",
                 &[&person],
@@ -628,8 +634,10 @@ impl DeskStore {
     /// The screenshots `person`'s browser activity names, for erasing with
     /// it ([`Self::erase_access_person`]).
     pub async fn browser_shots_of(&self, person: &str) -> Result<Vec<String>> {
-        let client = self.pool().get().await?;
-        let rows = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let rows = tx
             .query(
                 "SELECT arguments->>'screenshot' FROM access_activity
                   WHERE person = $1 AND kind = 'browser' AND arguments ? 'screenshot'",
@@ -729,6 +737,40 @@ mod tests {
             assert_eq!(store.move_activity_person("tom", "sarah").await.unwrap(), 0);
             assert_eq!(store.prune_access(Utc::now()).await.unwrap(), 0);
             assert_eq!(store.erase_access_person("sarah").await.unwrap(), 1);
+            still_brief(&pool).await;
+        })
+        .await;
+    }
+
+    /// DW-1311: what merging and erasing a person read first goes through all
+    /// the activity kept, so it outlasts the statement limit too.
+    #[tokio::test]
+    async fn finding_a_persons_activity_outlasts_the_statement_limit() {
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool.clone());
+            let mut shot = activity("allan", "browser", "sarah");
+            shot.arguments = json!({"screenshot": "a.png"});
+            store.record_activity(&shot).await.unwrap();
+            let client = pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "ALTER TABLE desk.access_activity RENAME TO access_activity_kept; \
+                     CREATE VIEW desk.access_activity AS \
+                     WITH slow AS MATERIALIZED (SELECT pg_sleep(1)) \
+                     SELECT k.* FROM desk.access_activity_kept k, slow",
+                )
+                .await
+                .unwrap();
+            let count = "SELECT count(*) FROM access_activity WHERE person = 'sarah'";
+            assert!(client.query_one(count, &[]).await.is_err(), "slow enough");
+            drop(client);
+
+            assert_eq!(store.activity_of("sarah").await.unwrap(), 1);
+            assert_eq!(store.access_of("sarah").await.unwrap(), 1);
+            assert_eq!(store.browser_shots_of("sarah").await.unwrap(), ["a.png"]);
+            let people = store.access_people().await.unwrap();
+            assert_eq!(people, [("sarah".to_string(), 1)]);
             still_brief(&pool).await;
         })
         .await;
