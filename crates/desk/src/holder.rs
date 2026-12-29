@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,15 @@ enum Kept {
 }
 
 impl Entry {
+    fn new(pty: Arc<Pty>, meta: Value, exit: watch::Receiver<Option<Exit>>) -> Self {
+        Self {
+            pid: pty.pid(),
+            meta,
+            exit,
+            kept: Kept::Live { pty, seen: false },
+        }
+    }
+
     fn live(&self) -> Option<&Arc<Pty>> {
         match &self.kept {
             Kept::Live { pty, .. } => Some(pty),
@@ -227,9 +236,15 @@ enum Attaching {
 struct HolderState {
     token: String,
     ptys: Mutex<HashMap<Uuid, Entry>>,
-    starting: Mutex<HashSet<Uuid>>,
-    /// Starts no more terminals.
-    stopping: AtomicBool,
+    starting: Mutex<Starts>,
+}
+
+/// The ids of terminals whose programs are starting, and whether the holder
+/// still starts any.
+#[derive(Default)]
+struct Starts {
+    ids: HashSet<Uuid>,
+    stopping: bool,
 }
 
 impl HolderState {
@@ -237,8 +252,7 @@ impl HolderState {
         Arc::new(Self {
             token: token.to_string(),
             ptys: Mutex::new(HashMap::new()),
-            starting: Mutex::new(HashSet::new()),
-            stopping: AtomicBool::new(false),
+            starting: Mutex::default(),
         })
     }
 }
@@ -311,12 +325,11 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
             },
         }
     }
-    let ptys = stop_starting(&state).await;
+    let ptys = end_all(&state).await;
     tracing::info!(
         count = ptys.len(),
-        "PTY holder stopping; ending its terminals"
+        "PTY holder stopping; ended its terminals"
     );
-    ptys.iter().for_each(|p| p.kill());
     // This process ends next, and what sees them out with it.
     let until = tokio::time::Instant::now() + crate::pty::ENDED_WITHIN;
     while ptys.iter().any(|p| !p.reaped()) && tokio::time::Instant::now() < until {
@@ -327,22 +340,38 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
     Ok(())
 }
 
-/// Starts no more terminals, and takes out every one still running once no
-/// start is under way: one that was gets in after the holder first looks.
-async fn stop_starting(state: &HolderState) -> Vec<Arc<Pty>> {
-    state.stopping.store(true, Ordering::SeqCst);
-    let mut ptys = Vec::new();
+/// How long a stopping holder waits for the starts under way: with
+/// [`crate::pty::ENDED_WITHIN`] after it, within the 10 s Desk's helper
+/// gives it.
+const STARTS_WITHIN: Duration = Duration::from_secs(1);
+
+/// Starts no more terminals and ends every one it has, each as soon as it is
+/// taken out. A start under way is waited for, up to [`STARTS_WITHIN`]: its
+/// terminal gets in after one look, and is taken out at the next.
+async fn end_all(state: &HolderState) -> Vec<Arc<Pty>> {
+    state.starting.lock().stopping = true;
+    let until = tokio::time::Instant::now() + STARTS_WITHIN;
+    let mut ended = Vec::new();
     loop {
-        let idle = state.starting.lock().is_empty();
-        ptys.extend(
-            state
-                .ptys
-                .lock()
-                .drain()
-                .filter_map(|(_, e)| e.live().cloned()),
-        );
-        if idle {
-            return ptys;
+        // Before the terminals are taken out, so a start seen done is in.
+        let under_way: Vec<Uuid> = state.starting.lock().ids.iter().copied().collect();
+        let taken: Vec<_> = state
+            .ptys
+            .lock()
+            .drain()
+            .filter_map(|(_, e)| e.live().cloned())
+            .collect();
+        taken.iter().for_each(|p| p.kill());
+        ended.extend(taken);
+        if under_way.is_empty() {
+            return ended;
+        }
+        if tokio::time::Instant::now() >= until {
+            tracing::warn!(
+                ?under_way,
+                "PTY holder stopping with terminals still starting"
+            );
+            return ended;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -600,10 +629,10 @@ impl<'a> Starting<'a> {
     fn reserve(state: &'a HolderState, id: Uuid) -> Result<Self> {
         let ptys = state.ptys.lock();
         let mut starting = state.starting.lock();
-        if state.stopping.load(Ordering::SeqCst) {
+        if starting.stopping {
             eyre::bail!("the PTY holder is stopping");
         }
-        if ptys.contains_key(&id) || !starting.insert(id) {
+        if ptys.contains_key(&id) || !starting.ids.insert(id) {
             eyre::bail!("there is already a terminal {id}");
         }
         Ok(Self { state, id })
@@ -612,7 +641,7 @@ impl<'a> Starting<'a> {
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        self.state.starting.lock().remove(&self.id);
+        self.state.starting.lock().ids.remove(&self.id);
     }
 }
 
@@ -630,18 +659,10 @@ fn spawn(
     let pty = Arc::new(pty);
     let pid = pty.pid();
     let (code_tx, code_rx) = watch::channel(None);
-    state.ptys.lock().insert(
-        id,
-        Entry {
-            pid,
-            meta,
-            exit: code_rx,
-            kept: Kept::Live {
-                pty: Arc::clone(&pty),
-                seen: false,
-            },
-        },
-    );
+    state
+        .ptys
+        .lock()
+        .insert(id, Entry::new(Arc::clone(&pty), meta, code_rx));
     tokio::spawn(on_end(Arc::clone(state), id, pty, exit, code_tx));
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
     Ok(pid)
@@ -1151,7 +1172,7 @@ pub(crate) mod tests {
         let under_way = Starting::reserve(&state, id).unwrap();
         let stopping = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { stop_starting(&state).await }
+            async move { end_all(&state).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!stopping.is_finished(), "it didn't wait for the start");
@@ -1166,26 +1187,53 @@ pub(crate) mod tests {
         );
         let error = refused.unwrap_err().to_string();
         assert!(error.contains("stopping"), "{error}");
-        let (pty, _exit) = Pty::spawn(&sh("sleep 30"), 80, 24, 10).unwrap();
-        let pty = Arc::new(pty);
-        state.ptys.lock().insert(
-            id,
-            Entry {
-                pid: pty.pid(),
-                meta: json!({}),
-                exit: watch::channel(None).1,
-                kept: Kept::Live {
-                    pty: Arc::clone(&pty),
-                    seen: false,
-                },
-            },
-        );
+        let (pty, exit) = put_running(&state, id);
         drop(under_way);
         let taken = tokio::time::timeout(WITHIN, stopping)
             .await
             .unwrap()
             .unwrap();
-        pty.kill();
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &pty));
+        assert!(
+            tokio::time::timeout(WITHIN, exit).await.is_ok(),
+            "it wasn't ended"
+        );
+    }
+
+    /// A terminal running `sleep 30` put in `state` as `id`, as a start
+    /// does.
+    fn put_running(state: &HolderState, id: Uuid) -> (Arc<Pty>, oneshot::Receiver<Exit>) {
+        let (pty, exit) = Pty::spawn(&sh("sleep 30"), 80, 24, 10).unwrap();
+        let pty = Arc::new(pty);
+        state.ptys.lock().insert(
+            id,
+            Entry::new(Arc::clone(&pty), json!({}), watch::channel(None).1),
+        );
+        (pty, exit)
+    }
+
+    #[tokio::test]
+    async fn a_stopping_holder_ends_what_it_has_and_waits_for_a_start_only_so_long() {
+        let state = HolderState::new(TOKEN);
+        let _stuck = Starting::reserve(&state, Uuid::new_v4()).unwrap();
+        let (pty, exit) = put_running(&state, Uuid::new_v4());
+        let began = std::time::Instant::now();
+        let stopping = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { end_all(&state).await }
+        });
+        // Ended at its first look, the stuck start not waited for.
+        assert!(
+            tokio::time::timeout(WITHIN, exit).await.is_ok(),
+            "it wasn't ended"
+        );
+        assert!(began.elapsed() < STARTS_WITHIN);
+        let taken = tokio::time::timeout(2 * STARTS_WITHIN, stopping)
+            .await
+            .expect("it gave up on the stuck start")
+            .unwrap();
+        assert!(began.elapsed() >= STARTS_WITHIN);
         assert_eq!(taken.len(), 1);
         assert!(Arc::ptr_eq(&taken[0], &pty));
     }

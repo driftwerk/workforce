@@ -1467,7 +1467,9 @@ pub(crate) mod tests {
         drop(pty);
         tokio::time::sleep(Duration::from_secs(1)).await;
         let was_typed = typed.exists();
-        end(pid);
+        if runs(pid) {
+            end(pid);
+        }
         assert!(!was_typed, "the program read a line no one typed");
     }
 
