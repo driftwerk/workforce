@@ -894,6 +894,23 @@ impl Standing {
             })
     }
 
+    /// Whether the last reading since its last sign-in shows room in every
+    /// plan window it says: any at all when it was read at `turn` or later,
+    /// the turn asked about; an older one only well below full.
+    pub fn plan_has_room(&self, turn: Option<DateTime<Utc>>) -> bool {
+        let Some(read) = self.read_at else {
+            return false;
+        };
+        let below = match turn.is_some_and(|turn| read >= turn) {
+            true => 100.0,
+            false => usage::NEARLY_FULL,
+        };
+        let mut windows = self.windows.iter().filter(|w| plans_own(w)).peekable();
+        self.signed_in_at.is_none_or(|signed_in| read >= signed_in)
+            && windows.peek().is_some()
+            && windows.all(|w| w.used_percent < below)
+    }
+
     /// [`Self::full`], with the window it is full on. Only the plan's own
     /// windows (5-hour, weekly) count: a longer one is extra usage, and a
     /// model's own weekly stop holds that model alone, which

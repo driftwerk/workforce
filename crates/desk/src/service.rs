@@ -1072,6 +1072,9 @@ struct State {
     /// and taught nothing of its plan: it didn't answer (in time), or said
     /// none of the plan's windows.
     told_nothing: HashMap<identities::Raw, failover::Untaught>,
+    /// When each session's last turn began, as far as Desk heard since it
+    /// started.
+    turns_began: HashMap<Uuid, DateTime<Utc>>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -8538,8 +8541,12 @@ impl Desk {
     /// A turn started on `p`: the person's own words when `person`.
     fn prompted(&self, id: Uuid, p: String, person: bool) {
         self.line_turn_started(id);
-        // Asked again: how its last turn failed is behind it.
-        self.0.state.lock().turn_failures.remove(&id);
+        {
+            // Asked again: how its last turn failed is behind it.
+            let mut st = self.0.state.lock();
+            st.turn_failures.remove(&id);
+            st.turns_began.insert(id, Utc::now());
+        }
         self.change(id, |r, l| {
             r.state = SessionState::Working;
             // What Desk said of a restart first is not what was asked.
@@ -8888,11 +8895,17 @@ impl Desk {
                 // is too: the one last read at 100%, until it resets; else
                 // one not known, with no reset said. Never until the
                 // credit's own reset (the month's).
-                let full = match Self::side_of_raw(st, raw) {
+                let standing = match Self::side_of_raw(st, raw) {
                     Some(side) => Self::standing_of(st, side),
                     None => Self::standing_mut(st, raw).clone(),
+                };
+                let full = standing.plan_window_full(now);
+                // Not when the plan is known to have room: then it says
+                // nothing of the plan, and holds nothing.
+                if full.is_none() && standing.plan_has_room(st.turns_began.get(&id).copied()) {
+                    tracing::info!(session = %id, "a session stopped on extra usage while its plan has room; the account isn't full");
+                    return None;
                 }
-                .plan_window_full(now);
                 tracing::info!(session = %id, window = ?full.and_then(|f| f.minutes), "a session stopped on extra usage: the account is at its plan's limit");
                 crossed = Some(crate::limit::LimitHit {
                     window: full.map(|f| match f.minutes {

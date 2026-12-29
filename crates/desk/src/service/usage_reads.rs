@@ -169,6 +169,7 @@ impl Desk {
                 _ = tick.tick() => {}
                 () = self.0.usage_kick.notified() => {}
             }
+            self.look_after_waits(Utc::now()).await;
             let _round = self.0.usage_reads.lock().await;
             let now = Utc::now();
             let due: Vec<(ReadOf, String)> = {
@@ -182,6 +183,16 @@ impl Desk {
                 let read = self.read_all(due).await;
                 tracing::debug!(logins = read.len(), "read the plans of logins due");
             }
+        }
+    }
+
+    /// Looks at the needs again once a login that a check left out of moves is
+    /// back among them ([`Self::waits_over`]): with every session stopped,
+    /// nothing else would.
+    pub(super) async fn look_after_waits(&self, now: DateTime<Utc>) {
+        let over = Self::waits_over(&mut self.0.state.lock(), now);
+        if over {
+            self.accounts_moved().await;
         }
     }
 

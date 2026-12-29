@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{identities, Desk, DeskError, MayCost};
-use crate::crew::{By, Event, Kind, Party};
+use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, AccountNeed, AccountToken, Probe, Side};
 use crate::model::SessionState;
@@ -70,14 +70,16 @@ enum Why {
     Refused { at: DateTime<Utc>, reason: String },
 }
 
-/// What a probe of a login is for: a move to it, which a probe that didn't
-/// answer holds back, or a read of its plan alone, which holds nothing back;
+/// What a probe of a login is for: a move to it, the person's own by hand or
+/// another's (Desk's, a boss's), which a probe that didn't answer holds back,
+/// or a read of its plan alone, which holds nothing back;
 /// or either, made though the login may be at its limit: a move by hand from
 /// an app that can't show the warning, and a read the person had made, warned
 /// that it may be charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Probing {
     Move,
+    HandMove,
     OlderMove,
     Usage,
     Anyway,
@@ -85,7 +87,7 @@ pub(super) enum Probing {
 
 impl Probing {
     pub(super) fn is_move(self) -> bool {
-        matches!(self, Self::Move | Self::OlderMove)
+        matches!(self, Self::Move | Self::HandMove | Self::OlderMove)
     }
 
     /// Whether a login that may be at its limit is called for it.
@@ -126,22 +128,97 @@ pub(super) struct Probed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Untaught {
     pub at: DateTime<Utc>,
-    /// How many in a row, this one too.
-    pub times: u32,
     /// Whether it served, though it said none of the plan's windows.
     pub served: bool,
-    /// Whether one of them was a move's check.
+    /// Until when no move but the person's own has it checked again.
+    pub until: DateTime<Utc>,
+    /// The checks before such moves that served so, and those that didn't
+    /// answer since anything on the login did.
+    pub answered: u32,
+    pub hung: u32,
+    /// Whether it was a move's check.
     pub for_move: bool,
+    /// Whether Desk looked at the needs again once it was over.
+    pub woken: bool,
 }
 
 impl Untaught {
-    /// Whether Desk's own check before a move still waits at `now`: 10
-    /// minutes, then 20, 40 and so on, to 4 hours.
-    fn waits(&self, now: DateTime<Utc>) -> bool {
+    /// A call for what `by` says, just made at `now`, after `before`, the
+    /// login last heard serving at `ok_at`. Only a check before a move that
+    /// isn't the person's own makes the wait longer: 10 minutes, then 20, 40
+    /// and so on, to 4 hours, counted apart for each way it can go.
+    fn after(
+        before: Option<Self>,
+        by: Probing,
+        served: bool,
+        ok_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let before = before.map(|b| match served || b.answered_since(ok_at) {
+            true => Self { hung: 0, ..b },
+            false => b,
+        });
+        let running =
+            before.filter(|b| b.served == served && now < b.until && !b.answered_since(ok_at));
+        let (mut answered, mut hung) = before.map_or((0, 0), |b| (b.answered, b.hung));
+        let count = match served {
+            true => &mut answered,
+            false => &mut hung,
+        };
+        let until = match running {
+            _ if by == Probing::Move => {
+                *count = count.saturating_add(1);
+                now + Self::wait(*count)
+            }
+            Some(b) if by.is_move() => b.until.max(now + Self::wait(0)),
+            Some(b) => b.until,
+            None => now + Self::wait(0),
+        };
+        Self {
+            at: now,
+            served,
+            until,
+            answered,
+            hung,
+            for_move: by.is_move() || running.is_some_and(|b| b.for_move),
+            woken: false,
+        }
+    }
+
+    /// How long the wait is after `times` checks in a row.
+    fn wait(times: u32) -> chrono::TimeDelta {
         const MOST: chrono::TimeDelta = chrono::TimeDelta::hours(4);
         let first = chrono::TimeDelta::from_std(UNCHECKED_FOR).unwrap_or(MOST);
-        let wait = first * (1 << self.times.saturating_sub(1).min(5));
-        now < self.at + wait.min(MOST)
+        (first * (1 << times.saturating_sub(1).min(5))).min(MOST)
+    }
+
+    /// Whether it didn't answer, and the login served at `ok_at`, since.
+    fn answered_since(&self, ok_at: Option<DateTime<Utc>>) -> bool {
+        !self.served && ok_at.is_some_and(|ok| ok > self.at)
+    }
+
+    /// Whether it served so lately at `now` that moves go by it: as long as
+    /// a reading of a login's plan stands.
+    fn stands(&self, now: DateTime<Utc>) -> bool {
+        self.served && now < self.at + workforce_common::usage::READ_EVERY
+    }
+
+    /// Whether the login is left out of moves for it at `now`.
+    fn holds_back(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        now < self.until
+            && match self.served {
+                true => !self.stands(now),
+                false => self.for_move && !self.answered_since(ok_at),
+            }
+    }
+
+    /// Whether it left the login out of moves, and that is over at `now`.
+    fn held_back(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        let ever = match self.served {
+            true => !self.stands(self.until),
+            false => self.for_move,
+        };
+        ever && (now >= self.until || self.answered_since(ok_at))
     }
 }
 
@@ -210,6 +287,21 @@ impl Desk {
         side: Option<Uuid>,
         may: MayCost,
     ) -> Result<Option<DateTime<Utc>>, DeskError> {
+        let by = match may == MayCost::OlderApp {
+            true => Probing::OlderMove,
+            false => Probing::HandMove,
+        };
+        self.verify_by(engine, side, may, by).await
+    }
+
+    /// [`Self::verify_login`], checked with a call for what `by` says.
+    async fn verify_by(
+        &self,
+        engine: Engine,
+        side: Option<Uuid>,
+        may: MayCost,
+        by: Probing,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
         if engine != Engine::Claude {
             if let Some(id) = side {
                 let a = self.account_on(id, engine)?;
@@ -235,10 +327,6 @@ impl Desk {
                 return Ok(None);
             }
         }
-        let by = match older {
-            true => Probing::OlderMove,
-            false => Probing::Move,
-        };
         let Read { name, said, .. } = self.read_claude(side, by).await?;
         match said {
             // Served at its limit, extra usage paid for it.
@@ -269,33 +357,61 @@ impl Desk {
         }
     }
 
-    /// [`Self::verify_login`] for a move Desk makes by itself. A login whose
-    /// last check served but said none of the plan's windows is moved to on
-    /// that answer: calling it again, which may be charged, waits longer each
-    /// time ([`Untaught`]).
+    /// [`Self::verify_login`] for the move `by` asked for: the person's own
+    /// (or nobody's named) as that is, any other as Desk's
+    /// ([`Self::verify_for_desk`]).
+    pub(super) async fn verify_move(
+        &self,
+        by: Option<&By>,
+        engine: Engine,
+        side: Option<Uuid>,
+        may: MayCost,
+    ) -> Result<Option<DateTime<Utc>>, DeskError> {
+        let theirs = by.is_none_or(|by| by.party.kind == PartyKind::You);
+        if theirs || may != MayCost::No {
+            return self.verify_login(engine, side, may).await;
+        }
+        self.verify_for_desk(engine, side).await.map(|()| None)
+    }
+
+    /// [`Self::verify_login`] for a move that isn't the person's own: Desk's
+    /// or a boss's. A login whose last check served but said none of the
+    /// plan's windows is moved to on that answer for as long as a reading
+    /// stands; then, as one that didn't answer, it is refused until its check
+    /// is due again. Calling it, which may be charged, waits longer each time
+    /// ([`Untaught`]).
     pub(super) async fn verify_for_desk(
         &self,
         engine: Engine,
         side: Option<Uuid>,
     ) -> Result<(), DeskError> {
-        let stands = {
+        if engine == Engine::Claude && self.limit_on(side).is_none() {
             let st = self.0.state.lock();
-            engine == Engine::Claude && Self::answer_stands(&st, side, Utc::now())
-        };
-        if stands {
-            return Ok(());
+            let now = Utc::now();
+            if Self::unchecked_at(&st, side, now) {
+                return Err(DeskError::Conflict(format!(
+                    "{} {}, and Desk waits before it checks again: nothing was moved to it",
+                    opening(&Self::login_called(&st, side)),
+                    Self::unchecked_said(&st, side, now),
+                )));
+            }
+            if Self::answer_stands(&st, side, now) {
+                return Ok(());
+            }
         }
-        self.verify_login(engine, side, MayCost::No).await.map(drop)
+        self.verify_by(engine, side, MayCost::No, Probing::Move)
+            .await
+            .map(drop)
     }
 
     /// Whether Claude login `side` served its last call, which taught nothing
-    /// of its plan, and checking it again still waits; nothing heard since
-    /// says it can't serve.
+    /// of its plan, so lately that moves go by it; nothing heard since says
+    /// it can't serve.
     pub(super) fn answer_stands(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> bool {
         let raw = Self::raw_of(st, side);
         Self::untaught(st, side)
             .iter()
-            .any(|(on, untaught)| *on == raw && untaught.served && untaught.waits(now))
+            .any(|(on, untaught)| *on == raw && untaught.stands(now))
             && st.verified.contains_key(&side)
             && Self::standing_of(st, Self::canonical(st, side))
                 .held(now)
@@ -530,9 +646,11 @@ impl Desk {
     /// nothing of its plan.
     fn leave_unchecked(&self, side: Option<Uuid>, name: &str) {
         let mut st = self.0.state.lock();
+        let now = Utc::now();
+        let ok_at = Self::standing_of(&st, Self::canonical(&st, side)).ok_at;
         let hung: Vec<identities::Raw> = Self::untaught(&st, side)
             .into_iter()
-            .filter(|(_, untaught)| !untaught.served && untaught.waits(Utc::now()))
+            .filter(|(_, u)| !u.served && now < u.until && !u.answered_since(ok_at))
             .map(|(raw, _)| raw)
             .collect();
         if hung.is_empty() {
@@ -632,16 +750,9 @@ impl Desk {
             if taught_nothing {
                 let before = Self::untaught(&st, side)
                     .into_iter()
-                    .find_map(|(on, untaught)| (on == raw).then_some(untaught))
-                    // Its answers may have been many: a call that went
-                    // unanswered since is the first of its own.
-                    .filter(|before| served || !before.served);
-                let untaught = Untaught {
-                    at: now,
-                    times: before.map_or(0, |b| b.times).saturating_add(1),
-                    served,
-                    for_move: by.is_move() || before.is_some_and(|b| b.for_move),
-                };
+                    .find_map(|(on, untaught)| (on == raw).then_some(untaught));
+                let ok_at = Self::standing_of(&st, Self::canonical(&st, side)).ok_at;
+                let untaught = Untaught::after(before, by, served, ok_at, now);
                 st.told_nothing.insert(raw, untaught);
             } else if !matches!(said, Probe::Failed(_)) {
                 // It said how the login stands.
@@ -1135,7 +1246,11 @@ impl Desk {
                             ),
                             (None, None) if Self::unchecked_now(&st, Some(a.id)) => (
                                 "unchecked".into(),
-                                format!("{} didn't answer Desk's last check", a.name),
+                                format!(
+                                    "{} {}",
+                                    a.name,
+                                    Self::unchecked_said(&st, Some(a.id), now)
+                                ),
                             ),
                             (None, None) => (
                                 "unusable".into(),
@@ -1147,9 +1262,10 @@ impl Desk {
                     }
                     if engine == Engine::Claude && Self::unchecked_now(&st, None) {
                         key.push("own=unchecked".into());
-                        parts.push(
-                            "this computer's own sign-in didn't answer Desk's last check".into(),
-                        );
+                        parts.push(format!(
+                            "this computer's own sign-in {}",
+                            Self::unchecked_said(&st, None, now)
+                        ));
                     }
                     (
                         Some(format!("{}|{}", engine.as_str(), key.join("|"))),
@@ -1175,8 +1291,9 @@ impl Desk {
         }
     }
 
-    /// Whether `side`'s last check before a move didn't answer, and checking
-    /// it again still waits.
+    /// Whether `side` is left out of moves until Desk checks it again: its
+    /// last check before one didn't answer, or served without saying the
+    /// plan's windows and is too old to go by.
     pub(super) fn unchecked_now(st: &super::State, side: Option<Uuid>) -> bool {
         Self::unchecked_at(st, side, Utc::now())
     }
@@ -1188,11 +1305,51 @@ impl Desk {
             .get(&side)
             .is_some_and(|(at, _)| at.elapsed() < UNCHECKED_FOR);
         failed || {
-            let served = Self::standing_of(st, Self::canonical(st, side)).ok_at;
-            Self::untaught(st, side).iter().any(|(_, u)| {
-                !u.served && u.for_move && u.waits(now) && served.is_none_or(|ok| ok <= u.at)
-            })
+            let ok_at = Self::standing_of(st, Self::canonical(st, side)).ok_at;
+            Self::untaught(st, side)
+                .iter()
+                .any(|(_, u)| u.holds_back(ok_at, now))
         }
+    }
+
+    /// Why `side` is left out of moves at `now` ([`Self::unchecked_at`]),
+    /// after its name.
+    fn unchecked_said(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> &'static str {
+        let unsaid = Self::untaught(st, side)
+            .iter()
+            .any(|(_, u)| u.served && u.holds_back(None, now));
+        match unsaid {
+            true => "didn't say how much of its plan is left at Desk's last check",
+            false => "didn't answer Desk's last check",
+        }
+    }
+
+    /// Whether a login that a call which taught nothing left out of moves is
+    /// back among them at `now`: true once for each such call, so the needs
+    /// are looked at again though nothing else happens.
+    pub(super) fn waits_over(st: &mut super::State, now: DateTime<Utc>) -> bool {
+        let seen: &super::State = st;
+        let over: Vec<identities::Raw> = seen
+            .told_nothing
+            .keys()
+            .filter(|raw| {
+                let Some(side) = Self::side_of_raw(seen, raw) else {
+                    return false;
+                };
+                let ok_at = Self::standing_of(seen, side).ok_at;
+                Self::untaught(seen, side)
+                    .iter()
+                    .any(|(on, u)| on == *raw && !u.woken && u.held_back(ok_at, now))
+                    && !Self::unchecked_at(seen, side, now)
+            })
+            .cloned()
+            .collect();
+        for raw in &over {
+            if let Some(untaught) = st.told_nothing.get_mut(raw) {
+                untaught.woken = true;
+            }
+        }
+        !over.is_empty()
     }
 }
 

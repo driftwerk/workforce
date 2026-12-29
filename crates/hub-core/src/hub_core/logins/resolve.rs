@@ -17,9 +17,10 @@ use workforce_common::subscription::{
     split_per_user_key, AgentOwner, CredentialTier, LoginOwner, Payer, Served, SharedServes,
     SubscriptionKind, SubscriptionRoute,
 };
+use workforce_common::usage::{window_reach, Reach};
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
-use super::cooldown::{CooldownStore, LimitSignal, LimitStatus, THROTTLED};
+use super::cooldown::{CooldownStore, LimitSignal, LimitStatus, OFF_PLAN, THROTTLED};
 use super::errors::{SubscriptionError, THROTTLE_COOLDOWN};
 use super::limits::{classify, notice_window, Notice};
 use crate::user_config::per_user_key;
@@ -312,13 +313,22 @@ impl Login {
                 return None;
             }
         };
+        // Extra usage spent while the round's own report shows room in every
+        // window of the plan: no stop of the plan's.
+        let credit = window_reach(limit.window.as_deref()) == Reach::Credit;
+        let limit = match credit && plan_has_room(&round.usage) {
+            true => LimitSignal {
+                window: Some(OFF_PLAN.into()),
+                ..refused(None)
+            },
+            false => limit,
+        };
         Some(self.cool(&limit, caller))
     }
 
     /// What a failed round's limit notice stopped, when it wasn't the plan
     /// or one model of it: extra usage, or nothing of the plan's.
     fn capped_window(&self, round: &RoundEnd<'_>) -> Option<String> {
-        use workforce_common::usage::{window_reach, Reach};
         [round.notice, round.stderr_tail]
             .into_iter()
             .filter(|_| matches!(self.kind, SubscriptionKind::Claude))
@@ -339,6 +349,16 @@ impl Login {
             }
         }
     }
+}
+
+/// Whether `windows`, as a round reported them, show room in every window of
+/// the plan's own.
+fn plan_has_room(windows: &[workforce_common::usage::Window]) -> bool {
+    let mut own = windows
+        .iter()
+        .filter(|w| w.minutes <= workforce_common::usage::SEVEN_DAY)
+        .peekable();
+    own.peek().is_some() && own.all(|w| w.used_percent < 100.0)
 }
 
 /// What a CLI round says about the login it ran on: the limit its report
@@ -1958,17 +1978,43 @@ mod tests {
             &CooldownStore::default(),
         )
         .unwrap();
-        for (notice, to) in [
+        let read = |five: f64, week: f64| {
+            [(300, five), (10_080, week)]
+                .map(|(minutes, used_percent)| workforce_common::usage::Window {
+                    used_percent,
+                    resets_at: None,
+                    minutes,
+                })
+                .to_vec()
+        };
+        let credit = "You're out of extra usage";
+        let streamed = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: Some("overage".into()),
+        };
+        for (notice, limit, usage, to) in [
             (
                 "Your seat type doesn't include access to this model",
+                None,
+                Vec::new(),
                 CoolsTo::Passing,
             ),
-            ("Fable 5 requires usage credits", CoolsTo::Unsaid),
-            ("You're out of extra usage", CoolsTo::Credit),
+            (
+                "Fable 5 requires usage credits",
+                None,
+                Vec::new(),
+                CoolsTo::Unsaid,
+            ),
+            (credit, None, Vec::new(), CoolsTo::Credit),
+            // Spent while a plan window is full, or while each has room.
+            (credit, None, read(100.0, 40.0), CoolsTo::Credit),
+            (credit, None, read(99.0, 40.0), CoolsTo::Passing),
+            ("", Some(streamed), read(20.0, 40.0), CoolsTo::Passing),
         ] {
             let round = RoundEnd {
-                limit: None,
-                usage: Vec::new(),
+                limit,
+                usage,
                 failed: true,
                 succeeded: false,
                 started_at: Utc::now(),

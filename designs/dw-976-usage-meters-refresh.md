@@ -79,7 +79,12 @@ All of these rules are pure functions over what is already kept, so they are tes
   - an account whose backoff has not run out.
 - **Backoff:** each failed read (a printed error, an unreadable sign-in, a CLI that couldn't run) doubles the wait: 15 minutes, 30 minutes, 1 hour, 2 hours, then capped at 4 hours. A read that answers resets it.
 - **A failed read hides nothing:** only a move's own probe holds a login back from moves when it doesn't answer, or marks a sign-in it couldn't read. A background read or Check now that fails only backs off; a real refusal still marks the account turned away.
-- **A move's own check waits longer each time too:** after a call that didn't answer, or served without saying the plan's windows, Desk's own check before a move waits 10 minutes, then 20, 40 and so on, up to 4 hours. An answer that says the windows, a reading or a new sign-in ends the wait. Until then a login that didn't answer is left out of Desk's moves, and one that served is moved to on that answer. A move by hand still checks.
+- **A move's own check waits longer each time too:** after a call that didn't answer, or served without saying the plan's windows, the check before a move that isn't the person's own (Desk's or a boss's) waits 10 minutes, then 20, 40 and so on, up to 4 hours. The two are counted apart, and only those checks count.
+  - A login that didn't answer is left out of those moves while it waits. A turn served there ends the wait and its count.
+  - A login that served is moved to on that answer for `READ_EVERY` (15 minutes), as long as a reading stands. Then it is left out until its next check is due.
+  - An answer that says the windows, a reading or a new sign-in ends the wait.
+  - When a wait ends, the loop has Desk look at the needs again, once, so sessions that all stopped don't stay so.
+  - A move by hand still checks.
 - **One call at a time on each plan:** a move's check and a read of the same plan, on an account or on this computer's sign-in when it is known to be that account, wait for each other, and the one that waited goes by what the other found. When that call taught nothing of the plan, the plan's other sign-in isn't called either.
 - **One read at a time:** a single `usage_reads` lock is held over each round. Inside a round, every due login is read at once, at most eight per engine. If Check now arrives while the loop is mid-round, it waits for that round to finish and then reads only what is still stale.
 

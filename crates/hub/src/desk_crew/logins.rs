@@ -154,8 +154,9 @@ mod tests {
 
     #[test]
     fn a_move_that_wasnt_made_waits_for_the_roundup_and_one_that_was_is_said_at_once() {
+        use workforce_common::oversight::{Cadence, Route};
         use workforce_desk::crew::{Event, Party, NOT_MOVED};
-        use workforce_desk::update_cadence::{route, Cadence, Route};
+        use workforce_desk::update_cadence::route;
         for (why, goes) in [(NOT_MOVED, Route::Roundup), ("limit", Route::RightAway)] {
             let event = Event::new(Kind::LoginMoved, Party::desk(), None, "x")
                 .detail(serde_json::json!({ "why": why }));

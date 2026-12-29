@@ -1869,7 +1869,7 @@ impl Desk {
         // own, its sign-in is still read.
         let mut kept = None;
         if r.account != to {
-            kept = self.verify_login(r.engine, to, may).await?;
+            kept = self.verify_move(by.as_ref(), r.engine, to, may).await?;
         } else {
             if let Some(to) = to {
                 let a = self.account(to)?;
@@ -2842,7 +2842,7 @@ impl Desk {
             self.account_for(engine, Some(Some(to)))?;
         }
         // It must serve before any session is stopped: probed first.
-        self.verify_login(engine, to, may).await?;
+        self.verify_move(Some(&by), engine, to, may).await?;
         let (ids, full) = {
             let st = self.0.state.lock();
             let ids: Vec<(Uuid, bool, bool)> = st

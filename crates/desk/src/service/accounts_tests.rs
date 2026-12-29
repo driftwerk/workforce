@@ -4636,9 +4636,30 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
         assert_eq!(standing.hit_until, None);
         // A new session starts on the account.
         d.create(session(dir.path(), None), None).await.unwrap();
-        // Extra usage spent until 1 Dec, no window of the plan known to be
-        // full: one is, and no reset was said.
-        {
+        // Extra usage spent until December: nothing of the plan's while it is
+        // known to have room, well below full in an older reading or below it
+        // in this turn's own.
+        let credit = |used: f64, this_turn: bool| {
+            if this_turn {
+                d.prompted(a, "Go on".into(), true);
+            }
+            let window = |minutes, resets_at| crate::usage::LimitWindow {
+                used_percent: used,
+                resets_at: Some(resets_at),
+                minutes,
+            };
+            {
+                let mut st = d.0.state.lock();
+                let s = st.standing.get_mut(&Some(work)).unwrap();
+                s.read_at = Some(chrono::Utc::now());
+                s.windows = vec![
+                    window(300, now + chrono::Duration::hours(1)),
+                    window(10_080, week),
+                ];
+            }
+            if !this_turn {
+                d.prompted(a, "Go on".into(), true);
+            }
             let mut st = d.0.state.lock();
             let raw = Desk::raw_running(&st, a);
             let hit = crate::limit::LimitHit {
@@ -4647,7 +4668,15 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
                 at: None,
             };
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
+        };
+        for (used, this_turn) in [(41.0, false), (90.0, true)] {
+            credit(used, this_turn);
+            let standing = work_standing(&d, work);
+            assert_eq!(standing.hit_at, None, "{used}: {standing:?}");
         }
+        // Nearly full when last read, before this turn: it may be full now,
+        // and no reset was said.
+        credit(90.0, false);
         let standing = work_standing(&d, work);
         assert_eq!(standing.hit_until, None, "not December: {standing:?}");
         let (hours, days) = (chrono::Duration::hours, chrono::Duration::days);
@@ -7212,35 +7241,69 @@ async fn desk_checks_a_login_that_didnt_answer_less_often_each_time_until_it_is_
         )
         .await;
         d.set_auto_switch(false).await.unwrap();
-        *d.0.probe_wait.lock() = Duration::from_secs(1);
         paste(&d, "Work", GOOD, true).await;
-        let hung = paste(&d, "Hung", HANG, false).await;
+        // It prints nothing at all, at once.
+        let mute = paste(&d, "Mute", MUTE, false).await;
         let [a, _] = two_idle(&d, dir.path()).await;
-        let raw = super::identities::Raw::Account(hung);
         // Whether it is left out of moves `after` minutes from now.
-        let left_out = |after: i64| {
+        let left_out = |id: Uuid, after: i64| {
             let at = chrono::Utc::now() + chrono::Duration::minutes(after);
-            Desk::unchecked_at(&d.0.state.lock(), Some(hung), at)
+            Desk::unchecked_at(&d.0.state.lock(), Some(id), at)
         };
-        // The person's own move checks it, wait or no wait.
         for (calls, wait) in [(1, 10), (2, 20), (3, 40)] {
-            assert!(d.switch_account(a, Some(hung), None).await.is_err());
-            assert_eq!(probes_on(dir.path(), HANG), calls);
-            assert!(left_out(wait - 1), "{wait}");
-            assert!(!left_out(wait + 1), "{wait}");
+            let check = || d.verify_for_desk(Engine::Claude, Some(mute));
+            assert!(check().await.is_err());
+            assert_eq!(probes_on(dir.path(), MUTE), calls);
+            assert!(left_out(mute, wait - 1), "{wait}");
+            assert!(!left_out(mute, wait + 1), "{wait}");
+            // Not again while it waits, and said why.
+            let Err(DeskError::Conflict(why)) = check().await else {
+                panic!("checked while it waits")
+            };
+            assert!(
+                why.starts_with("Mute didn't answer Desk's last check"),
+                "{why}"
+            );
+            assert_eq!(probes_on(dir.path(), MUTE), calls);
+            wait_is_over(&d, mute);
         }
-        d.0.state.lock().told_nothing.get_mut(&raw).unwrap().times = 40;
-        assert!(left_out(239) && !left_out(241), "never over 4 hours");
-        // A reading ends the wait.
-        assert!(left_out(1));
-        reports(&d, hung, 10.0, 50.0);
-        assert!(!Desk::unchecked_now(&d.0.state.lock(), Some(hung)));
+        // The person's own move and Check now call it, and make no wait of
+        // Desk's longer.
+        assert!(d.switch_account(a, Some(mute), None).await.is_err());
+        assert_eq!(probes_on(dir.path(), MUTE), 4);
+        assert!(left_out(mute, 9) && !left_out(mute, 11));
+        d.check_usage(None).await;
+        assert_eq!(untaught(&d, mute).hung, 3);
+        untaught_as(&d, mute, |u| u.hung = 40);
+        wait_is_over(&d, mute);
+        assert!(d.verify_for_desk(Engine::Claude, Some(mute)).await.is_err());
+        assert!(
+            left_out(mute, 239) && !left_out(mute, 241),
+            "never over 4 hours"
+        );
+        // A turn served there ends the wait and the count.
+        let raw = super::identities::Raw::Account(mute);
+        d.ok_seen(&raw, chrono::Utc::now());
+        assert!(!left_out(mute, 0));
+        assert!(d.verify_for_desk(Engine::Claude, Some(mute)).await.is_err());
+        assert!(left_out(mute, 9) && !left_out(mute, 11));
+        // A reading ends it too.
+        reports(&d, mute, 10.0, 50.0);
+        assert!(!left_out(mute, 0));
+        // One cut off for taking too long waits as well, however little of
+        // its call was made by then.
+        let hung = paste(&d, "Hung", HANG, false).await;
+        untaught_as(&d, hung, |u| u.hung = 1);
+        wait_is_over(&d, hung);
+        *d.0.probe_wait.lock() = Duration::ZERO;
+        assert!(d.verify_for_desk(Engine::Claude, Some(hung)).await.is_err());
+        assert!(left_out(hung, 19) && !left_out(hung, 21));
     })
     .await;
 }
 
 #[tokio::test]
-async fn desk_moves_on_an_answer_with_no_windows_and_repeats_its_check_less_often_each_time() {
+async fn desk_moves_on_an_answer_with_no_windows_for_15_minutes_and_repeats_its_check_less_often() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (d, _) = reading_desk(
@@ -7251,53 +7314,229 @@ async fn desk_moves_on_an_answer_with_no_windows_and_repeats_its_check_less_ofte
         d.set_auto_switch(false).await.unwrap();
         paste(&d, "Work", GOOD, true).await;
         let quiet = paste(&d, "Quiet", OTHER, false).await;
-        let stands = |after: i64| {
-            let at = chrono::Utc::now() + chrono::Duration::minutes(after);
-            Desk::answer_stands(&d.0.state.lock(), Some(quiet), at)
-        };
-        for (calls, wait) in [(1, 10), (2, 20)] {
-            d.verify_login(Engine::Claude, Some(quiet), super::MayCost::No)
-                .await
-                .unwrap();
+        let at = |after: i64| chrono::Utc::now() + chrono::Duration::minutes(after);
+        let stands = |after| Desk::answer_stands(&d.0.state.lock(), Some(quiet), at(after));
+        let left_out = |after| Desk::unchecked_at(&d.0.state.lock(), Some(quiet), at(after));
+        let check = || d.verify_for_desk(Engine::Claude, Some(quiet));
+        for (calls, wait) in [(1, 10), (2, 20), (3, 40)] {
+            check().await.unwrap();
             assert_eq!(probes_on(dir.path(), OTHER), calls);
-            assert!(stands(wait - 1) && !stands(wait + 1), "{wait}");
-            // Any other check of it is due again, but not Desk's own.
-            if let Some(then) = std::time::Instant::now().checked_sub(Duration::from_secs(360)) {
-                d.0.state.lock().verified.insert(Some(quiet), then);
-            }
-            d.verify_for_desk(Engine::Claude, Some(quiet))
-                .await
-                .unwrap();
+            assert!(stands(14) && !stands(16), "{wait}");
+            // Too old to go by, it is left out until its next check is due.
+            assert!(!left_out(14));
+            assert_eq!(left_out(16), wait > 16, "{wait}");
+            assert!(!left_out(wait + 1), "{wait}");
+            verified_long_ago(&d, quiet);
+            check().await.unwrap();
             assert_eq!(probes_on(dir.path(), OTHER), calls, "moved to unchecked");
-            if calls == 1 {
-                d.0.state.lock().verified.clear();
-            }
+            wait_is_over(&d, quiet);
         }
-        // A call that went unanswered after many that served is the first of
-        // its own: left out for 10 minutes, not for hours.
-        let raw = super::identities::Raw::Account(quiet);
-        d.0.state.lock().told_nothing.get_mut(&raw).unwrap().times = 9;
-        *d.0.probe_wait.lock() = Duration::ZERO;
-        let read = d.read_claude(Some(quiet), super::failover::Probing::Move);
-        read.await.unwrap();
-        {
-            let st = d.0.state.lock();
-            let now = chrono::Utc::now();
-            let mins = chrono::Duration::minutes;
-            assert!(Desk::unchecked_at(&st, Some(quiet), now + mins(9)));
-            assert!(!Desk::unchecked_at(&st, Some(quiet), now + mins(11)));
+        // Old, and its next check not due: refused, and not called.
+        let old = chrono::Utc::now() - chrono::Duration::minutes(16);
+        untaught_as(&d, quiet, |u| (u.at, u.until) = (old, at(20)));
+        let Err(DeskError::Conflict(why)) = check().await else {
+            panic!("moved to on an old answer")
+        };
+        assert!(why.starts_with("Quiet didn't say how much"), "{why}");
+        assert_eq!(probes_on(dir.path(), OTHER), 3);
+        // Each way is counted alone: one that didn't answer after many that
+        // did waits 10 minutes, and so does the next that does.
+        for (hangs, before) in [(true, (9, 0)), (false, (0, 9))] {
+            untaught_as(&d, quiet, |u| (u.answered, u.hung) = before);
+            wait_is_over(&d, quiet);
+            d.0.state.lock().verified.clear();
+            *d.0.probe_wait.lock() = match hangs {
+                true => Duration::ZERO,
+                false => super::failover::PROBE_WAIT,
+            };
+            assert_eq!(check().await.is_err(), hangs);
+            let left = untaught(&d, quiet);
+            assert_eq!(left.until - left.at, chrono::Duration::minutes(10));
         }
-        *d.0.probe_wait.lock() = super::failover::PROBE_WAIT;
-        d.0.state.lock().verified.clear();
-        d.verify_login(Engine::Claude, Some(quiet), super::MayCost::No)
-            .await
-            .unwrap();
         assert!(stands(1));
         // At its limit since: it stands no longer, nor once it is read.
         stopped_with_no_reset_said(&d, quiet);
         assert!(!stands(1));
         reports(&d, quiet, 10.0, 50.0);
         assert!(!stands(1));
+    })
+    .await;
+}
+
+/// What the last call on `account` that taught nothing left.
+fn untaught(d: &Desk, account: Uuid) -> super::failover::Untaught {
+    d.0.state.lock().told_nothing[&super::identities::Raw::Account(account)]
+}
+
+/// The same, changed by `f`; from a check a minute ago when there is none.
+fn untaught_as(d: &Desk, account: Uuid, f: impl FnOnce(&mut super::failover::Untaught)) {
+    let now = chrono::Utc::now();
+    let mut st = d.0.state.lock();
+    let raw = super::identities::Raw::Account(account);
+    f(st.told_nothing
+        .entry(raw)
+        .or_insert(super::failover::Untaught {
+            at: now,
+            served: false,
+            until: now + chrono::Duration::minutes(10),
+            answered: 0,
+            hung: 0,
+            for_move: true,
+            woken: false,
+        }));
+}
+
+/// Desk may check `account` again, and its last answer is too old to go by.
+fn wait_is_over(d: &Desk, account: Uuid) {
+    let now = chrono::Utc::now();
+    let mut st = d.0.state.lock();
+    // Its readings and sign-in are as old, or the call would be from before.
+    let s = st.standing.entry(Some(account)).or_default();
+    let ago = |hours| Some(now - chrono::Duration::hours(hours));
+    s.signed_in_at = s.signed_in_at.and(ago(9));
+    s.ok_at = s.ok_at.and(ago(8));
+    drop(st);
+    untaught_as(d, account, |u| {
+        u.at = now - chrono::Duration::hours(5);
+        u.until = now - chrono::Duration::minutes(1);
+    });
+    d.0.state.lock().verified.remove(&Some(account));
+}
+
+/// `account`'s check is older than what a move by hand goes by.
+fn verified_long_ago(d: &Desk, account: Uuid) {
+    if let Some(then) = std::time::Instant::now().checked_sub(Duration::from_secs(360)) {
+        d.0.state.lock().verified.insert(Some(account), then);
+    }
+}
+
+#[tokio::test]
+async fn desks_own_move_of_two_sessions_goes_by_one_answer_with_no_windows() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let quiet = paste(&d, "Quiet", OTHER, false).await;
+        let sessions = two_idle(&d, dir.path()).await;
+        d.verify_for_desk(Engine::Claude, Some(quiet))
+            .await
+            .unwrap();
+        verified_long_ago(&d, quiet);
+        known_as_full(&d, work);
+        d.fail_over().await;
+        for id in sessions {
+            until(|| (login_of(&d, id) == Some(quiet)).then_some(())).await;
+        }
+        assert_eq!(probes_on(dir.path(), OTHER), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bosss_move_waits_as_desks_own_does_and_the_persons_doesnt() {
+    use crate::crew::By;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let mute = paste(&d, "Mute", MUTE, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let boss = || By::manager("boss", "Boss", "more room there");
+        for (by, calls) in [(boss(), 1), (boss(), 1), (By::you(), 2)] {
+            let moved = d.switch_account(a, Some(mute), Some(by)).await;
+            assert!(matches!(moved, Err(DeskError::Conflict(_))), "{moved:?}");
+            assert_eq!(probes_on(dir.path(), MUTE), calls);
+        }
+        let all = d.switch_all(Engine::Claude, Some(work), Some(mute), boss());
+        assert!(all.await.is_err());
+        assert_eq!(probes_on(dir.path(), MUTE), 2);
+        assert_eq!(login_of(&d, a), Some(work));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desk_looks_again_once_when_a_wait_ends_with_every_session_stopped() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let sessions = two_idle(&d, dir.path()).await;
+        known_as_full(&d, work);
+        // It didn't answer Desk's check: nothing moves there while it waits.
+        untaught_as(&d, next, |_| {});
+        d.set_auto_switch(true).await.unwrap();
+        d.look_after_waits(chrono::Utc::now()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(probes_on(dir.path(), OTHER), 0);
+        assert!(sessions.iter().all(|id| login_of(&d, *id) == Some(work)));
+        // Its wait ends, and nothing else happens.
+        wait_is_over(&d, next);
+        d.look_after_waits(chrono::Utc::now()).await;
+        for id in sessions {
+            until(|| (login_of(&d, id) == Some(next)).then_some(())).await;
+        }
+        assert_eq!(probes_on(dir.path(), OTHER), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_wait_that_ends_is_told_once_whatever_ended_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let next = paste(&d, "Next", OTHER, true).await;
+        let over = |after: i64| {
+            let at = chrono::Utc::now() + chrono::Duration::minutes(after);
+            Desk::waits_over(&mut d.0.state.lock(), at)
+        };
+        assert!(!over(0), "nothing waits");
+        untaught_as(&d, next, |_| {});
+        assert!(!over(9));
+        assert!(over(11));
+        assert!(!over(11) && !over(600), "once");
+        // The next call that teaches nothing makes a wait of its own, ended
+        // here by a turn served there.
+        untaught_as(&d, next, |u| u.woken = false);
+        assert!(!over(1));
+        d.ok_seen(&super::identities::Raw::Account(next), chrono::Utc::now());
+        assert!(over(1));
+        assert!(!over(1), "once");
+        // One that served leaves the login out only once it is too old.
+        untaught_as(&d, next, |u| {
+            (u.served, u.woken) = (true, false);
+            u.until = u.at + chrono::Duration::minutes(40);
+        });
+        assert!(!over(1) && !over(20));
+        assert!(over(41));
+        assert!(!over(41), "once");
+        // A read alone holds no move back: nothing to look at again.
+        untaught_as(&d, next, |u| {
+            (u.at, u.served, u.woken, u.for_move) = (chrono::Utc::now(), false, false, false);
+        });
+        assert!(!over(600));
     })
     .await;
 }
@@ -7378,15 +7617,7 @@ async fn a_check_that_fails_after_an_old_wait_is_over_leaves_the_login_out_again
         let broken = paste(&d, "Broken", BROKEN, false).await;
         let [a, _] = two_idle(&d, dir.path()).await;
         // It didn't answer an hour ago, and prints an error now.
-        d.0.state.lock().told_nothing.insert(
-            super::identities::Raw::Account(broken),
-            super::failover::Untaught {
-                at: chrono::Utc::now() - chrono::Duration::hours(1),
-                times: 1,
-                served: false,
-                for_move: true,
-            },
-        );
+        wait_is_over(&d, broken);
         assert!(!Desk::unchecked_now(&d.0.state.lock(), Some(broken)));
         assert!(d.switch_account(a, Some(broken), None).await.is_err());
         assert!(Desk::unchecked_now(&d.0.state.lock(), Some(broken)));
