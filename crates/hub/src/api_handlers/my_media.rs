@@ -505,7 +505,8 @@ mod tests {
             region: Some("EU".into()),
             ..new("studio", TWO)
         };
-        ann.add("elevenlabs", &abroad).await.unwrap_err();
+        let (status, _) = ann.add("elevenlabs", &abroad).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(at("api_key").as_deref(), Some(ONE));
         assert_eq!(at("region").as_deref(), Some("global"));
 
