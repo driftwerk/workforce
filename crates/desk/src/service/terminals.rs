@@ -527,8 +527,9 @@ impl Desk {
                         .lock()
                         .terminal_ptys
                         .insert(r.id, Arc::new(pty));
-                    tokio::spawn(self.clone().on_terminal_exit(r.id, exit));
                     let _ = self.change_terminal(r.id, |r| r.state = TerminalState::Running);
+                    // Watched once it is said to run: an exit is said after.
+                    tokio::spawn(self.clone().on_terminal_exit(r.id, exit));
                 }
                 _ if r.state == TerminalState::Running => {
                     if self.0.opts.restore == RestorePolicy::Off {

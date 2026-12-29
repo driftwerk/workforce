@@ -4188,6 +4188,9 @@ impl Desk {
         };
         let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
+        if named {
+            self.begins(id).await?;
+        }
         let group = new
             .group
             .as_deref()
@@ -4993,9 +4996,19 @@ impl Desk {
         if let Err(e) = launched {
             self.not_given(id, given.as_ref()).await;
             self.0.state.lock().acted.remove(&id);
-            self.save(SessionRecord {
-                updated_at: Utc::now(),
-                ..r
+            // What this start changed is as it was; what anything else
+            // changed meanwhile stands.
+            self.change(id, |now, _| {
+                if now.state != SessionState::Closed {
+                    now.state = r.state;
+                }
+                now.origin = r.origin;
+                now.external_pid = r.external_pid;
+                now.terminal_id = r.terminal_id;
+                now.restore_offer = r.restore_offer;
+                now.last_prompt = r.last_prompt;
+                now.cli_session_id = r.cli_session_id;
+                now.transcript = r.transcript;
             });
             return Err(e);
         }

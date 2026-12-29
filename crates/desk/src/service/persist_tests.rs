@@ -15,6 +15,7 @@ use super::lifecycle::Hidden;
 use super::terminals::{TerminalPatch, TerminalRecord, TerminalState};
 use super::tests::{desk, eventually, new_session};
 use super::{Desk, DeskError, Persist};
+use crate::crew::{By, Party};
 use crate::memory_store::Memory;
 use crate::model::{Engine, SessionPatch, SessionState};
 use crate::store::build_pool;
@@ -442,6 +443,87 @@ async fn a_refused_hide_or_unhide_never_undoes_the_one_after_it() {
         let hidden = d.0.store.hidden().await.unwrap();
         let hidden: Vec<_> = hidden.iter().map(|h| h.cli_session_id.as_str()).collect();
         assert_eq!(hidden, ["hidden last"]);
+    })
+    .await;
+}
+
+/// A boss's start that failed leaves a delete of its charge too: it spares
+/// the charge the next start under the same id is written with.
+#[tokio::test]
+async fn a_delete_refused_after_a_failed_start_spares_the_next_ones_charge() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        d.change_layout(|l| l.create("g-acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let start = |name: &str| {
+            let mut new = asking(dir.path(), name, "Fix the login");
+            new.group = Some("g-acme".into());
+            let d = d.clone();
+            async move {
+                let sarah = Party::manager("sarah", "Sarah");
+                let by = By::manager("sarah", "Sarah", "The build is red.");
+                d.start_session(new, Some(id), Some(&sarah), Some(by), false, false)
+                    .await
+            }
+        };
+        refuse(&pool, Some(id), REFUSING).await;
+        sql(&pool, "UPDATE refusing SET deletes = TRUE").await;
+        assert!(start("unwritten").await.is_err());
+        allow(&pool).await;
+
+        // Held where it is put in its group, its charge just written.
+        let placing = d.0.layout_write.lock().await;
+        let starting = tokio::spawn(start("written"));
+        eventually("its charge", async || d.0.store.charge(id).await.unwrap()).await;
+        d.persisted().await;
+        drop(placing);
+        starting.await.unwrap().unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(d.0.store.charge(id).await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_resume_that_fails_undoes_only_what_it_changed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        drop(d.0.state.lock().live.remove(&id));
+        d.change(id, |r, _| r.state = SessionState::Stopped);
+        d.persisted().await;
+
+        // Held where its prompt is kept, which then fails.
+        let mut client = pool.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("ALTER TABLE session_prompts RENAME TO prompts_gone")
+            .await
+            .unwrap();
+        let resuming = tokio::spawn({
+            let d = d.clone();
+            async move { d.resume(id, Some("Go on".into()), None).await }
+        });
+        eventually("its start", async || {
+            (d.view(id).unwrap().state == SessionState::Starting).then_some(())
+        })
+        .await;
+        rename(&d, id, "renamed meanwhile");
+        held.commit().await.unwrap();
+        assert!(resuming.await.unwrap().is_err());
+
+        let v = d.view(id).unwrap();
+        assert_eq!(
+            (v.name.as_str(), v.state, v.last_prompt),
+            ("renamed meanwhile", SessionState::Stopped, None)
+        );
+        d.persisted().await;
+        assert_eq!(
+            kept_name(&d, id).await.as_deref(),
+            Some("renamed meanwhile")
+        );
     })
     .await;
 }

@@ -34,6 +34,9 @@ pub(super) enum Persist {
     /// A session's record its caller waits on: tried once, and its caller
     /// told how it went. Not written once nobody waits.
     Now(Box<SessionRecord>, oneshot::Sender<Result<()>>),
+    /// A session is about to be written down: nothing sent before this
+    /// deletes it. Its caller hears once that is so.
+    Begins(Uuid, oneshot::Sender<()>),
     /// The record of a session that never ran goes, its caller told once
     /// that is written.
     Delete(Uuid, Option<oneshot::Sender<()>>),
@@ -103,7 +106,7 @@ impl Persist {
     /// Tells who waits on it that it is written.
     fn written(self) {
         match self {
-            Self::Delete(_, Some(done)) => {
+            Self::Begins(_, done) | Self::Delete(_, Some(done)) => {
                 let _ = done.send(());
             }
             Self::Forget {
@@ -136,6 +139,7 @@ impl Persist {
             }
             Self::Delete(id, _) => Some(Self::Delete(id, None)),
             Self::Now(..)
+            | Self::Begins(..)
             | Self::Event(_)
             | Self::Turn(_)
             | Self::Given(..)
@@ -184,6 +188,20 @@ impl Desk {
             Ok(Ok(wrote)) => wrote.map_err(DeskError::Internal),
             _ => Err(DeskError::Internal(eyre::eyre!(
                 "the session couldn't be written down in time"
+            ))),
+        }
+    }
+
+    /// Waits until no delete left by an earlier start of session `id` that
+    /// failed can still come: what this one writes beside the queue (its
+    /// charge) is spared.
+    pub(super) async fn begins(&self, id: Uuid) -> Result<(), DeskError> {
+        let (done, ready) = oneshot::channel();
+        self.persist(Persist::Begins(id, done));
+        match tokio::time::timeout(NOW_WAIT, ready).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(DeskError::Internal(eyre::eyre!(
+                "Desk's registry can't be written now"
             ))),
         }
     }
@@ -253,9 +271,11 @@ impl Writer {
     }
 
     async fn take(&mut self, op: Persist) {
+        if matches!(&op, Persist::Now(_, done) if done.is_closed()) {
+            return;
+        }
         self.overrule(&op);
         match &op {
-            Persist::Now(_, done) if done.is_closed() => return,
             Persist::Flush(_) => self.try_refused(None).await,
             // What was refused of its session goes before it, if it can now.
             _ => {
@@ -300,9 +320,14 @@ impl Writer {
     fn overrule(&mut self, op: &Persist) {
         match op {
             // Its session is there again: a delete meant the one before.
-            Persist::Put(r, _) | Persist::Now(r, _) => self
-                .refused
-                .retain(|old| !matches!(old, Persist::Delete(id, _) if *id == r.id)),
+            Persist::Put(..) | Persist::Now(..) | Persist::Begins(..) => {
+                let begun = match op {
+                    Persist::Begins(id, _) => Some(*id),
+                    _ => op.session(),
+                };
+                self.refused
+                    .retain(|old| !matches!(old, Persist::Delete(id, _) if Some(*id) == begun));
+            }
             // Tracked again: forgotten still, but not hidden.
             Persist::Unhide(engine, cli) => {
                 for old in &mut self.refused {
@@ -419,7 +444,7 @@ impl Writer {
             Persist::Given(session, given) => store.put_given(*session, given).await,
             Persist::Heard(session, digest, at) => store.given_heard(*session, digest, *at).await,
             Persist::Asks(session, asks) => store.put_open_asks(*session, asks).await,
-            Persist::Flush(_) => Ok(()),
+            Persist::Begins(..) | Persist::Flush(_) => Ok(()),
         }
     }
 }
