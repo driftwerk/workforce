@@ -19,6 +19,9 @@ const UNKNOWN_RESET_COOLDOWN: TimeDelta = TimeDelta::minutes(15);
 
 /// The window named for a passing throttle, which is no plan's limit.
 pub const THROTTLED: &str = "throttled";
+/// The window named for a refusal that is no plan's limit either: a seat
+/// without the model, a group's cap of nothing, a service turned off.
+pub const OFF_PLAN: &str = "off_plan";
 
 /// What a login's cooldown ends with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +31,11 @@ pub enum CoolsTo {
     /// Nothing known: it is at its plan's limit, no reset said, and a call
     /// here tries it again.
     Unsaid,
-    /// It wasn't at its plan's limit (a passing throttle, extra usage
-    /// spent): a call here tries it again.
+    /// Its extra usage is spent, which the plan's own limit comes before:
+    /// that one's reset isn't said, and a call here tries it again.
+    Credit,
+    /// It wasn't at its plan's limit (a passing throttle, a refusal of
+    /// another kind): a call here tries it again.
     Passing,
 }
 
@@ -131,12 +137,16 @@ impl CooldownStore {
             // month's). A report that finds a plan window spent is
             // re-read as that window's stop ([`super::limits`]); any other
             // cools the login briefly.
-            Reach::Credit => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Passing),
-            Reach::Plan => match signal.resets_at.filter(|reset| *reset > now) {
-                Some(at) if signal.window.as_deref() == Some(THROTTLED) => (at, CoolsTo::Passing),
-                Some(reset) => (reset, CoolsTo::Reset),
-                None => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Unsaid),
-            },
+            Reach::Credit => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Credit),
+            Reach::Plan => {
+                let off_plan = matches!(signal.window.as_deref(), Some(THROTTLED | OFF_PLAN));
+                match signal.resets_at.filter(|reset| *reset > now) {
+                    Some(at) if off_plan => (at, CoolsTo::Passing),
+                    None if off_plan => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Passing),
+                    Some(reset) => (reset, CoolsTo::Reset),
+                    None => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Unsaid),
+                }
+            }
         };
         let mut cooling = self.cooling.write();
         let entry = cooling.entry(key.clone()).or_insert(Cooldown {
@@ -145,11 +155,13 @@ impl CooldownStore {
             to,
         });
         // A limit with no reset said, still cooling, isn't over for a
-        // throttle since; a reset said since is its.
-        let unsaid = entry.until > now && entry.to == CoolsTo::Unsaid;
-        if (until > entry.until && !(unsaid && to == CoolsTo::Passing))
-            || (unsaid && to == CoolsTo::Reset)
-        {
+        // throttle since; a reset said since is its. Nor does a throttle
+        // still cooling say when a limit heard since resets.
+        let unsaid = entry.until > now && matches!(entry.to, CoolsTo::Unsaid | CoolsTo::Credit);
+        let passing = entry.until > now && entry.to == CoolsTo::Passing;
+        if (passing && to != CoolsTo::Passing) || (unsaid && to == CoolsTo::Reset) {
+            (entry.until, entry.to) = (until, to);
+        } else if until > entry.until && !(unsaid && to == CoolsTo::Passing) {
             entry.to = to;
         }
         entry.until = entry.until.max(until);
@@ -482,7 +494,21 @@ mod tests {
             Some(now + UNKNOWN_RESET_COOLDOWN),
             "not December"
         );
-        assert_eq!(store.cools_to(&key("credit")), Some(CoolsTo::Passing));
+        assert_eq!(store.cools_to(&key("credit")), Some(CoolsTo::Credit));
+        // No plan's limit, and no reset said: briefly too.
+        let seat = LimitSignal {
+            resets_at: None,
+            ..signal(OFF_PLAN)
+        };
+        store.note(&key("seat"), &seat, now);
+        assert_eq!(
+            store.until(&key("seat"), now),
+            Some(now + UNKNOWN_RESET_COOLDOWN)
+        );
+        assert_eq!(store.cools_to(&key("seat")), Some(CoolsTo::Passing));
+        // Nor does it end what a stop on the credit says of the plan.
+        store.note(&key("credit"), &seat, now + TimeDelta::minutes(1));
+        assert_eq!(store.cools_to(&key("credit")), Some(CoolsTo::Credit));
         let weekly = LimitSignal {
             status: LimitStatus::Rejected,
             resets_at: Some(now + TimeDelta::days(2)),
@@ -539,6 +565,9 @@ mod tests {
         assert_eq!(store.cools_to(&key("b")), Some(CoolsTo::Unsaid));
         store.note(&key("c"), &throttled, now);
         assert_eq!(store.cools_to(&key("c")), Some(CoolsTo::Passing));
+        // Nor does a throttle still cooling hide a limit heard since.
+        store.note(&key("c"), &rejected(None), now);
+        assert_eq!(store.cools_to(&key("c")), Some(CoolsTo::Unsaid));
         // The reset, once one is said, is the plan's; and one said stands
         // though a later refusal says none.
         let week = now + TimeDelta::days(3);

@@ -19,9 +19,9 @@ use workforce_common::subscription::{
 };
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
-use super::cooldown::{CooldownStore, CoolsTo, LimitSignal, LimitStatus, THROTTLED};
+use super::cooldown::{CooldownStore, LimitSignal, LimitStatus, THROTTLED};
 use super::errors::{SubscriptionError, THROTTLE_COOLDOWN};
-use super::limits::{classify, Notice};
+use super::limits::{classify, notice_window, Notice};
 use crate::user_config::per_user_key;
 use crate::vault::Vault;
 
@@ -291,7 +291,10 @@ impl Login {
         let limit = match (rejected, round.failed) {
             (Some(signal), _) => signal,
             (None, true) => match classify(self.kind, round.notice, round.stderr_tail) {
-                Notice::Capped => refused(None),
+                Notice::Capped => LimitSignal {
+                    window: self.capped_window(round),
+                    ..refused(None)
+                },
                 Notice::Throttled => LimitSignal {
                     window: Some(THROTTLED.into()),
                     ..refused(Some(Utc::now() + THROTTLE_COOLDOWN))
@@ -310,6 +313,18 @@ impl Login {
             }
         };
         Some(self.cool(&limit, caller))
+    }
+
+    /// What a failed round's limit notice stopped, when it wasn't the plan
+    /// or one model of it: extra usage, or nothing of the plan's.
+    fn capped_window(&self, round: &RoundEnd<'_>) -> Option<String> {
+        use workforce_common::usage::{window_reach, Reach};
+        [round.notice, round.stderr_tail]
+            .into_iter()
+            .filter(|_| matches!(self.kind, SubscriptionKind::Claude))
+            .find_map(notice_window)
+            .filter(|w| !matches!(window_reach(Some(w)), Reach::Model(_)))
+            .map(str::to_string)
     }
 
     /// A round on this login, begun at `began`, succeeded: a refusal heard
@@ -860,7 +875,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_core::logins::cooldown::{LimitSignal, LimitStatus};
+    use crate::hub_core::logins::cooldown::{CoolsTo, LimitSignal, LimitStatus};
     use crate::hub_core::logins::test_support::{login as chatgpt_login, member_login};
     use std::collections::BTreeSet;
     use uuid::Uuid;
@@ -1927,6 +1942,45 @@ mod tests {
         assert!(
             matches!(&call(&pool).unwrap().credential, Credential::Pooled(id) if id == "starmoire")
         );
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
+    fn a_failed_rounds_notice_that_is_no_plan_limit_only_passes_the_login_over() {
+        let f = Fixture::new();
+        let pool = Pool::of(vec![("seatless", "sk-ant-oat01-seatless", None)]);
+        let login = pooled_for(
+            &f,
+            &pool,
+            &alice(),
+            &AgentOwner::Unowned,
+            &install_policy(),
+            &CooldownStore::default(),
+        )
+        .unwrap();
+        for (notice, to) in [
+            (
+                "Your seat type doesn't include access to this model",
+                CoolsTo::Passing,
+            ),
+            ("Fable 5 requires usage credits", CoolsTo::Unsaid),
+            ("You're out of extra usage", CoolsTo::Credit),
+        ] {
+            let round = RoundEnd {
+                limit: None,
+                usage: Vec::new(),
+                failed: true,
+                succeeded: false,
+                started_at: Utc::now(),
+                notice,
+                stderr_tail: "",
+                failure_line: String::new(),
+            };
+            assert!(login.settle(&round, "desk").is_some());
+            let store = CooldownStore::global();
+            assert_eq!(store.cools_to(&login.key), Some(to), "{notice}");
+            store.clear_since(&login.key, Utc::now() + chrono::Duration::seconds(1));
+        }
         super::super::install_pool::set(&f.global, None);
     }
 

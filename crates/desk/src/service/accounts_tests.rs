@@ -26,6 +26,8 @@ const GOOD: &str = "sk-ant-oat01-good-0123456789abcdefghijklmnopqrstuvwxyz";
 const OTHER: &str = "sk-ant-oat01-good-other-9876543210zyxwvutsrqponmlkjihgf";
 /// Signs in, and its probe reports the plan's windows with room.
 const USAGE: &str = "sk-ant-oat01-good-usage-0123456789abcdefghijklmnopqrstu";
+/// Signs in, and its probe is refused at its weekly limit, no windows said.
+const FULL: &str = "sk-ant-oat01-good-full-0123456789abcdefghijklmnopqrstuv";
 /// Signs in, and its probe is refused at the 5-hour limit, the windows said.
 const FULL_READ: &str = "sk-ant-oat01-good-fullread-0123456789abcdefghijklmnop";
 /// Signs in, and its probe is served at the 5-hour limit on extra usage.
@@ -38,6 +40,10 @@ const LATER_EXTRA: &str = "sk-ant-oat01-good-later-extra-0123456789abcdefghijkl"
 const HANG: &str = "sk-ant-oat01-good-hang-0123456789abcdefghijklmnopqrstuv";
 /// Signs in, and its probe says nothing.
 const MUTE: &str = "sk-ant-oat01-good-mute-0123456789abcdefghijklmnopqrstuv";
+/// Signs in, and its probe prints an error.
+const BROKEN: &str = "sk-ant-oat01-good-broken-0123456789abcdefghijklmnopqrst";
+/// Signs in, and its probe is refused because extra usage is spent.
+const CREDIT: &str = "sk-ant-oat01-good-credit-0123456789abcdefghijklmnopqrst";
 /// Signs in, but the provider turns its account away: its organisation
 /// turned Claude Code off.
 const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
@@ -78,6 +84,8 @@ fn claude(dir: &Path) -> PathBuf {
                r=$(( $(date +%s) + 7200 )); w=$(( $(date +%s) + 259200 ))\n\
                case \"$t\" in\n\
                  *mute*) ;;\n\
+                 *broken*) echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 500\"}}' ;;\n\
+                 *credit*) echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You’re out of extra usage\"}}' ;;\n\
                  *fullread*) echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"resetsAt\":'$r',\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":1.0,\"resetsAt\":'$r'}},\"seven_day\":{{\"utilization\":0.5,\"resetsAt\":'$w'}}}}}}}}'\n\
                    echo '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You’ve hit your weekly limit · resets 4pm (Europe/London)\"}}' ;;\n\
                  *extra*) echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"resetsAt\":'$r',\"overageStatus\":\"allowed\",\"isUsingOverage\":true,\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":1.0,\"resetsAt\":'$r'}},\"seven_day\":{{\"utilization\":0.5,\"resetsAt\":'$w'}}}}}}}}'\n\
@@ -3784,9 +3792,9 @@ async fn a_hub_call_stopped_with_no_reset_said_holds_the_login_past_the_hubs_nex
         assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
         assert_eq!(probes_on(dir.path(), USAGE), 0);
         // That try is throttled: nothing said of the limit.
-        let held = work_standing(&d, next);
+        let held = work_standing(&d, next).at_limit(now);
         d.hub_passes_over(next, now + mins(1), now - mins(4));
-        assert_eq!(work_standing(&d, next), held);
+        assert_eq!(work_standing(&d, next).at_limit(now), held);
         // Refused again: passed over until the hub's next try, no longer.
         d.hub_cooling_unsaid(next, now + mins(15), now);
         assert_eq!(offered(&d), Some(now + mins(15)));
@@ -4598,7 +4606,7 @@ async fn an_account_whose_sign_in_is_gone_is_signed_in_again_and_keeps_everythin
 }
 
 #[tokio::test]
-async fn extra_usage_or_one_models_limit_spent_never_fills_the_account_and_a_start_goes_ahead() {
+async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_does() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(
@@ -4620,8 +4628,7 @@ async fn extra_usage_or_one_models_limit_spent_never_fills_the_account_and_a_sta
                 resets_at: Some(resets),
                 at: None,
             };
-            // Extra usage spent until 1 Dec; Opus's weekly window spent.
-            Desk::mark_session_hit(&mut st, a, &raw, Some(&hit("overage", december)));
+            // Opus's weekly window spent.
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit("seven_day_opus", week)));
         }
         let standing = work_standing(&d, work);
@@ -4629,6 +4636,23 @@ async fn extra_usage_or_one_models_limit_spent_never_fills_the_account_and_a_sta
         assert_eq!(standing.hit_until, None);
         // A new session starts on the account.
         d.create(session(dir.path(), None), None).await.unwrap();
+        // Extra usage spent until 1 Dec, no window of the plan known to be
+        // full: one is, and no reset was said.
+        {
+            let mut st = d.0.state.lock();
+            let raw = Desk::raw_running(&st, a);
+            let hit = crate::limit::LimitHit {
+                window: Some("overage".into()),
+                resets_at: Some(december),
+                at: None,
+            };
+            Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
+        }
+        let standing = work_standing(&d, work);
+        assert_eq!(standing.hit_until, None, "not December: {standing:?}");
+        let (hours, days) = (chrono::Duration::hours, chrono::Duration::days);
+        assert!(standing.at_limit(now + hours(6)).is_some());
+        assert_eq!(standing.at_limit(now + days(8)), None);
         // Extra usage spent while a reading shows the weekly window at
         // 100%: the plan is full after all, until that window resets.
         {
@@ -6303,6 +6327,7 @@ async fn a_removed_accounts_session_waits_for_a_login_with_room() {
         started(dir.path(), id, 0).await;
         d.change(id, |r, _| r.state = SessionState::Working);
         reports(&d, work, 100.0, 50.0);
+        let mut events = d.events();
         d.remove_account(old).await.unwrap();
         d.change(id, |r, _| {
             r.state = SessionState::Done;
@@ -6312,6 +6337,17 @@ async fn a_removed_accounts_session_waits_for_a_login_with_room() {
         assert_eq!(starts(dir.path(), id), 1, "Work is at its limit");
         let waits_for = d.view(id).unwrap().switching_to.map(|to| to.id);
         assert_eq!(waits_for, Some(work));
+        // The person is told why, once, however often it is looked at again.
+        let told = warnings(&mut events);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0]
+                .contains(" still runs on a login that was removed: Work is at its 5-hour limit"),
+            "{told:?}"
+        );
+        d.accounts_moved().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(warnings(&mut events).is_empty());
         // Another is signed in, and its first read shows room: it goes there.
         let spare = paste(&d, "Spare", USAGE, false).await;
         reports(&d, spare, 10.0, 50.0);
@@ -6768,11 +6804,13 @@ async fn a_read_that_taught_nothing_is_never_repeated_until_the_login_is_heard_o
         )
         .await;
         *d.0.probe_wait.lock() = Duration::from_secs(5);
-        // One served and said no windows, one didn't answer in time.
+        // One served and said no windows, one didn't answer in time, and one
+        // said nothing at all.
         let silent = paste(&d, "Silent", GOOD, true).await;
         let hung = paste(&d, "Hung", HANG, false).await;
+        let mute = paste(&d, "Mute", MUTE, false).await;
         d.check_usage(None).await;
-        for token in [GOOD, HANG] {
+        for token in [GOOD, HANG, MUTE] {
             assert_eq!(probes_on(dir.path(), token), 1);
         }
         // Whether the timer reads it, Desk in front of the person.
@@ -6782,7 +6820,7 @@ async fn a_read_that_taught_nothing_is_never_repeated_until_the_login_is_heard_o
             st.attended_at = Some(at);
             Desk::read_due(&st, ReadOf::Claude(Some(id)), at)
         };
-        for id in [silent, hung] {
+        for id in [silent, hung, mute] {
             for after in [chrono::Duration::minutes(31), chrono::Duration::days(8)] {
                 assert!(!due(id, after), "{after}");
             }
@@ -6845,7 +6883,7 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
             key_options(dir.path(), Arc::new(MemoryKeys::default())),
         )
         .await;
-        let work = paste(&d, "Work", MUTE, true).await;
+        let work = paste(&d, "Work", BROKEN, true).await;
         let gone = paste(&d, "Old", GOOD, false).await;
         d.0.state
             .lock()
@@ -6857,7 +6895,7 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
             (c.state, c.said.as_str()),
             (
                 CheckState::Unread,
-                "Desk couldn't read Work's plan just now: Claude Code didn't answer"
+                "Desk couldn't read Work's plan just now: API Error: 500"
             )
         );
         assert_eq!(
@@ -7028,6 +7066,273 @@ async fn check_now_of_one_kind_reads_only_its_logins() {
             checked(&checks, "Work").state,
             crate::usage::CheckState::Room
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_login_passed_over_is_held_till_then_and_a_stop_heard_meanwhile_for_as_long_as_ever() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let full = paste(&d, "Full", FULL, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let now = chrono::Utc::now();
+        let mins = chrono::Duration::minutes;
+        let six_hours = now + chrono::Duration::hours(6);
+        for id in [work, next, full] {
+            d.hub_passes_over(id, now + mins(15), now);
+            let standing = work_standing(&d, id);
+            assert_eq!(standing.full(now), None, "no stop: {standing:?}");
+            assert!(standing.at_limit(now + mins(14)).is_some());
+            assert_eq!(standing.at_limit(now + mins(16)), None);
+        }
+        let moved = d.switch_account(a, Some(next), None).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        d.check_usage(None).await;
+        for token in [GOOD, USAGE, FULL] {
+            assert_eq!(probes_on(dir.path(), token), 0);
+        }
+        // A session's stop, the hub's own and a check's, no reset said.
+        {
+            let mut st = d.0.state.lock();
+            let raw = Desk::raw_running(&st, a);
+            let hit = crate::limit::LimitHit {
+                window: None,
+                resets_at: None,
+                at: None,
+            };
+            Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
+        }
+        d.hub_cooling_unsaid(next, now + mins(15), chrono::Utc::now());
+        d.check_anyway(Some(full)).await.unwrap();
+        for id in [work, next, full] {
+            let standing = work_standing(&d, id);
+            assert_eq!(standing.hit_until, None, "{standing:?}");
+            assert!(standing.at_limit(six_hours).is_some(), "{standing:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn extra_usage_spent_holds_a_login_until_its_full_window_resets_else_as_a_stop_with_none_said(
+) {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let known = paste(&d, "Known", GOOD, true).await;
+        let unknown = paste(&d, "Unknown", OTHER, false).await;
+        let checked = paste(&d, "Checked", CREDIT, false).await;
+        // Served since they were read at their 5-hour limit: on extra usage.
+        for id in [known, checked] {
+            reports(&d, id, 100.0, 50.0);
+            let raw = super::identities::Raw::Account(id);
+            d.ok_seen(&raw, chrono::Utc::now());
+        }
+        // Then it is spent, as the hub's calls and a check find.
+        let now = chrono::Utc::now();
+        let hours = chrono::Duration::hours;
+        for id in [known, unknown] {
+            d.hub_credit_spent(id, now + chrono::Duration::minutes(15), chrono::Utc::now());
+        }
+        d.check_anyway(Some(checked)).await.unwrap();
+        for id in [known, checked] {
+            let standing = work_standing(&d, id);
+            let resets = standing.windows.iter().find(|w| w.minutes == 300).unwrap();
+            assert!(standing.hit_at.is_some(), "{standing:?}");
+            assert_eq!(standing.hit_until, resets.resets_at, "{standing:?}");
+            assert!(standing.at_limit(now + hours(1)).is_some());
+            assert_eq!(standing.at_limit(now + hours(3)), None);
+        }
+        let standing = work_standing(&d, unknown);
+        assert!(standing.at_limit(now + hours(6)).is_some(), "{standing:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_persons_waiting_move_that_is_dropped_is_told_once_and_desks_own_isnt() {
+    use crate::crew::By;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, b] = two_idle(&d, dir.path()).await;
+        let mut events = d.events();
+        for (id, by) in [(a, By::you()), (b, By::desk("a move"))] {
+            d.change(id, |r, _| r.state = SessionState::Working);
+            d.switch_account(id, Some(next), Some(by)).await.unwrap();
+        }
+        reports(&d, next, 100.0, 50.0);
+        for id in [a, b] {
+            d.change(id, |r, _| {
+                r.state = SessionState::Done;
+                r.last_reply = Some("Fixed the race.".into());
+            });
+            until(|| d.view(id).unwrap().switching_to.is_none().then_some(())).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = warnings(&mut events);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains(" wasn't moved as you asked: Next is at its 5-hour limit")
+                && told[0].ends_with(", so it stayed on Work."),
+            "{told:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desk_checks_a_login_that_didnt_answer_less_often_each_time_until_it_is_heard_of() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        *d.0.probe_wait.lock() = Duration::from_secs(1);
+        paste(&d, "Work", GOOD, true).await;
+        let hung = paste(&d, "Hung", HANG, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let raw = super::identities::Raw::Account(hung);
+        // Whether it is left out of moves `after` minutes from now.
+        let left_out = |after: i64| {
+            let at = chrono::Utc::now() + chrono::Duration::minutes(after);
+            Desk::unchecked_at(&d.0.state.lock(), Some(hung), at)
+        };
+        // The person's own move checks it, wait or no wait.
+        for (calls, wait) in [(1, 10), (2, 20), (3, 40)] {
+            assert!(d.switch_account(a, Some(hung), None).await.is_err());
+            assert_eq!(probes_on(dir.path(), HANG), calls);
+            assert!(left_out(wait - 1), "{wait}");
+            assert!(!left_out(wait + 1), "{wait}");
+        }
+        d.0.state.lock().told_nothing.get_mut(&raw).unwrap().times = 40;
+        assert!(left_out(239) && !left_out(241), "never over 4 hours");
+        // A reading ends the wait.
+        assert!(left_out(1));
+        reports(&d, hung, 10.0, 50.0);
+        assert!(!Desk::unchecked_now(&d.0.state.lock(), Some(hung)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desk_moves_on_an_answer_with_no_windows_and_repeats_its_check_less_often_each_time() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let quiet = paste(&d, "Quiet", OTHER, false).await;
+        let stands = |after: i64| {
+            let at = chrono::Utc::now() + chrono::Duration::minutes(after);
+            Desk::answer_stands(&d.0.state.lock(), Some(quiet), at)
+        };
+        for (calls, wait) in [(1, 10), (2, 20)] {
+            d.verify_login(Engine::Claude, Some(quiet), super::MayCost::No)
+                .await
+                .unwrap();
+            assert_eq!(probes_on(dir.path(), OTHER), calls);
+            assert!(stands(wait - 1) && !stands(wait + 1), "{wait}");
+            // Any other check of it is due again, but not Desk's own.
+            if let Some(then) = std::time::Instant::now().checked_sub(Duration::from_secs(360)) {
+                d.0.state.lock().verified.insert(Some(quiet), then);
+            }
+            d.verify_for_desk(Engine::Claude, Some(quiet))
+                .await
+                .unwrap();
+            assert_eq!(probes_on(dir.path(), OTHER), calls, "moved to unchecked");
+            if calls == 1 {
+                d.0.state.lock().verified.clear();
+            }
+        }
+        // At its limit since: it stands no longer, nor once it is read.
+        stopped_with_no_reset_said(&d, quiet);
+        assert!(!stands(1));
+        reports(&d, quiet, 10.0, 50.0);
+        assert!(!stands(1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_plan_whose_call_just_taught_nothing_isnt_called_on_its_other_sign_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = own_on_extra_usage(pool, dir.path(), Some(Arc::new(MemoryKeys::default()))).await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", USAGE, true).await;
+        // It serves after a second, and says no windows.
+        let home = paste(&d, "Home", LATER, false).await;
+        d.link_own_sign_in(Some(home)).await.unwrap();
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let (_, moved) = tokio::join!(d.check_usage(None), d.switch_account(a, None, None));
+        assert!(matches!(moved, Err(DeskError::Conflict(_))), "{moved:?}");
+        assert_eq!(probes_on(dir.path(), LATER), 1);
+        assert_eq!(probes_on_own(dir.path()), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn signing_this_computers_claude_code_in_again_as_who_it_was_starts_its_reads_again() {
+    use super::usage_reads::ReadOf;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = own_on_extra_usage(pool, dir.path(), None).await;
+        // It serves, and says no windows.
+        std::fs::remove_file(dir.path().join("own-extra")).unwrap();
+        let due = || {
+            let at = chrono::Utc::now() + chrono::Duration::minutes(31);
+            let mut st = d.0.state.lock();
+            st.attended_at = Some(at);
+            Desk::read_due(&st, ReadOf::Claude(None), at)
+        };
+        d.check_usage(None).await;
+        assert_eq!(probes_on_own(dir.path()), 1);
+        assert!(!due());
+        // Only looked at again, it is who it was.
+        d.read_engine_now(Engine::Claude).await;
+        assert!(!due());
+        // Signed in again inside a session.
+        d.signed_in_inside(Uuid::new_v4()).await;
+        assert!(due());
+        d.check_usage(None).await;
+        assert_eq!(probes_on_own(dir.path()), 2);
+        assert!(!due());
+        // Signed out, then in, as Desk's looks find.
+        for said in ["out", "gmail"] {
+            std::fs::write(dir.path().join("signed-out"), said).unwrap();
+            d.read_engine_now(Engine::Claude).await;
+        }
+        assert!(due());
     })
     .await;
 }

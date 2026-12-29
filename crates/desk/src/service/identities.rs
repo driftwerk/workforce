@@ -587,6 +587,7 @@ impl Desk {
     /// transcript): it runs on the CLI's own sign-in now, which has just
     /// changed and is read again. Kept across a restart of the hub.
     pub(super) async fn signed_in_inside(&self, id: Uuid) {
+        let at = Utc::now();
         let moved = {
             let mut st = self.0.state.lock();
             let on_account = st.records.get(&id).is_some_and(|r| r.account.is_some());
@@ -597,6 +598,7 @@ impl Desk {
             self.keep_relogged();
         }
         self.read_engine_now(Engine::Claude).await;
+        self.own_signed_in_again(at);
         {
             // It runs on the sign-in as it is now.
             let mut st = self.0.state.lock();
@@ -745,6 +747,7 @@ impl Desk {
                 .await;
         } else {
             self.read_engine_now(Engine::Claude).await;
+            self.own_signed_in_again(since);
         }
         // Taken back, moved to the sign-in and what waited filed in one go:
         // nothing it reports in between is filed on the account.

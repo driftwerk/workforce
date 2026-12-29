@@ -1052,8 +1052,9 @@ struct State {
     /// it runs on the new one, why it moved: with the login it moves to, so
     /// a later move elsewhere is never told it.
     switch_notes: HashMap<Uuid, (Option<Uuid>, String)>,
-    /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
-    /// and their names: left out of moves for a while.
+    /// Logins (`None`: the CLI's own sign-in) whose probe before a move
+    /// failed, when and their names: left out of moves for a while. One whose
+    /// call taught nothing is in `told_nothing` instead.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
     /// Sessions the person moved to a login at its limit, warned that it may
     /// use extra usage: to which, and until when Desk doesn't move them off.
@@ -1061,13 +1062,16 @@ struct State {
     /// Waiting switches the person asked for by hand from an app that can't
     /// warn them, to a login at its limit where a check served: to which.
     older_moves: HashMap<Uuid, Option<Uuid>>,
+    /// Sessions of a removed account whose person was told that they wait
+    /// for a login with room.
+    waiting_told: HashSet<Uuid>,
     /// Held over each call Desk makes to check or read a login, one at a time
     /// for each plan, with what the last found ([`Desk::read_claude`]).
     probing: HashMap<Option<Uuid>, Arc<tokio::sync::Mutex<Option<failover::Probed>>>>,
-    /// When a call to check or read each login may have been charged and
-    /// taught nothing of its plan: it didn't answer in time, or said none of
-    /// the plan's windows.
-    told_nothing: HashMap<identities::Raw, DateTime<Utc>>,
+    /// The last call to check or read each login that may have been charged
+    /// and taught nothing of its plan: it didn't answer (in time), or said
+    /// none of the plan's windows.
+    told_nothing: HashMap<identities::Raw, failover::Untaught>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -3268,6 +3272,8 @@ impl Desk {
         }
         let began = std::time::Instant::now();
         let read = self.read_engine(engine, &program).await;
+        let was_out = self.engine_read(engine) == Some(engine::SignIn::Out);
+        let back_in = was_out && matches!(read.sign_in, engine::SignIn::In { .. });
         if engine == Engine::Claude {
             let own = match &read.sign_in {
                 engine::SignIn::Unknown => None,
@@ -3276,6 +3282,9 @@ impl Desk {
             self.own_identity_read(own);
         }
         self.0.engines.lock().insert(engine, read);
+        if engine == Engine::Claude && back_in {
+            self.own_signed_in_again(Utc::now());
+        }
         *last = Some(EngineRead {
             began,
             ended: std::time::Instant::now(),
@@ -8870,28 +8879,27 @@ impl Desk {
         if kept_there {
             st.kept_at_limit.remove(&id);
         }
-        // Only the plan's own window fills the account. A model's weekly
-        // window holds that model alone; extra usage or credits spent stops
-        // no plan session.
+        // The plan's own window fills the account, and extra usage spent says
+        // one is full. A model's weekly window holds that model alone.
         let mut crossed = None;
         match hit.map(|h| h.reach()) {
             Some(crate::limit::Reach::Credit) => {
-                // Extra usage is spent only once the plan's own windows are
-                // too: if the last reading shows one at 100%, the account is
-                // full on it; else (or no reading) it isn't.
-                let full = Self::standing_mut(st, raw).plan_window_full(now);
-                let Some(full) = full else {
-                    tracing::info!(session = %id, window = hit.and_then(|h| h.window.as_deref()), "a session stopped on extra usage; no plan window reads full");
-                    return None;
-                };
-                tracing::info!(session = %id, "a session stopped on extra usage with a plan window full: the account is full");
-                let kind = match full.minutes {
-                    Some(300) => "five_hour",
-                    _ => "seven_day",
-                };
+                // Extra usage is spent only once a window of the plan's own
+                // is too: the one last read at 100%, until it resets; else
+                // one not known, with no reset said. Never until the
+                // credit's own reset (the month's).
+                let full = match Self::side_of_raw(st, raw) {
+                    Some(side) => Self::standing_of(st, side),
+                    None => Self::standing_mut(st, raw).clone(),
+                }
+                .plan_window_full(now);
+                tracing::info!(session = %id, window = ?full.and_then(|f| f.minutes), "a session stopped on extra usage: the account is at its plan's limit");
                 crossed = Some(crate::limit::LimitHit {
-                    window: Some(kind.into()),
-                    resets_at: full.until,
+                    window: full.map(|f| match f.minutes {
+                        Some(300) => "five_hour".into(),
+                        _ => "seven_day".into(),
+                    }),
+                    resets_at: full.and_then(|f| f.until),
                     at: hit.and_then(|h| h.at),
                 });
             }
@@ -9118,7 +9126,7 @@ impl Desk {
                         }
                     } else {
                         // Words read as the plan's; the transcript names a
-                        // model's or extra usage: the account isn't full.
+                        // model's, which fills no account, or extra usage.
                         Self::undo_mark(&mut st, id);
                         Self::mark_session_hit(&mut st, id, &account, Some(&hit));
                     }

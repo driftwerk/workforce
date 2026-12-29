@@ -1061,6 +1061,9 @@ impl Desk {
         // Devin's was read already, to say it was done.
         if done && engine != Engine::Devin {
             self.read_engine_now(engine).await;
+            if engine == Engine::Claude {
+                self.own_signed_in_again(chrono::Utc::now());
+            }
         }
         let desk = self.clone();
         tokio::spawn(async move {

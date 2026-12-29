@@ -24,8 +24,9 @@ use crate::model::SessionState;
 pub(super) const REFUSED_RECHECK: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// How long a probe that found a login serving stands for further moves.
 const VERIFIED_FOR: Duration = Duration::from_secs(5 * 60);
-/// How long a login whose probe didn't answer is left out of moves, so
-/// each look at the needs doesn't wait on it again.
+/// How long a login whose probe failed is left out of moves, so each look
+/// at the needs doesn't wait on it again; and how long Desk first waits to
+/// check again one whose call taught nothing ([`Untaught`]).
 const UNCHECKED_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a session the person moved to a login at its limit is left there
 /// when no reset was said.
@@ -102,6 +103,14 @@ pub(super) struct Read {
     pub windows: Vec<crate::usage::LimitWindow>,
 }
 
+/// What [`Desk::call_claude`] came to: whether its call was made, and whether
+/// one that may have been charged taught nothing of the plan.
+struct Called {
+    read: Read,
+    made: bool,
+    taught_nothing: bool,
+}
+
 /// The last call made to check or read a plan: on which credential of it,
 /// when it ended, and what it found.
 #[derive(Debug)]
@@ -109,6 +118,31 @@ pub(super) struct Probed {
     raw: identities::Raw,
     ended: Instant,
     read: Read,
+    taught_nothing: bool,
+}
+
+/// A call that checked or read a login, may have been charged, and taught
+/// nothing of its plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Untaught {
+    pub at: DateTime<Utc>,
+    /// How many in a row, this one too.
+    pub times: u32,
+    /// Whether it served, though it said none of the plan's windows.
+    pub served: bool,
+    /// Whether one of them was a move's check.
+    pub for_move: bool,
+}
+
+impl Untaught {
+    /// Whether Desk's own check before a move still waits at `now`: 10
+    /// minutes, then 20, 40 and so on, to 4 hours.
+    fn waits(&self, now: DateTime<Utc>) -> bool {
+        const MOST: chrono::TimeDelta = chrono::TimeDelta::hours(4);
+        let first = chrono::TimeDelta::from_std(UNCHECKED_FOR).unwrap_or(MOST);
+        let wait = first * (1 << self.times.saturating_sub(1).min(5));
+        now < self.at + wait.min(MOST)
+    }
 }
 
 /// Why a probe said nothing, and whether its call may have been made.
@@ -235,6 +269,40 @@ impl Desk {
         }
     }
 
+    /// [`Self::verify_login`] for a move Desk makes by itself. A login whose
+    /// last check served but said none of the plan's windows is moved to on
+    /// that answer: calling it again, which may be charged, waits longer each
+    /// time ([`Untaught`]).
+    pub(super) async fn verify_for_desk(
+        &self,
+        engine: Engine,
+        side: Option<Uuid>,
+    ) -> Result<(), DeskError> {
+        let stands = {
+            let st = self.0.state.lock();
+            engine == Engine::Claude && Self::answer_stands(&st, side, Utc::now())
+        };
+        if stands {
+            return Ok(());
+        }
+        self.verify_login(engine, side, MayCost::No).await.map(drop)
+    }
+
+    /// Whether Claude login `side` served its last call, which taught nothing
+    /// of its plan, and checking it again still waits; nothing heard since
+    /// says it can't serve.
+    pub(super) fn answer_stands(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> bool {
+        let raw = Self::raw_of(st, side);
+        Self::untaught(st, side)
+            .iter()
+            .any(|(on, untaught)| *on == raw && untaught.served && untaught.waits(now))
+            && st.verified.contains_key(&side)
+            && Self::standing_of(st, Self::canonical(st, side))
+                .held(now)
+                .is_none()
+            && side.is_none_or(|id| !st.refused.contains_key(&id))
+    }
+
     /// The plan limit Claude login `side` may be at now.
     pub(super) fn limit_on(&self, side: Option<Uuid>) -> Option<accounts::Full> {
         let st = self.0.state.lock();
@@ -287,6 +355,32 @@ impl Desk {
         ))
     }
 
+    /// "Extra is at its 5-hour limit until 9:00": why nothing lands on `side`.
+    pub(super) fn full_said(&self, side: Option<Uuid>, full: accounts::Full) -> String {
+        let until = full
+            .until
+            .map(|u| format!(" until {}", when(u, self.timezone())))
+            .unwrap_or_default();
+        format!(
+            "{} is at its {}{until}",
+            Self::login_called(&self.0.state.lock(), side),
+            full.window_name()
+        )
+    }
+
+    /// Session `id` wasn't moved to `to`, as `text` tells the person: one
+    /// line in Activity, that their roundup says too
+    /// ([`crate::crew::NOT_MOVED`]).
+    pub(super) fn tell_not_moved(&self, id: Uuid, to: Option<Uuid>, text: String) {
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": to },
+                "sessions": [id],
+                "why": crate::crew::NOT_MOVED,
+            })),
+        );
+    }
+
     /// The limit that keeps session `id` from being carried over to `to`
     /// now, whatever was so when the move was asked for: what runs there may
     /// be charged. None when the person's own yes was to this login, or
@@ -318,11 +412,8 @@ impl Desk {
     pub(super) async fn room_instead(&self) -> Option<Uuid> {
         for _ in 0..MOVES_AT_MOST {
             let to = Self::first_with_room(&self.0.state.lock(), None)?;
-            match self
-                .verify_login(Engine::Claude, Some(to), MayCost::No)
-                .await
-            {
-                Ok(_) => return Some(to),
+            match self.verify_for_desk(Engine::Claude, Some(to)).await {
+                Ok(()) => return Some(to),
                 Err(e) => {
                     tracing::warn!(login = %to, error = %e, "a login wasn't moved to: it can't serve");
                 }
@@ -344,7 +435,7 @@ impl Desk {
     }
 
     /// What login `side` is called.
-    fn login_called(st: &super::State, side: Option<Uuid>) -> String {
+    pub(super) fn login_called(st: &super::State, side: Option<Uuid>) -> String {
         side.and_then(|id| st.accounts.iter().find(|a| a.id == id))
             .map_or_else(|| accounts::OWN_SIGN_IN.to_string(), |a| a.name.clone())
     }
@@ -396,41 +487,67 @@ impl Desk {
             return Ok(uncalled);
         }
         let raw = Self::raw_of(&self.0.state.lock(), side);
-        // One credential serving doesn't say that another of the plan's does.
-        if let Some(just) = last.as_ref().filter(|p| p.ended >= asked && p.raw == raw) {
-            let read = just.read.clone();
-            if matches!(read.said, Probe::Failed(_)) && by.is_move() {
-                self.leave_unchecked(side, &read.name);
+        if let Some(just) = last.as_ref().filter(|p| p.ended >= asked) {
+            // One credential serving doesn't say that another of the plan's
+            // does; but where that call taught nothing of the plan, another
+            // for the same may be charged too, and isn't made.
+            let read = match just.raw == raw {
+                true => Some(just.read.clone()),
+                false if just.taught_nothing && !by.may_cost() => Some(Read {
+                    name: Self::login_called(&self.0.state.lock(), side),
+                    said: Probe::Failed(
+                        "Desk had just called the same plan and learned nothing of it".into(),
+                    ),
+                    windows: Vec::new(),
+                }),
+                false => None,
+            };
+            if let Some(read) = read {
+                if matches!(read.said, Probe::Failed(_)) && by.is_move() {
+                    self.leave_unchecked(side, &read.name);
+                }
+                return Ok(read);
             }
-            return Ok(read);
         }
-        let (read, called) = self.call_claude(side, by).await?;
+        let Called {
+            read,
+            made,
+            taught_nothing,
+        } = self.call_claude(side, by).await?;
         // Only a call answers for who waited: they may have the yes this
         // one hadn't.
-        *last = called.then(|| Probed {
+        *last = made.then(|| Probed {
             raw,
             ended: Instant::now(),
             read: read.clone(),
+            taught_nothing,
         });
         Ok(read)
     }
 
     /// Login `side`, called `name`, didn't answer a move's check: it is left
-    /// out of moves for a while.
+    /// out of moves for a while, longer each time when its call taught
+    /// nothing of its plan.
     fn leave_unchecked(&self, side: Option<Uuid>, name: &str) {
-        self.0
-            .state
-            .lock()
-            .unchecked
-            .insert(side, (Instant::now(), name.to_string()));
+        let mut st = self.0.state.lock();
+        let hung: Vec<identities::Raw> = Self::untaught(&st, side)
+            .into_iter()
+            .filter(|(_, untaught)| !untaught.served)
+            .map(|(raw, _)| raw)
+            .collect();
+        if hung.is_empty() {
+            st.unchecked
+                .insert(side, (Instant::now(), name.to_string()));
+        }
+        for raw in hung {
+            if let Some(untaught) = st.told_nothing.get_mut(&raw) {
+                untaught.for_move = true;
+            }
+        }
     }
 
-    /// [`Self::read_claude`]'s call, and whether it was made.
-    async fn call_claude(
-        &self,
-        side: Option<Uuid>,
-        by: Probing,
-    ) -> Result<(Read, bool), DeskError> {
+    /// [`Self::read_claude`]'s call.
+    async fn call_claude(&self, side: Option<Uuid>, by: Probing) -> Result<Called, DeskError> {
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
@@ -441,7 +558,11 @@ impl Desk {
         };
         // A stop may have been heard while its sign-in was read.
         if let Some(uncalled) = self.uncalled(side, by) {
-            return Ok((uncalled, false));
+            return Ok(Called {
+                read: uncalled,
+                made: false,
+                taught_nothing: false,
+            });
         }
         let raw = Self::raw_of(&self.0.state.lock(), side);
         let out = self.probe_claude(token.as_ref()).await;
@@ -471,11 +592,17 @@ impl Desk {
                 {
                     let mut st = self.0.state.lock();
                     st.verified.remove(&side);
+                    let credit = out
+                        .as_deref()
+                        .is_ok_and(accounts::claude_probe_out_of_credit);
+                    let spent = Self::standing_of(&st, Self::canonical(&st, side))
+                        .plan_window_full(now)
+                        .filter(|_| credit);
                     let s = Self::standing_mut(&mut st, &raw);
                     if s.full(now).is_none() {
                         s.hit_at = Some(now);
-                        s.hit_until = None;
-                        s.hit_window = None;
+                        s.hit_until = spent.and_then(|full| full.until);
+                        s.hit_window = spent.and_then(|full| full.minutes);
                         Self::wrote_hit(&mut st, &raw, identities::Writer::Pool);
                     }
                 }
@@ -490,26 +617,47 @@ impl Desk {
                 }
                 Vec::new()
             }
-            Probe::Failed(_) => {
-                if by.is_move() {
-                    self.leave_unchecked(side, &name);
-                }
-                Vec::new()
-            }
+            Probe::Failed(_) => Vec::new(),
         };
+        let served = said == Probe::Serves;
         let taught_nothing = match &out {
             Err(no) => no.called,
-            Ok(_) => said == Probe::Serves && !windows.iter().any(accounts::plans_own),
+            Ok(_) if served => !windows.iter().any(accounts::plans_own),
+            // An answer of nothing at all; any other error mostly never
+            // reached a model.
+            Ok(_) => said == Probe::Failed(accounts::NO_ANSWER.into()),
         };
-        if taught_nothing {
-            self.0.state.lock().told_nothing.insert(raw, now);
+        {
+            let mut st = self.0.state.lock();
+            if taught_nothing {
+                let before = Self::untaught(&st, side)
+                    .into_iter()
+                    .find_map(|(on, untaught)| (on == raw).then_some(untaught));
+                let untaught = Untaught {
+                    at: now,
+                    times: before.map_or(0, |b| b.times).saturating_add(1),
+                    served,
+                    for_move: by.is_move() || before.is_some_and(|b| b.for_move),
+                };
+                st.told_nothing.insert(raw, untaught);
+            } else if !matches!(said, Probe::Failed(_)) {
+                // It said how the login stands.
+                st.told_nothing.remove(&raw);
+                st.unchecked.remove(&side);
+            }
         }
-        let read = Read {
-            name,
-            said,
-            windows,
-        };
-        Ok((read, true))
+        if !taught_nothing && by.is_move() && matches!(said, Probe::Failed(_)) {
+            self.leave_unchecked(side, &name);
+        }
+        Ok(Called {
+            read: Read {
+                name,
+                said,
+                windows,
+            },
+            made: true,
+            taught_nothing,
+        })
     }
 
     /// Claude login `side` as last heard, when it may be at its limit and so
@@ -667,10 +815,7 @@ impl Desk {
                 break;
             };
             tried.insert(step.need.clone());
-            if let Err(e) = self
-                .verify_login(step.engine, step.to.id, MayCost::No)
-                .await
-            {
+            if let Err(e) = self.verify_for_desk(step.engine, step.to.id).await {
                 tracing::warn!(from = %step.from.name, to = %step.to.name, error = %e, "a login wasn't moved to: it can't serve");
                 continue;
             }
@@ -987,7 +1132,7 @@ impl Desk {
                             ),
                             (None, None) if Self::unchecked_now(&st, Some(a.id)) => (
                                 "unchecked".into(),
-                                format!("{} didn't answer Desk's check just now", a.name),
+                                format!("{} didn't answer Desk's last check", a.name),
                             ),
                             (None, None) => (
                                 "unusable".into(),
@@ -1000,8 +1145,7 @@ impl Desk {
                     if engine == Engine::Claude && Self::unchecked_now(&st, None) {
                         key.push("own=unchecked".into());
                         parts.push(
-                            "this computer's own sign-in didn't answer Desk's check just now"
-                                .into(),
+                            "this computer's own sign-in didn't answer Desk's last check".into(),
                         );
                     }
                     (
@@ -1028,11 +1172,24 @@ impl Desk {
         }
     }
 
-    /// Whether `side`'s last probe didn't answer, a short while ago.
+    /// Whether `side`'s last check before a move didn't answer, and checking
+    /// it again still waits.
     pub(super) fn unchecked_now(st: &super::State, side: Option<Uuid>) -> bool {
-        st.unchecked
+        Self::unchecked_at(st, side, Utc::now())
+    }
+
+    /// [`Self::unchecked_now`], at `now`.
+    pub(super) fn unchecked_at(st: &super::State, side: Option<Uuid>, now: DateTime<Utc>) -> bool {
+        let failed = st
+            .unchecked
             .get(&side)
-            .is_some_and(|(at, _)| at.elapsed() < UNCHECKED_FOR)
+            .is_some_and(|(at, _)| at.elapsed() < UNCHECKED_FOR);
+        failed || {
+            let served = Self::standing_of(st, Self::canonical(st, side)).ok_at;
+            Self::untaught(st, side).iter().any(|(_, u)| {
+                !u.served && u.for_move && u.waits(now) && served.is_none_or(|ok| ok <= u.at)
+            })
+        }
     }
 }
 

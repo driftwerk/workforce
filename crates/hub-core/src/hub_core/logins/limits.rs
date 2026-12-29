@@ -11,7 +11,7 @@ use workforce_agent::llm::responses::{LimitSnapshot, LimitWindow};
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::usage::{self, Window};
 
-use super::cooldown::{LimitSignal, LimitStatus};
+use super::cooldown::{LimitSignal, LimitStatus, OFF_PLAN};
 
 /// Utilisation from which a served call is reported as close to its limit.
 const WARN_UTILIZATION: f64 = 0.9;
@@ -240,8 +240,27 @@ pub fn claude_limit_text(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> 
     })
 }
 
-fn notice_window(text: &str) -> Option<&'static str> {
-    usage::claude_notice_window(text)
+/// The window a Claude Code limit notice names when it isn't the plan's:
+/// one model's, extra usage's, or none at all ([`OFF_PLAN`]).
+pub(super) fn notice_window(text: &str) -> Option<&'static str> {
+    usage::claude_notice_window(text).or_else(|| is_off_plan(text).then_some(OFF_PLAN))
+}
+
+/// Whether the limit notice `text` opens with is no limit of the plan's.
+fn is_off_plan(text: &str) -> bool {
+    normalise_notice(text)
+        .lines()
+        .map(notice_of)
+        .find(|line| {
+            USAGE_LIMIT_OPENINGS
+                .iter()
+                .any(|opening| line.starts_with(opening))
+        })
+        .is_some_and(|line| {
+            OFF_PLAN_OPENINGS
+                .iter()
+                .any(|opening| line.starts_with(opening))
+        })
 }
 
 /// A Codex CLI limit failure (`codex exec --json` reports only text):
@@ -287,6 +306,17 @@ const USAGE_LIMIT_OPENINGS: &[&str] = &[
     "your usage allocation has been disabled",
     "your group's usage limit is set to $0",
     "fable 5 requires usage credits",
+    "this service is disabled for your org",
+];
+
+/// Those of [`USAGE_LIMIT_OPENINGS`] that say nothing of the plan's own
+/// limit: nothing runs there, and nothing is charged, until an administrator
+/// changes it. A model that needs credits isn't one: a session on that model
+/// moved there after credits were added would be charged.
+const OFF_PLAN_OPENINGS: &[&str] = &[
+    "your seat type doesn't include",
+    "your usage allocation has been disabled",
+    "your group's usage limit is set to $0",
     "this service is disabled for your org",
 ];
 
@@ -675,6 +705,19 @@ mod tests {
             claude_limit_text("This service is disabled for your org", now).map(|s| s.status),
             Some(LimitStatus::Rejected)
         );
+        for (notice, window) in [
+            ("Your seat type doesn't include access", Some(OFF_PLAN)),
+            ("Your usage allocation has been disabled", Some(OFF_PLAN)),
+            ("Your group's usage limit is set to $0", Some(OFF_PLAN)),
+            ("This service is disabled for your org", Some(OFF_PLAN)),
+            // It may be charged once credits are added: held as the plan's.
+            ("Fable 5 requires usage credits", None),
+            ("Your org is out of usage", None),
+            ("You've hit your weekly limit", None),
+        ] {
+            let signal = claude_limit_text(notice, now).unwrap();
+            assert_eq!(signal.window.as_deref(), window, "{notice}");
+        }
         for narration in [
             "I checked the rate limit docs; resets 7pm (Europe/London)",
             "The banner says you have reached your plan limit",

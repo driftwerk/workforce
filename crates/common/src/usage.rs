@@ -180,7 +180,7 @@ pub enum Reach {
     /// One model's own weekly window (`opus`, `sonnet`): that model only.
     Model(&'static str),
     /// Extra usage, monthly credits or a spend cap: pay-as-you-go used up,
-    /// which stops no plan session.
+    /// which it only is once a window of the plan's own is.
     Credit,
 }
 

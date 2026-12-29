@@ -246,7 +246,7 @@ kinds! {
     Moved => "moved",
     // Desk moved sessions off a login that can't serve (at its limit, or
     // turned away) to another of the same provider's (`detail`: from, to,
-    // sessions, why).
+    // sessions, why); or one it was to move wasn't ([`NOT_MOVED`]).
     LoginMoved => "login_moved",
     // No login of a provider has room for the sessions on one that can't
     // serve: said once until that changes.
@@ -406,6 +406,10 @@ pub struct By {
     /// ticket or a handoff, whoever acts.
     pub desks_words: bool,
 }
+
+/// The `why` of a [`Kind::LoginMoved`] that says a session's move wasn't
+/// made: it waits for the person's roundup.
+pub const NOT_MOVED: &str = "not_moved";
 
 impl By {
     /// Desk letting a served boss's session go, its grant no longer live

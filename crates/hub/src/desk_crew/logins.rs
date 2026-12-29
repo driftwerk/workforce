@@ -107,6 +107,16 @@ impl CrewHub {
     }
 }
 
+/// How Desk's word on the person's logins is weighed by their update
+/// settings: a move that wasn't made waits for their roundup.
+fn weighed(event: &workforce_desk::crew::Event) -> EventKind {
+    let why = event.detail.as_ref().and_then(|d| d["why"].as_str());
+    match why == Some(workforce_desk::crew::NOT_MOVED) {
+        true => EventKind::Progress,
+        false => EventKind::Problem,
+    }
+}
+
 /// Desk's own moves between logins, and that none has room, each said in
 /// the main boss's DM as Desk said it in Activity: once.
 pub(super) fn logins_loop(
@@ -131,7 +141,7 @@ pub(super) fn logins_loop(
             crew.tell_dm(
                 service.agent_id.as_str(),
                 &event.text,
-                Saying::Report(EventKind::Problem),
+                Saying::Report(weighed(&event)),
             )
             .await;
         }
@@ -141,6 +151,17 @@ pub(super) fn logins_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_that_wasnt_made_waits_for_the_roundup_and_one_that_was_is_said_at_once() {
+        use workforce_desk::crew::{Event, Party, NOT_MOVED};
+        use workforce_desk::update_cadence::{route, Cadence, Route};
+        for (why, goes) in [(NOT_MOVED, Route::Roundup), ("limit", Route::RightAway)] {
+            let event = Event::new(Kind::LoginMoved, Party::desk(), None, "x")
+                .detail(serde_json::json!({ "why": why }));
+            assert_eq!(route(weighed(&event), &Cadence::default(), false), goes);
+        }
+    }
 
     #[test]
     fn a_claude_login_desk_wont_move_to_is_never_said_to_have_room() {

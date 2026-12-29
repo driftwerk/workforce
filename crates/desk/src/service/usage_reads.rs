@@ -28,7 +28,7 @@ use futures::StreamExt;
 use uuid::Uuid;
 use workforce_common::usage::{self, PlanKind, ReadDue, READS_AT_ONCE};
 
-use super::failover::{last_heard, opening, when, Probing, Read};
+use super::failover::{last_heard, opening, when, Probing, Read, Untaught};
 use super::identities::Raw;
 use super::{Desk, DeskError, State};
 use crate::engine::Engine;
@@ -192,6 +192,27 @@ impl Desk {
             let mut st = self.0.state.lock();
             st.usage_tries.remove(&ReadOf::Claude(Some(id)));
             st.told_nothing.remove(&Raw::Account(id));
+            st.unchecked.remove(&Some(id));
+        }
+        self.0.usage_kick.notify_one();
+    }
+
+    /// This computer's own Claude Code was signed in again at `at`, perhaps
+    /// as who it was: what calls on it before then taught nothing of or failed
+    /// at holds back no read or move now, so its plan is read as it falls due.
+    /// A stop on its limit stands: it may be the same plan.
+    pub(super) fn own_signed_in_again(&self, at: DateTime<Utc>) {
+        {
+            let mut st = self.0.state.lock();
+            let raw = Self::raw_of(&st, None);
+            let own = ReadOf::Claude(None);
+            if st.told_nothing.get(&raw).is_some_and(|u| u.at <= at) {
+                st.told_nothing.remove(&raw);
+            }
+            if st.usage_tries.get(&own).is_some_and(|t| t.at <= at) {
+                st.usage_tries.remove(&own);
+            }
+            st.unchecked.remove(&None);
         }
         self.0.usage_kick.notify_one();
     }
@@ -318,7 +339,7 @@ impl Desk {
     /// Whether login `of` is read now by the loop: due by what was last
     /// heard of it ([`Standing::read_due`]) and not waiting after failed
     /// reads; a Claude login never while it may be at its limit, after a read
-    /// that taught nothing ([`Self::told_nothing`]), while a session works on
+    /// that taught nothing ([`Self::untaught`]), while a session works on
     /// it or while it is turned away until a re-check, and, once read, only
     /// while Desk is in front of the person.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
@@ -334,7 +355,7 @@ impl Desk {
                     side.is_none_or(|id| !Self::refused_now(st, id, now))
                         && !Self::working_on(st, side)
                         && standing.at_limit(now).is_none()
-                        && !Self::told_nothing(st, side)
+                        && Self::untaught(st, side).is_empty()
                         && due
                             .is_some_and(|why| why == ReadDue::Never || Self::attended_now(st, now))
                 }
@@ -342,17 +363,20 @@ impl Desk {
             }
     }
 
-    /// Whether a call that checked or read login `side`, on any credential of
-    /// its plan, may have been charged and taught nothing of it, with no
+    /// The calls that checked or read login `side`, one for each credential of
+    /// its plan, that may have been charged and taught nothing of it, with no
     /// reading or sign-in since: another may be charged too, so the timer
-    /// makes none.
-    fn told_nothing(st: &State, side: Option<Uuid>) -> bool {
+    /// makes none, and Desk's own check before a move waits.
+    pub(super) fn untaught(st: &State, side: Option<Uuid>) -> Vec<(Raw, Untaught)> {
         let standing = Self::standing_for(st, ReadOf::Claude(side));
         let heard = standing.read_at.max(standing.signed_in_at);
         let side = Self::canonical(st, side);
-        st.told_nothing.iter().any(|(raw, at)| {
-            Self::side_of_raw(st, raw) == Some(side) && heard.is_none_or(|heard| heard <= *at)
-        })
+        st.told_nothing
+            .iter()
+            .filter(|(raw, _)| Self::side_of_raw(st, raw) == Some(side))
+            .filter(|(_, untaught)| heard.is_none_or(|heard| heard <= untaught.at))
+            .map(|(raw, untaught)| (raw.clone(), *untaught))
+            .collect()
     }
 
     /// Whether a Claude session is working on `side` now: its turns report

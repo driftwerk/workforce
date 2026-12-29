@@ -49,6 +49,7 @@ impl InstallPool for DeskPool {
             match to {
                 CoolsTo::Reset => self.desk.hub_cooling(id, until, at),
                 CoolsTo::Unsaid => self.desk.hub_cooling_unsaid(id, until, at),
+                CoolsTo::Credit => self.desk.hub_credit_spent(id, until, at),
                 CoolsTo::Passing => self.desk.hub_passes_over(id, until, at),
             }
         }
