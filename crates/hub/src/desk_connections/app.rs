@@ -39,8 +39,40 @@ use super::{
 };
 use crate::vault::{Vault, VaultOp};
 
-/// How long the vaults of agents that aren't loaded are waited for.
-const UNLOADED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the vaults of the agents that aren't loaded are waited for, and
+/// then the loaded ones: each all together.
+const VAULTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Reads each of `loaded` again with `sync`, for `within` in all: those that
+/// failed, or weren't read by then. One that fails holds up none after it.
+pub(super) async fn read_again(
+    loaded: Vec<(String, Arc<Vault>)>,
+    within: std::time::Duration,
+    sync: impl Fn(&Vault) -> eyre::Result<()> + Clone + Send + 'static,
+) -> Vec<(String, Arc<Vault>)> {
+    let until = tokio::time::Instant::now() + within;
+    let mut unread = Vec::new();
+    for (whose, vault) in loaded {
+        let failed = if tokio::time::Instant::now() >= until {
+            Some("not tried: out of time".to_string())
+        } else {
+            // It blocks: on its own thread, it can be left behind.
+            let (sync, vault) = (sync.clone(), Arc::clone(&vault));
+            let read = tokio::task::spawn_blocking(move || sync(&vault));
+            match tokio::time::timeout_at(until, read).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("out of time".to_string()),
+            }
+        };
+        if let Some(why) = failed {
+            error!(%whose, error = %why, "a vault couldn't be read again before keeping a sign-in");
+            unread.push((whose, vault));
+        }
+    }
+    unread
+}
 
 /// Which service an app signs in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -964,7 +996,7 @@ impl Connections {
 
     /// The hub's own vault, then each loaded agent's, with whose
     /// connections it keeps.
-    fn loaded_vaults(&self) -> Vec<(String, Arc<Vault>)> {
+    pub(super) fn loaded_vaults(&self) -> Vec<(String, Arc<Vault>)> {
         let agents = self.agents.all().into_iter().filter_map(|a| {
             let whose = format!("{}'s connections", a.name);
             a.vault.map(|vault| (whose, vault))
@@ -982,7 +1014,7 @@ impl Connections {
     pub(super) async fn vaults_beside(&self) -> Result<Vec<Arc<Vault>>, String> {
         let mut vaults: Vec<Arc<Vault>> =
             self.loaded_vaults().into_iter().map(|(_, v)| v).collect();
-        let unloaded = tokio::time::timeout(UNLOADED_WITHIN, self.agents.unloaded_vaults())
+        let unloaded = tokio::time::timeout(VAULTS_WITHIN, self.agents.unloaded_vaults())
             .await
             .map_err(|_| {
                 warn!("the vaults of the agents that aren't loaded weren't read in time");
@@ -994,17 +1026,8 @@ impl Connections {
 
     /// Sees what other hubs on the loaded vaults changed: those that
     /// couldn't be read again, with whose connections each keeps.
-    fn sync_vaults(&self) -> Vec<(String, Arc<Vault>)> {
-        self.loaded_vaults()
-            .into_iter()
-            .filter(|(whose, vault)| match vault.sync() {
-                Ok(()) => false,
-                Err(e) => {
-                    error!(%whose, error = %format!("{e:#}"), "a vault couldn't be read again before keeping a sign-in");
-                    true
-                }
-            })
-            .collect()
+    async fn sync_vaults(&self) -> Vec<(String, Arc<Vault>)> {
+        read_again(self.loaded_vaults(), VAULTS_WITHIN, Vault::sync).await
     }
 
     #[cfg(test)]
@@ -1344,7 +1367,7 @@ impl Connections {
             false => None,
         };
         let unsynced = match app.per_connection() {
-            true => self.sync_vaults(),
+            true => self.sync_vaults().await,
             false => Vec::new(),
         };
         // Asked last: nothing is waited on from here until it is kept, so

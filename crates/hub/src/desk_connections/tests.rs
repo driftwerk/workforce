@@ -4336,6 +4336,38 @@ mod setups {
         assert_eq!(kept(&h), before);
     }
 
+    /// Reading the loaded vaults again ends in time, however many there are:
+    /// one that fails holds up none after it, and those not reached by then
+    /// count as not read.
+    #[tokio::test]
+    async fn reading_loaded_vaults_again_ends_in_time() {
+        let (h, _s) = setups().await;
+        let loaded = h.c.loaded_vaults();
+        assert_eq!(loaded.len(), 3, "the hub's, Allan's and Ben's");
+        let tried = Arc::new(AtomicUsize::new(0));
+        let sync = {
+            let tried = Arc::clone(&tried);
+            move |_: &Vault| match tried.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(eyre::eyre!("damaged")),
+                _ => {
+                    std::thread::sleep(Duration::from_secs(2));
+                    Ok(())
+                }
+            }
+        };
+        let unread = app::read_again(loaded, Duration::from_millis(300), sync).await;
+        let whose: Vec<&str> = unread.iter().map(|(whose, _)| whose.as_str()).collect();
+        assert_eq!(
+            whose,
+            [
+                "your connections",
+                "Allan's connections",
+                "Ben's connections"
+            ]
+        );
+        assert_eq!(tried.load(Ordering::SeqCst), 2, "Ben's isn't tried");
+    }
+
     /// Of two workspaces an earlier Desk put on one app, the one named is
     /// the one the person is told to choose.
     #[tokio::test]
@@ -4862,6 +4894,7 @@ mod setups {
     /// loaded; one whose vault is switched off keeps nothing to read.
     #[tokio::test]
     async fn the_hub_reads_the_vault_of_an_agent_that_runs_without_it() {
+        use crate::serve::Compose as _;
         use workforce_common::settings::{AgentConfig, AgentVaultConfig, WorkforceConfig};
         let dir = tempfile::tempdir().unwrap();
         let mut config = WorkforceConfig::default();
