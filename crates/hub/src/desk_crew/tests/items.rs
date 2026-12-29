@@ -1613,3 +1613,72 @@ async fn a_question_held_before_a_restart_is_said_after_it() {
     })
     .await;
 }
+
+/// Asked about a session with no question of its own, a card's line is
+/// the first sentence of what it asks, and behind "more" are what the
+/// session is and the rest, its line not again, though its text keeps it;
+/// asked about none, it has no line of its own beside its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_about_a_session_has_the_question_as_its_line_and_never_again_behind_more() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            &[],
+        )
+        .await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let r = call(
+            &crew,
+            super::super::items::ASK,
+            json!({
+                "text": "Merge acme-web's fix with CI red? The flaky e2e job failed twice today.",
+                "session_id": s.id.to_string(),
+            }),
+        )
+        .await;
+        assert!(r.success, "{:?}", r.error);
+        let r = call(
+            &crew,
+            super::super::items::ASK,
+            json!({"text": "Should the nightly run move to two in the morning?"}),
+        )
+        .await;
+        assert!(r.success, "{:?}", r.error);
+        let items = d.store().items_not_closed(Some("desk")).await.unwrap();
+        let about = items
+            .iter()
+            .find(|i| i.session == Some(s.id))
+            .expect("the card about acme-web");
+        assert_eq!(
+            about.layout.question.as_deref(),
+            Some("Merge acme-web's fix with CI red?")
+        );
+        assert_eq!(about.headline(), "Merge acme-web's fix with CI red?");
+        assert!(
+            about.text.contains("with CI red?"),
+            "kept whole: {}",
+            about.text
+        );
+        let more = about.detail().expect("what the session is, behind more");
+        assert!(more.starts_with("acme-web, in folder"), "{more}");
+        assert!(
+            more.contains("The flaky e2e job failed twice today."),
+            "{more}"
+        );
+        assert!(!more.contains("with CI red?"), "its line again: {more}");
+        let alone = items
+            .iter()
+            .find(|i| i.session.is_none())
+            .expect("the card about none");
+        assert_eq!(alone.layout.question, None);
+        assert_eq!(
+            alone.headline(),
+            "Should the nightly run move to two in the morning?"
+        );
+    })
+    .await;
+}
