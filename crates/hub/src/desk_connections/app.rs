@@ -35,7 +35,7 @@ use workforce_oauth_client::{
 use super::catalog::{self, Connector};
 use super::check::{Found, Services};
 use super::{key_at, scrub, Conn, Connections, FlowState, Refusal, Started, DEFAULT_INSTANCE};
-use crate::vault::VaultOp;
+use crate::vault::{Vault, VaultOp};
 
 /// Which service an app signs in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +225,38 @@ struct Account {
     /// What an older sign-in kept as its identity, in [`App::legacy`].
     legacy: Option<String>,
     subs: Vec<(&'static str, String)>,
+}
+
+/// A connection that signs in on an app of its own, as its vault keeps it.
+struct AppUser {
+    /// None for one of an agent that isn't loaded.
+    conn: Option<Conn>,
+    vault: Arc<Vault>,
+    /// Where it is kept there: `users/sarah/skills/slack/workspaces/acme/`.
+    dir: String,
+}
+
+impl AppUser {
+    fn kept(&self, sub: &str) -> Option<String> {
+        self.vault.get(&format!("{}{sub}", self.dir))
+    }
+
+    /// Whether the person knows it as `name`: its own name or its account's.
+    fn called(&self, name: &str) -> bool {
+        [catalog::LABEL, "team"]
+            .into_iter()
+            .filter_map(|sub| self.kept(sub))
+            .any(|n| same_name(&n, name))
+    }
+
+    fn name(&self) -> String {
+        self.kept(catalog::LABEL)
+            .or_else(|| self.kept("team"))
+            .unwrap_or_else(|| {
+                let dir = self.dir.trim_end_matches('/');
+                dir.rsplit('/').next().unwrap_or(dir).to_string()
+            })
+    }
 }
 
 /// Why the service didn't say whose a token is: it turned the token down,
@@ -854,54 +886,85 @@ impl Connections {
     }
 
     /// `person`'s connections of `c` that sign in on app `client_id`, at any
-    /// level, each with the tier it is kept at.
-    fn app_users(&self, c: &Connector, client_id: &str, person: &str) -> Vec<(Conn, VaultSource)> {
+    /// level, those of agents that aren't loaded (`unloaded`, their vaults)
+    /// among them.
+    fn app_users(
+        &self,
+        c: &Connector,
+        client_id: &str,
+        person: &str,
+        unloaded: &[Arc<Vault>],
+    ) -> Vec<AppUser> {
         let mut users = Vec::new();
         for level in self.levels() {
             for (key, tier) in self.instances(c, &level, person) {
+                let Ok(vault) = self.vault_at(tier, &level) else {
+                    continue;
+                };
+                let dir = key_at(tier, person, &c.at(&key, ""));
                 let conn = Conn {
                     level: level.clone(),
                     key,
                 };
-                if self.app_id(c, &conn, person).as_deref() == Some(client_id) {
-                    users.push((conn, tier));
+                users.push(AppUser {
+                    conn: Some(conn),
+                    vault,
+                    dir,
+                });
+            }
+        }
+        users.retain(|user| user.kept("client_id").as_deref() == Some(client_id));
+        // One an earlier Desk signed in may say no app: it is on the hub's.
+        let hubs = self
+            .global
+            .as_ref()
+            .and_then(|global| global.get(super::slack::HUB_APP[0]));
+        let theirs = format!("users/{person}/");
+        for vault in unloaded {
+            for dir in super::slack::slack_connections(vault) {
+                if dir.starts_with("users/") && !dir.starts_with(&theirs) {
+                    continue;
+                }
+                let user = AppUser {
+                    conn: None,
+                    vault: Arc::clone(vault),
+                    dir,
+                };
+                let app = user.kept("client_id").or_else(|| hubs.clone());
+                if app.as_deref() == Some(client_id) {
+                    users.push(user);
                 }
             }
         }
         users
     }
 
-    /// The name of a connection of `c` that signs in on app `client_id`,
-    /// unless one that does `is` the workspace meant: an app is one
-    /// workspace's, at however many levels that one is connected.
+    /// A connection of `c` that signs in on app `client_id`, unless one that
+    /// does `is` the workspace meant: an app is one workspace's, at however
+    /// many levels that one is connected.
     fn app_of_another(
         &self,
         c: &Connector,
         client_id: &str,
         person: &str,
-        is: impl Fn(&Conn, VaultSource) -> bool,
-    ) -> Option<String> {
-        let users = self.app_users(c, client_id, person);
-        if users.iter().any(|(conn, tier)| is(conn, *tier)) {
-            return None;
+        unloaded: &[Arc<Vault>],
+        is: impl Fn(&AppUser) -> bool,
+    ) -> Option<AppUser> {
+        let users = self.app_users(c, client_id, person, unloaded);
+        match users.iter().any(is) {
+            true => None,
+            false => users.into_iter().next(),
         }
-        let (conn, tier) = users.into_iter().next()?;
-        let (name, _) = self.named_at(c, &conn.level, &conn.key, tier, person);
-        Some(name.unwrap_or(conn.key))
     }
 
-    /// What connection `conn` of `c`, kept at `tier`, keeps at `sub`.
-    fn kept_at(
-        &self,
-        c: &Connector,
-        conn: &Conn,
-        tier: VaultSource,
-        person: &str,
-        sub: &str,
-    ) -> Option<String> {
-        self.vault_at(tier, &conn.level)
-            .ok()?
-            .get(&key_at(tier, person, &c.at(&conn.key, sub)))
+    /// Sees what other hubs on these vaults changed.
+    fn sync_vaults(&self) -> eyre::Result<()> {
+        let agents = self.agents.all().into_iter().filter_map(|a| a.vault);
+        self.global
+            .iter()
+            .cloned()
+            .chain(agents)
+            .try_for_each(|vault| vault.sync())
     }
 
     /// Keeps the person's own app for `id`, hub-wide where the adapter
@@ -1009,7 +1072,8 @@ impl Connections {
                     level: level.clone(),
                     key: key.clone(),
                 });
-                self.app_for(person, c, app, own.as_ref(), name.as_deref(), given)?
+                self.app_for(person, c, app, own.as_ref(), name.as_deref(), given)
+                    .await?
             }
             false => match self.app_state(c) {
                 Some(AppState::Moved) => return Err(Refusal::Invalid(moved(c, &redirect))),
@@ -1059,7 +1123,7 @@ impl Connections {
     /// one `given` for it, or, approving connection `own` again, the one it
     /// keeps. A given app another workspace signs in on is refused, for
     /// `own` as for a new one (called `name`, if it has a name yet).
-    fn app_for(
+    async fn app_for(
         &self,
         person: &str,
         c: &Connector,
@@ -1086,24 +1150,25 @@ impl Connections {
             given.client_id.expose_secret(),
             given.client_secret.expose_secret(),
         )?;
-        let kept = |conn: &Conn, tier, sub: &str| self.kept_at(c, conn, tier, person, sub);
+        let unloaded = self
+            .agents
+            .unloaded_vaults()
+            .await
+            .map_err(Refusal::Unavailable)?;
         let account = own.and_then(|own| {
             let tier = self.held_at(c, &own.level, &own.key, person)?;
-            kept(own, tier, app.identity)
+            let vault = self.vault_at(tier, &own.level).ok()?;
+            vault.get(&key_at(tier, person, &c.at(&own.key, app.identity)))
         });
-        let other = self.app_of_another(c, &creds.id, person, |conn, tier| match own {
+        let other = self.app_of_another(c, &creds.id, person, &unloaded, |user| match own {
             Some(own) => {
-                conn == own || (account.is_some() && kept(conn, tier, app.identity) == account)
+                user.conn.as_ref() == Some(own)
+                    || (account.is_some() && user.kept(app.identity) == account)
             }
-            None => name.is_some_and(|name| {
-                [catalog::LABEL, "team"]
-                    .iter()
-                    .filter_map(|sub| kept(conn, tier, sub))
-                    .any(|n| same_name(&n, name))
-            }),
+            None => name.is_some_and(|name| user.called(name)),
         });
         match other {
-            Some(other) => Err(Refusal::Invalid(app.anothers_app(&other))),
+            Some(other) => Err(Refusal::Invalid(app.anothers_app(&other.name()))),
             None => Ok(creds),
         }
     }
@@ -1223,19 +1288,22 @@ impl Connections {
             Ok(grant) => grant,
             Err(said) => return self.sign_in_failed(&p.flow, said).await,
         };
+        // Until this one is kept, no other sign-in is checked: each sees the
+        // app the one before it kept.
+        let one = match app.per_connection() {
+            true => Some(self.migrating.lock().await),
+            false => None,
+        };
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
         }
-        // An app may open more than its own workspace (one that was
-        // distributed does): another's is never kept with this one.
+        // And what another hub on these vaults kept.
         if app.per_connection() {
-            let other = self.app_of_another(c, &p.creds.id, &f.person, |conn, tier| {
-                let (level, key) = (&conn.level, conn.key.as_str());
-                self.is_account(c, app, level, key, tier, &f.person, &account)
-                    .unwrap_or(f.again && *level == f.level && Some(key) == f.key.as_deref())
-            });
-            if let Some(other) = other {
-                return self.sign_in_failed(&p.flow, app.anothers_app(&other)).await;
+            if let Err(e) = self.sync_vaults() {
+                error!(connector = c.id, error = %format!("{e:#}"), "the vaults couldn't be read before keeping a sign-in");
+                return self
+                    .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
+                    .await;
             }
         }
         let (conn, again) = match (f.again, f.key.clone()) {
@@ -1326,6 +1394,38 @@ impl Connections {
                 }
             },
         };
+        // An app may open more than its own workspace (one that was
+        // distributed does): another's is never kept with this one. One this
+        // workspace keeps already is its own.
+        let its_own =
+            again && self.app_id(c, &conn, &f.person).as_deref() == Some(p.creds.id.as_str());
+        if app.per_connection() && !its_own {
+            let unloaded = match self.agents.unloaded_vaults().await {
+                Ok(unloaded) => unloaded,
+                Err(said) => return self.sign_in_failed(&p.flow, said).await,
+            };
+            let other =
+                self.app_of_another(c, &p.creds.id, &f.person, &unloaded, |user| {
+                    match user.kept(app.identity) {
+                        Some(kept) => kept.eq_ignore_ascii_case(&account.identity),
+                        None => {
+                            f.again
+                                && user.conn.as_ref().is_some_and(|own| {
+                                    own.level == f.level && Some(&own.key) == f.key.as_ref()
+                                })
+                        }
+                    }
+                });
+            if let Some(other) = other {
+                // The person named that workspace, then picked another on
+                // the service's page.
+                let said = match f.name.as_deref().is_some_and(|name| other.called(name)) {
+                    true => app.not_this(&account.name, &other.name()),
+                    false => app.anothers_app(&other.name()),
+                };
+                return self.sign_in_failed(&p.flow, said).await;
+            }
+        }
         let refreshed = again && !f.again;
         let key = conn.key.clone();
         let tier = match again {
@@ -1363,6 +1463,7 @@ impl Connections {
                 .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
                 .await;
         }
+        drop(one);
         // A sign-in through this address worked: the app has it.
         if app.kind == Kind::FreeAgent {
             let path = app.client_path("redirect_uri");

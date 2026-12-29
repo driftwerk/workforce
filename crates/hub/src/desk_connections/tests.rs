@@ -140,12 +140,21 @@ struct Crew {
     watches: Mutex<BTreeMap<String, bool>>,
     /// Each agent's `config.toml`, as the hub's write keeps it.
     configs: Mutex<HashMap<String, String>>,
+    /// The vaults of agents that aren't loaded, and which can't be read.
+    unloaded: Mutex<Vec<Arc<Vault>>>,
+    unread: Mutex<Option<String>>,
 }
 
 #[async_trait]
 impl Agents for Crew {
     fn all(&self) -> Vec<Agent> {
         self.agents.lock().unwrap().clone()
+    }
+    async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        match self.unread.lock().unwrap().clone() {
+            Some(said) => Err(said),
+            None => Ok(self.unloaded.lock().unwrap().clone()),
+        }
     }
     async fn reload(&self, agent: &str, connector: &str, person: &str) {
         assert_eq!(person, SARAH);
@@ -4270,8 +4279,155 @@ mod setups {
             .await
             .unwrap();
         let said = approves(&h, &again, "harbor").await.unwrap_err();
-        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert!(said.contains("choose the Acme workspace"), "{said}");
         assert_eq!(kept(&h), before);
+        // Approved again from its card, the same.
+        let again =
+            h.c.approve_again(SARAH, "slack", "all~~default")
+                .await
+                .unwrap();
+        let said = finishes(&h, &again, "harbor").await.unwrap_err();
+        assert!(said.contains("choose the Acme workspace"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Ben, who isn't loaded: only what his vault keeps can be read.
+    fn unload_ben(h: &Hub) {
+        h.crew.agents.lock().unwrap().retain(|a| a.id != "ben");
+        h.crew.unloaded.lock().unwrap().push(Arc::clone(&h.ben));
+    }
+
+    /// Harbor, signed in to for Ben alone, on app `client_id` when it says.
+    fn harbor_is_bens(h: &Hub, client_id: Option<&str>) {
+        for (sub, value) in [
+            ("user_token", Some("xoxp-harbor")),
+            ("team", Some("Harbor")),
+            ("team_id", Some("T0HARBOR")),
+            ("label", Some("Harbor")),
+            ("client_id", client_id),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/harbor/{sub}"));
+            if let Some(value) = value {
+                h.ben.set(&path, value).unwrap();
+            }
+        }
+    }
+
+    /// An app a workspace of an agent that isn't loaded signs in on is no
+    /// other workspace's: at the start, and where that agent stopped since.
+    /// The same workspace may still be on it for another agent.
+    #[tokio::test]
+    async fn a_slack_app_of_an_agent_that_isnt_loaded_is_never_anothers() {
+        let (h, _s) = setups().await;
+        harbor_is_bens(&h, Some(OPEN_APP.0));
+        unload_ben(&h);
+        let before = kept(&h);
+        let said = adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap_err();
+        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+
+        h.crew.unloaded.lock().unwrap().clear();
+        let started =
+            h.c.start_on(
+                SARAH,
+                "slack",
+                Some("Acme"),
+                "all",
+                None,
+                Some(app::AppKeys {
+                    client_id: Secret::new(OPEN_APP.0.into()),
+                    client_secret: Secret::new(OPEN_APP.1.into()),
+                }),
+            )
+            .await
+            .unwrap();
+        h.crew.unloaded.lock().unwrap().push(Arc::clone(&h.ben));
+        let said = finishes(&h, &started, "acme").await.unwrap_err();
+        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert_eq!(kept(&h), before);
+
+        adds(&h, Some("Harbor"), OPEN_APP, "harbor").await.unwrap();
+        assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
+    }
+
+    /// A workspace of an agent that isn't loaded that says no app is on the
+    /// one the hub kept for them all: that one is no new workspace's.
+    #[tokio::test]
+    async fn the_hubs_slack_app_is_an_unloaded_agents_that_says_none() {
+        let (h, _s) = setups().await;
+        harbor_is_bens(&h, None);
+        unload_ben(&h);
+        // Allan's vault isn't open, so the hub's app stays.
+        h.crew.agents.lock().unwrap()[0].vault = None;
+        keep_hub_app(&h, OPEN_APP);
+        let said = adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap_err();
+        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+    }
+
+    /// Where an agent's connections can't be read, whose an app is isn't
+    /// known: a new workspace waits, and one on its own app goes on.
+    #[tokio::test]
+    async fn a_new_slack_app_waits_while_an_agents_connections_cant_be_read() {
+        let (h, _s) = setups().await;
+        adds(&h, Some("Acme"), ACME_APP, "acme").await.unwrap();
+        let before = kept(&h);
+        *h.crew.unread.lock().unwrap() = Some("Ben isn't running".into());
+        let said = adds(&h, Some("Harbor"), HARBOR_APP, "harbor")
+            .await
+            .unwrap_err();
+        assert!(said.contains("Ben isn't running"), "{said}");
+        let again =
+            h.c.approve_again(SARAH, "slack", "all~~default")
+                .await
+                .unwrap();
+        finishes(&h, &again, "acme").await.unwrap();
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Two sign-ins finish at once on one app: the second waits for the
+    /// first to be kept, then sees it, though another hub on these vaults
+    /// kept it.
+    #[tokio::test]
+    async fn two_slack_sign_ins_finishing_at_once_never_keep_one_app_twice() {
+        let (h, _s) = setups().await;
+        let started =
+            h.c.start_on(
+                SARAH,
+                "slack",
+                None,
+                "all",
+                None,
+                Some(app::AppKeys {
+                    client_id: Secret::new(OPEN_APP.0.into()),
+                    client_secret: Secret::new(OPEN_APP.1.into()),
+                }),
+            )
+            .await
+            .unwrap();
+        let first = h.c.migrating.lock().await;
+        let mut second = std::pin::pin!(finishes(&h, &started, "harbor"));
+        let waited = tokio::time::timeout(Duration::from_millis(500), second.as_mut()).await;
+        assert!(waited.is_err(), "it didn't wait: {waited:?}");
+        let there = Vault::open(&h._dir.path().join("global"), "test-key").unwrap();
+        for (sub, value) in [
+            ("user_token", "xoxp-acme"),
+            ("team", "Acme"),
+            ("team_id", "T0ACME"),
+            ("label", "Acme"),
+            ("client_id", OPEN_APP.0),
+            ("client_secret", OPEN_APP.1),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/default/{sub}"));
+            there.set(&path, value).unwrap();
+        }
+        drop(first);
+        let said = second.await.unwrap_err();
+        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
+        assert!(
+            !kept(&h).values().any(|v| v == "T0HARBOR"),
+            "{:?}",
+            kept(&h).keys()
+        );
     }
 
     /// The same workspace, connected for one agent and then another, is on
@@ -4438,6 +4594,103 @@ mod setups {
         there.sync().unwrap();
         assert!(keys(&there).is_empty(), "{:?}", keys(&there));
         assert!(!has_hub_app(&h));
+    }
+
+    /// The undo alone: another hub removes the workspace after this one read
+    /// it, so the app just copied to it is taken back out. One still there
+    /// keeps its app.
+    #[tokio::test]
+    async fn a_slack_app_copied_to_a_workspace_just_removed_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Vault::open(&dir.path().join("v"), "test-key").unwrap();
+        let (here, there) = (open(), open());
+        let at = |key: &str| mine(&format!("skills/slack/workspaces/{key}/"));
+        let token = |key: &str| format!("{}user_token", at(key));
+        for key in ["acme", "harbor"] {
+            here.set(&token(key), "xoxp-1").unwrap();
+        }
+        let gone = token("acme");
+        there
+            .apply(&[VaultOp::Delete { path: &gone }], VaultActor::User(SARAH))
+            .unwrap();
+        assert!(here.get(&gone).is_some(), "not seen here yet");
+        for key in ["acme", "harbor"] {
+            Connections::give_app(&here, &at(key), ACME_APP.0, ACME_APP.1, SARAH).unwrap();
+        }
+        there.sync().unwrap();
+        assert_eq!(app_of(&there, "acme"), (None, None));
+        assert_eq!(app_of(&there, "harbor"), whole(ACME_APP));
+    }
+
+    /// A vault that takes no writes keeps the hub's app where it is, and
+    /// the next run finishes the move.
+    #[tokio::test]
+    async fn the_hubs_slack_app_stays_when_a_copy_of_it_fails() {
+        let (h, _s) = setups().await;
+        acme_on_the_hubs_app(&h);
+        for (sub, value) in [("user_token", "xoxp-acme"), ("label", "Acme")] {
+            let path = mine(&format!("skills/slack/workspaces/acme/{sub}"));
+            h.ben.set(&path, value).unwrap();
+        }
+        // What `workforce vault migrate` leaves beside a file it moves.
+        let frozen = h._dir.path().join("ben.frozen");
+        std::fs::write(&frozen, "{}").unwrap();
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.ben, "acme"), (None, None));
+        assert!(has_hub_app(&h));
+        std::fs::remove_file(&frozen).unwrap();
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.ben, "acme"), whole(ACME_APP));
+        assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
+        assert!(!has_hub_app(&h));
+    }
+
+    /// The hub's own answer: an agent still starting or that failed to load
+    /// is one not looked into, and its vault is read as it is, making none.
+    #[tokio::test]
+    async fn the_hub_knows_and_reads_the_agents_that_arent_loaded() {
+        use workforce_common::settings::{AgentConfig, WorkforceConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        let agent = |id: &str| AgentConfig {
+            id: id.into(),
+            name: Some(format!("Agent {id}")),
+            workspace: Some(dir.path().join(id).to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (ben, eve) = (agent("ben"), agent("eve"));
+        let token = mine("skills/slack/workspaces/harbor/user_token");
+        {
+            let mut config = config.clone();
+            config.agents = vec![ben.clone()];
+            let vault = crate::vault::open_configured_agent(&config, "ben")
+                .await
+                .unwrap()
+                .unwrap();
+            vault.set(&token, "xoxp-harbor").unwrap();
+        }
+        let state = crate::remote_mcp::testing::fixture(false).state;
+        let agents = Registry(Arc::clone(&state), config);
+        assert!(agents.complete());
+
+        state.registry.begin_loading(&ben);
+        assert!(!agents.complete(), "still starting");
+        state.registry.load_failed(&ben, "broken".into());
+        assert!(!agents.complete(), "failed to load");
+        // One with no vault yet holds nothing, and gets none by being read.
+        state.registry.begin_loading(&eve);
+        let vaults = agents.unloaded_vaults().await.unwrap();
+        assert_eq!(vaults.len(), 1);
+        assert_eq!(vaults[0].get(&token).as_deref(), Some("xoxp-harbor"));
+        assert!(!dir.path().join("eve/vault.enc").exists());
+
+        std::fs::write(dir.path().join("ben/vault.enc"), "not a vault").unwrap();
+        let said = agents.unloaded_vaults().await.map(|_| ()).unwrap_err();
+        assert!(said.contains("Agent ben isn't running"), "{said}");
+
+        state.registry.retain_unloaded(|_| false);
+        assert!(agents.complete());
     }
 
     /// Acme as an earlier Desk kept it: signed in to on the one Slack app

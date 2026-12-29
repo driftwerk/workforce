@@ -16,7 +16,7 @@ use super::{key_at, per_user, Conn, Connections};
 use crate::vault::{Vault, VaultOp};
 
 /// Where an earlier Desk kept its one Slack app, for the whole hub.
-const HUB_APP: [&str; 2] = [
+pub(super) const HUB_APP: [&str; 2] = [
     "skills/slack/oauth_client/client_id",
     "skills/slack/oauth_client/client_secret",
 ];
@@ -47,7 +47,7 @@ fn slack() -> &'static Connector {
 
 /// Where each Slack connection in `vault` is kept, anyone's:
 /// `users/sarah/skills/slack/workspaces/acme/`.
-fn slack_connections(vault: &Vault) -> Vec<String> {
+pub(super) fn slack_connections(vault: &Vault) -> Vec<String> {
     let c = slack();
     let prefix = c.prefix.unwrap_or_default();
     vault
@@ -124,7 +124,6 @@ impl Connections {
         let [Some(id), Some(secret)] = HUB_APP.map(|path| global.get_entry(path)) else {
             return Ok(());
         };
-        let actor = || VaultActor::User(person);
         for vault in vaults {
             for dir in slack_connections(vault) {
                 let (id_at, secret_at) = (format!("{dir}client_id"), format!("{dir}client_secret"));
@@ -141,28 +140,41 @@ impl Connections {
                 if has_it {
                     continue;
                 }
-                let own = [
-                    VaultOp::Set {
-                        path: &id_at,
-                        value: &id.value,
-                    },
-                    VaultOp::Set {
-                        path: &secret_at,
-                        value: &secret.value,
-                    },
-                ];
-                vault.apply(&own, actor())?;
-                // Another hub may have removed this workspace since it was
-                // read: its app doesn't come back without it.
-                vault.sync()?;
-                if vault
-                    .get(&format!("{dir}{}", slack().primary_sub))
-                    .is_none()
-                {
-                    let gone = [&id_at, &secret_at].map(|path| VaultOp::Delete { path });
-                    vault.apply(&gone, actor())?;
-                }
+                Self::give_app(vault, &dir, &id.value, &secret.value, person)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Keeps the app `id` and `secret` with the connection at `dir` of
+    /// `vault`. Another hub may have removed that workspace since it was
+    /// read: its app doesn't come back without it.
+    pub(super) fn give_app(
+        vault: &Vault,
+        dir: &str,
+        id: &str,
+        secret: &str,
+        person: &str,
+    ) -> eyre::Result<()> {
+        let (id_at, secret_at) = (format!("{dir}client_id"), format!("{dir}client_secret"));
+        let own = [
+            VaultOp::Set {
+                path: &id_at,
+                value: id,
+            },
+            VaultOp::Set {
+                path: &secret_at,
+                value: secret,
+            },
+        ];
+        vault.apply(&own, VaultActor::User(person))?;
+        vault.sync()?;
+        if vault
+            .get(&format!("{dir}{}", slack().primary_sub))
+            .is_none()
+        {
+            let gone = [&id_at, &secret_at].map(|path| VaultOp::Delete { path });
+            vault.apply(&gone, VaultActor::User(person))?;
         }
         Ok(())
     }

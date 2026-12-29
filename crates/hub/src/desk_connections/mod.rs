@@ -192,6 +192,11 @@ pub trait Agents: Send + Sync {
     fn complete(&self) -> bool {
         self.all().iter().all(|a| a.vault.is_some())
     }
+    /// The vaults of the agents that aren't loaded, to read only: what they
+    /// keep as of now. In words, which one couldn't be read.
+    async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        Ok(Vec::new())
+    }
     /// Loads `connector` again for `agent`, as `person`, so an adapter that
     /// copied its keys when it loaded (Email) uses what is kept now.
     async fn reload(&self, _agent: &str, _connector: &str, _person: &str) {}
@@ -569,7 +574,8 @@ pub struct Connections {
     /// instance the service redirects back to.
     pending: SignInStates<app::Pending>,
     /// Held while flat connections are moved, so two requests never move
-    /// one twice.
+    /// one twice, and while a sign-in on an app of its own is checked and
+    /// kept, so two never keep one app for two workspaces.
     migrating: tokio::sync::Mutex<()>,
 }
 
@@ -2505,13 +2511,37 @@ pub fn installed() -> Option<Arc<Connections>> {
     INSTALLED.get().cloned()
 }
 
-/// The hub's agents, from its registry.
-struct Registry(Arc<GatewayState>);
+/// The hub's agents, from its registry, and the config it started with:
+/// where each agent's vault is.
+struct Registry(
+    Arc<GatewayState>,
+    workforce_common::settings::WorkforceConfig,
+);
 
 #[async_trait]
 impl Agents for Registry {
     fn complete(&self) -> bool {
         self.0.registry.unloaded().is_empty() && self.all().iter().all(|a| a.vault.is_some())
+    }
+
+    async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        let mut vaults = Vec::new();
+        for agent in self.0.registry.unloaded() {
+            let id = agent.config.id.clone();
+            let name = agent.config.name.clone().unwrap_or_else(|| id.clone());
+            let mut config = self.1.clone();
+            config.agents = vec![agent.config];
+            match crate::vault::open_readers(&config, Some(&id)).await {
+                Ok((vault, _)) => vaults.extend(vault),
+                Err(e) => {
+                    warn!(agent = %id, error = %format!("{e:#}"), "the vault of an agent that isn't loaded couldn't be read");
+                    return Err(format!(
+                        "{name} isn't running and Desk couldn't read its connections, so it can't tell whether this app is another workspace's. Get {name} running, then try again."
+                    ));
+                }
+            }
+        }
+        Ok(vaults)
     }
 
     async fn reload(&self, agent: &str, connector: &str, person: &str) {
@@ -2689,7 +2719,7 @@ pub fn install(
         .get_or_init(|| {
             let connections = Connections::new(
                 state.vault.clone(),
-                Arc::new(Registry(Arc::clone(state))),
+                Arc::new(Registry(Arc::clone(state), config.clone())),
                 Arc::new(desk),
                 Services::live(),
                 config.desk.github_client_id.clone(),
