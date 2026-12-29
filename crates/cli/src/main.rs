@@ -6500,6 +6500,10 @@ rules:
                 _ = shutdown => {}
             }
             background_cancel.cancel();
+            // Tried again now, beside the wait for turns: whoever stops the
+            // hub may end it before that wait is over (Desk's helper gives
+            // it 20 seconds).
+            tokio::spawn(workforce_hub::desk_driver::save_last_changes());
 
             // Wait for in-flight turns to finish (with configurable timeout).
             // `active_runner_count` covers claimed runner slots; the in-flight

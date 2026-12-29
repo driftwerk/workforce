@@ -1238,13 +1238,15 @@ fn holder_options(desk: &workforce_common::settings::DeskConfig) -> Option<Holde
 /// How long the hub's stop waits for Desk's last changes to be written.
 const LAST_SAVES: Duration = Duration::from_secs(10);
 
-/// Waits for what Desk's sessions changed last to be written, once nothing
-/// changes them any more: what is still queued goes with the process.
+/// Has what Desk's sessions changed written, what was refused tried once
+/// more, and waits for it: as the hub's stop begins, and as its last step,
+/// when nothing changes them any more. What is still queued then goes with
+/// the process.
 pub async fn save_last_changes() {
     let Some(desk) = desk() else { return };
     if !desk.flush(LAST_SAVES).await {
         tracing::error!(
-            "stopping with changes to Desk's sessions unwritten: after the restart they may show as they were before"
+            "the hub is stopping with changes to Desk's sessions unwritten: after the restart they may show as they were before"
         );
     }
 }
@@ -1542,6 +1544,45 @@ const DESK_BODY_LIMIT: usize = 2 * 1024 * 1024;
 /// Desk's own routes with the gateway's security headers and their body limit.
 pub(crate) fn desk_api(routes: Router) -> Router {
     crate::gateway::secured(routes, DESK_BODY_LIMIT)
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod last_saves_tests {
+    use super::*;
+    use workforce_desk::crew::{Event, Kind, Party};
+    use workforce_postgres::test_support::with_test_pool;
+
+    #[tokio::test]
+    async fn the_hubs_stop_waits_for_desks_last_changes() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = crate::desk_crew::tests::desk(pool.clone(), dir.path()).await;
+            install_desk_for_test(desk.clone());
+
+            let mut client = pool.get().await.unwrap();
+            let held = client.transaction().await.unwrap();
+            held.batch_execute("LOCK TABLE activity IN EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            desk.note(Event::new(
+                Kind::Started,
+                Party::manager("sarah", "Sarah"),
+                None,
+                "said last",
+            ));
+            let saving = tokio::spawn(save_last_changes());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!saving.is_finished(), "still to be written");
+            held.commit().await.unwrap();
+            saving.await.unwrap();
+            let kept = client
+                .query("SELECT 1 FROM activity WHERE text = 'said last'", &[])
+                .await
+                .unwrap();
+            assert_eq!(kept.len(), 1);
+        })
+        .await;
+    }
 }
 
 #[cfg(test)]
