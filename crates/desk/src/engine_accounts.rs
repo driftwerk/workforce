@@ -929,6 +929,64 @@ impl Standing {
     }
 }
 
+impl Standing {
+    /// The plan limit the account may still be at `now`, so that a call on
+    /// it could be charged as extra usage: a window last read at 100%, or a
+    /// stop, until its reset has passed by [`usage::RESET_GRACE`] (the latest
+    /// it could be, when none was said). Unlike [`Self::full_by`], a call
+    /// that served, or a session started, since ends neither: extra usage
+    /// may have paid for it. A later reading with room does.
+    pub fn at_limit(&self, now: DateTime<Utc>) -> Option<Full> {
+        let since_sign_in = |at: &DateTime<Utc>| self.signed_in_at.is_none_or(|s| *at >= s);
+        let latest = |from: DateTime<Utc>, minutes: u32| {
+            from + chrono::Duration::minutes(i64::from(minutes))
+        };
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.minutes <= PLAN_WINDOW_MAX && self.read_at.as_ref().is_none_or(since_sign_in)
+            })
+            .map(|w| crate::usage::LimitWindow {
+                resets_at: w
+                    .resets_at
+                    .or_else(|| self.read_at.map(|read| latest(read, w.minutes))),
+                ..w.clone()
+            })
+            .collect();
+        // Served, and read with room in every plan window, since the stop.
+        let room_since = |hit: DateTime<Utc>| {
+            self.ok_at.is_some_and(|ok| ok > hit)
+                && self.read_at.is_some_and(|read| read > hit)
+                && !windows.is_empty()
+                && windows.iter().all(|w| w.used_percent < 100.0)
+        };
+        let hit_at = self
+            .hit_at
+            .filter(|hit| since_sign_in(hit) && !room_since(*hit));
+        let known = Standing {
+            read_at: self.read_at,
+            hit_at,
+            hit_until: self.hit_until.or_else(|| {
+                hit_at.map(|hit| latest(hit, self.hit_window.unwrap_or(PLAN_WINDOW_MAX)))
+            }),
+            hit_window: self.hit_window,
+            windows,
+            ..Default::default()
+        };
+        let full = known.full_by(now - usage::RESET_GRACE)?;
+        // Only a reset that was said is told, never the latest it could be.
+        let said = |until: &DateTime<Utc>| {
+            self.hit_until == Some(*until)
+                || self.windows.iter().any(|w| w.resets_at == Some(*until))
+        };
+        Some(Full {
+            until: full.until.filter(said),
+            ..full
+        })
+    }
+}
+
 /// How often Desk looks for logins whose plans it should read itself.
 pub const READ_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1484,6 +1542,116 @@ mod tests {
             .is_some(),
             "the reset its stop said passed"
         );
+    }
+
+    #[test]
+    fn a_login_may_be_at_its_limit_until_its_reset_or_a_reading_with_room_whatever_served_since() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let window = |used_percent, minutes, resets_at| crate::usage::LimitWindow {
+            used_percent,
+            resets_at,
+            minutes,
+        };
+        let spent = |resets_at| Standing {
+            read_at: Some(now - mins(20)),
+            windows: vec![
+                window(100.0, 300, resets_at),
+                window(40.0, 10_080, Some(now + mins(3_000))),
+            ],
+            ..Default::default()
+        };
+        let resets = now + mins(60);
+        let served = Standing {
+            ok_at: Some(now - mins(5)),
+            started_at: Some(now - mins(6)),
+            ..spent(Some(resets))
+        };
+        assert_eq!(
+            served.full_by(now),
+            None,
+            "a call served: sessions go on it"
+        );
+        assert_eq!(
+            served.at_limit(now),
+            Some(Full {
+                until: Some(resets),
+                minutes: Some(300)
+            }),
+            "extra usage may have paid for the call that served"
+        );
+        assert!(
+            spent(Some(now - chrono::Duration::seconds(30)))
+                .at_limit(now)
+                .is_some(),
+            "its reset has only just passed"
+        );
+        assert_eq!(spent(Some(now - mins(2))).at_limit(now), None, "reset");
+        assert_eq!(
+            spent(None).at_limit(now),
+            Some(Full {
+                until: None,
+                minutes: Some(300)
+            }),
+            "no reset said: none is told"
+        );
+        assert_eq!(
+            spent(None).at_limit(now + mins(300)),
+            None,
+            "no reset said: over once its length has gone by"
+        );
+        assert_eq!(
+            Standing {
+                signed_in_at: Some(now - mins(1)),
+                ..spent(Some(resets))
+            }
+            .at_limit(now),
+            None,
+            "another sign-in's reading"
+        );
+        let stopped = Standing {
+            hit_at: Some(now - mins(400)),
+            ok_at: Some(now - mins(5)),
+            ..Default::default()
+        };
+        assert_eq!(
+            stopped.at_limit(now),
+            Some(Full {
+                until: None,
+                minutes: None
+            }),
+            "a stop that said neither its window nor its reset may be the week's"
+        );
+        let until = Standing {
+            hit_until: Some(now + mins(3_000)),
+            hit_window: Some(10_080),
+            ..stopped
+        };
+        assert_eq!(
+            until.at_limit(now).and_then(|f| f.until),
+            Some(now + mins(3_000))
+        );
+        let room = Standing {
+            read_at: Some(now - mins(5)),
+            windows: vec![window(40.0, 10_080, Some(now + mins(3_000)))],
+            ..until.clone()
+        };
+        assert_eq!(
+            room.at_limit(now),
+            None,
+            "served, and read with room, since"
+        );
+        assert!(
+            Standing {
+                windows: vec![window(100.0, 10_080, Some(now + mins(3_000)))],
+                ..room
+            }
+            .at_limit(now)
+            .is_some(),
+            "served, and read as spent, since"
+        );
+        assert_eq!(until.at_limit(now + mins(3_002)), None, "its reset passed");
+        assert_eq!(Standing::default().at_limit(now), None, "nothing known");
     }
 
     #[test]

@@ -188,12 +188,40 @@ impl Desk {
     /// has room (a stop or refusal from before is over); one at its limit
     /// is marked full; one turned away is marked so until it is re-checked;
     /// one that didn't answer before a move is left out of moves for a
-    /// while.
+    /// while. One that may be at its limit ([`accounts::Standing::at_limit`])
+    /// is never called: with extra usage on, the call would be charged, and
+    /// nothing Desk has says for certain that it is off.
     pub(super) async fn read_claude(
         &self,
         side: Option<Uuid>,
         by: Probing,
     ) -> Result<Read, DeskError> {
+        let held = {
+            let mut st = self.0.state.lock();
+            let now = Utc::now();
+            let standing = Self::standing_of(&st, Self::canonical(&st, side));
+            let held = standing.at_limit(now).is_some();
+            // Not known as full (a call served since): left out of moves a
+            // while, so the next login is tried.
+            if held && by == Probing::Move && standing.full(now).is_none() {
+                let name = side
+                    .and_then(|id| st.accounts.iter().find(|a| a.id == id))
+                    .map_or_else(|| accounts::OWN_SIGN_IN.to_string(), |a| a.name.clone());
+                st.unchecked.insert(side, (Instant::now(), name));
+            }
+            held.then_some(standing.windows)
+        };
+        if let Some(windows) = held {
+            let name = match side {
+                Some(id) => self.account_on(id, Engine::Claude)?.name,
+                None => accounts::OWN_SIGN_IN.to_string(),
+            };
+            return Ok(Read {
+                name,
+                said: Probe::Full,
+                windows,
+            });
+        }
         let (name, token) = match side {
             Some(id) => {
                 let a = self.account_on(id, Engine::Claude)?;
@@ -649,7 +677,8 @@ impl Desk {
                     let mut key = Vec::new();
                     let mut parts = Vec::new();
                     for a in st.accounts.iter().filter(|a| a.engine == engine) {
-                        let full = Self::standing_of(&st, Some(a.id)).full_by(now);
+                        let standing = Self::standing_of(&st, Some(a.id));
+                        let full = standing.full_by(now).or_else(|| standing.at_limit(now));
                         // Turned away and not yet seen serving: so, until a
                         // probe or a turn on it says otherwise.
                         let (k, part) = match (st.refused.get(&a.id), full) {

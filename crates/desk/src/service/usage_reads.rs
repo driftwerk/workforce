@@ -1,16 +1,22 @@
 //! Desk reads its logins' plans itself (DW-976) with the probe a move
 //! makes ([`Desk::read_claude`]), which keeps its windows as any reading is
-//! and lifts a stop or refusal from before when it serves. A full login's
-//! probe is refused, so costs nothing: one full or stopped and unheard of
-//! for a quarter of an hour is read whoever is there, as is one never read.
-//! A probe of a login with room is a one-word call, which may start its
-//! 5-hour window, so one nearly full and unheard of for a quarter of an
-//! hour, one whose reset has passed, or one unread for half an hour is read
-//! only while Desk's window is in front of the person. This computer's
-//! Codex is read through its own `account/rateLimits/read`, which costs
-//! nothing, on the same cadence whoever is there. Reads that fail wait
-//! longer each time; Check now reads every login, a few at a time. A window
-//! past its reset is said as begun again.
+//! and lifts a stop or refusal from before when it serves. A login that may
+//! be at its limit ([`Standing::at_limit`]) is never read, Check now
+//! included: with extra usage on, the probe would be charged. It is said as
+//! last heard until its reset, or until a session on it reports room. Desk
+//! can't know this of a login never read, signed in again, or used up
+//! elsewhere since it read with room: one such read may still be charged,
+//! and shows the limit that stops the next.
+//!
+//! One never read is read whoever is there. A probe of a login with room is
+//! a one-word call, which may start its 5-hour window, so one nearly full
+//! and unheard of for a quarter of an hour, one whose reset has passed, or
+//! one unread for half an hour is read only while Desk's window is in front
+//! of the person. This computer's Codex is read through its own
+//! `account/rateLimits/read`, which costs nothing, on the same cadence
+//! whoever is there. Reads that fail wait longer each time; Check now reads
+//! every other login, a few at a time. A window past its reset is said as
+//! begun again.
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -77,7 +83,8 @@ fn standing_check(
 ) -> UsageCheck {
     let named = opening(name);
     let windows: Vec<LimitWindow> = windows.into_iter().map(|w| w.as_of(now)).collect();
-    let (state, said, until) = match (refused, standing.full_by(now)) {
+    let full = standing.full_by(now).or_else(|| standing.at_limit(now));
+    let (state, said, until) = match (refused, full) {
         (Some(why), _) => (
             CheckState::Refused,
             format!("{named} was turned away: {why}"),
@@ -277,10 +284,10 @@ impl Desk {
     }
 
     /// Whether login `of` is read now by the loop: due by what was last
-    /// heard of it ([`Standing::read_due`]), a Claude login whose probe
-    /// would serve (and so cost a call) only while Desk is in front of the
-    /// person, no session working on it, not turned away until a re-check
-    /// yet, and not waiting after failed reads.
+    /// heard of it ([`Standing::read_due`]) and not waiting after failed
+    /// reads; a Claude login never while it may be at its limit, a session
+    /// works on it or it is turned away until a re-check, and, once read,
+    /// only while Desk is in front of the person.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
         let waits = st
             .usage_tries
@@ -293,13 +300,9 @@ impl Desk {
                 ReadOf::Claude(side) => {
                     side.is_none_or(|id| !Self::refused_now(st, id, now))
                         && !Self::working_on(st, side)
-                        && due.is_some_and(|why| match why {
-                            ReadDue::Never => true,
-                            ReadDue::Full if standing.full(now).is_some() => true,
-                            ReadDue::Full | ReadDue::Limit | ReadDue::Idle => {
-                                Self::attended_now(st, now)
-                            }
-                        })
+                        && standing.at_limit(now).is_none()
+                        && due
+                            .is_some_and(|why| why == ReadDue::Never || Self::attended_now(st, now))
                 }
                 ReadOf::Codex => due.is_some(),
             }
@@ -353,7 +356,12 @@ impl Desk {
 
     /// Reads login `of`, called `name`, and keeps when, and whether it
     /// failed: a failure waits longer each time, an answer ends the wait.
+    /// A Claude login that may be at its limit isn't read: it is said as
+    /// last heard, and that it wasn't checked.
     async fn read_one(&self, of: ReadOf, name: &str) -> UsageCheck {
+        if let Some(unasked) = self.unasked(of, name) {
+            return unasked;
+        }
         let check = match of {
             ReadOf::Claude(side) => self.read_claude_check(side, name).await,
             ReadOf::Codex => self.read_codex_check().await,
@@ -374,6 +382,29 @@ impl Desk {
             tracing::info!(login = %name, failures, said = %check.said, "a login's plan couldn't be read");
         }
         check
+    }
+
+    /// How Claude login `of`, called `name`, stands as last heard, when it
+    /// may be at its limit and so isn't read.
+    fn unasked(&self, of: ReadOf, name: &str) -> Option<UsageCheck> {
+        let (now, tz) = (Utc::now(), self.timezone());
+        let st = self.0.state.lock();
+        let standing = match of {
+            ReadOf::Claude(_) => Self::standing_for(&st, of),
+            ReadOf::Codex => return None,
+        };
+        standing.at_limit(now)?;
+        let mut check = Self::as_stands(&st, of, name, now, tz);
+        check.said.push_str(
+            ". Desk didn't check it now, because at its limit a check could be charged as extra \
+             usage",
+        );
+        if let Some(read) = standing.read_at {
+            check
+                .said
+                .push_str(&format!(". Its plan was last read {}", when(read, tz)));
+        }
+        Some(check)
     }
 
     async fn read_claude_check(&self, side: Option<Uuid>, name: &str) -> UsageCheck {
@@ -652,9 +683,16 @@ mod tests {
                 now - mins(20),
             ),
         );
+        assert!(!Desk::read_due(&st, of, now), "full: nobody at Desk");
+        st.attended_at = Some(now);
         assert!(
-            Desk::read_due(&st, of, now),
-            "full: its probe is turned away, read whoever is there"
+            !Desk::read_due(&st, of, now),
+            "full: its probe could be charged, whoever is there"
+        );
+        st.standing.get_mut(&Some(id)).unwrap().ok_at = Some(now - mins(16));
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "full, a call served since: extra usage may have paid for it"
         );
         st.standing.insert(
             Some(id),
@@ -665,9 +703,10 @@ mod tests {
             },
         );
         assert!(
-            Desk::read_due(&st, of, now),
-            "stopped on its limit: read whoever is there"
+            !Desk::read_due(&st, of, now),
+            "stopped on its limit: its probe could be charged, whoever is there"
         );
+        st.attended_at = None;
         st.codex = read_as(
             vec![window(40.0, 300, Some(now + mins(120)))],
             now - mins(40),
