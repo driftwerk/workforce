@@ -131,9 +131,8 @@ struct Tried {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Untold {
     /// It waits on the person: something they are asked about it is open,
-    /// or they drive it; or on Desk reading what Act fully spent today, just
-    /// started or while that can't be read. However long that takes, no try
-    /// is spent on it.
+    /// or they drive it; or on Act fully, chosen, being in force again.
+    /// However long that takes, no try is spent on it.
     Person(&'static str),
     /// It couldn't be: tried again a few times ([`RECORD_TRIES`]).
     Failed(String),
@@ -1640,16 +1639,16 @@ impl CrewHub {
         work: Uuid,
     ) -> Result<bool, Untold> {
         let boss = service.agent_id.as_str();
-        Ok(self.full_now(boss, o)? && self.is_open(work) && self.runs(work, boss))
+        Ok(self.is_open(work) && self.runs(work, boss) && self.full_now(boss, o)?)
     }
 
-    /// Whether `boss` is at Act fully now. Not known until today's spend is
-    /// read, just started or after that failed: what depends on it waits, as
-    /// it would be said wrong, or not at all.
+    /// Whether `boss` is at Act fully now. Chosen but not in force, as
+    /// today's spend isn't read yet or its budget is spent, what depends on
+    /// it waits: it would be said wrong, or not at all.
     fn full_now(&self, boss: &str, o: &Oversight) -> Result<bool, Untold> {
         match self.level_now(boss, o) {
             (Level::Full, _) => Ok(true),
-            (_, Some(why)) if why == FULL_SPEND_UNREAD => Err(Untold::Person(FULL_SPEND_UNREAD)),
+            (_, Some(_)) => Err(Untold::Person("Act fully isn't in force now")),
             _ => Ok(false),
         }
     }
@@ -2080,7 +2079,7 @@ impl CrewHub {
             Some((_, o)) => self.full_now(&boss, &o),
             None => Ok(false),
         };
-        // Not known yet: a later look says it.
+        // Not in force now: a later look says it.
         let Ok(full) = full else {
             return;
         };
@@ -2127,9 +2126,13 @@ impl CrewHub {
         let (service, o) = self
             .overseer_named(&c.boss)
             .ok_or_else(|| "its boss isn't running here".to_string())?;
-        let merging = match self.full_now(&c.boss, &o)? {
-            true => Some(self.desk.merging(h.session, &c.boss).await),
-            false => None,
+        let merging = match self.level_now(&c.boss, &o) {
+            (Level::Full, _) => Some(self.desk.merging(h.session, &c.boss).await),
+            // Its budget spent, it is told at once all the same: it may go on.
+            (_, Some(why)) if why == FULL_SPEND_UNREAD => {
+                return Err(Untold::Person(FULL_SPEND_UNREAD));
+            }
+            _ => None,
         };
         // Held again since on something else, or `h` couldn't be read.
         if merging == Some(Merging::Held) {

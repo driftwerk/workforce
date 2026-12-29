@@ -1040,3 +1040,43 @@ async fn what_depends_on_act_fully_waits_until_todays_spend_is_read() {
     })
     .await;
 }
+
+/// VEL-88: on a day Act fully's budget is spent, a clean review and a hold
+/// nothing asks about wait until it is in force again, rather than being
+/// dropped, or said wrong; a hold that is over is told at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_depends_on_act_fully_waits_while_its_budget_is_spent() {
+    use super::super::plan_watch::Untold;
+    use workforce_desk::plan::PrRef;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let full = format!(
+            "{}[oversight.full]\nanywhere = true\nbudget_usd_per_day = 200\n",
+            conversing("full", ACTS)
+        );
+        let b = Boss::stopped(&base, pool, store, &full).await;
+        b.open_dm();
+        let web = new_session(&b.d, &base, "web").await.id;
+        let h = held_unasked(&b, web, "Releases need my OK").await;
+        b.crew.pin_spent_today("desk", 500.0);
+        let (service, o) = b.crew.overseer_named("desk").unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        let told = b.crew.clean_told(&service, &o, web, &pr, "abc").await;
+        assert!(matches!(told, Err(Untold::Person(_))), "{told:?}");
+        b.crew.sweep_holds().await;
+        assert_eq!(todos_about(&b, web).await.len(), 0, "a later day's");
+        let over = b.crew.hold_over_said(&h).await;
+        assert!(!matches!(over, Err(Untold::Person(_))), "{over:?}");
+
+        b.crew.pin_spent_today("desk", 0.0);
+        b.crew.sweep_holds().await;
+        let raised = todos_about(&b, web).await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(
+            raised[0].1.contains("Have your boss ask you again"),
+            "{raised:?}"
+        );
+    })
+    .await;
+}
