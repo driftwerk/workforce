@@ -521,7 +521,7 @@ Make video with ByteDance's Seedance, on your own accounts: from words, from the
 
 A video takes minutes, so it is a job. It arrives in the conversation by itself, and goes on when the turn is stopped or the hub restarts. Jobs are kept in Postgres; a hub without it starts none. One made with `deliver: false` isn't shown: `seedance.status` gives its artifact id, for `compose_video` and the other video tools.
 
-A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day unless repeated with `again: true`. A finished video is brought in at up to 256 MB. One that can't be, or that can't be reached before ByteDance lets it go (a day after it is made), is reported as made and probably charged for.
+A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day, naming the job; nothing the agent can pass gets past that. A finished video is brought in at up to 256 MB. One that can't be, or that can't be reached before ByteDance lets it go (a day after it is made), is reported as made and probably charged for.
 
 Seedance uses the same kind of key as Seedream below. Activate each model in the console first; the 2.x models also need a balance or plan there. Working from an existing video, which Seedance only takes by public address, isn't offered.
 

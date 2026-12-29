@@ -384,7 +384,7 @@ impl PgMediaStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::Future;
 
     use workforce_postgres::test_support::with_test_pool;
@@ -393,7 +393,9 @@ mod tests {
 
     const LEASE: Duration = Duration::from_secs(660);
 
-    async fn stored<F: Future<Output = ()>>(test: impl FnOnce(PgMediaStore, PgMediaStore) -> F) {
+    pub(crate) async fn stored<F: Future<Output = ()>>(
+        test: impl FnOnce(PgMediaStore, PgMediaStore) -> F,
+    ) {
         with_test_pool(PgMediaStore::build_pool, |pool| async move {
             let one = PgMediaStore::with_pool(pool.clone()).await.unwrap();
             let two = PgMediaStore::with_pool(pool).await.unwrap();
@@ -402,7 +404,7 @@ mod tests {
         .await;
     }
 
-    fn asked(print: &str) -> NewJob {
+    pub(crate) fn asked(print: &str) -> NewJob {
         NewJob {
             person: "robin".into(),
             agent: "director".into(),
@@ -422,14 +424,14 @@ mod tests {
         }
     }
 
-    async fn begun(store: &PgMediaStore, print: &str) -> Begun {
+    pub(crate) async fn begun(store: &PgMediaStore, print: &str) -> Begun {
         match store.begin(&asked(print)).await.unwrap() {
             Down::Ours(begun) => begun,
             before => panic!("{before:?}"),
         }
     }
 
-    async fn is_held_back(store: &PgMediaStore, print: &str) -> bool {
+    pub(crate) async fn is_held_back(store: &PgMediaStore, print: &str) -> bool {
         matches!(
             store.begin(&asked(print)).await.unwrap(),
             Down::Before { .. }
@@ -437,7 +439,7 @@ mod tests {
     }
 
     /// As if `hours` had gone by for every job, its leases too.
-    async fn pass(store: &PgMediaStore, hours: i32) {
+    pub(crate) async fn pass(store: &PgMediaStore, hours: i32) {
         let conn = store.pool.get().await.unwrap();
         conn.execute(
             "UPDATE video_jobs SET created_at = created_at - make_interval(hours => $1), \
@@ -456,7 +458,7 @@ mod tests {
         due.remove(0)
     }
 
-    async fn standing(store: &PgMediaStore, id: Uuid) -> Standing {
+    pub(crate) async fn standing(store: &PgMediaStore, id: Uuid) -> Standing {
         let standing = store.standing(id, "robin", "director").await.unwrap();
         standing.expect("the job is kept")
     }
