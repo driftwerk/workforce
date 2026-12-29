@@ -5,9 +5,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
 use workforce_agent::tools::image_gen::parse_generated_images;
 use workforce_agent::tools::ToolResult;
+use workforce_agent::turn_journal::ToolCall;
 
 use super::*;
 use crate::adapters::media::account::Net;
+use crate::adapters::media::ledger::{OnDisk, LEDGER};
 use crate::adapters::media::stage::stage;
 use crate::adapters::media::tools::{tool_names, MediaSkill};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
@@ -20,6 +22,7 @@ struct Fake {
     server: MockServer,
     skill: MediaSkill,
     agent: String,
+    paid: tempfile::TempDir,
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -52,6 +55,7 @@ impl Fake {
             skill: MediaSkill::with_store(&CONNECTOR, store, None, net),
             server,
             agent: fresh_agent_id("seedream"),
+            paid: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -68,6 +72,7 @@ impl Fake {
         let tools = self.skill.tools();
         let tool = tools.iter().find(|t| t.name() == tool).unwrap();
         let run = CURRENT_USER_ID.scope("robin".to_string(), tool.execute(input));
+        let run = LEDGER.scope(std::sync::Arc::new(OnDisk::at(self.paid.path())), run);
         CURRENT_AGENT_ID
             .scope(self.agent.clone(), run)
             .await
@@ -204,7 +209,7 @@ async fn a_set_keeps_what_was_made_and_says_what_was_not() {
     let url = |n: u8| json!({ "url": format!("{}/files/{n}", f.server.uri()) });
     let answer = json!({ "data": [
         url(1),
-        { "error": { "code": "OutputImageSensitiveContentDetected", "message": "not allowed" } },
+        { "error": { "code": "OutputImageSensitiveContentDetected", "message": format!("not allowed: {ONE}") } },
         url(2),
         url(3),
     ]});
@@ -217,6 +222,11 @@ async fn a_set_keeps_what_was_made_and_says_what_was_not() {
     assert_eq!(parse_generated_images(&done.output).len(), 2);
     let missing = done.output["not_made"].to_string();
     assert_eq!(done.output["not_made"].as_array().unwrap().len(), 2);
+    assert!(missing.contains("not allowed") && !missing.contains(ONE));
+    for why in done.output["not_made"].as_array().unwrap() {
+        let why = why.as_str().unwrap();
+        assert!(why.contains("EXTERNAL_UNTRUSTED_CONTENT"), "{why}");
+    }
     assert!(
         !missing.contains("/files/"),
         "no address is shown: {missing}"
@@ -260,4 +270,23 @@ async fn a_server_error_is_never_sent_again_by_itself() {
     f.answers(ResponseTemplate::new(500), 1).await;
     assert!(error(&f.call("seedream.image", ask()).await).contains("may have been made"));
     assert!(error(&f.call("seedream.image", ask()).await).contains("wasn't sent again"));
+}
+
+/// Codex waits ten minutes for a coding round's call: enough for one image,
+/// and not for a set.
+#[tokio::test]
+async fn a_set_is_not_sent_for_a_caller_that_gives_up_before_it_could_be_made() {
+    let f = Fake::new().await;
+    f.answers(made(&[PNG]), 1).await;
+    let within = |input: Value| {
+        ToolCall::new(None, input.clone())
+            .given_up_after(Duration::from_secs(600))
+            .scope(f.call("seedream.image", input))
+    };
+    let mut set = ask();
+    set["set"] = json!(4);
+    let refused = within(set).await;
+    assert!(error(&refused).contains("nothing was sent"));
+    let one = within(ask()).await;
+    assert!(one.success, "{:?}", one.error);
 }

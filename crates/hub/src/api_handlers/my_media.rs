@@ -182,18 +182,34 @@ impl Mine<'_> {
             refuse(StatusCode::UNPROCESSABLE_ENTITY, why)
         })?;
 
-        // Its region is written only once the name is ours: another request
-        // may have kept one of this name meanwhile.
-        let held = self.write(&[VaultOp::Insert {
+        // The key and its region in one write, so neither is ever kept
+        // without the other. Neither replaces one that is there: another
+        // request may have kept an account of this name meanwhile.
+        let region_at = self.at(service, name, "region");
+        let mut ops = vec![VaultOp::Insert {
             path: &key_at,
             value: key,
-        }])?;
-        if held.contains(&true) {
+        }];
+        if service.hosts.len() > 1 {
+            ops.push(VaultOp::Insert {
+                path: &region_at,
+                value: access.region(),
+            });
+        }
+        let held = self.write(&ops)?;
+        if held[0] {
             return Err(taken());
         }
-        if let Some(value) = region {
-            let path = self.at(service, name, "region");
-            self.write(&[VaultOp::Set { path: &path, value }])?;
+        if held[1..].contains(&true) {
+            // A region left there without a key. The name is ours now.
+            let set = [VaultOp::Set {
+                path: &region_at,
+                value: access.region(),
+            }];
+            if let Err(e) = self.write(&set) {
+                self.remove(id, name)?;
+                return Err(e);
+            }
         }
         Ok(Added {
             name: name.to_string(),
@@ -463,6 +479,40 @@ mod tests {
         assert!(f.of("bob").accounts(service).is_empty());
         let shown = serde_json::to_string(&ann.connectors()).unwrap();
         assert!(!shown.contains(ONE) && !shown.contains(TWO), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn an_account_and_its_region_are_kept_together() {
+        let f = Fake::new().await;
+        Mock::given(path("/v1/user/subscription"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tier": "pro" })))
+            .mount(&f.server)
+            .await;
+        let ann = f.of("ann");
+        let at = |field: &str| {
+            let path = format!("users/ann/skills/elevenlabs/workspaces/studio/{field}");
+            f.vault.get(&path)
+        };
+        // A region an earlier account left behind is not this one's.
+        let left = "users/ann/skills/elevenlabs/workspaces/studio/region";
+        f.vault.set(left, "sg").unwrap();
+        ann.add("elevenlabs", &new("studio", ONE)).await.unwrap();
+        assert_eq!(at("api_key").as_deref(), Some(ONE));
+        assert_eq!(at("region").as_deref(), Some("global"));
+
+        // A second of that name changes neither.
+        let abroad = AddAccount {
+            region: Some("EU".into()),
+            ..new("studio", TWO)
+        };
+        let (status, _) = ann.add("elevenlabs", &abroad).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(at("api_key").as_deref(), Some(ONE));
+        assert_eq!(at("region").as_deref(), Some("global"));
+
+        ann.remove("elevenlabs", "studio").unwrap();
+        ann.add("elevenlabs", &abroad).await.unwrap();
+        assert_eq!(at("region").as_deref(), Some("eu"));
     }
 
     #[tokio::test]

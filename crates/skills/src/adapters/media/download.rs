@@ -59,6 +59,7 @@ impl Downloader {
         let http = Reach::with_private_hosts(hosts.iter().cloned())
             .guard(reqwest::Client::builder())
             .timeout(TIMEOUT)
+            .https_only(hosts.is_empty())
             .user_agent(BOT_USER_AGENT)
             .build()
             .map_err(|e| eyre!("building the download client: {e}"))?;
@@ -217,17 +218,37 @@ mod tests {
         ] {
             assert!(public.fetch(&url, Kind::Image).await.is_err(), "{url}");
         }
+        // Refused for what they are, and not for failing to answer.
+        for (url, why) in [
+            ("https://127.0.0.1/a.png", "a private one"),
+            ("https://10.0.0.1/a.png", "a private one"),
+            ("https://169.254.169.254/latest/meta-data", "a private one"),
+            ("https://[::1]/a.png", "a private one"),
+            ("http://example.com/a.png", "isn't https"),
+        ] {
+            let e = public.allowed(url).unwrap_err().to_string();
+            assert!(e.contains(why), "{url}: {e}");
+        }
+        assert!(public.allowed("https://example.com/a.png").is_ok());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_redirect_to_a_private_address_is_not_followed() {
-        let answer = ResponseTemplate::new(302).insert_header("location", "https://10.0.0.1/a.png");
-        let server = serving("/a", answer).await;
-        let refused = local()
-            .fetch(&format!("{}/a", server.uri()), Kind::Image)
-            .await;
-        assert!(refused.is_err());
+        // One that would answer with an image, were it asked. Only the first
+        // server's `127.0.0.1` is trusted.
+        let inside = serving("/b", ResponseTemplate::new(200).set_body_bytes(PNG)).await;
+        let port = inside.address().port();
+        for to in ["localhost", "[::ffff:127.0.0.1]"] {
+            let to = format!("http://{to}:{port}/b");
+            let answer = ResponseTemplate::new(302).insert_header("location", to.as_str());
+            let server = serving("/a", answer).await;
+            let refused = local()
+                .fetch(&format!("{}/a", server.uri()), Kind::Image)
+                .await;
+            assert!(refused.is_err(), "{to}");
+        }
+        assert!(inside.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

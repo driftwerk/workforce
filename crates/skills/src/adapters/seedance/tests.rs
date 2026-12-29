@@ -7,11 +7,12 @@ use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_SESSION_ID, CURRENT_USER_ID};
-use workforce_agent::tools::ToolResult;
+use workforce_agent::tools::{ToolInvocation, ToolResult};
+use workforce_agent::turn_journal::{ToolCall, TurnJournal};
 
 use super::*;
 use crate::adapters::media::account::Net;
-use crate::adapters::media::jobs::{Begun, Jobs, NewJob, Standing, State, JOBS};
+use crate::adapters::media::jobs::{Begun, Down, Jobs, NewJob, Standing, State, JOBS};
 use crate::adapters::media::stage::{stage, Media};
 use crate::adapters::media::tools::{tool_names, MediaSkill};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
@@ -42,16 +43,17 @@ struct Kept {
 
 #[async_trait]
 impl Jobs for Kept {
-    async fn begin(&self, job: &NewJob, again: bool) -> Result<Option<Begun>> {
+    async fn begin(&self, job: &NewJob) -> Result<Down> {
         let mut wrote = self.wrote.lock();
         let down = wrote
             .iter()
             .any(|w| matches!(w, Wrote::Begun(j) if j.print == job.print));
-        if down && !again {
-            return Ok(None);
+        if down {
+            let (id, sent) = (Uuid::nil(), chrono::Utc::now());
+            return Ok(Down::Before { id, sent });
         }
         wrote.push(Wrote::Begun(job.clone()));
-        Ok(Some(Begun {
+        Ok(Down::Ours(Begun {
             id: Uuid::new_v4(),
             token: Uuid::new_v4(),
         }))
@@ -328,8 +330,13 @@ async fn an_unclear_answer_is_kept_as_unknown_and_never_sent_again_by_itself() {
             panic!("{:?}", f.wrote());
         };
         assert!(!why.contains("again"), "words for a person: {why}");
-        let again = error(&f.call("seedance.video", ask()).await);
-        assert!(again.contains("wasn't sent again"), "{again}");
+        let mut insisting = ask();
+        insisting["again"] = json!(true);
+        for input in [ask(), insisting] {
+            let again = error(&f.call("seedance.video", input).await);
+            assert!(again.contains("wasn't sent again"), "{again}");
+            assert!(again.contains(&Uuid::nil().to_string()), "{again}");
+        }
     }
 }
 
@@ -478,7 +485,8 @@ async fn a_job_is_told_only_to_who_asked_for_it() {
     let job = json!({ "job": Uuid::new_v4() });
     let standing = f.call("seedance.status", job.clone()).await;
     assert_eq!(standing.output["state"], "failed");
-    assert_eq!(standing.output["why"], "not allowed");
+    let why = standing.output["why"].as_str().unwrap();
+    assert!(why.contains("not allowed") && why.contains("EXTERNAL_UNTRUSTED_CONTENT"));
 
     let tools = f.skill.tools();
     let tool = tools
@@ -489,4 +497,67 @@ async fn a_job_is_told_only_to_who_asked_for_it() {
     let run = CURRENT_USER_ID.scope("sam".into(), JOBS.scope(kept, tool.execute(job)));
     let done = CURRENT_AGENT_ID.scope(f.agent.clone(), run).await.unwrap();
     assert!(error(&done).contains("no job"));
+}
+
+/// A turn's record: the plans it was given, or none when it is away.
+#[derive(Default)]
+struct Record {
+    plans: Mutex<Vec<Value>>,
+    away: bool,
+}
+
+#[async_trait]
+impl TurnJournal for Record {
+    async fn pending(&self, _: &str, tool: &str, _: &Value, plan: Value) -> Result<()> {
+        if self.away {
+            bail!("the record is away");
+        }
+        assert_eq!(tool, "seedance.video");
+        self.plans.lock().push(plan);
+        Ok(())
+    }
+
+    async fn checkpoint(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn finished(&self, _: &str, _: &ToolInvocation) {}
+}
+
+#[tokio::test]
+async fn a_turn_taken_up_after_a_restart_is_pointed_to_its_job_and_sends_nothing() {
+    let f = Fake::new().await;
+    f.answers(taken(), 1).await;
+    let record = Arc::new(Record::default());
+    let call = ToolCall::new(Some(record.clone()), ask());
+    let started = call.scope(f.call("seedance.video", ask())).await;
+    let job = started.output["job"].as_str().unwrap().to_string();
+    let plan = record.plans.lock()[0].clone();
+    assert_eq!(plan["job"], job.as_str());
+
+    let tools = f.skill.tools();
+    let tool = tools.iter().find(|t| t.name() == "seedance.video").unwrap();
+    let told = f.as_robin(tool.collect(ask(), plan, None)).await.unwrap();
+    let told = error(&told);
+    assert!(
+        told.contains(&job) && told.contains("seedance.status"),
+        "{told}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_sent_when_the_turns_own_record_is_away() {
+    let f = Fake::new().await;
+    f.answers(taken(), 0).await;
+    let record = Record {
+        away: true,
+        ..Record::default()
+    };
+    let call = ToolCall::new(Some(Arc::new(record)), ask());
+    let done = call.scope(f.call("seedance.video", ask())).await;
+    assert!(error(&done).contains("nothing was sent"));
+    assert!(matches!(
+        f.wrote().pop(),
+        Some(Wrote::Unsent { failed: true, .. })
+    ));
 }

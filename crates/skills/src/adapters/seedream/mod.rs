@@ -8,6 +8,7 @@ use eyre::{bail, Result};
 use futures::FutureExt;
 use reqwest::Method;
 use serde_json::{json, Value};
+use workforce_agent::security::external_content::wrap_external_content;
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::stage::Media;
@@ -51,8 +52,11 @@ pub fn definition() -> SkillDefinition {
     super::media::tools::definition(&CONNECTOR)
 }
 
-/// A set of large images is one held-open request.
-const PATIENCE: Duration = Duration::from_secs(600);
+/// How long one image may take. A Codex coding round waits ten minutes for a
+/// call, which leaves room for it and for the person's approval before it.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// A set is one held-open request too, and all its images are made in it.
+const SET_PATIENCE: Duration = Duration::from_secs(600);
 /// The most images any model takes to work from, and makes at once.
 const MAX_INPUTS: usize = 14;
 const MAX_SET: u64 = 15;
@@ -122,11 +126,18 @@ async fn image(access: Access, input: Value) -> Result<Value> {
     let request = access
         .request(Method::POST, "/images/generations")
         .json(&body);
-    let answer = access.make_json(request, PATIENCE).await?;
+    let patience = if set.is_some() {
+        SET_PATIENCE
+    } else {
+        PATIENCE
+    };
+    let answer = access.make_json(request, patience).await?;
     let (made, failed) = files(&access, &answer).await?;
     let mut out = finish_all(&access, "seedream.image", &model, &input, &prompt, made)?;
     if !failed.is_empty() {
-        out["not_made"] = json!(failed);
+        // The provider's words, some of them.
+        let fenced = |why: &String| wrap_external_content(why, SERVICE.id).wrapped_content;
+        out["not_made"] = json!(failed.iter().map(fenced).collect::<Vec<_>>());
     }
     Ok(out)
 }
@@ -151,7 +162,8 @@ async fn files(access: &Access, answer: &Value) -> Result<(Vec<Media>, Vec<Strin
             }
             None => {
                 let why = one["error"]["message"].as_str();
-                missing.push(why.unwrap_or("no reason given").chars().take(400).collect());
+                let why = access.hidden(why.unwrap_or("no reason given"));
+                missing.push(why.chars().take(400).collect());
             }
         }
     }

@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use eyre::{bail, eyre, Result};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use workforce_agent::artifacts::ArtifactId;
 use workforce_agent::runner::SessionContext;
+use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::turn_journal::ToolCall;
 use workforce_common::channels::desk::DeskTarget;
 
 use super::account::{Access, Trouble};
@@ -104,6 +107,16 @@ pub struct Begun {
     pub token: Uuid,
 }
 
+/// What came of writing a job down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Down {
+    /// It may be sent.
+    Ours(Begun),
+    /// The same one was down already, as job `id` since `sent`, and so must
+    /// not be sent.
+    Before { id: Uuid, sent: DateTime<Utc> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     /// Written down; its request is about to be sent, or on its way.
@@ -164,9 +177,9 @@ pub struct Standing {
 /// Where jobs are kept: once for every instance of the hub.
 #[async_trait]
 pub trait Jobs: Send + Sync {
-    /// Writes `job` down before it is sent; `None` when the same one is
-    /// down already, and so must not be sent. `again` sends it all the same.
-    async fn begin(&self, job: &NewJob, again: bool) -> Result<Option<Begun>>;
+    /// Writes `job` down before it is sent, unless the same one is down
+    /// already. Nothing gets past that.
+    async fn begin(&self, job: &NewJob) -> Result<Down>;
 
     /// Its request was taken: the provider calls it `provider_id`. It holds
     /// however late it comes.
@@ -221,7 +234,6 @@ pub async fn start(
     print: String,
     stem: String,
     deliver: bool,
-    again: bool,
 ) -> Result<Value> {
     let turn = SessionContext::capture();
     let person = turn
@@ -250,7 +262,8 @@ pub async fn start(
     };
     let kept = jobs()?;
     let (tell, told) = oneshot::channel();
-    tokio::spawn(run(kept, job, planned, again, tell));
+    let call = ToolCall::current();
+    tokio::spawn(run(kept, job, planned, call, tell));
     told.await
         .unwrap_or_else(|_| Err(Trouble::Unclear("The request was cut off".into()).into()))
 }
@@ -259,16 +272,20 @@ async fn run(
     jobs: Arc<dyn Jobs>,
     job: NewJob,
     planned: Planned,
-    again: bool,
+    call: Option<ToolCall>,
     tell: oneshot::Sender<Result<Value>>,
 ) {
-    let begun = match jobs.begin(&job, again).await {
-        Ok(Some(begun)) => begun,
-        Ok(None) => {
+    let begun = match jobs.begin(&job).await {
+        Ok(Down::Ours(begun)) => begun,
+        Ok(Down::Before { id, sent }) => {
             let _ = tell.send(Err(eyre!(
-                "This same request was sent before and is still being made, or may have been \
-                 made and charged for, so it wasn't sent again. Ask the person; if they say to \
-                 repeat it, pass `again`: true."
+                "This same request was sent at {}, as job {id}, and is still being made or may \
+                 have been made and charged for, so it wasn't sent again, and nothing you can \
+                 pass will send it. {}.status says where it stands. Tell the person and ask what \
+                 they want. Making it in other words is a new request, charged for again: do \
+                 that only if they say so.",
+                sent.format("%Y-%m-%d %H:%M UTC"),
+                job.service,
             )));
             return;
         }
@@ -280,6 +297,20 @@ async fn run(
         }
     };
     let id = begun.id;
+    // In the turn's own record too, so that a turn taken up again after a
+    // restart is told of the job, whatever words it would use next.
+    if let Some(call) = call {
+        let plan = json!({ "account": job.account, "job": id });
+        if let Err(e) = call.pending(&job.tool, plan).await {
+            let why = "nothing was sent, as it couldn't be written down first";
+            let save = || jobs.unsent(begun, true, why, true);
+            if !saved(QUICK_TRIES, Duration::from_millis(500), save).await {
+                tracing::warn!(job = %id, "a job that wasn't sent still holds its request back");
+            }
+            let _ = tell.send(Err(eyre!("{why}: {e:#}")));
+            return;
+        }
+    }
     match (planned.send)(planned.access, planned.body).await {
         Ok(provider_id) => {
             let answer = json!({
@@ -393,7 +424,8 @@ fn described(id: Uuid, standing: &Standing) -> Value {
         );
     }
     if let Some(why) = &standing.why {
-        out["why"] = json!(why);
+        // The provider's words, often.
+        out["why"] = json!(wrap_external_content(why, "media job").wrapped_content);
     }
     out
 }
