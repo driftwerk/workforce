@@ -155,6 +155,8 @@ impl World {
             crew: Arc::clone(&ours.crew),
             floor: ours.floor.clone(),
             computer: ours.computer.clone(),
+            workspaces: Arc::clone(&ours.workspaces),
+            native: Arc::clone(&ours.native),
         })
     }
 

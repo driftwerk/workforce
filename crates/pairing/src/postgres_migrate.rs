@@ -355,14 +355,18 @@ struct ApprovedDeviceRow {
     expires_at: Option<DateTime<Utc>>,
     client_id: Option<String>,
     prev_token_hash: Option<String>,
+    let_in_by: Option<String>,
+    let_in_for: Option<String>,
 }
 
 fn read_approved_devices(sqlite: &Connection) -> Result<Vec<ApprovedDeviceRow>> {
-    let mut stmt = sqlite.prepare(
+    let by = column_or_null(sqlite, "approved_devices", "let_in_by")?;
+    let key = column_or_null(sqlite, "approved_devices", "let_in_for")?;
+    let mut stmt = sqlite.prepare(&format!(
         "SELECT id, device_name, scopes, token_hash, created_at, last_used,
-                revoked, expires_at, client_id, prev_token_hash
-         FROM approved_devices",
-    )?;
+                revoked, expires_at, client_id, prev_token_hash, {by}, {key}
+         FROM approved_devices"
+    ))?;
     let rows = stmt
         .query_map([], |r| {
             let scopes: String = r.get(2)?;
@@ -381,6 +385,8 @@ fn read_approved_devices(sqlite: &Connection) -> Result<Vec<ApprovedDeviceRow>> 
                 expires_at: parse_dt_opt(expires_at),
                 client_id: r.get(8)?,
                 prev_token_hash: r.get(9)?,
+                let_in_by: r.get(10)?,
+                let_in_for: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -399,8 +405,8 @@ async fn write_approved_devices(
         conn.execute(
             "INSERT INTO approved_devices
              (id, device_name, scopes, token_hash, created_at, last_used,
-              revoked, expires_at, client_id, prev_token_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+              revoked, expires_at, client_id, prev_token_hash, let_in_by, let_in_for)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (id) DO NOTHING",
             &[
                 &r.id,
@@ -413,6 +419,8 @@ async fn write_approved_devices(
                 &r.expires_at,
                 &r.client_id,
                 &r.prev_token_hash,
+                &r.let_in_by,
+                &r.let_in_for,
             ],
         )
         .await
@@ -502,6 +510,7 @@ async fn write_node_requests(pool: &PostgresPool, rows: Vec<NodeReqRow>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::both_stores::device;
     use crate::store::{PairingStore, SqlitePairingStore};
     use crate::types::*;
     use chrono::Duration;
@@ -569,7 +578,11 @@ mod tests {
                     last_used: None,
                     revoked: false,
                     expires_at: None,
+                    let_in: None,
                 })
+                .unwrap();
+            sqlite
+                .register_device(&device("phone", Some(("gone", "acme"))))
                 .unwrap();
             sqlite
                 .create_node_request(&NodePairingRequest {
@@ -594,30 +607,36 @@ mod tests {
             assert_eq!(report.channel_pairing_requests, 1);
             assert_eq!(report.channel_allowlist, 1);
             assert_eq!(report.device_pairing_requests, 1);
-            assert_eq!(report.approved_devices, 1);
+            assert_eq!(report.approved_devices, 2);
             assert_eq!(report.node_pairing_requests, 1);
 
             let dest = PostgresPairingStore::with_pool(pool.clone()).await.unwrap();
             let s: Arc<dyn PairingStore> = dest;
             assert!(s.get_channel_request_by_code("ABCD1234").unwrap().is_some());
             assert!(s.is_sender_allowed("slack", "U002").unwrap());
-            let device = s.get_device_request_by_code("DEV12345").unwrap().unwrap();
+            let request = s.get_device_request_by_code("DEV12345").unwrap().unwrap();
             assert_eq!(
                 (
-                    device.identity_hint.as_deref(),
-                    device.device_kind.as_deref()
+                    request.identity_hint.as_deref(),
+                    request.device_kind.as_deref()
                 ),
                 (Some("alice@example.com"), Some("voice_device")),
                 "the approval links the device by what the request carried"
             );
-            assert_eq!(s.list_devices().unwrap().len(), 1);
+            assert_eq!(s.list_devices().unwrap().len(), 2);
+            let phone = s.get_device_by_id("phone").unwrap().unwrap();
+            assert_eq!(
+                (phone.let_in, phone.revoked),
+                (device("phone", Some(("gone", "acme"))).let_in, true),
+                "what let it in still decides whether it works"
+            );
             assert!(s.get_node_request_by_code("NODE1234").unwrap().is_some());
 
             // Idempotency: re-running on the same destination is a no-op.
             let report2 = migrate_sqlite_to_postgres_with_pool(tmp.path(), pool)
                 .await
                 .expect("idempotent");
-            assert_eq!(report2.total(), 5);
+            assert_eq!(report2.total(), 6);
         })
         .await;
     }
@@ -651,7 +670,9 @@ mod tests {
                 .unwrap()
                 .execute_batch(
                     "ALTER TABLE device_pairing_requests DROP COLUMN identity_hint;
-                     ALTER TABLE device_pairing_requests DROP COLUMN device_kind;",
+                     ALTER TABLE device_pairing_requests DROP COLUMN device_kind;
+                     ALTER TABLE approved_devices DROP COLUMN let_in_by;
+                     ALTER TABLE approved_devices DROP COLUMN let_in_for;",
                 )
                 .unwrap();
 

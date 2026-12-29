@@ -163,7 +163,12 @@ async fn hub_on(
     );
     Hub {
         phones: Arc::new(crate::desk_driver::served_with(
-            &state, &config, desk, crew, None,
+            &state,
+            &config,
+            desk,
+            crew,
+            None,
+            Arc::default(),
         )),
         person: person.id.to_string(),
         other,
@@ -2168,4 +2173,84 @@ async fn a_phone_allows_only_agents_asks_known_to_be_undoable_and_denies_any() {
             assert_eq!(allowed(&at, choice).await, Ok(()), "{at:?}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phones_ask_for_workspaces_is_desks_to_answer() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let keys = LinkKeys::generate().unwrap();
+        let id = hub.pair(&keys, Secret::generate(), false).await;
+        let phone = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let native = workspaces::native_routes(Arc::clone(&hub.phones));
+        let (asks, relay) = (
+            "/api/desk/phone/workspaces",
+            "/api/desk/phone/workspaces/relay",
+        );
+        let list = || json!({ "do": "list" });
+
+        // Closed, or it only just opened and hasn't asked yet.
+        for just_opened in [false, true] {
+            if just_opened {
+                hub.phones.native.mark();
+            }
+            let (status, said) = ask(&phone, "POST", asks, list()).await;
+            assert_eq!(
+                (status, &said["error"]),
+                (StatusCode::CONFLICT, &json!("desk_closed"))
+            );
+        }
+        for (method, path) in [
+            ("GET", relay.to_string()),
+            ("POST", format!("{relay}/{id}")),
+        ] {
+            let (status, _) = ask(&phone, method, &path, json!({})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+
+        let polled = tokio::spawn({
+            let native = native.clone();
+            async move { ask(&native, "GET", relay, Value::Null).await.1 }
+        });
+        while !hub.phones.workspaces.polling() {
+            tokio::task::yield_now().await;
+        }
+        let asked = tokio::spawn({
+            let phone = phone.clone();
+            async move { ask(&phone, "POST", asks, list()).await }
+        });
+        let taken = polled.await.unwrap();
+        let key = blake3::hash(keys.public().as_bytes()).to_hex().to_string();
+        assert_eq!(taken["phones"], json!([key]));
+        let call = &taken["calls"][0];
+        assert_eq!(call["ask"], list());
+        assert_eq!(
+            call["phone"],
+            json!({ "id": id, "name": "Pocket", "key": key })
+        );
+        assert!(call["leftMs"].as_u64().unwrap() > 20_000);
+        let at = format!("{relay}/{}", call["id"].as_str().unwrap());
+        let answer = json!({ "workspaces": [] });
+        assert_eq!(
+            ask(&native, "POST", &at, json!([])).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ask(&native, "POST", &at, answer.clone()).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(asked.await.unwrap(), (StatusCode::OK, answer.clone()));
+        assert_eq!(ask(&native, "POST", &at, answer).await.0, StatusCode::GONE);
+
+        let stranger = Request::builder().uri(relay).body(Body::empty()).unwrap();
+        let refused = native.clone().oneshot(stranger).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let unread = json!({ "do": "connect", "id": id, "workspaces": [] });
+        assert_eq!(
+            ask(&phone, "POST", asks, unread).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    })
+    .await;
 }

@@ -8910,6 +8910,14 @@ rules:
                 println!("  Max pending:      {}", config.max_pending);
                 println!("  Per address:      {}", config.max_pending_per_address);
                 println!(
+                    "  Phones by Desk:   {}",
+                    if config.desk_connects_phones {
+                        style("allowed").green()
+                    } else {
+                        style("off").dim()
+                    }
+                );
+                println!(
                     "  Device pairing:   {}",
                     if config.device_pairing_enabled {
                         style("enabled").green()

@@ -562,24 +562,11 @@ impl Tool for PairingLinkTool {
         {
             Ok(linked) => {
                 let actor = crate::user_config::current_identity_id();
-                let resource = format!("device:{}", params.device_id);
-                let owner = linked.identity.id.to_string();
-                workforce_memory::access_audit::emit(
-                    workforce_memory::access_audit::AccessAuditEvent::new(
-                        workforce_memory::access_audit::AuditOperation::DevicePair,
-                        workforce_memory::access_audit::AuditDecision::Allow,
-                        actor.as_deref(),
-                        Some(&owner),
-                        Some(&resource),
-                    ),
-                );
-                info!(
-                    target: "audit.device_pair",
-                    via = "agent_link",
-                    approver = actor.as_deref().unwrap_or("-"),
-                    device_id = %params.device_id,
-                    identity_id = %owner,
-                    "Existing device connected to an account"
+                device_link::audit_device_link(
+                    "agent_link",
+                    actor.as_deref(),
+                    &params.device_id,
+                    &linked,
                 );
                 Ok(ToolResult::success(
                     serde_json::json!({

@@ -308,7 +308,7 @@ mod tests {
     use crate::authz::CapabilityMatrix;
     use eyre::Result;
     use workforce_identity::sqlite::SqliteIdentityStore;
-    use workforce_identity::store::IdentityFilter;
+    use workforce_identity::store::{IdentityFilter, PeopleChange, Whom};
     use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
     #[derive(Default)]
@@ -334,8 +334,8 @@ mod tests {
         ) -> Result<Option<Identity>> {
             Ok(None)
         }
-        fn update(&self, _identity: &Identity) -> Result<()> {
-            Ok(())
+        fn change_people(&self, _: Whom<'_>, _: PeopleChange<'_>) -> Result<Vec<Identity>> {
+            Ok(Vec::new())
         }
         fn delete(&self, _id: Uuid) -> Result<()> {
             Ok(())

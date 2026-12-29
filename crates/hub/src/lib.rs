@@ -237,6 +237,8 @@ pub mod mcp_serving;
 pub mod mcp_session;
 pub mod mcp_turn;
 pub use hub_core::memory;
+#[cfg(any(test, feature = "test-support"))]
+pub mod meanwhile;
 pub mod memory_cc;
 pub mod memory_consolidation;
 pub mod memory_metrics;
@@ -307,6 +309,7 @@ pub mod sentinel_asks;
 pub mod sentinel_switch;
 pub mod sentinel_tool;
 pub mod session_push;
+pub(crate) mod signed_in_by;
 pub mod slack_blocks;
 pub mod slack_dispatch;
 #[cfg(test)]

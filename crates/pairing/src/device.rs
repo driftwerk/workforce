@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use eyre::Result;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::code::generate_pairing_code;
+use crate::invite::{DeviceInvite, InvitedJoin, JoinRefused, JoiningPerson, INVITE_TTL_SECS};
 use crate::store::PairingStore;
 use crate::types::*;
 
@@ -132,10 +133,136 @@ impl DevicePairingService {
         Ok(())
     }
 
+    /// Async-safe: what `device_id` let in is revoked for good, however the
+    /// device itself stands.
+    pub async fn revoke_let_in_by_async(&self, device_id: String) -> Result<usize> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.revoke_let_in_by(&device_id))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// Open an invitation from the device `by` for whoever holds the secret
+    /// hashed to `secret_hash`, let in as `key` into `person`'s account: when
+    /// it runs out, or `None` when that hash can't be used (again).
+    pub async fn invite_async(
+        &self,
+        by: String,
+        person: String,
+        key: String,
+        secret_hash: String,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let now = Utc::now();
+            let invite = DeviceInvite {
+                secret_hash,
+                let_in: LetIn { by, key },
+                person,
+                expires_at: now + Duration::seconds(INVITE_TTL_SECS),
+                joined: None,
+            };
+            store.keep_invite(&invite, now)
+        })
+        .await
+        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// The device that invited whoever holds `secret`, while the invitation
+    /// lasts.
+    pub async fn invited_by_async(&self, secret: &str) -> Result<Option<String>> {
+        let store = Arc::clone(&self.store);
+        let secret_hash = secret_hash(secret);
+        tokio::task::spawn_blocking(move || {
+            let invite = store.get_invite(&secret_hash)?;
+            Ok(invite
+                .filter(|invite| invite.expires_at > Utc::now())
+                .map(|invite| invite.let_in.by))
+        })
+        .await
+        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// Let the device `client_id` in with `secret`, as `person`'s, with a
+    /// token of its own. The same one asking again, its answer lost, is the
+    /// same device with a new token.
+    pub async fn join_async(
+        &self,
+        secret: &str,
+        client_id: String,
+        device_name: String,
+        scopes: Vec<String>,
+        person: JoiningPerson,
+    ) -> Result<Result<(ApprovedDevice, String), JoinRefused>> {
+        let store = Arc::clone(&self.store);
+        let ttl = self.config.device_token_ttl_secs;
+        let secret_hash = secret_hash(secret);
+        tokio::task::spawn_blocking(move || {
+            let token = format!("wfp_{}", Uuid::new_v4().as_simple());
+            let now = Utc::now();
+            let join = InvitedJoin {
+                secret_hash,
+                client_id,
+                device_name,
+                scopes,
+                token_hash: blake3::hash(token.as_bytes()).to_hex().to_string(),
+                expires_at: (ttl != 0).then(|| now + Duration::seconds(ttl as i64)),
+                person,
+                now,
+            };
+            Ok(store.join_invited(&join)?.map(|device| (device, token)))
+        })
+        .await
+        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// Async-safe: what any of `by` let in as `key` is revoked, and how many
+    /// that was.
+    pub async fn revoke_let_in_as_async(&self, by: Vec<String>, key: String) -> Result<usize> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.revoke_let_in_as(&by, &key))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// Async-safe: [`PairingStore::name_client`].
+    pub async fn name_client_async(&self, device_id: String, client_id: String) -> Result<bool> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.name_client(&device_id, &client_id))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// The device `token` is of, though its time ran out, while it isn't
+    /// revoked: for a device to give up its own access, and nothing else.
+    pub async fn device_giving_up_async(&self, token: String) -> Result<Option<ApprovedDevice>> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let token_hash = blake3::hash(token.as_bytes()).to_hex().to_string();
+            let found = store.validate_device_token_hash(&token_hash)?;
+            Ok(found.map(|(device, _)| device))
+        })
+        .await
+        .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
     /// The paired device `device_id`, revoked or not; `None` when there is
     /// no such device.
     pub fn device(&self, device_id: &str) -> Result<Option<ApprovedDevice>> {
         self.store.get_device_by_id(device_id)
+    }
+
+    /// The device that the token hashed to `token_hash` signs in, without
+    /// noting that it is used.
+    pub fn device_of_token_hash(&self, token_hash: &str) -> Result<Option<ApprovedDevice>> {
+        let found = self.store.validate_device_token_hash(token_hash)?;
+        let live = |d: &ApprovedDevice| d.expires_at.is_none_or(|until| until >= Utc::now());
+        Ok(found.map(|(device, _)| device).filter(live))
+    }
+
+    /// Note that `device_id` is used now.
+    pub fn note_used(&self, device_id: &str) -> Result<()> {
+        self.store.update_device_last_used(device_id)
     }
 
     /// List all paired devices.
@@ -359,6 +486,11 @@ impl DevicePairingService {
     }
 }
 
+/// How an invitation's secret is kept: by its hash, as a token is.
+pub fn secret_hash(secret: &str) -> String {
+    blake3::hash(secret.as_bytes()).to_hex().to_string()
+}
+
 /// Issue a code for `ask` if the caps in `config` admit it. Stale requests
 /// are expired first, so they never count against a cap.
 fn initiate_in(
@@ -440,36 +572,37 @@ fn approve_in(
         Some(now + Duration::seconds(config.device_token_ttl_secs as i64))
     };
 
-    // If client_id matches an existing device, reuse its id for stable identity
-    let device_id = if let Some(ref cid) = req.client_id {
-        if let Ok(Some(existing)) = store.find_device_by_client_id(cid) {
-            // Remove the old device record so we can re-register with the same id
-            store.revoke_device(&existing.id)?;
-            existing.id
-        } else {
-            req.id.clone()
-        }
-    } else {
-        req.id.clone()
-    };
-
-    let device = ApprovedDevice {
-        id: device_id.clone(),
+    let approved = |id: String| ApprovedDevice {
+        id,
         device_name: req.device_name.clone(),
         client_id: req.client_id.clone(),
         scopes: req.scopes.clone(),
-        token_hash,
+        token_hash: token_hash.clone(),
         created_at: now,
         last_used: None,
         revoked: false,
         expires_at,
+        let_in: None,
     };
-    store.register_device(&device)?;
+    // A client_id naming a device still approved keeps that device's id.
+    let again = req
+        .client_id
+        .as_deref()
+        .and_then(|cid| store.find_device_by_client_id(cid).ok().flatten())
+        .map(|existing| approved(existing.id));
+    let device = match again {
+        Some(device) if store.repair_device(&device)? => device,
+        _ => {
+            let device = approved(req.id.clone());
+            store.register_device(&device)?;
+            device
+        }
+    };
     store.set_device_pending_token(&req.id, &token)?;
 
     info!(
         device_name = req.device_name,
-        device_id = device_id,
+        device_id = device.id,
         "Approved device pairing"
     );
     Ok((device, token))
@@ -502,6 +635,7 @@ mod tests {
             node_pairing_enabled: false,
             device_token_ttl_secs: 2_592_000,
             who_can_connect: WhoCanConnect::default(),
+            desk_connects_phones: true,
         }
     }
 
@@ -619,6 +753,7 @@ mod tests {
             last_used: None,
             revoked: false,
             expires_at: Some(Utc::now() - Duration::days(30)),
+            let_in: None,
         };
         store.register_device(&device).unwrap();
 

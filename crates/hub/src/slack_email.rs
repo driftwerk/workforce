@@ -135,16 +135,14 @@ async fn refresh_one(
         return false;
     }
     let says = ask(surface, &slack_user).await;
-    // Read again: what Slack said applies to the identity as it is now.
-    let Ok(Some(mut identity)) = store.get_by_id(identity.id) else {
-        return false;
-    };
-    if !apply(&mut identity, &slack_user, &says) {
-        return false;
-    }
-    identity.updated_at = chrono::Utc::now();
-    match store.update(&identity) {
-        Ok(()) => {
+    let mut changed = false;
+    let saved = store.change(identity.id, &mut |now| {
+        changed = apply(now, &slack_user, &says);
+        Ok(changed)
+    });
+    match saved {
+        Ok(_) if !changed => false,
+        Ok(_) => {
             if let SlackSays::NotMember(why) = says {
                 info!(identity = %identity.id, slack_user, why, "Slack email cleared");
             }

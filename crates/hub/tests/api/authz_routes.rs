@@ -1095,9 +1095,16 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn update_device_request_status(&self, id: &str, status: workforce_pairing::PairingStatus, approved_by: Option<&str>) -> eyre::Result<()>;
         fn claim_device_request(&self, id: &str, approved_by: &str) -> eyre::Result<bool>;
         fn register_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<()>;
+        fn repair_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<bool>;
+        fn name_client(&self, id: &str, client_id: &str) -> eyre::Result<bool>;
         fn get_device_by_id(&self, id: &str) -> eyre::Result<Option<workforce_pairing::ApprovedDevice>>;
         fn validate_device_token_hash(&self, token_hash: &str) -> eyre::Result<Option<(workforce_pairing::ApprovedDevice, workforce_pairing::TokenMatch)>>;
         fn revoke_device(&self, id: &str) -> eyre::Result<()>;
+        fn revoke_let_in_by(&self, id: &str) -> eyre::Result<usize>;
+        fn revoke_let_in_as(&self, by: &[String], key: &str) -> eyre::Result<usize>;
+        fn keep_invite(&self, invite: &workforce_pairing::DeviceInvite, now: chrono::DateTime<chrono::Utc>) -> eyre::Result<Option<chrono::DateTime<chrono::Utc>>>;
+        fn get_invite(&self, secret_hash: &str) -> eyre::Result<Option<workforce_pairing::DeviceInvite>>;
+        fn join_invited(&self, join: &workforce_pairing::InvitedJoin) -> eyre::Result<Result<workforce_pairing::ApprovedDevice, workforce_pairing::JoinRefused>>;
         fn list_devices(&self) -> eyre::Result<Vec<workforce_pairing::ApprovedDevice>>;
         fn update_device_last_used(&self, id: &str) -> eyre::Result<()>;
         fn rotate_device_token(&self, id: &str, new_token_hash: &str, new_expires_at: Option<chrono::DateTime<chrono::Utc>>) -> eyre::Result<()>;

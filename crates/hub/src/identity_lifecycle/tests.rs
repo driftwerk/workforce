@@ -1088,6 +1088,72 @@ async fn a_merge_revokes_a_device_the_target_already_has_one_of() {
     assert_eq!(left, [theirs.id], "the displaced device's token is revoked");
 }
 
+/// A phone its person's computer let in, once they are merged and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_let_in_by_a_computer_goes_with_it() {
+    use workforce_pairing::JoiningPerson;
+    let mut hub = hub().await;
+    let (devices, pair) = pairing();
+    hub.lifecycle_mut().devices = Some(Arc::clone(&devices));
+    let admin = hub.admin();
+    let let_in = async |computer: &str, who: &Identity| {
+        let hash = workforce_pairing::device::secret_hash(computer);
+        devices
+            .invite_async(
+                computer.into(),
+                who.id.to_string(),
+                "workspace".into(),
+                hash,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let person = JoiningPerson {
+            id: who.id.to_string(),
+            devices: vec![computer.into()],
+            phones: Vec::new(),
+        };
+        let client = Uuid::new_v4().to_string();
+        let joined = devices.join_async(computer, client, "Phone".into(), vec![], person);
+        let (phone, token) = joined.await.unwrap().unwrap();
+        hub.identities
+            .change_links(who.id, &|links| {
+                links.insert(format!("ios_device:{}", phone.id), phone.id.clone());
+            })
+            .unwrap();
+        token
+    };
+    let works = async |token: &str| {
+        let device = devices.validate_token_async(token.into()).await.unwrap();
+        device.is_some()
+    };
+
+    let (kept, displaced, theirs) = (pair("mac"), pair("old mac"), pair("bob's mac"));
+    let alice = Identity::new("Alice", IdentityRole::Member)
+        .with_linked_id(format!("desktop_device:{}", kept.id), &kept.id)
+        .with_linked_id("desktop_device", &displaced.id);
+    let bob =
+        Identity::new("Bob", IdentityRole::Member).with_linked_id("desktop_device", &theirs.id);
+    for who in [&alice, &bob] {
+        hub.identities.create(who).unwrap();
+    }
+    let by_kept = let_in(&kept.id, &alice).await;
+    let by_displaced = let_in(&displaced.id, &alice).await;
+    assert!(works(&by_kept).await && works(&by_displaced).await);
+
+    hub.lifecycle
+        .merge(alice.id, bob.id, &admin, false)
+        .await
+        .unwrap();
+    assert!(works(&by_kept).await && !works(&by_displaced).await);
+
+    hub.lifecycle
+        .delete(bob.id, &DeletePlan::default(), &admin, false)
+        .await
+        .unwrap();
+    assert!(!works(&by_kept).await);
+}
+
 #[test]
 fn a_linked_id_holding_a_colon_is_never_read_as_a_platform() {
     let teams = Identity::new("Tea", IdentityRole::Member).with_linked_id("teams", "29:1abc");
@@ -2009,4 +2075,90 @@ async fn a_verified_email_moves_only_with_its_sign_in_and_dies_with_suspension()
         .linked_ids
         .keys()
         .any(|k| crate::verified_email::is_verified_key(k) || crate::chosen_me::is_chosen_key(k)));
+}
+
+/// `from` as they were when a merge began, who has another phone by now.
+#[test]
+fn a_merge_takes_the_links_there_are_now() {
+    let before = Identity::new("From", IdentityRole::Member)
+        .with_linked_id("slack", "U1")
+        .with_linked_id("ios_device:old", "old");
+    let into = Identity::new("Into", IdentityRole::Member);
+    let took = |source: &Identity| {
+        let mut target = into.clone();
+        let (from, to) = (Person::of(&before), Person::of(&into));
+        super::access::take_links(&from, source, &to, &mut target);
+        let mut keys: Vec<_> = target.linked_ids.into_keys().collect();
+        keys.sort_unstable();
+        keys
+    };
+
+    let mut now = before.clone();
+    now.linked_ids.remove("ios_device:old");
+    now.link_id("ios_device:new", "new");
+    assert_eq!(took(&now), ["ios_device:new", "slack"]);
+
+    now.linked_ids.clear();
+    assert!(took(&now).is_empty());
+    now.status = IdentityStatus::Suspended;
+    let resumed = took(&now);
+    assert_eq!(
+        resumed,
+        ["ios_device:old", "slack"],
+        "taken by an earlier run"
+    );
+}
+
+/// People changed by one hub while another links to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_changed_beside_new_links() {
+    const LINKS: usize = 300;
+    let hub = hub().await;
+    let admin = hub.admin();
+    let linking = |who: &Identity| {
+        let (store, id) = (Arc::clone(&hub.identities), who.id);
+        tokio::task::spawn_blocking(move || {
+            for n in 0..LINKS {
+                let linked = store.change_links(id, &|links| {
+                    links.insert(format!("k{n}"), "d".into());
+                });
+                assert!(linked.unwrap());
+            }
+        })
+    };
+    let added = |who: &Identity| {
+        let now = hub.identities.get_by_id(who.id).unwrap().unwrap();
+        now.linked_ids.keys().filter(|k| k.starts_with('k')).count()
+    };
+
+    let sam = hub.person("Sam", "U-SAM");
+    let links = linking(&sam);
+    while !links.is_finished() {
+        hub.lifecycle
+            .set_status(sam.id, IdentityStatus::Suspended)
+            .unwrap();
+        hub.lifecycle
+            .set_status(sam.id, IdentityStatus::Active)
+            .unwrap();
+    }
+    links.await.unwrap();
+    assert_eq!(added(&sam), LINKS);
+
+    let into = hub.person("Into", "U-INTO");
+    let links = linking(&into);
+    let mut merged = 0;
+    while !links.is_finished() {
+        let from = Identity::new("From", IdentityRole::Member)
+            .with_linked_id(format!("other{merged}"), "o");
+        hub.identities.create(&from).unwrap();
+        hub.lifecycle
+            .merge(from.id, into.id, &admin, false)
+            .await
+            .unwrap();
+        merged += 1;
+    }
+    links.await.unwrap();
+    assert_eq!(added(&into), LINKS);
+    let now = hub.identities.get_by_id(into.id).unwrap().unwrap();
+    assert_eq!(now.linked_ids.len(), LINKS + merged + 1);
 }

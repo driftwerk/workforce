@@ -37,6 +37,7 @@ pub mod routes;
 mod say;
 #[cfg(test)]
 mod tests;
+pub(crate) mod workspaces;
 
 pub use owned::lifecycle_phones;
 #[cfg(test)]
@@ -59,6 +60,9 @@ pub struct DeskPhones {
     pub(crate) floor: Option<Sources>,
     /// What this computer is called, as its phones show it.
     pub(crate) computer: Option<String>,
+    pub(crate) workspaces: Arc<workspaces::Asks>,
+    /// When Desk's native side last reached this hub.
+    pub(crate) native: Arc<crate::desk_crew::relay::NativeSeen>,
 }
 
 /// What this computer is called: what its settings say, else what its system
@@ -117,6 +121,16 @@ impl DeskPhones {
                     .route("/api/desk/dm/{agent}/stop", post(say::stop))
                     .route("/ws/desk", get(crate::desk_surface::link::phone_handler))
                     .with_state((Arc::clone(&self.state), phone.clone())),
+            )
+            .merge(
+                Router::new()
+                    .route("/api/desk/phone/workspaces", post(workspaces::ask))
+                    .with_state((
+                        Arc::clone(&self.workspaces),
+                        Arc::clone(&self.native),
+                        self.desk.clone(),
+                        phone.clone(),
+                    )),
             );
         crate::desk_driver::desk_api(served)
             .layer(axum::middleware::from_fn_with_state(phone.clone(), checked))

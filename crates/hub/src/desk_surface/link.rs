@@ -35,6 +35,7 @@ use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
+use crate::signed_in_by::{self, SignedInBy, READ_WITHIN};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -228,10 +229,14 @@ pub(crate) async fn handler(
         holds: holds(&state, &identity),
         identity,
     };
+    let by = By::Token {
+        token,
+        signed_in_by: caller.signed_in_by,
+    };
     bounded(ws, LINK_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            run(socket, state, listener, By::Token(token)).await
+            run(socket, state, listener, by).await
         })
         .into_response()
 }
@@ -257,7 +262,10 @@ pub(crate) async fn phone_handler(
 
 /// What a link was admitted with.
 enum By {
-    Token(String),
+    Token {
+        token: String,
+        signed_in_by: Option<SignedInBy>,
+    },
     Phone(Phone),
 }
 
@@ -265,14 +273,22 @@ impl By {
     fn phone(&self) -> Option<&Phone> {
         match self {
             Self::Phone(phone) => Some(phone),
-            Self::Token(_) => None,
+            Self::Token { .. } => None,
+        }
+    }
+
+    /// The device whose own token it is.
+    fn device(&self) -> Option<&SignedInBy> {
+        match self {
+            Self::Token { signed_in_by, .. } => signed_in_by.as_ref(),
+            Self::Phone(_) => None,
         }
     }
 
     /// Whether it still names `person`.
     async fn names(&self, state: &GatewayState, person: &str) -> bool {
         match self {
-            Self::Token(token) => authenticate_ws(state, token)
+            Self::Token { token, .. } => authenticate_ws(state, token)
                 .await
                 .is_ok_and(|caller| caller.identity_id.as_deref() == Some(person)),
             Self::Phone(phone) => phone.standing().await.is_ok_and(|a| a.person == person),
@@ -295,11 +311,35 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub
-/// now.
+/// now, or did when that could last be read.
 async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
-    by.names(state, &listener.identity)
-        .await
-        .then(|| holds(state, &listener.identity))
+    let still = match by.device() {
+        Some(device) => device.still_used().await,
+        None => by.names(state, &listener.identity).await,
+    };
+    if !still {
+        return None;
+    }
+    Some(match by.device().is_none_or(SignedInBy::is_read) {
+        true => holds_now(state, listener).await,
+        false => listener.holds,
+    })
+}
+
+/// Whether `listener` holds this hub now, or did when that could last be
+/// read.
+async fn holds_now(state: &GatewayState, listener: &Listener) -> bool {
+    if crate::desk_driver::desk().is_none() {
+        return false;
+    }
+    let (people, person) = (state.identity_store.clone(), listener.identity.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        crate::desk_floor::holder_read(people.as_ref(), Some(&person))
+    });
+    match tokio::time::timeout(READ_WITHIN, read).await {
+        Ok(Ok(Ok(holds))) => holds,
+        _ => listener.holds,
+    }
 }
 
 async fn send(
@@ -328,8 +368,14 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     if !send(&mut sender, &hello).await {
         return;
     }
+    let over = signed_in_by::over(by.device());
+    tokio::pin!(over);
     loop {
         tokio::select! {
+            () = &mut over => {
+                let _ = sender.send(Message::Close(None)).await;
+                return;
+            }
             () = gone(by.phone()) => {
                 let _ = sender.send(Message::Close(None)).await;
                 return;

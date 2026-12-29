@@ -1,16 +1,18 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
-use workforce_identity::store::IdentityFilter;
+use workforce_identity::store::{IdentityChange, IdentityFilter, IdentityStore, Whom};
 use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
 use crate::gateway::GatewayState;
 
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<serde_json::Value>)>;
+type ApiError = (StatusCode, Json<serde_json::Value>);
+type ApiResult<T> = Result<Json<T>, ApiError>;
 
 fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({"error": msg})))
@@ -504,13 +506,53 @@ pub async fn create_identity(
     })))
 }
 
+/// `whom`, one identity, after `change`, made to it as it is now.
+fn change_identity(
+    store: &Arc<dyn IdentityStore>,
+    whom: Whom<'_>,
+    change: IdentityChange<'_>,
+) -> Result<Identity, ApiError> {
+    store
+        .change_people(whom, &mut |people| match people {
+            [who] => change(who),
+            _ => Ok(false),
+        })
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .pop()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))
+}
+
+fn password_hash(password: &str) -> Result<String, ApiError> {
+    workforce_identity::password::hash_password(password)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateIdentityRequest {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub role: Option<String>,
     pub status: Option<String>,
-    pub linked_ids: Option<std::collections::HashMap<String, String>>,
+    /// Every link, in place of all there are: not with `link_changes`.
+    pub linked_ids: Option<HashMap<String, String>>,
+    /// The links to set, and with `null` to remove, leaving the others.
+    pub link_changes: Option<HashMap<String, Option<String>>>,
+}
+
+impl UpdateIdentityRequest {
+    /// The links this asks `who` to have, if it says.
+    fn links_of(&self, who: &Identity) -> Option<HashMap<String, String>> {
+        self.linked_ids.clone().or_else(|| {
+            let mut links = who.linked_ids.clone();
+            for (key, id) in self.link_changes.as_ref()? {
+                match id {
+                    Some(id) => links.insert(key.clone(), id.clone()),
+                    None => links.remove(key),
+                };
+            }
+            Some(links)
+        })
+    }
 }
 
 pub async fn update_identity(
@@ -524,48 +566,73 @@ pub async fn update_identity(
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity ID"))?;
 
-    let mut identity = store
-        .get_by_id(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-
-    if let Some(name) = req.display_name {
-        identity.display_name = name;
+    if let Some(role) = req.role.as_deref() {
+        require_known_role_key(role)?;
+        guard_system_admin_grant(&caller, role)?;
     }
-    if let Some(email) = req.email {
-        identity.email = Some(email);
+    if req.linked_ids.is_some() && req.link_changes.is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Give either linked_ids or link_changes, not both",
+        ));
     }
-    let prior_role = identity.effective_role_key().to_string();
-    if let Some(role) = req.role {
-        require_known_role_key(&role)?;
-        guard_system_admin_grant(&caller, &role)?;
-        identity.set_role_key(&role);
-    }
-    let prior_status = identity.status;
-    if let Some(status) = req.status {
-        identity.status = IdentityStatus::from_str_lossy(&status);
-    }
-    if let Some(mut linked_ids) = req.linked_ids {
-        // The verified email is a sign-in's to write, never an edit's.
-        crate::verified_email::keep_stored_verified(&identity.linked_ids, &mut linked_ids);
-        identity.linked_ids = linked_ids;
-    }
-    // Suspended here as through the lifecycle: the verified email goes.
-    if identity.status == IdentityStatus::Suspended {
-        crate::verified_email::forget_verified_email(&mut identity);
-    }
-    identity.updated_at = chrono::Utc::now();
-
-    store
-        .update(&identity)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let mut prior_role = String::new();
+    let mut prior_status = IdentityStatus::Active;
+    let mut had = Vec::new();
+    let ids = [uuid];
+    let whom = match req.linked_ids {
+        Some(_) => Whom::Relinked(uuid),
+        None => Whom::These(&ids),
+    };
+    let identity = change_identity(store, whom, &mut |now| {
+        had = crate::device_link::devices_of(now);
+        prior_role = now.effective_role_key().to_string();
+        prior_status = now.status;
+        if let Some(name) = &req.display_name {
+            now.display_name = name.clone();
+        }
+        if let Some(email) = &req.email {
+            now.email = Some(email.clone());
+        }
+        if let Some(role) = &req.role {
+            now.set_role_key(role);
+        }
+        if let Some(status) = &req.status {
+            now.status = IdentityStatus::from_str_lossy(status);
+        }
+        if let Some(mut links) = req.links_of(now) {
+            // The verified email is a sign-in's to write, never an edit's.
+            crate::verified_email::keep_stored_verified(&now.linked_ids, &mut links);
+            now.linked_ids = links;
+        }
+        // Suspended here as through the lifecycle: the verified email goes.
+        if now.status == IdentityStatus::Suspended {
+            crate::verified_email::forget_verified_email(now);
+        }
+        Ok(true)
+    })?;
     record_role_change(
         caller.identity_id,
         uuid,
         &prior_role,
         identity.effective_role_key(),
     );
+    let holds = crate::device_link::devices_of(&identity);
+    for device_id in had.iter().filter(|id| !holds.contains(id)) {
+        tracing::info!(target: "audit.device_pair", approver = ?caller.identity_id, %device_id, identity_id = %uuid, "Device disconnected from an account");
+    }
+    let is_ended = match &state.device_pairing {
+        Some(pairing) => crate::device_link::end_what_left_let_in(pairing, had, &identity).await,
+        None => true,
+    };
     follow_standing(caller.identity_id, uuid, prior_status, identity.status).await;
+    if !is_ended {
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The change is saved, but the phones that computer connected weren't ended. \
+             Revoke them under Devices.",
+        ));
+    }
 
     Ok(Json(serde_json::json!({ "status": "updated" })))
 }
@@ -633,37 +700,31 @@ pub async fn elevate_identity(
     let uuid = uuid::Uuid::parse_str(&id)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity ID"))?;
 
-    let mut identity = store
-        .get_by_id(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-
-    // F11 (2026-05-15): snapshot pre-change state for the audit trail.
-    let prior_role = identity.role;
-    let prior_role_key = identity.effective_role_key().to_string();
-    let prior_status = identity.status;
     let password_changed = req.password.is_some();
+    let password_hash = req.password.as_deref().map(password_hash).transpose()?;
     let new_role = req
         .role
         .as_deref()
         .map(workforce_identity::types::IdentityRole::from_str_lossy);
 
-    identity.email = Some(req.email);
-    if let Some(password) = req.password {
-        let hash = workforce_identity::password::hash_password(&password)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-        identity.password_hash = Some(hash);
-    }
-    identity.status = IdentityStatus::Active;
-    identity.provisioning_source = ProvisioningSource::Manual;
-    if let Some(role) = new_role {
-        identity.set_role(role);
-    }
-    identity.updated_at = chrono::Utc::now();
-
-    store
-        .update(&identity)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    // F11 (2026-05-15): snapshot pre-change state for the audit trail.
+    let mut prior = None;
+    let identity = change_identity(store, Whom::These(&[uuid]), &mut |now| {
+        prior = Some(now.clone());
+        now.email = Some(req.email.clone());
+        if password_hash.is_some() {
+            now.password_hash.clone_from(&password_hash);
+        }
+        now.status = IdentityStatus::Active;
+        now.provisioning_source = ProvisioningSource::Manual;
+        if let Some(role) = new_role {
+            now.set_role(role);
+        }
+        Ok(true)
+    })?;
+    let prior = prior.unwrap_or_else(|| identity.clone());
+    let (prior_role, prior_status) = (prior.role, prior.status);
+    let prior_role_key = prior.effective_role_key().to_string();
     let actor = admin
         .identity_id
         .as_deref()
@@ -717,19 +778,11 @@ pub async fn set_password(
         ));
     }
 
-    let mut identity = store
-        .get_by_id(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-
-    let hash = workforce_identity::password::hash_password(&req.password)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    identity.password_hash = Some(hash);
-    identity.updated_at = chrono::Utc::now();
-
-    store
-        .update(&identity)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let hash = password_hash(&req.password)?;
+    change_identity(store, Whom::These(&[uuid]), &mut |now| {
+        now.password_hash = Some(hash.clone());
+        Ok(true)
+    })?;
 
     Ok(Json(serde_json::json!({ "status": "password_set" })))
 }
@@ -992,46 +1045,6 @@ pub async fn reject_join_request(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
 
     Ok(Json(serde_json::json!({ "status": "rejected" })))
-}
-
-// ── Device-Identity Linking (DW-471) ────────────────────────────────
-
-#[derive(Deserialize)]
-pub struct LinkDeviceRequest {
-    pub device_id: String,
-}
-
-pub async fn link_device(
-    State(state): State<Arc<GatewayState>>,
-    axum::Extension(claims): axum::Extension<crate::jwt::Claims>,
-    Json(req): Json<LinkDeviceRequest>,
-) -> ApiResult<serde_json::Value> {
-    let store = require_store(&state)?;
-
-    let identity_id = claims
-        .identity_id
-        .as_deref()
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "No identity_id in session"))?;
-
-    let uuid = uuid::Uuid::parse_str(identity_id)
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid identity_id"))?;
-
-    let mut identity = store
-        .get_by_id(uuid)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-
-    identity.link_id("ios_device", &req.device_id);
-
-    store
-        .update(&identity)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-
-    Ok(Json(serde_json::json!({
-        "status": "linked",
-        "identity_id": identity_id,
-        "device_id": req.device_id,
-    })))
 }
 
 #[cfg(test)]

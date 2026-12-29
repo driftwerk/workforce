@@ -1050,6 +1050,21 @@ impl DeskStore {
             .collect()
     }
 
+    /// The link keys of the phones paired now, everyone's together.
+    pub async fn phone_link_keys(&self) -> Result<Vec<PublicKey>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT link_key FROM desk_phones WHERE removed_at IS NULL",
+                &[],
+            )
+            .await
+            .context("reading the phones' link keys")?
+            .iter()
+            .map(link_key_of)
+            .collect()
+    }
+
     /// What phone `id` may do now; None as [`Self::phone`] says it.
     pub async fn phone_standing(&self, id: Uuid) -> Result<Option<Standing>> {
         let client = self.pool().get().await?;

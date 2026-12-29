@@ -44,6 +44,7 @@ use crate::hub_core::schedules::{
 };
 use crate::local_agent_registry::LocalAgentRegistry;
 use crate::serve::AgentService;
+use crate::signed_in_by::{self, SignedInBy};
 use workforce_agent::security::trust::{classify_trust_with_role, ContentSource, TrustLevel};
 use workforce_common::sentinel_config::SentinelConfig;
 use workforce_orchestrator::workflow_store::RunAsWrite;
@@ -636,6 +637,19 @@ pub fn router(state: Arc<GatewayState>) -> Router {
                     "/api/pair/device/approve",
                     post(crate::api_handlers::device_pairing::assign),
                 )
+                // Desk connecting its person's phone, with no sign-in there.
+                .route(
+                    "/api/pair/device/vouch",
+                    post(crate::api_handlers::device_invites::vouch),
+                )
+                .route(
+                    "/api/pair/device/vouch/end",
+                    post(crate::api_handlers::device_invites::end),
+                )
+                .route(
+                    "/api/pair/device/join",
+                    post(crate::api_handlers::device_invites::join),
+                )
                 .layer(axum::middleware::from_fn(crate::refusals::count_pairing_refused)),
         )
         .route(
@@ -675,6 +689,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/pair/devices", get(pair_list_devices))
         .route("/api/pair/devices/{id}/revoke", post(pair_revoke_device))
         .route("/api/pair/devices/{id}/rotate", post(pair_rotate_device))
+        .route(
+            "/api/pair/devices/{id}/link",
+            post(crate::api_handlers::device_pairing::link),
+        )
         // The document store (see `store_api`). A collection is queried by
         // POSTing to it and a scope is batch-written by POSTing to it; the
         // static tails (`claim`) sit under the document so nothing shadows.
@@ -1068,7 +1086,6 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route("/api/identity-lifecycle/orphans/{id}/delete", post(crate::api_handlers::identity_lifecycle::delete_orphan))
         .route("/api/identities/{id}/elevate", post(crate::api_handlers::identity::elevate_identity))
         .route("/api/identities/{id}/set-password", post(crate::api_handlers::identity::set_password))
-        .route("/api/auth/link-device", post(crate::api_handlers::identity::link_device))
         .route("/api/identity/directory", get(crate::api_handlers::identity::list_directory))
         .route("/api/identity/teams", get(crate::api_handlers::identity::list_teams).post(crate::api_handlers::identity::create_team))
         .route("/api/identity/teams/{id}", get(crate::api_handlers::identity::get_team).put(crate::api_handlers::identity::update_team).delete(crate::api_handlers::identity::delete_team))
@@ -1416,6 +1433,9 @@ pub(crate) struct WsCaller {
     /// Which slot of a device's token chain matched, for `connected`.
     pub(crate) token_match: Option<String>,
     pub(crate) identity_role: String,
+    /// The device whose own token this is: a person's sign-in may name one
+    /// too, and isn't its.
+    pub(crate) signed_in_by: Option<SignedInBy>,
 }
 
 /// The credential a WebSocket handshake presents: its `?token=`, which a
@@ -1552,6 +1572,13 @@ pub(crate) async fn authenticate_ws(
                 if let Some(refused) = suspended_refusal(state, identity_id.as_deref()) {
                     return Err(WsRefusal::Suspended(refused));
                 }
+                let signed_in_by = SignedInBy::new(
+                    pairing,
+                    state.identity_store.as_ref(),
+                    token,
+                    &device.id,
+                    identity_id.as_deref(),
+                );
                 return Ok(WsCaller {
                     device_id: Some(device.id),
                     scopes: Some(device.scopes),
@@ -1565,6 +1592,7 @@ pub(crate) async fn authenticate_ws(
                     ),
                     // Paired devices are the primary user → Owner trust, no wrap.
                     identity_role: "manager".to_string(),
+                    signed_in_by: Some(signed_in_by),
                 });
             }
             Ok(None) => {}
@@ -1597,6 +1625,7 @@ pub(crate) async fn authenticate_ws(
                 identity_id,
                 token_match: None,
                 identity_role: claims.role.as_str().to_string(),
+                signed_in_by: None,
             });
         }
     }
@@ -2827,6 +2856,7 @@ async fn handle_ws(
         identity_id,
         token_match,
         identity_role,
+        signed_in_by,
     } = caller;
     let (mut sender, mut receiver) = socket.split();
     let mut broadcast_rx = state.broadcast_tx.subscribe();
@@ -3040,6 +3070,7 @@ async fn handle_ws(
     let ws_identity_id = identity_id;
     let ws_identity_role = identity_role;
     let ws_identity_store = state.identity_store.clone();
+    let ws_signed_in_by = signed_in_by.clone();
 
     let mut recv_task = tokio::spawn(async move {
         // Held for the life of the connection; a replacement or the task
@@ -3072,7 +3103,11 @@ async fn handle_ws(
                     // A connection opened before its person was suspended
                     // carries nothing more from them: no message, stop or
                     // approval answer.
-                    if ws_identity_id.as_deref().is_some_and(|id| {
+                    if let Some(by) = &ws_signed_in_by {
+                        if !by.still_holds().await {
+                            break;
+                        }
+                    } else if ws_identity_id.as_deref().is_some_and(|id| {
                         crate::standing::suspended(ws_identity_store.as_ref(), id).is_some()
                     }) {
                         info!("Closing a WebSocket whose person is suspended");
@@ -4036,6 +4071,10 @@ async fn handle_ws(
         }
         _ = &mut recv_task => {
             send_task.abort();
+        }
+        () = signed_in_by::over(signed_in_by.as_ref()) => {
+            send_task.abort();
+            recv_task.abort();
         }
     }
 
@@ -5121,10 +5160,17 @@ async fn ws_local_agent_handler(
         Ok(slot) => slot,
         Err(refused) => return refused.into_response(),
     };
+    let signed_in_by = SignedInBy::new(
+        pairing,
+        state.identity_store.as_ref(),
+        &token,
+        &device.id,
+        Some(&identity_id),
+    );
     crate::socket_limits::bounded(ws, NODE_SOCKET_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            handle_local_agent_ws(socket, state, identity_id).await
+            handle_local_agent_ws(socket, state, identity_id, signed_in_by).await
         })
         .into_response()
 }
@@ -5140,8 +5186,14 @@ async fn ws_local_agent_handler(
 /// 3. Write loop: forwards serialized JSON messages from the registry to the WS
 /// 4. Read loop: receives `local_exec_result` / `local_exec_progress` /
 ///    `node_tool_result` / `node_tools` / `pong`
-/// 5. On disconnect: deregisters this connection, failing its waiting calls
-async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, identity_id: String) {
+/// 5. On disconnect, or with its device: deregisters this connection, failing
+///    its waiting calls
+async fn handle_local_agent_ws(
+    socket: WebSocket,
+    state: Arc<GatewayState>,
+    identity_id: String,
+    signed_in_by: SignedInBy,
+) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     // Step 1: Wait for the local_agent_hello handshake
@@ -5165,6 +5217,10 @@ async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, iden
             _ => continue,
         }
     };
+
+    if !signed_in_by.still_holds().await {
+        return;
+    }
 
     let agent_id = hello.agent_node_id.clone();
     info!(
@@ -5235,8 +5291,12 @@ async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, iden
     // Step 5: Spawn read loop — receives results from the agent
     let local_agents_read = Arc::clone(&state.local_agents);
     let agent_id_read = agent_id.clone();
+    let read_by = signed_in_by.clone();
     let mut read_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_receiver.next().await {
+            if !read_by.held_lately().await {
+                break;
+            }
             match msg {
                 Message::Text(text) => {
                     let parsed: serde_json::Value = match serde_json::from_str(&text) {
@@ -5263,6 +5323,10 @@ async fn handle_local_agent_ws(socket: WebSocket, state: Arc<GatewayState>, iden
         }
         _ = &mut read_task => {
             write_task.abort();
+        }
+        () = signed_in_by::over(Some(&signed_in_by)) => {
+            write_task.abort();
+            read_task.abort();
         }
     }
 
@@ -9749,7 +9813,10 @@ fn published_name(state: &GatewayState) -> Option<String> {
 
 /// What this workspace is called to a signed-in device: as
 /// [`published_name`], else the name of the host the request reached it at.
-fn workspace_name(state: &GatewayState, headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn workspace_name(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
     published_name(state).or_else(|| {
         let host = headers
             .get(axum::http::header::HOST)
@@ -9964,7 +10031,10 @@ async fn pair_list_devices(
                     entry
                 })
                 .collect();
-            return Ok(Json(serde_json::json!({ "devices": devices })));
+            return Ok(Json(serde_json::json!({
+                "devices": devices,
+                "desk_connects_phones": pairing.config().desk_connects_phones,
+            })));
         }
     }
     Ok(Json(serde_json::json!({ "devices": [] })))
@@ -10022,8 +10092,8 @@ async fn pair_device_revoke_self(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let (device, _) = pairing
-        .validate_token_with_match_async(token.to_string())
+    let device = pairing
+        .device_giving_up_async(token.to_string())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
