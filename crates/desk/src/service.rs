@@ -459,6 +459,23 @@ impl Live {
         self.held.as_ref().filter(|h| h.pending == pending.id)
     }
 
+    /// Whether its pending wait is a question its dialog asks
+    /// ([`Desk::asks_in_dialog`]).
+    fn asks_in_dialog(&self) -> bool {
+        let Some(p) = self.pending.as_ref() else {
+            return false;
+        };
+        self.holder().is_some_and(|h| h.question)
+            || self
+                .open_question
+                .as_ref()
+                .is_some_and(|(q, _)| q.id == p.id)
+            || self
+                .codex_question
+                .as_ref()
+                .is_some_and(|(_, q)| q.id == p.id)
+    }
+
     /// Whether a hook from `inside` (a sub-agent, or the main thread) about
     /// the call `call`, which ended, leaves its pending wait be: a
     /// sub-agent's tools don't end what another thread waits on; an ask
@@ -2780,6 +2797,7 @@ impl Desk {
             live.and_then(|l| l.current_tool.clone()),
             live.and_then(|l| l.pending.clone()),
         );
+        view.asks_in_dialog = live.is_some_and(Live::asks_in_dialog);
         view.group = Self::group_ref(&state.layout, &groups::session_item(r.id));
         (view.account, view.switching_to) = Self::account_refs(state, r);
         view.background = live.and_then(|l| l.background.view());
@@ -10692,7 +10710,7 @@ mod tests {
             );
 
             d.dismiss_restore();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            d.persisted().await;
             assert!(d.restore_offer().is_empty());
             let saved = DeskStore::from_pool(pool)
                 .get(working.id)
@@ -10727,7 +10745,7 @@ mod tests {
             .unwrap();
             let s = new_session(&first, dir.path()).await;
             first.change(s.id, |r, _| r.cli_session_id = Some("cli-1".into()));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
             tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -11082,7 +11100,7 @@ mod tests {
                 r.external_pid = Some(pid);
                 r.state = SessionState::Idle;
             });
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let kept = DeskStore::from_pool(pool.clone())
@@ -11117,7 +11135,7 @@ mod tests {
             assert_ne!(v.state, SessionState::Closed, "its process still runs");
             assert!(v.live);
             assert_eq!(second.attach(s.id).unwrap().pid(), Some(pid as u32));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            second.persisted().await;
             let saved = DeskStore::from_pool(pool).get(s.id).await.unwrap().unwrap();
             assert_ne!(saved.state, SessionState::Closed);
             assert_eq!((saved.origin, saved.external_pid), (Origin::Desk, None));
@@ -11328,7 +11346,7 @@ mod tests {
             d.reconcile_external(Vec::new()).await;
             let v = d.view(s.id).unwrap();
             assert_eq!((v.origin, v.state), (Origin::Desk, SessionState::Idle));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            d.persisted().await;
             let saved = DeskStore::from_pool(pool).get(s.id).await.unwrap().unwrap();
             assert_eq!((saved.origin, saved.external_pid), (Origin::Desk, None));
             holder_cancel.cancel();
@@ -11386,7 +11404,7 @@ mod tests {
             let pid = first.attach(s.id).unwrap().pid().unwrap();
             sessions.push((s, pid));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        first.persisted().await;
         first_cancel.cancel();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let holder = Holder::connect(&socket, crate::holder::tests::TOKEN)
@@ -11753,6 +11771,7 @@ mod tests {
             for s in [&plain, &in_worktree] {
                 assert_eq!(trusted(&s.cwd), Value::Bool(true), "{} is trusted", s.cwd);
             }
+            d.persisted().await;
             let kept = DeskStore::from_pool(pool.clone());
             assert!(kept.get(plain.id).await.unwrap().unwrap().folder_chosen);
             assert!(!kept.get(agent.id).await.unwrap().unwrap().folder_chosen);

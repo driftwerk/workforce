@@ -1,4 +1,4 @@
-//! A boss that runs as one conversation acts with its nineteen tools
+//! A boss that runs as one conversation acts with its twenty tools
 //! (DW-868 §5): what it may do is said in each result, by its level and
 //! the person's switches, nothing it sends is dropped unseen, and the
 //! person's newer word holds what it would do on an old picture.
@@ -239,7 +239,7 @@ impl Boss {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones() {
+async fn a_conversation_boss_has_its_twenty_tools_and_none_of_the_classic_ones() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
@@ -255,6 +255,33 @@ async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones
         ] {
             assert!(b.overseer.tools.get(gone).is_none(), "{gone}");
         }
+    })
+    .await;
+}
+
+/// What a tool says to use is there to use: told of one it doesn't have, a
+/// boss can't do what it is told to (VEL-135).
+#[tokio::test(flavor = "multi_thread")]
+async fn no_text_of_a_conversation_bosss_tools_names_one_it_doesnt_have() {
+    use crate::boss::tools::tests::{unknown_options, unknown_tools};
+    use crate::boss::tools::NAMES;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let input = |name| b.overseer.tools.get(name).unwrap().input_schema();
+        let tools = NAMES.map(|name| (name, input(name)));
+        let wrong: Vec<(&str, Vec<String>)> = tools
+            .iter()
+            .map(|(name, input)| {
+                let t = b.overseer.tools.get(name).unwrap();
+                let text = format!("{} {input}", t.description());
+                let mut unknown = unknown_tools(&text, &NAMES);
+                unknown.extend(unknown_options(&text, &tools));
+                (*name, unknown)
+            })
+            .filter(|(_, unknown)| !unknown.is_empty())
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     })
     .await;
 }

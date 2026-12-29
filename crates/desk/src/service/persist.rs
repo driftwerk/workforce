@@ -166,10 +166,17 @@ impl Desk {
         matches!(tokio::time::timeout(within, wrote).await, Ok(Ok(true)))
     }
 
-    /// Returns once everything queued to be written so far was tried.
+    /// Returns once the queue has been through everything sent to be written
+    /// so far, refused or not; fails the test when that takes over 30
+    /// seconds.
     #[cfg(test)]
     pub(super) async fn persisted(&self) {
-        self.flush(Duration::from_secs(60)).await;
+        let (done, wrote) = oneshot::channel();
+        self.persist(Persist::Flush(done));
+        tokio::time::timeout(Duration::from_secs(30), wrote)
+            .await
+            .expect("Desk's queued saves weren't through after 30 seconds")
+            .expect("Desk's save queue ended before its saves were through");
     }
 
     /// Writes session `id`'s record as it is now, in its place among its

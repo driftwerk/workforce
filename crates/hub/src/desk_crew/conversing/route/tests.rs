@@ -428,6 +428,7 @@ fn every_acting_call_is_said_in_plain_words() {
         .chain(crew_calls("crew.send"))
         .chain([
             "crew.ask_session",
+            assignments::CLOSE,
             preferences::PREFER,
             directives::NAME,
             super::super::super::cadence_tool::NAME,
@@ -450,4 +451,44 @@ fn a_crew_calls_name_is_said_as_the_tool_and_word_that_make_it_once() {
     );
     assert_eq!(in_its_words(&said), said, "said once");
     assert_eq!(in_its_words("crew.no_such_call"), "crew.no_such_call");
+    assert_eq!(
+        in_its_words("close it with crew.assignment, from crew.assignments or crew.logins"),
+        "close it with crew.assignments (action close), from crew.assignments or crew.sessions (logins true)"
+    );
+    assert_eq!(
+        in_its_words("its id, from crew.directives"),
+        "its id, from crew.preferences (of directives)"
+    );
+}
+
+/// A close Desk checks is the boss's own bookkeeping; a held order let go
+/// is sent to its session, so its level and switches weigh it.
+#[test]
+fn an_assignments_close_is_its_own_bookkeeping_and_letting_one_go_an_act() {
+    let tool = assignments::LIST;
+    let list = json!({ "action": "list" });
+    assert_eq!(
+        route(tool, &list),
+        Ok(Call::Read(assignments::LIST, list.clone()))
+    );
+    let close = json!({ "action": "close", "id": "a:1234abcd", "state": "done" });
+    assert_eq!(
+        route(tool, &close),
+        Ok(Call::Own(assignments::CLOSE, close.clone()))
+    );
+    let release = json!({ "action": "close", "id": "a:1234abcd", "state": " release " });
+    assert_eq!(
+        route(tool, &release),
+        Ok(Call::Act(assignments::CLOSE, release.clone()))
+    );
+    let s = schema(tool, || vec!["claude"]);
+    assert_eq!(s["required"], json!(["action"]));
+    for f in ["action", "id", "state", "note", "all"] {
+        assert!(s["properties"].get(f).is_some(), "{f}");
+    }
+    assert_eq!(
+        s["properties"]["state"]["enum"],
+        json!(["done", "release"]),
+        "never cancelled on its word"
+    );
 }
