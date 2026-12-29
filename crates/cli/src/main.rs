@@ -3636,6 +3636,19 @@ fn spawn_vector_backend_health_logger(
     });
 }
 
+/// Raises this process's open files limit, before anything of its own opens
+/// files: a Mac app starts with room for 256.
+#[cfg(unix)]
+fn raise_open_files(whose: &str) {
+    match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
+        Ok(limit) => tracing::info!(from = limit.from, to = limit.to, "{whose} open files limit"),
+        Err(error) => tracing::warn!(
+            %error,
+            "{whose} open files limit could not be raised; it may run out of open files"
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     // First, while this is the only thread: the secrets a supervisor hands
     // over on a descriptor are read, the descriptor closed and its variable
@@ -3892,20 +3905,8 @@ rules:
             use tokio::sync::broadcast;
             use workforce_common::settings::WorkforceConfig;
 
-            // Before anything of the hub's opens files of its own: a Mac app
-            // starts with room for 256.
             #[cfg(unix)]
-            match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
-                Ok(limit) => tracing::info!(
-                    from = limit.from,
-                    to = limit.to,
-                    "the hub's open files limit"
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "the hub's open files limit could not be raised; it may run out of open files"
-                ),
-            }
+            raise_open_files("the hub's");
 
             let config_path = config.clone();
             let mut wf_config = if config.exists() {
@@ -6624,6 +6625,8 @@ rules:
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                 )
                 .try_init();
+            #[cfg(unix)]
+            raise_open_files("the PTY holder's");
             // On a pipe from Desk Helper (`--secrets-fd`), else the env.
             let token = workforce_common::inherited_secrets::var(workforce_desk::holder::TOKEN_ENV)
                 .ok_or_else(|| eyre::eyre!("{} is not set", workforce_desk::holder::TOKEN_ENV))?;

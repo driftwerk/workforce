@@ -77,6 +77,11 @@ pub(crate) trait Io: Send + Sync {
     fn write(&self, input: &[u8]) -> Result<()>;
     fn resize(&self, cols: u16, rows: u16) -> Result<()>;
     fn kill(&self);
+    /// Whether it still holds its side of the terminal.
+    #[cfg(test)]
+    fn holds_tty(&self) -> bool {
+        false
+    }
 }
 
 struct Core {
@@ -709,6 +714,11 @@ impl Pty {
         self.reaped_at().is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn holds_tty(&self) -> bool {
+        self.io.holds_tty()
+    }
+
     /// When the hub's own child was waited for, if it was.
     pub fn reaped_at(&self) -> Option<std::time::Instant> {
         *self.screen.reaped.lock()
@@ -984,17 +994,28 @@ impl Shell {
     }
 }
 
-/// The hub's own child in a PTY; killed when dropped.
-pub(crate) struct Local {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+/// The master of a terminal's PTY and its writer's queue: closed, the writer
+/// with them, soon after its process is reaped (once its output is in, or
+/// two seconds on), however long the [`Pty`] is kept.
+/// The reader keeps a descriptor of its own until the PTY's last other end
+/// closes, which a job its shell left can put off.
+struct Tty {
+    master: Box<dyn MasterPty + Send>,
     /// To the thread that writes to the terminal, so a terminal that isn't
     /// reading never blocks whoever types into it.
     input: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+/// The hub's own child in a PTY; killed when dropped.
+pub(crate) struct Local {
+    tty: Arc<Mutex<Option<Tty>>>,
     shell: Arc<Shell>,
     pub(crate) pid: Option<u32>,
 }
 
 impl Local {
+    /// Its shell inherits this process's open files limit, raised or not:
+    /// portable-pty has no hook to give it back (`open_files::restore_in`).
     pub(crate) fn spawn(
         spec: &Spawn,
         cols: u16,
@@ -1031,10 +1052,7 @@ impl Local {
             .master
             .try_clone_reader()
             .map_err(failed("reading the terminal"))?;
-        let mut writer = pair
-            .master
-            .take_writer()
-            .map_err(failed("writing the terminal"))?;
+        let mut writer = writer_of(&*pair.master)?;
         let (input, queue) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::Builder::new()
             .name("desk-pty-write".into())
@@ -1051,8 +1069,12 @@ impl Local {
             })
             .context("starting the terminal writer")?;
         let screen = Screen::with(cols, rows, history, palette, unseen);
+        let tty = Arc::new(Mutex::new(Some(Tty {
+            master: pair.master,
+            input,
+        })));
 
-        let (sink, answer) = (Arc::clone(&screen), input.clone());
+        let (sink, answer) = (Arc::clone(&screen), Arc::clone(&tty));
         // Dropped when the reader has taken the last of the output, so the
         // exit watcher can tell the output is all in the screen.
         let (drained, drained_rx) = std::sync::mpsc::channel::<()>();
@@ -1066,14 +1088,16 @@ impl Local {
                         break;
                     }
                     if let Some(replies) = sink.push(&buf[..n]) {
-                        let _ = answer.send(replies);
+                        if let Some(tty) = answer.lock().as_ref() {
+                            let _ = tty.input.send(replies);
+                        }
                     }
                 }
             })
             .context("starting the terminal reader")?;
 
         let (exit_tx, exit_rx) = oneshot::channel();
-        let (ended, waited) = (Arc::clone(&screen), Arc::clone(&shell));
+        let (ended, waited, given_up) = (Arc::clone(&screen), Arc::clone(&shell), Arc::clone(&tty));
         std::thread::Builder::new()
             .name("desk-pty-wait".into())
             .spawn(move || {
@@ -1113,39 +1137,54 @@ impl Local {
                     reap();
                     state.reaped = true;
                 }
+                given_up.lock().take();
             })
             .context("starting the exit watcher")?;
 
-        Ok((
-            Self {
-                master: Mutex::new(pair.master),
-                input,
-                shell,
-                pid,
-            },
-            screen,
-            exit_rx,
-        ))
+        Ok((Self { tty, shell, pid }, screen, exit_rx))
     }
 }
 
 impl Io for Local {
     fn write(&self, input: &[u8]) -> Result<()> {
-        self.input
-            .send(input.to_vec())
-            .map_err(|_| eyre::eyre!("the terminal is closed"))
+        self.tty
+            .lock()
+            .as_ref()
+            .and_then(|tty| tty.input.send(input.to_vec()).ok())
+            .ok_or_else(|| eyre::eyre!("the terminal is closed"))
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        self.master
-            .lock()
-            .resize(size(cols, rows))
-            .map_err(failed("resizing the terminal"))
+        self.tty.lock().as_ref().map_or(Ok(()), |tty| {
+            tty.master
+                .resize(size(cols, rows))
+                .map_err(failed("resizing the terminal"))
+        })
     }
 
     fn kill(&self) {
         self.shell.hang_up();
     }
+
+    #[cfg(test)]
+    fn holds_tty(&self) -> bool {
+        self.tty.lock().is_some()
+    }
+}
+
+/// A descriptor of `master` to write to. Not portable-pty's own writer,
+/// which types an end of line and of file as it closes: whatever its shell
+/// left reading the terminal would take them.
+fn writer_of(master: &dyn MasterPty) -> Result<std::fs::File> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| eyre::eyre!("the terminal has no descriptor"))?;
+    // SAFETY: the master's own descriptor, open while it is.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    Ok(fd
+        .try_clone_to_owned()
+        .context("writing the terminal")?
+        .into())
 }
 
 impl Drop for Local {
@@ -1239,15 +1278,97 @@ pub(crate) mod tests {
         (Arc::new(pty), exit)
     }
 
-    pub(crate) async fn wait_for(pty: &Pty, needle: &str) -> String {
-        for _ in 0..100 {
-            let text = pty.text();
-            if text.contains(needle) {
-                return text;
+    fn open_files() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+
+    /// How long a test waits for something to come about.
+    pub(crate) const WITHIN: Duration = Duration::from_secs(5);
+
+    /// What `f` comes to once it comes to something, asked every 20 ms for
+    /// up to `within`.
+    pub(crate) async fn eventually<T, F, Fut>(within: Duration, mut f: F) -> Option<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
+        let until = Instant::now() + within;
+        loop {
+            if let Some(found) = f().await {
+                return Some(found);
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("terminal never showed {needle:?}");
+    }
+
+    /// How many files this process has open once that stops changing, or
+    /// [`WITHIN`] on: `None` where other tests run in the same process (all
+    /// but nextest), so the count can't tell what this one's terminals hold.
+    pub(crate) async fn open_files_settled() -> Option<usize> {
+        std::env::var_os("NEXTEST")?;
+        let until = Instant::now() + WITHIN;
+        let mut was = open_files();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = open_files();
+            if now == was || Instant::now() >= until {
+                return Some(now);
+            }
+            was = now;
+        }
+    }
+
+    /// That this process's open files come back down to `before` (from
+    /// [`open_files_settled`]).
+    pub(crate) async fn assert_open_files_back_to(before: Option<usize>, what: &str) {
+        let Some(before) = before else {
+            return;
+        };
+        let down = eventually(WITHIN, || async { (open_files() <= before).then_some(()) }).await;
+        assert!(
+            down.is_some(),
+            "{what}: {} files open, {before} before",
+            open_files()
+        );
+    }
+
+    /// Whether `pty` gives up its side of the terminal.
+    pub(crate) async fn gives_up_its_tty(pty: &Pty) -> bool {
+        eventually(WITHIN, || async { (!pty.holds_tty()).then_some(()) })
+            .await
+            .is_some()
+    }
+
+    pub(crate) fn runs(pid: u32) -> bool {
+        // SAFETY: kill with no signal only asks.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) == 0 }
+    }
+
+    pub(crate) fn end(pid: u32) {
+        // SAFETY: a process this test started, still running or not yet
+        // reaped, so its number is still its own.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+    }
+
+    /// The number after `name=` on the terminal's screen, once `up` shows.
+    pub(crate) async fn number(pty: &Pty, name: &str) -> u32 {
+        let text = wait_for(pty, "up").await;
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix('='))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {text:?}"))
+    }
+
+    pub(crate) async fn wait_for(pty: &Pty, needle: &str) -> String {
+        eventually(WITHIN, || async {
+            let text = pty.text();
+            text.contains(needle).then_some(text)
+        })
+        .await
+        .unwrap_or_else(|| panic!("terminal never showed {needle:?}"))
     }
 
     /// Output frames until `needle` shows up in them.
@@ -1317,6 +1438,64 @@ pub(crate) mod tests {
         }
         assert!(told);
         wait_for(&pty, "033[?997;2n").await;
+    }
+
+    #[tokio::test]
+    async fn an_ended_terminal_gives_up_its_files_while_it_is_still_kept() {
+        let (_warm, exit) = spawn("exit 0");
+        exit.await.unwrap();
+        let before = open_files_settled().await;
+        let (pty, exit) = spawn("printf 'last words\\n'; exit 4");
+        assert_eq!(exit.await.unwrap(), Some(4));
+        assert!(gives_up_its_tty(&pty).await);
+        assert_open_files_back_to(before, "an ended terminal").await;
+        assert!(pty.text().contains("last words"));
+        assert!(pty.write(b"x").is_err());
+        pty.resize(100, 30).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_terminal_let_go_of_while_it_runs_is_typed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = dir.path().join("typed");
+        let (pty, _exit) = spawn(&format!(
+            "trap '' HUP; echo up; read l && echo typed > {}; sleep 3",
+            typed.display()
+        ));
+        wait_for(&pty, "up").await;
+        let pid = pty.pid().unwrap();
+        drop(pty);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let was_typed = typed.exists();
+        if runs(pid) {
+            end(pid);
+        }
+        assert!(!was_typed, "the program read a line no one typed");
+    }
+
+    /// A shell that exits by itself, leaving a job reading its terminal:
+    /// the job is typed nothing as the terminal is given up.
+    #[tokio::test]
+    async fn what_an_ended_shell_left_reading_its_terminal_is_typed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = dir.path().join("typed");
+        let (pty, exit) = spawn(&format!(
+            "exec 3<&0; (trap '' HUP; read l <&3 && echo typed > {}) & echo \"job=$!\"; sleep 0.5; echo up",
+            typed.display()
+        ));
+        let job = number(&pty, "job").await;
+        assert_eq!(exit.await.unwrap(), Some(0));
+        let given_up = gives_up_its_tty(&pty).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let was_typed = typed.exists();
+        let ran = runs(job);
+        if ran {
+            end(job);
+        }
+        assert!(given_up);
+        // macOS takes the terminal from what is left when its shell ends.
+        assert!(ran || cfg!(not(target_os = "linux")), "the job was gone");
+        assert!(!was_typed, "the job read a line no one typed");
     }
 
     #[tokio::test]
