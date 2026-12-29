@@ -2207,7 +2207,7 @@ pub(super) async fn a_request_changed_meanwhile_is_read_again(store: Arc<dyn Bos
         "read again once"
     );
     let sessions = |i: &WorkItem| i.work.iter().map(|w| w.session.clone()).collect::<Vec<_>>();
-    assert_eq!(sessions(&was), [first.clone()]);
+    assert_eq!(sessions(&was), std::slice::from_ref(&first));
     let stored = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(sessions(&stored), [first, second]);
     assert_eq!(
