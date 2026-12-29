@@ -45,12 +45,13 @@ pub(crate) fn work_waited(ask: &WorkItem) -> bool {
 }
 
 /// The crew tools whose call sets a session it names to work: a message
-/// or a question sent to it, a resume, a restart.
-const SETS_GOING: [&str; 4] = [
+/// or a question sent to it, a resume, a restart, taking it on.
+const SETS_GOING: [&str; 5] = [
     "crew.nudge",
     "crew.ask_session",
     "crew.resume",
     "crew.restart",
+    "crew.take_on",
 ];
 /// The crew tools whose call starts a session, which its answer names.
 const STARTS: [&str; 3] = ["crew.start_session", "crew.handoff", "crew.assign_ticket"];
@@ -98,7 +99,7 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
         return;
     };
     let waited = async {
-        let asks = served(store, c, going.started).await?;
+        let asks = served(store, c, &going).await?;
         if asks.is_empty() {
             return Ok(());
         }
@@ -125,17 +126,18 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
     }
 }
 
-/// The person's requests work `c`'s running turn sets going is for, each
-/// with whether it is tied to it: the one a session it `started` is for,
-/// when it is for one alone ([`asks::started_for`]), or a helper helps
-/// with, or that came back to carry on; else, untied, those `c` holds open
-/// that the turn was given in their words.
+/// The person's requests the work `going` sets going in `c`'s running turn
+/// is for, each with whether it is tied to it: the one a session it
+/// started is for, when it is for one alone ([`asks::started_for`]), or a
+/// helper helps with; those come back to carry on, and those whose work in
+/// that same session the turn heard end ([`work_ended`]); else, untied,
+/// those `c` holds open that the turn was given in their words.
 async fn served(
     store: &dyn BossStore,
     c: &Conversation,
-    started: bool,
+    going: &Going,
 ) -> Result<Vec<(Uuid, bool)>> {
-    if let Some(one) = match started {
+    if let Some(one) = match going.started {
         true => asks::started_for(store, c).await?,
         false => None,
     } {
@@ -144,10 +146,15 @@ async fn served(
     if let Some(own) = c.child.as_ref().and_then(|k| k.helps()) {
         return Ok(vec![(own, true)]);
     }
-    let carried: BTreeSet<Uuid> = crate::boss::hands::boss_turn()
-        .map(|turn| turn.carried_on())
-        .unwrap_or_default()
-        .into_iter()
+    let turn = crate::boss::hands::boss_turn();
+    let again = turn
+        .iter()
+        .flat_map(|turn| turn.released_asks())
+        .filter(|r| r.session == going.session);
+    let carried: BTreeSet<Uuid> = turn
+        .iter()
+        .flat_map(|turn| turn.carried_on())
+        .chain(again.map(|r| r.ask))
         .collect();
     let given: BTreeSet<Uuid> = asks::given_open(store, c, None)
         .await?
@@ -172,7 +179,7 @@ pub(crate) struct Working {
     tied: bool,
 }
 
-/// Lets go of the work a kept turn that began at `begun` set going for the
+/// Lets go of the work a turn that began at `begun` set going for the
 /// requests in `working` it was not tied to and it never replied to: it
 /// was never theirs, so each comes back to be answered.
 pub(crate) async fn unserved(
@@ -332,6 +339,10 @@ fn by_ask<'a>(work: impl Iterator<Item = (Uuid, &'a String)>) -> BTreeMap<Uuid, 
 /// the person was told, to be closed as replied, which it gives; the rest
 /// back to the boss in their time, still owed their answer.
 pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Result<Vec<WorkItem>> {
+    let answered = released.iter().filter(|r| r.answered);
+    for (ask, sessions) in by_ask(answered.map(|r| (r.ask, &r.session))) {
+        store.tell_work(ask, &sessions).await?;
+    }
     let now = store.now().await?;
     let ended: BTreeSet<Uuid> = released.iter().filter(|r| r.all).map(|r| r.ask).collect();
     let mut answered = Vec::new();

@@ -460,6 +460,70 @@ async fn what_it_sends_names_the_conversation_it_was_sent_from() {
     .await;
 }
 
+/// DW-1308: the person's request a turn sends a session work for waits on
+/// that work from the moment the send is done, so no reply of a turn
+/// closes it while the work runs, however the session's end comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Rerun the tests.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, b.store.begin_turn(main.id).await.unwrap());
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let t = b.overseer.tools.get("crew.send").unwrap();
+        let sent = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                main.id.to_string(),
+                t.execute(json!({ "session_id": s.id, "message": "Rerun the tests.", "reason": "They asked." })),
+            )
+            .await
+            .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask)
+                && sessions == [s.id.to_string()]
+                && !crate::boss::work::asks::closed_by_reply(&main, &ask),
+            "{ask:?}"
+        );
+    })
+    .await;
+}
+
 /// §15.5: nothing silently drops a send. The same words twice are sent
 /// twice, each said where it stands; one to a session that isn't there
 /// is refused in words.

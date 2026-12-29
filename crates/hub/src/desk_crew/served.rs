@@ -1428,7 +1428,7 @@ impl CrewHub {
             }
             Gate::Suggest(why) => Ok(self.served_suggestion(&left, &why).await),
             Gate::Run => {
-                let done = match launch {
+                let (done, started) = match launch {
                     // Recorded as any order (its goal, its declared job),
                     // with the session it started.
                     Some(launch) => {
@@ -1446,11 +1446,19 @@ impl CrewHub {
                             let id = started.as_ref().ok().map(|(_, id)| *id);
                             Box::pin(self.assign_after(r, &who, None, id, started.is_ok())).await;
                         }
-                        started?.0
+                        let (said, id) = started?;
+                        (said, Some(id))
                     }
-                    None => Box::pin(self.perform_with(&action, by, &order)).await?,
+                    None => (
+                        Box::pin(self.perform_with(&action, by, &order)).await?,
+                        None,
+                    ),
                 };
-                Ok((ServedStatus::Ok, json!({ "done": done })))
+                let mut answer = json!({ "done": done });
+                if let Some(id) = started {
+                    answer["session_id"] = json!(id);
+                }
+                Ok((ServedStatus::Ok, answer))
             }
         }
     }

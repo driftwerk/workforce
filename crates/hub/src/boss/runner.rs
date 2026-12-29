@@ -969,6 +969,7 @@ impl Runner {
             })
         })
         .await;
+        self.left_unserved(c, &turn).await;
         self.left_released(c, &turn, kept.load(Ordering::Relaxed))
             .await;
         turned
@@ -1053,6 +1054,7 @@ impl Runner {
                     .await?
                 }
                 Ended::Stopped | Ended::Cut | Ended::Stalled | Ended::Failed(_) => {
+                    self.untaken(c, turn, id).await;
                     self.landed(until, "release", move || store.release(c.id, Some(id)))
                         .await?
                 }
@@ -1236,8 +1238,9 @@ impl Runner {
         }
     }
 
-    /// Lets go of the work kept `turn` of `c` set going for the requests it
-    /// was not tied to and never replied to ([`waits::unserved`]).
+    /// Lets go of the work `turn` of `c` set going for the requests it was
+    /// not tied to and never replied to ([`waits::unserved`]), however it
+    /// ended.
     async fn left_unserved(&self, c: &Conversation, turn: &BossTurn) {
         let store = self.bosses.store.as_ref();
         if let Err(e) = waits::unserved(store, turn.begun(), &turn.take_working()).await {

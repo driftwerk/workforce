@@ -867,9 +867,8 @@ impl BossTurn {
         of: impl Fn(&waits::Released) -> bool,
     ) -> Vec<waits::Released> {
         let mut released = self.released.lock();
-        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *released)
-            .into_iter()
-            .partition(|r| of(r));
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *released).into_iter().partition(of);
         *released = kept;
         taken
     }

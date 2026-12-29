@@ -1702,7 +1702,7 @@ fn verdict(allowed: Allowed, rules: Option<&Gate>) -> Allowed {
 }
 
 /// The session `action` sets to work, when it sends it a message or a
-/// question, resumes or restarts it.
+/// question, resumes, restarts or takes it on.
 fn set_to_work(action: &Action) -> Option<Uuid> {
     match action {
         Action::Nudge {
@@ -1710,7 +1710,8 @@ fn set_to_work(action: &Action) -> Option<Uuid> {
             ..
         }
         | Action::Resume { session: s, .. }
-        | Action::Restart { session: s, .. } => Some(*s),
+        | Action::Restart { session: s, .. }
+        | Action::TakeOn { session: s } => Some(*s),
         _ => None,
     }
 }
