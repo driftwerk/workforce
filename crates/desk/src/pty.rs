@@ -1158,7 +1158,6 @@ impl Io for Local {
 impl Drop for Local {
     fn drop(&mut self) {
         self.kill();
-        self.tty.lock().take();
     }
 }
 
@@ -1370,6 +1369,27 @@ pub(crate) mod tests {
         assert!(pty.text().contains("last words"));
         assert!(pty.write(b"x").is_err());
         pty.resize(100, 30).unwrap();
+    }
+
+    /// Its writer types an end of line and of file as it goes: never while
+    /// the program may still read them.
+    #[tokio::test]
+    async fn a_terminal_let_go_of_while_it_runs_is_typed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = dir.path().join("typed");
+        let (pty, _exit) = spawn(&format!(
+            "trap '' HUP; echo up; read l && echo typed > {}; sleep 3",
+            typed.display()
+        ));
+        wait_for(&pty, "up").await;
+        let pid = pty.pid().unwrap();
+        drop(pty);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let was_typed = typed.exists();
+        // SAFETY: the child this test started, not yet reaped: its exit
+        // watcher waits for it to be seen out.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+        assert!(!was_typed, "the program read a line no one typed");
     }
 
     #[tokio::test]
