@@ -6,8 +6,10 @@ use parking_lot::Mutex;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_SESSION_ID, CURRENT_USER_ID};
-use workforce_agent::tools::{ToolInvocation, ToolResult};
+use workforce_agent::runner::{
+    ToolInvocation, CURRENT_AGENT_ID, CURRENT_SESSION_ID, CURRENT_USER_ID,
+};
+use workforce_agent::tools::ToolResult;
 use workforce_agent::turn_journal::{ToolCall, TurnJournal};
 
 use super::*;
