@@ -509,6 +509,35 @@ pub async fn with_content_guard<F: std::future::Future>(
     }
 }
 
+/// Whether a running turn takes in the message a client named by an id,
+/// with its words: asked each time the message is about to be handed to a
+/// model.
+pub type Intake =
+    Arc<dyn Fn(&str, &str) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+tokio::task_local! {
+    static INTAKE: Intake;
+}
+
+/// Run `fut`, a turn that takes in what `intake` lets it, or unchanged when
+/// there is none.
+pub async fn with_intake<F: std::future::Future>(intake: Option<Intake>, fut: F) -> F::Output {
+    match intake {
+        Some(intake) => INTAKE.scope(intake, fut).await,
+        None => fut.await,
+    }
+}
+
+/// Whether the turn running here takes in the message `id` that says
+/// `words`: any without an id, and every one when the turn has no
+/// [`Intake`].
+pub async fn takes_in(id: Option<&str>, words: &str) -> bool {
+    match (id, INTAKE.try_with(Arc::clone)) {
+        (Some(id), Ok(intake)) => intake(id, words).await,
+        _ => true,
+    }
+}
+
 /// Where an agent that acts on its own keeps each call it made that the
 /// content guard would have held for an agent that asks first: the hub's
 /// audit log.
@@ -1522,12 +1551,21 @@ pub struct RunResult {
     /// request, so users got a reply ending "say continue" with nothing to
     /// click, on the turns most likely to be unfinished.
     pub hit_round_cap: bool,
+    /// Whether the hub refused the turn (it wasn't admitted, or no route
+    /// could serve it): `response` is its notice alone, as `gate_notice`
+    /// says, and the agent said nothing.
+    pub refused: bool,
+    /// What the hub appended to `response` once the agent's words settled
+    /// (a grounding line, review notes): the reader's, not the agent's.
+    pub footer: String,
     /// Follow-up user messages absorbed mid-run via injection, in arrival
     /// order. The hub persists these into the session transcript — they exist
     /// nowhere else once the run ends.
     pub injected_user_messages: Vec<InjectedUserMessage>,
-    /// What the compile gate appended to `response` (a failing or unverified
-    /// build): the reader's to see, but not the agent's words.
+    /// What the hub, not the agent, said in `response`: the compile gate's
+    /// notice appended to it (a failing or unverified build), or the whole
+    /// of it when the turn wasn't admitted or no route could serve it. The
+    /// reader's to see, but not the agent's words.
     pub gate_notice: Option<String>,
     /// The turn's content guard as it ended, when outside content armed it:
     /// what guards a turn resumed from here (after an approval, a restart),
@@ -1537,12 +1575,16 @@ pub struct RunResult {
 }
 
 impl RunResult {
-    /// `response` as the agent wrote it, without the compile gate's notice:
-    /// what a review of the answer reads.
+    /// `response` as the agent wrote it, without the compile gate's notice or
+    /// the hub's footer: what a review of the answer reads.
     pub fn agent_response(&self) -> std::borrow::Cow<'_, str> {
+        let said = self
+            .response
+            .strip_suffix(self.footer.as_str())
+            .unwrap_or(&self.response);
         match &self.gate_notice {
-            Some(notice) => crate::compile_gate::without_notice(&self.response, notice),
-            None => std::borrow::Cow::Borrowed(&self.response),
+            Some(notice) => crate::compile_gate::without_notice(said, notice),
+            None => std::borrow::Cow::Borrowed(said),
         }
     }
 }
@@ -4574,6 +4616,8 @@ impl AgentRunner {
                             model_switches,
                             budget_capped: true,
                             hit_round_cap: true,
+                            refused: false,
+                            footer: String::new(),
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4612,6 +4656,8 @@ impl AgentRunner {
                             model_switches,
                             budget_capped: true,
                             hit_round_cap: true,
+                            refused: false,
+                            footer: String::new(),
                             injected_user_messages: Vec::new(),
                             gate_notice: notice,
                             guard: content_guard.armed_scope(),
@@ -4895,6 +4941,8 @@ impl AgentRunner {
                     // Natural completion — but if the wind-down landed, the agent
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
+                    refused: false,
+                    footer: String::new(),
                     injected_user_messages: Vec::new(),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -4929,6 +4977,8 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: false,
                     hit_round_cap: false,
+                    refused: false,
+                    footer: String::new(),
                     injected_user_messages: Vec::new(),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),
@@ -5772,6 +5822,8 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: true,
                     hit_round_cap: true,
+                    refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: notice,
                     guard: content_guard.armed_scope(),
@@ -6275,6 +6327,8 @@ impl AgentRunner {
                     // Natural completion — but if the wind-down landed, the agent
                     // wrapped up because it ran out of rounds, not because it finished.
                     hit_round_cap: rounds >= self.config.max_rounds,
+                    refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice,
                     guard: content_guard.armed_scope(),
@@ -6321,6 +6375,8 @@ impl AgentRunner {
                     model_switches,
                     budget_capped: false,
                     hit_round_cap: false,
+                    refused: false,
+                    footer: String::new(),
                     injected_user_messages: std::mem::take(&mut absorbed_followups),
                     gate_notice: None,
                     guard: content_guard.armed_scope(),
@@ -7477,7 +7533,8 @@ impl AgentRunner {
 
     /// Drain pending injected messages and absorb them into the conversation:
     /// follow-up texts become a user message (and are recorded for session
-    /// persistence), a steer-stop arms `stop_after_next_round`. Returns the
+    /// persistence), a steer-stop arms `stop_after_next_round`. One the turn
+    /// doesn't take in ([`takes_in`]) is left out of all of it. Returns the
     /// number of follow-up texts absorbed so callers can decide whether a
     /// would-be-final round needs one more pass.
     #[allow(clippy::too_many_arguments)]
@@ -7491,10 +7548,22 @@ impl AgentRunner {
         rounds: u32,
         guard: &crate::security::monitor::ContentGuard,
     ) -> usize {
-        let injected: Vec<InjectedMessage> = fwd_inject_rx
+        let waiting: Vec<InjectedMessage> = fwd_inject_rx
             .as_mut()
             .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect())
             .unwrap_or_default();
+        let mut injected = Vec::with_capacity(waiting.len());
+        for message in waiting {
+            let takes = match &message {
+                InjectedMessage::UserMessage {
+                    text, external_id, ..
+                } => takes_in(external_id.as_deref(), text).await,
+                _ => true,
+            };
+            if takes {
+                injected.push(message);
+            }
+        }
         if injected.is_empty() {
             return 0;
         }
@@ -14011,6 +14080,58 @@ mod tests {
                 .any(|t| t.contains("[FOLLOW-UP") && t.contains("also check the logs")),
             "round 1 prompt must already contain the follow-up: {round1_texts:?}"
         );
+    }
+
+    /// A message the turn's intake refuses is neither shown to the model nor
+    /// among what the turn took in, and one that says to stop doesn't stop it.
+    #[tokio::test]
+    async fn a_followup_the_intake_refuses_is_left_out_of_the_turn() {
+        let provider = Arc::new(RecordingProvider::new(vec!["final answer"], false));
+        let runner = make_runner(provider.clone());
+        let (progress_tx, _progress_rx) = mpsc::channel(64);
+        let (inject_tx, inject_rx) = mpsc::channel(8);
+        for (text, id) in [("stop", "refused"), ("also check the logs", "let-in")] {
+            let said = InjectedMessage::UserMessage {
+                text: text.into(),
+                user: "u1".into(),
+                external_id: Some(id.into()),
+            };
+            inject_tx.send(said).await.unwrap();
+        }
+        let intake: Intake = Arc::new(|id, _| Box::pin(std::future::ready(id != "refused")));
+
+        let task = vec![ContentBlock::Text {
+            text: "do the thing".into(),
+        }];
+        let run = runner.run_with_progress_and_history(
+            task,
+            Vec::new(),
+            progress_tx,
+            None,
+            Some(inject_rx),
+        );
+        let result = with_intake(Some(intake), run).await.unwrap();
+
+        assert_eq!(result.response, "final answer");
+        let taken: Vec<_> = result
+            .injected_user_messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(taken, ["also check the logs"]);
+        let seen = provider.seen.lock().unwrap();
+        let follow_ups: Vec<&String> = seen
+            .iter()
+            .flatten()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } if text.contains("[FOLLOW-UP") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(!follow_ups.is_empty());
+        let refused = |text: &&String| text.trim_end().ends_with("stop");
+        assert!(!follow_ups.iter().any(refused), "{follow_ups:?}");
     }
 
     #[tokio::test]

@@ -825,6 +825,7 @@ async fn with_the_desk_store_off_a_dm_shows_the_files_its_person_sent() {
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap()
     .0;
@@ -877,6 +878,7 @@ async fn a_file_that_has_gone_stays_on_its_message_as_it_was_named() {
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap();
     described(
@@ -1029,6 +1031,7 @@ async fn shown_from(
         DESK_CHANNEL,
         workforce_desk::Cursor::Newest,
         50,
+        &std::collections::HashSet::new(),
     )
     .unwrap();
     workforce_agent::runner::CURRENT_ARTIFACT_STORE
@@ -1349,6 +1352,7 @@ async fn with_the_desk_store_on_kept_files_win_with_no_duplicates() {
             DESK_CHANNEL,
             workforce_desk::Cursor::Newest,
             50,
+            &std::collections::HashSet::new(),
         )
         .unwrap();
         with_attachments(
@@ -1455,6 +1459,90 @@ async fn a_boss_conversation_holds_the_files_of_its_dm_s_threads() {
     assert_eq!(names(&listed), ["dm.txt", "thread.txt"]);
     let in_thread = listed.iter().find(|f| f.name == "thread.txt").unwrap();
     assert_eq!(files.read(&dm.id, in_thread).await.unwrap(), b"in a thread");
+}
+
+/// A helper, a boss's conversation on a thread of its DM, holds the files
+/// of the DM and its other threads, where main may have handed it the ask
+/// a reply was written under; another person's DM and threads, or another
+/// agent's, stay closed to it, listed or read by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_holds_the_files_of_its_dm_s_threads_and_no_other_s() {
+    use crate::serve::AgentService;
+    use workforce_common::session::BOSS_KEY;
+    use workforce_skills::adapters::image_view::{ConversationFile, ConversationFiles as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "ok", Duration::ZERO).await;
+    let (atlas, _atlas_llm) = agent(dir.path(), "atlas", "ok", Duration::ZERO).await;
+    let said = |on: &AgentService, channel: &str, owner: &str, text: &str, file: &str| {
+        let mut session = on
+            .sessions
+            .get_or_create(channel, owner, on.agent_id.as_str())
+            .unwrap();
+        let attached = SessionAttachment::from_bytes(file, "text/plain", text.as_bytes());
+        session.add_user_message_with_attachments(text, None, Some(vec![attached]));
+        on.sessions.save(&session).unwrap();
+        session
+    };
+    let thread = |on: &AgentService, owner: &str, text: &str, file: &str| {
+        let parent = uuid::Uuid::new_v4().to_string();
+        let channel = workforce_core::desk::dm_thread_channel(&parent);
+        said(on, &channel, owner, text, file)
+    };
+    let first = thread(&scout, "alice", "the first ask", "first.txt");
+    let mut helper = scout.sessions.get(&first.id).unwrap().unwrap();
+    helper.metadata = json!({ (BOSS_KEY): { "runtime": "conversation" } });
+    scout.sessions.save(&helper).unwrap();
+    let replied = thread(&scout, "alice", "use the staging data", "staging.txt");
+    let others = thread(&scout, "bob", "bob's words", "bob.txt");
+    let elsewhere = thread(&atlas, "alice", "another agent's", "atlas.txt");
+    let dm = |on: &AgentService, owner: &str, text: &str, file: &str| {
+        said(on, DESK_CHANNEL, owner, text, file)
+    };
+    let handed = dm(&scout, "alice", "draw the flow", "flow.txt");
+    let others_dm = dm(&scout, "bob", "bob's DM", "bob-dm.txt");
+    let elsewhere_dm = dm(&atlas, "alice", "another agent's DM", "atlas-dm.txt");
+    assert_ne!(handed.id, elsewhere_dm.id, "each agent's DM its own");
+    let files = SessionFiles::new("scout", Arc::clone(&scout.sessions));
+
+    let listed = files.files(&helper.id).await.unwrap();
+    let mut names: Vec<&str> = listed.iter().map(|f| f.name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["first.txt", "flow.txt", "staging.txt"],
+        "its own, its DM's and its DM's thread's"
+    );
+    let flow = listed.iter().find(|f| f.name == "flow.txt").unwrap();
+    assert_eq!(
+        files.read(&helper.id, flow).await.unwrap(),
+        b"draw the flow"
+    );
+    assert!(flow.id.contains(&handed.id));
+    let staging = listed.iter().find(|f| f.name == "staging.txt").unwrap();
+    assert_eq!(
+        files.read(&helper.id, staging).await.unwrap(),
+        b"use the staging data"
+    );
+    assert!(staging.id.contains(&replied.id));
+    for (closed, name) in [
+        (&others, "bob.txt"),
+        (&elsewhere, "atlas.txt"),
+        (&others_dm, "bob-dm.txt"),
+        (&elsewhere_dm, "atlas-dm.txt"),
+    ] {
+        let named = ConversationFile {
+            id: staging
+                .id
+                .replace(&replied.id, &closed.id)
+                .replace(&replied.messages[0].id, &closed.messages[0].id),
+            name: name.into(),
+            ..staging.clone()
+        };
+        assert!(
+            files.read(&helper.id, &named).await.is_err(),
+            "{name} stays closed"
+        );
+    }
 }
 
 /// A conversation's files for `view_attachment` are those its people

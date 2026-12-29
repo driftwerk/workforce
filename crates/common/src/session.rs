@@ -951,7 +951,7 @@ const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
 pub const BOARD_HEAD: &str = "[The situation now";
 /// Session metadata key holding the rows that carry a situation board
 /// ([`Session::hold_board`]).
-const BOARDS_KEY: &str = "boards";
+pub const BOARDS_KEY: &str = "boards";
 /// What a superseded board is cut to.
 pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
@@ -962,10 +962,10 @@ const RESTARTS: &str = "restarts";
 const DESK_ORIGIN_KEY: &str = "desk_origin";
 /// Session metadata key holding the ids of the rows that carry the
 /// person's own words ([`Session::hold_person_words`]).
-const PERSON_WORDS_KEY: &str = "person_words";
+pub const PERSON_WORDS_KEY: &str = "person_words";
 /// Session metadata key holding where in each row that carries the
 /// person's own words they sit ([`Session::words_at`]).
-const WORDS_AT_KEY: &str = "words_at";
+pub const WORDS_AT_KEY: &str = "words_at";
 
 /// The person's words a row carries, by the key of the notice that gave
 /// them: where they sit, counted back from the row's end so a cut before
@@ -3267,6 +3267,99 @@ pub struct SessionSearchResult {
     pub timestamp: DateTime<Utc>,
 }
 
+/// Who said a message a search of Desk threads asks for: the person, or the
+/// agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaidBy {
+    Person,
+    Agent,
+}
+
+impl SaidBy {
+    /// The role a message of theirs is kept under.
+    pub fn role(self) -> MessageRole {
+        match self {
+            Self::Person => MessageRole::User,
+            Self::Agent => MessageRole::Assistant,
+        }
+    }
+}
+
+/// Where a page of a search of Desk threads starts: just past the thread
+/// whose best match ranked `rank`, said at `at`, archived `seq`th. Written
+/// as `<rank's bits, hex>.<at, µs since the epoch>.<seq>`, so it reads back
+/// exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreadHitCursor {
+    pub rank: f32,
+    pub at: DateTime<Utc>,
+    pub seq: i64,
+}
+
+impl std::fmt::Display for ThreadHitCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:08x}.{}.{}",
+            self.rank.to_bits(),
+            self.at.timestamp_micros(),
+            self.seq
+        )
+    }
+}
+
+impl std::str::FromStr for ThreadHitCursor {
+    type Err = eyre::Report;
+
+    fn from_str(s: &str) -> eyre::Result<Self> {
+        let mut parts = s.split('.');
+        let (Some(rank), Some(at), Some(seq), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            eyre::bail!("{s:?} is no place in a search of threads");
+        };
+        Ok(Self {
+            rank: f32::from_bits(u32::from_str_radix(rank, 16)?),
+            at: DateTime::from_timestamp_micros(at.parse()?)
+                .ok_or_else(|| eyre::eyre!("{at:?} is no time"))?,
+            seq: seq.parse()?,
+        })
+    }
+}
+
+/// The most matches of one thread a search of Desk threads gives.
+pub const THREAD_HITS_MAX: usize = 5;
+
+/// What a search of a person's Desk DM threads, and of the messages they
+/// are on, asks for: messages matching `query` (web search syntax), said by
+/// `by`, in the thread on `thread`, before `before` and after `after`, in
+/// no thread on a parent `left_out` names, asides (notes, notices,
+/// reactions) only with `notes` and a boss's working note never; at most
+/// `threads` threads, from `from`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSearch {
+    pub query: String,
+    pub by: Option<SaidBy>,
+    pub thread: Option<String>,
+    pub before: Option<DateTime<Utc>>,
+    pub after: Option<DateTime<Utc>>,
+    pub left_out: Vec<String>,
+    pub notes: bool,
+    pub threads: usize,
+    pub from: Option<ThreadHitCursor>,
+}
+
+/// A message a search of Desk threads found: of the thread on `parent`, the
+/// parent itself (`anchor`) or one of the thread's own; `best` is where its
+/// thread's best match places the thread.
+#[derive(Debug, Clone)]
+pub struct ThreadHit {
+    pub parent: String,
+    pub anchor: bool,
+    pub entry: TranscriptEntry,
+    pub best: ThreadHitCursor,
+}
+
 /// Outcome of scrubbing one session's stored messages at rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RedactionStats {
@@ -3627,6 +3720,13 @@ pub trait SessionStore: Send + Sync {
     fn save_refreshing_owning(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
         let _ = owned;
         self.save_refreshing(session)
+    }
+
+    /// [`Self::save_refreshing_owning`] of a turn's end, which keeps what the
+    /// turn did: a store whose saves give up on a busy connection pool waits
+    /// longer for this one. The default is plain `save_refreshing_owning`.
+    fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
+        self.save_refreshing_owning(session, owned)
     }
 
     /// Saves `session` only when nothing was written to it since it was read
@@ -4020,6 +4120,20 @@ pub trait SessionStore: Send + Sync {
 
     // ── Archive layer (WhatsApp-style display history) ──────────────────────
 
+    /// Changes the Desk mark of session `session_id`'s archived message
+    /// `message_id` as `remark` says, the message kept whole otherwise (its
+    /// files and steps): what a change to its live copy is, for whoever
+    /// reads the archive. A store with no archive apart from its live
+    /// messages, or an archive without the message, changes nothing.
+    fn remark_archived(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+        _remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
+
     /// Append a message to the append-only archive. The archive preserves all
     /// messages for display even after the LLM context is compacted.
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()>;
@@ -4113,6 +4227,34 @@ pub trait SessionStore: Send + Sync {
             messages.extend(slice);
         }
         Ok(ArchivePage { messages, has_more })
+    }
+
+    /// The matches of `search` in `owner`'s Desk DM threads with this
+    /// store's agent and in the messages of their DM those threads are on,
+    /// grouped by thread: at most [`THREAD_HITS_MAX`] of each of at most
+    /// `search.threads + 1` threads, the thread with the best match first,
+    /// each thread's best first. A match is what a person or the agent
+    /// said, never a tool row or a turn's failure, in a thread whose parent
+    /// the DM still holds. Only a store with a full-text index searches
+    /// them.
+    fn search_desk_threads(
+        &self,
+        _owner: &str,
+        _search: &ThreadSearch,
+    ) -> eyre::Result<Vec<ThreadHit>> {
+        eyre::bail!("this hub searches Desk threads only when its sessions are in Postgres")
+    }
+
+    /// Each of `texts` as the full-text `query` (web search syntax) reads
+    /// it, as the archive's index does: every word it matches between
+    /// `marks`, or `None` when it matches nothing there.
+    fn full_text_marked(
+        &self,
+        _query: &str,
+        _texts: &[String],
+        _marks: (char, char),
+    ) -> eyre::Result<Vec<Option<String>>> {
+        eyre::bail!("this hub reads full-text matches only when its sessions are in Postgres")
     }
 
     /// The messages of `session_ids` that match `query`, newest first, at
@@ -6386,6 +6528,43 @@ impl SessionStore for JsonlSessionStore {
         })
     }
 
+    fn remark_archived(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(());
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let mut changed = false;
+            let mut kept = String::new();
+            // Every line as it was, but the message's: one that doesn't read
+            // as a message is kept whole, as `scrub_archive` keeps it.
+            for line in content.lines().filter(|line| !line.trim().is_empty()) {
+                match serde_json::from_str::<SessionMessage>(line.trim()) {
+                    Ok(mut message) if message.id == message_id => {
+                        remark(message.desk.get_or_insert_with(Default::default));
+                        kept.push_str(&serde_json::to_string(&message).map_err(|e| {
+                            eyre::eyre!("Failed to serialize archive message: {e}")
+                        })?);
+                        changed = true;
+                    }
+                    _ => kept.push_str(line),
+                }
+                kept.push('\n');
+            }
+            if changed {
+                atomic_write(&path, kept.as_bytes())?;
+            }
+            Ok(())
+        })
+    }
+
     fn set_aside_from(&self, session_id: &str, aside: &SetAside<'_>) -> eyre::Result<SetAsideRows> {
         self.hydrate_in_cache(session_id)?;
         self.rewrite_existing(session_id, |session| {
@@ -6429,31 +6608,38 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()> {
-        let path = self.archive_path(session_id);
-        let mut file = crate::private_fs::private_file_options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
         let line = serde_json::to_string(message)
             .map_err(|e| eyre::eyre!("Failed to serialize archive message: {e}"))?;
-        writeln!(file, "{line}")
-            .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
-        Ok(())
+        // Under the session's lock, so no rewrite of the archive
+        // (`remark_archived`) replaces the file with this line lost.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            let mut file = crate::private_fs::private_file_options()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
+            writeln!(file, "{line}")
+                .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
+            Ok(())
+        })
     }
 
     fn scrub_archive(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
-        let path = self.archive_path(session_id);
-        if !path.exists() {
-            return Ok(0);
-        }
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
-        let (out, redacted) = scrub_jsonl(&content);
-        if redacted > 0 && !dry_run {
-            atomic_write(&path, out.as_bytes())?;
-        }
-        Ok(redacted)
+        // Under the session's lock, as every write of the archive is.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(0);
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let (out, redacted) = scrub_jsonl(&content);
+            if redacted > 0 && !dry_run {
+                atomic_write(&path, out.as_bytes())?;
+            }
+            Ok(redacted)
+        })
     }
 
     fn read_archive_page(
@@ -9901,6 +10087,68 @@ mod tests {
             };
             store.append_to_archive(sid, &m).expect("archive");
         }
+    }
+
+    /// An archived message's mark changes in place, every other line kept
+    /// as it was, one that doesn't read as a message too, and no message
+    /// archived meanwhile lost.
+    #[test]
+    fn an_archived_mark_changes_in_place_keeping_every_other_line() {
+        use crate::channels::desk::DeskMark;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = std::sync::Arc::new(JsonlSessionStore::new(dir.path()).expect("store"));
+        let session = chain_member(&store, 0, None);
+        archive_msgs(&store, &session.id, "a", 2);
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(store.archive_path(&session.id))
+                .expect("archive");
+            writeln!(file, "{{not a message").expect("write");
+        }
+        // An append made while the mark is rewritten, between its read and
+        // its write: it waits for the rewrite, and lands after it.
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (appended, landed) = std::sync::mpsc::channel::<()>();
+        let appending = std::thread::spawn({
+            let (store, sid) = (std::sync::Arc::clone(&store), session.id.clone());
+            move || {
+                gone.recv().expect("go");
+                archive_msgs(&store, &sid, "b", 1);
+                appended.send(()).expect("appended");
+            }
+        });
+        store
+            .remark_archived(&session.id, "a0", &|mark| {
+                mark.retold = true;
+                go.send(()).expect("go");
+                assert!(
+                    landed
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err(),
+                    "an append waits for the rewrite"
+                );
+            })
+            .expect("remark");
+        appending.join().expect("appended");
+        landed.recv().expect("landed after the rewrite");
+
+        let content = std::fs::read_to_string(store.archive_path(&session.id)).expect("read");
+        assert!(
+            content.lines().any(|line| line == "{not a message"),
+            "{content}"
+        );
+        let rows = store.read_archive_messages(&session.id).expect("rows");
+        assert_eq!(rows.len(), 3, "none archived meanwhile lost");
+        assert_eq!(
+            rows[0].desk,
+            Some(DeskMark {
+                retold: true,
+                ..DeskMark::default()
+            })
+        );
+        assert_eq!(rows[0].content, "a msg 0");
+        assert_eq!(rows[1].desk, None);
     }
 
     #[test]

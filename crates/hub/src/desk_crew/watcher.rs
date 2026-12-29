@@ -561,7 +561,7 @@ impl CrewHub {
         }
     }
 
-    /// The tools the overseer `agent` acts with under `o`: the nineteen of
+    /// The tools the overseer `agent` acts with under `o`: the twenty of
     /// a boss that runs as one conversation, where its store is kept, or
     /// the crew's classic ones for its level.
     fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {
@@ -1192,6 +1192,15 @@ impl CrewHub {
             "{hint} Off: {}; for those, say which to turn on.",
             named.join(", ")
         )
+    }
+
+    /// What a turn of the overseer `agent` in its Desk DM is told of how
+    /// much it may do on its own under `o` ([`Self::dm_hint`]): its level
+    /// now, and whether it runs unbound.
+    pub(super) fn dm_oversight(&self, agent: &str, o: &Oversight) -> String {
+        let (level, _) = self.level_now(agent, o);
+        let unbound = o.level != Level::Watch && self.unbound_given(agent, o);
+        Self::dm_hint(level, o, unbound)
     }
 
     /// The short line a turn the person asks the overseer in its Desk DM

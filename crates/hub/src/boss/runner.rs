@@ -17,20 +17,21 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::marks::Marks;
 use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
 
-use super::inbox::{given_as, laid_out, next_batch, ROUND_NOTICES};
+use super::inbox::{given_as, laid_out, next_batch, Heard, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
 use super::closing::{BossTurn, Closing};
 use super::deliver::{self, Carded, Word};
 use super::limit::{Round, PAUSES};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, PauseWhy, WorkItem};
 use super::{roundup, work, Bosses};
 use crate::agent_turn::kept::OwedAgain;
 use crate::notices::promises::open_lines;
@@ -70,7 +71,23 @@ const MOST_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// reads it whole.
 const NOTE_SHOWN: usize = 300;
 /// What a stalled turn is logged and counted as failing with.
-const STALLED: &str = "it went silent too long, so it was cut";
+pub(super) const STALLED: &str = "it went silent too long, so it was cut";
+
+/// Whether `c`'s last turn was cut for going silent, with none kept since.
+pub(super) fn follows_a_stall(c: &Conversation) -> bool {
+    c.last_failure.as_deref() == Some(STALLED)
+}
+
+/// The first and the longest wait between tries of a write that settles
+/// what a turn ran on, and how long after each run ends all of them are
+/// tried for: through a store away for a while, and within the turn's
+/// claim.
+const LANDING_FIRST: Duration = Duration::from_millis(250);
+const LANDING_MOST: Duration = Duration::from_secs(30);
+const LANDING_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long a round that owed no turn must take for its timing to be
+/// logged.
+const SLOW_ROUND: chrono::Duration = chrono::Duration::seconds(5);
 
 /// The hub's side of a conversation's turns: who its boss is now, the
 /// claim that keeps its turns one at a time across the fleet, and the
@@ -106,6 +123,10 @@ pub(crate) trait Hands: Send + Sync {
     async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid>;
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
+    /// The Watch of `c`, open, made at its first need, when `c` is a main
+    /// conversation that keeps one ([`super::channels::keeps_watch`]): what
+    /// of main's notices is Watch's lane goes to it ([`super::inbox::lane`]).
+    async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>>;
     /// Runs `turn`, a turn of `c`, on `input` within `work`.
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended;
     /// Gives `text` to `c`'s own turn running here, known as `external_id`
@@ -114,6 +135,11 @@ pub(crate) trait Hands: Send + Sync {
     /// Tells `c`'s person `word`, the hub's own, as their update settings
     /// let it: in the thread of its DM it names, or the DM.
     async fn say(&self, c: &Conversation, word: Word);
+    /// [`Self::say`], once for the word's event however often it is tried,
+    /// by whichever replica and whichever of `c`'s family: in the thread of
+    /// main's DM it names, or that DM. An error while it isn't known to have
+    /// been.
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()>;
     /// `c`'s boss's update settings, as its config gives them, and its
     /// person's timezone, while it runs `c` as one conversation here: the
     /// person's own, laid over them, are [`super::updates::settings`].
@@ -141,10 +167,11 @@ pub(crate) trait Hands: Send + Sync {
     /// Whether what `about` names still needs `c`'s person: an item still
     /// open, a card still unanswered.
     async fn still_needs(&self, c: &Conversation, about: &str) -> bool;
-    /// Stops the turn of each of `retired`, children just retired
-    /// ([`super::channels::retire`]), wherever it runs, and tells their
-    /// person's Desks.
-    async fn stop_retired(&self, retired: &[Conversation]);
+    /// Stops the turn of each of `children`, wherever it runs, and tells
+    /// their person's Desks: children just retired
+    /// ([`super::channels::retire`]), or the Watch of a main the person
+    /// stopped.
+    async fn stop_turns(&self, children: &[Conversation]);
     /// Retires the channels of `c`, a main conversation, once its turn is
     /// over ([`super::channels::retire`]), then keeps up its Watch and
     /// helpers, as a sweep does ([`super::channels::kept_up`]): a helper an
@@ -159,6 +186,17 @@ pub(crate) trait Hands: Send + Sync {
     /// now.
     fn settle(&self, c: &Conversation) -> Duration;
     fn timezone(&self) -> Tz;
+}
+
+/// How a conversation's family keeps its lanes (DW-1302 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lanes {
+    /// It has none: every notice its rounds take is its own.
+    Off,
+    /// It is a main with a Watch, hearing only its own lane.
+    Main,
+    /// It is a main's Watch, Desk's own lane.
+    Watch,
 }
 
 /// What a conversation is owed of its notices pending.
@@ -207,8 +245,9 @@ pub(crate) struct Runner {
     /// The conversations this replica runs turns of now, and what the turn
     /// running was given.
     running: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<Gives>>>>,
-    /// Work items whose due or carry-on notice failed to record of late,
-    /// tried after the rest.
+    /// Work items whose due or carry-on notice failed to record of late, or
+    /// whose person was still to be told they were given up on: tried after
+    /// the rest.
     items_failing: Mutex<HashSet<Uuid>>,
     /// The conversations this replica compacts now.
     compacting: Mutex<HashSet<Uuid>>,
@@ -337,12 +376,23 @@ impl Runner {
         let skipping = self.items_failing.lock().clone();
         let due = work::tell_due(store, DUE_PER_SWEEP, &skipping).await?;
         let carried = work::asks::tell_carried(store, DUE_PER_SWEEP, &skipping).await?;
-        *self.items_failing.lock() = due.failed.into_iter().chain(carried.failed).collect();
+        *self.items_failing.lock() = due
+            .failed
+            .into_iter()
+            .chain(carried.failed)
+            .chain(carried.given_up.iter().map(|&(_, ask)| ask))
+            .collect();
         for (conversation, _) in due.told.into_iter().chain(carried.told) {
             self.wake(conversation);
         }
+        let given_up: HashSet<Uuid> = carried.given_up.into_iter().map(|(c, _)| c).collect();
+        for conversation in given_up {
+            self.wake(conversation);
+        }
         for c in store.waiting(waiting).await? {
-            self.wake(c.id);
+            if !matches!(self.held(&c).await, Ok(true)) {
+                self.wake(c.id);
+            }
         }
         for id in roundup::sweep(store, self.hands.as_ref()).await? {
             self.wake(id);
@@ -500,13 +550,87 @@ impl Runner {
     /// pending.
     async fn owed(&self, id: Uuid) -> Result<Owed> {
         let store = self.bosses.store.as_ref();
-        match store.conversation(id).await? {
-            Some(c) if c.pause.is_none() && !super::helpers::is_ended(&c) => {
-                let pending = store.pending(id, ROUND_NOTICES).await?;
-                self.due(&c, &pending).await
-            }
-            _ => Ok(Owed::Nothing),
+        let Some(c) = store.conversation(id).await? else {
+            return Ok(Owed::Nothing);
+        };
+        let lanes = self.lanes(&c).await;
+        if self.held(&c).await? || super::helpers::is_ended(&c) {
+            return Ok(Owed::Nothing);
         }
+        let pending = self.pending(&c, lanes).await?;
+        self.due(&c, &pending).await
+    }
+
+    /// Whether `c` runs no round now: it is paused, or it is a Watch whose
+    /// main the person stopped, as their stop is of main's whole family
+    /// (DW-1302 §3.3) and they see, stop and resume main alone. Main's
+    /// other pauses hold no Watch: one for failing turns would halt all of
+    /// Desk's own work, and a limit reaches Watch itself.
+    async fn held(&self, c: &Conversation) -> Result<bool> {
+        if c.pause.is_some() {
+            return Ok(true);
+        }
+        if !c.is_watch() {
+            return Ok(false);
+        }
+        Ok(self
+            .bosses
+            .store
+            .conversation(c.root())
+            .await?
+            .is_none_or(|main| main.pause.is_some_and(|p| p.why.stops())))
+    }
+
+    /// What `c`'s next round may be given of its pending notices, oldest
+    /// first, its family's lanes being `lanes`: the person's words alone
+    /// while any wait, in main or its Watch, else the rest of its own lane,
+    /// so a round of main's never mixes them and Watch's answers them first.
+    async fn pending(&self, c: &Conversation, lanes: Lanes) -> Result<Vec<Notice>> {
+        let store = self.bosses.store.as_ref();
+        if lanes == Lanes::Off {
+            return store.pending(c.id, ROUND_NOTICES).await;
+        }
+        let words = store
+            .pending_heard(c.id, Heard::Words, ROUND_NOTICES)
+            .await?;
+        if !words.is_empty() {
+            return Ok(words);
+        }
+        match lanes {
+            Lanes::Main => store.pending_heard(c.id, Heard::Front, ROUND_NOTICES).await,
+            Lanes::Off | Lanes::Watch => store.pending(c.id, ROUND_NOTICES).await,
+        }
+    }
+
+    /// The lanes of `c`'s family, what of main's pending notices is Watch's
+    /// lane handed to its Watch first, whatever either's pause, Watch woken
+    /// for them when they came by main. A main whose Watch can't be had now
+    /// keeps its lane apart all the same, the rest waiting for the next
+    /// hand-over, so the person's words never wait on it.
+    async fn lanes(&self, c: &Conversation) -> Lanes {
+        let (main, watch, lanes) = match &c.child {
+            None => match self.hands.watch(c).await {
+                Ok(Some(watch)) => (c.id, watch.id, Lanes::Main),
+                Ok(None) => return Lanes::Off,
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be kept: what is its lane waits in main");
+                    return Lanes::Main;
+                }
+            },
+            Some(child) if child.watch => (child.parent, c.id, Lanes::Watch),
+            Some(_) => return Lanes::Off,
+        };
+        match self.bosses.store.hand_to_watch(main, watch).await {
+            Ok(handed) if handed > 0 && watch != c.id => {
+                tracing::debug!(conversation = %main, handed, "main's notices of Watch's lane were handed to it");
+                self.bosses.bus.kick(watch).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's notices of Watch's lane weren't handed to it: the next round tries again");
+            }
+        }
+        lanes
     }
 
     /// When a fresh round of `c` is owed on `pending`, oldest first: never
@@ -560,10 +684,14 @@ impl Runner {
         gives: &tokio::sync::Mutex<Gives>,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
+        let mut timing = Timing::starting(id, Utc::now());
         let Some(c) = store.conversation(id).await? else {
+            timing.ends("gone");
             return Ok(false);
         };
+        timing.read(&c);
         if !self.hands.conversing(&c) {
+            timing.ends("elsewhere");
             return Ok(false);
         }
         let slots = match &c.child {
@@ -575,9 +703,11 @@ impl Runner {
                 .slots(child.helper),
         };
         let Some(claim) = self.hands.claim(&c, slots)? else {
+            timing.ends("unclaimed");
             return Ok(false);
         };
-        let ran = self.holding(id, gives).await;
+        timing.reached("claimed");
+        let ran = self.holding(id, gives, timing).await;
         drop(claim);
         if let Err(e) = self.freed(&c).await {
             tracing::warn!(conversation = %id, error = %format!("{e:#}"), "the channels waiting for a boss's slot weren't woken: the sweep wakes them");
@@ -585,76 +715,106 @@ impl Runner {
         ran
     }
 
-    /// Runs `id`'s turns, its claim held, while notices are pending.
+    /// Runs `id`'s turns, its claim held, while notices are pending, each
+    /// round timed by `timing` and the next from the one before.
     async fn holding(
         self: &Arc<Self>,
         id: Uuid,
         gives: &tokio::sync::Mutex<Gives>,
+        mut timing: Timing,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
         store.release(id, None).await?;
+        timing.reached("released");
         let mut between = false;
         loop {
             let Some(c) = store.conversation(id).await? else {
+                timing.ends("gone");
                 return Ok(true);
             };
+            timing.read(&c);
             if super::helpers::is_ended(&c) {
                 match super::helpers::ended(&self.bosses, &c).await? {
-                    true => return Ok(true),
+                    true => {
+                        timing.ends("ended");
+                        return Ok(true);
+                    }
                     false => continue,
                 }
             }
             if let Some(main) = retired(&c) {
                 let retired = super::channels::retire(&self.bosses, main).await?;
-                self.hands.stop_retired(&retired).await;
+                self.hands.stop_turns(&retired).await;
+                timing.ends("retired");
                 return Ok(true);
             }
-            if c.pause.is_some() {
+            let lanes = self.lanes(&c).await;
+            if self.held(&c).await? {
+                timing.ends("paused");
                 return Ok(true);
+            }
+            if !between {
+                self.give_up(&c, work::asks::given_up(store, &c).await)
+                    .await;
             }
             // Weighed first: what a crossing of the limit tells the boss is
             // in this round.
             let work = match self.hands.before_round(&c).await {
                 Ok(Round::Run(work)) => work,
-                Ok(Round::Held) => return Ok(true),
+                Ok(Round::Held) => {
+                    timing.ends("held");
+                    return Ok(true);
+                }
                 Err(e) => {
+                    timing.ends("unweighed");
                     self.failed(&c, &format!("its plan limit couldn't be read: {e:#}"))
                         .await?;
                     return Ok(false);
                 }
             };
-            let pending = store.pending(id, ROUND_NOTICES).await?;
+            timing.reached("weighed");
+            let pending = self.pending(&c, lanes).await?;
+            timing.reached("pending");
             if !matches!(self.due(&c, &pending).await?, Owed::Now) {
+                timing.ends("unowed");
                 self.compact(c);
                 return Ok(true);
             }
+            timing.owes();
             if self.cancel.is_cancelled() {
+                timing.ends("stopping");
                 return Ok(false);
             }
             if between {
                 self.compact(c.clone());
             }
-            if !self.turn(&c, &pending, gives, work).await? {
+            let went_on = self.turn(&c, &pending, gives, work, &mut timing).await;
+            super::channels::changed(&c).await;
+            if !went_on? {
                 return Ok(false);
             }
             between = true;
+            timing = Timing::starting(id, Utc::now());
         }
     }
 
-    /// One turn of `c` on `pending`, within `work`; whether the next goes
-    /// on at once: its notices were kept, or it was cut for going silent
-    /// and what it was given is answered afresh.
+    /// One turn of `c` on `pending`, within `work`, its steps noted in
+    /// `timing`; whether the next goes on at once: its notices were kept,
+    /// or it was cut for going silent and what it was given is answered
+    /// afresh.
     async fn turn(
         &self,
         c: &Conversation,
         pending: &[Notice],
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
+        timing: &mut Timing,
     ) -> Result<bool> {
         let store = self.bosses.store.as_ref();
-        let building = Utc::now();
         let mark = self.hands.context(c).await?;
+        timing.reached("context");
         let kept = Held::of(self.hands.kept_context(c).await?);
+        timing.reached("kept");
         let owed = c.reseed || kept.context.as_ref() != Some(&mark);
         let given = match owed {
             true => BTreeMap::new(),
@@ -664,18 +824,25 @@ impl Runner {
             true => Some(owed_again(store, c, None, self.hands.timezone()).await?),
             false => None,
         };
+        timing.reached("owed");
         let turn = super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?);
+        timing.reached("numbered");
         let first = pending
             .iter()
             .find(|n| super::channels::wakes(&n.notice))
             .or(pending.first());
         let oldest = super::inbox::phones(first.map(std::slice::from_ref).unwrap_or_default());
         let pending = self.alike(pending, oldest).await;
+        timing.reached("limited");
         let batch = self.give(c, &pending, &turn).await?;
+        timing.reached("given");
+        timing.given(&batch);
         if batch.is_empty() {
+            timing.ends("ungiven");
             return Ok(true);
         }
         if let Err(e) = self.shown(c, &batch, &turn).await {
+            timing.ends("unshown");
             self.failed(
                 c,
                 &format!("its notices couldn't be shown in its DM: {e:#}"),
@@ -683,7 +850,9 @@ impl Runner {
             .await?;
             return Ok(false);
         }
+        timing.reached("shown");
         super::channels::turning(c, &batch).await;
+        timing.reached("turning");
         let board = super::board::of(
             store,
             c,
@@ -692,12 +861,14 @@ impl Runner {
             self.hands.timezone(),
         )
         .await?;
+        timing.reached("board");
         let promised = promised(
             crate::notices::installed().as_deref(),
             c,
             self.hands.timezone(),
         )
         .await;
+        timing.reached("promised");
         let (changed, given) = regive(
             [
                 Regiven {
@@ -731,20 +902,21 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        turn.began_at(store.now().await?);
         turn.lays_out(None, words);
         turn.regives(owed_whole.map(|o| o.words).unwrap_or_default());
         if let Some(len) = boarded {
             turn.carries_board(len);
         }
-        let begun = Utc::now();
-        let ended = self.ran(c, &input, &turn, gives, work.clone()).await?;
-        timed(c, &batch, [building, begun], &ended, &turn);
+        timing.begins(&turn);
+        let (ended, until) = self.ran(c, &input, &turn, gives, work.clone()).await?;
+        timing.ends(how(&ended));
         if !matches!(ended, Ended::Kept { .. }) && self.retired_now(c).await? {
             return Ok(true);
         }
         Ok(match &ended {
             Ended::Kept { closing, .. } => {
-                let stopped = self.closed(c, &turn, closing, gives, work).await?;
+                let stopped = self.closed(c, &turn, closing, gives, work, until).await?;
                 let after = self.hands.context(c).await?;
                 self.hands
                     .keep_context(c, &Held::kept(&after, given))
@@ -826,7 +998,9 @@ impl Runner {
     }
 
     /// Runs `turn` of `c` on `input` within `work`, given what comes for `c`
-    /// meanwhile, and settles what it was given as it ended.
+    /// meanwhile, and settles what it was given as it ended; how it ended,
+    /// and by when what settles it is tried, [`LANDING_FOR`] from its run's
+    /// end, so every run's settling has the same time.
     async fn ran(
         &self,
         c: &Conversation,
@@ -834,42 +1008,85 @@ impl Runner {
         turn: &Arc<BossTurn>,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
-    ) -> Result<Ended> {
+    ) -> Result<(Ended, tokio::time::Instant)> {
         let store = self.bosses.store.as_ref();
         *gives.lock().await = Gives {
             turn: Some(Arc::clone(turn)),
             follow_ups: Vec::new(),
         };
         let ended = self.hands.run(c, input, turn, work).await;
+        let until = tokio::time::Instant::now() + LANDING_FOR;
         let gives = std::mem::take(&mut *gives.lock().await);
         if let Ended::Kept {
             out_of_rounds: true,
             ..
         } = &ended
         {
-            self.goes_on(c, turn).await?;
+            self.goes_on(c, turn, until).await?;
         }
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
-                    store.settle(c.id, id).await?
+                    self.landed(until, "settle", move || store.settle(c.id, id))
+                        .await?
                 }
                 Ended::Kept { .. } | Ended::Unrun => {
-                    work::asks::untaken(store, c, &turn.given_in(&given_as(id))).await?;
-                    store.withdraw(c.id, id).await?
+                    let untaken = &turn.given_in(&given_as(id));
+                    self.landed(until, "withdraw", move || async move {
+                        work::asks::untaken(store, c, untaken).await?;
+                        store.withdraw(c.id, id).await
+                    })
+                    .await?
                 }
                 Ended::Stopped | Ended::Cut | Ended::Stalled | Ended::Failed(_) => {
-                    store.release(c.id, Some(id)).await?
+                    self.landed(until, "release", move || store.release(c.id, Some(id)))
+                        .await?
                 }
             };
         }
-        Ok(ended)
+        Ok((ended, until))
+    }
+
+    /// Tries `write` until it lands, waiting longer each time, until
+    /// `until` or the hub stops: once a turn has run, what it ran on is
+    /// settled through a store away for a while, never left to be given
+    /// again. A write the store refuses fails at once.
+    async fn landed<T, W>(
+        &self,
+        until: tokio::time::Instant,
+        what: &'static str,
+        write: impl Fn() -> W,
+    ) -> Result<T>
+    where
+        W: std::future::Future<Output = Result<T>>,
+    {
+        let mut wait = LANDING_FIRST;
+        loop {
+            let error = match write().await {
+                Ok(done) => return Ok(done),
+                Err(e) => e,
+            };
+            if !workforce_postgres::passes(&error) || tokio::time::Instant::now() + wait > until {
+                return Err(error);
+            }
+            tracing::warn!(write = what, error = %format!("{error:#}"), retry_in = ?wait, "a write settling a boss turn didn't land: it is tried again");
+            tokio::select! {
+                () = self.cancel.cancelled() => return Err(error),
+                () = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(LANDING_MOST);
+        }
     }
 
     /// Keeps for `c`'s next turn that `turn` ran out of rounds, before what
     /// it was given is done with: as from the phone `turn` was held to, if
     /// one's, so what goes on may do no more than it might.
-    async fn goes_on(&self, c: &Conversation, turn: &BossTurn) -> Result<()> {
+    async fn goes_on(
+        &self,
+        c: &Conversation,
+        turn: &BossTurn,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
         let Some(notice) = turn.goes_on(c.id) else {
             tracing::warn!(conversation = %c.id, turn = turn.id(), "a boss's turns keep running out of rounds: no further one goes on");
             return Ok(());
@@ -877,7 +1094,11 @@ impl Runner {
         let phones = turn.phones();
         let limited = self.hands.limited(phones.clone()).await;
         let phone = limited.iter().chain(&phones).next().copied();
-        workforce_desk::phone::speaking(phone, self.bosses.store.record(&notice)).await?;
+        let (store, notice) = (self.bosses.store.as_ref(), &notice);
+        self.landed(until, "go on", move || {
+            workforce_desk::phone::speaking(phone, store.record(notice))
+        })
+        .await?;
         Ok(())
     }
 
@@ -893,23 +1114,40 @@ impl Runner {
         closing: &Closing,
         gives: &tokio::sync::Mutex<Gives>,
         work: Work,
+        until: tokio::time::Instant,
     ) -> Result<bool> {
         let Closing::Unanswered(owed) = closing else {
             return Ok(false);
         };
         let store = self.bosses.store.as_ref();
+        let numbered = self
+            .landed(until, "number", move || store.begin_turn(c.id))
+            .await?;
         let again = BossTurn::answering_for(
-            super::newer_word::turn_id(c.id, store.begin_turn(c.id).await?),
+            super::newer_word::turn_id(c.id, numbered),
             turn,
             owed.clone(),
         );
-        let answering = super::newer_word::answering(again.id());
-        store.regive(c.id, turn.id(), &answering).await?;
-        let ended = self
-            .ran(c, &super::closing::unanswered(c, owed), &again, gives, work)
+        let begun = self.landed(until, "now", move || store.now()).await?;
+        again.began_at(begun);
+        let answering = &super::newer_word::answering(again.id());
+        self.landed(until, "regive", move || {
+            store.regive(c.id, turn.id(), answering)
+        })
+        .await?;
+        let ran = self
+            .ran(
+                c,
+                &super::closing::unanswered(c, owed, turn.told_them().as_deref()),
+                &again,
+                gives,
+                work,
+            )
             .await;
-        store.settle(c.id, &answering).await?;
-        match ended? {
+        let until = ran.as_ref().map_or(until, |(_, until)| *until);
+        self.landed(until, "settle", move || store.settle(c.id, answering))
+            .await?;
+        match ran?.0 {
             Ended::Kept {
                 closing: Closing::Unanswered(_),
                 ..
@@ -948,30 +1186,51 @@ impl Runner {
     }
 
     /// Leaves `c`'s work list owing what its kept turn left undone
-    /// ([`work::asks::after_turn`]), and tells the person of each ask the
-    /// boss stalled on, where they asked it.
+    /// ([`work::asks::after_turn`]), and gives up on each ask the boss
+    /// stalled on.
     async fn carry_on(&self, c: &Conversation) {
         if c.child.is_none() {
             self.hands.keep_up(c).await;
         }
-        match work::asks::after_turn(self.bosses.store.as_ref(), c).await {
-            Ok(stuck) => {
-                for ask in &stuck {
-                    self.hands
-                        .say(
-                            c,
-                            Word {
-                                text: work::asks::stuck(ask),
-                                thread: work::asks::thread(ask),
-                                saying: deliver::answering(Some(ask.created_at), Utc::now()),
-                                event: format!("stuck:{}:{}", ask.id, ask.carries),
-                            },
-                        )
-                        .await;
-                }
-            }
+        let asks = work::asks::after_turn(self.bosses.store.as_ref(), c).await;
+        self.give_up(c, asks).await;
+    }
+
+    /// Tells `c`'s person of each of `asks` the boss is given up on, where
+    /// they asked it, and only then leaves it waiting on them: what fails
+    /// or is cut short, the sweep tries again, saying nothing twice. One the
+    /// person's words wait for is let be until the boss heard them
+    /// ([`super::helpers::words_wait`]): their turn's end looks at it again,
+    /// else the sweep. `c`'s claim is held.
+    async fn give_up(&self, c: &Conversation, asks: Result<Vec<WorkItem>>) {
+        let asks = match asks {
+            Ok(asks) => asks,
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn left owing couldn't be kept");
+                return;
+            }
+        };
+        for ask in &asks {
+            let word = Word {
+                text: work::asks::stuck(ask),
+                thread: work::asks::thread(ask),
+                saying: deliver::answering(Some(ask.created_at), Utc::now()),
+                event: work::asks::stuck_event(ask),
+            };
+            let told = async {
+                let store = self.bosses.store.as_ref();
+                if super::helpers::words_wait(store, ask).await? {
+                    return Ok(());
+                }
+                self.hands.say_once(c, &word).await?;
+                // They may have written as they were told.
+                if !super::helpers::words_wait(store, ask).await? {
+                    work::asks::left_to_person(store, ask).await?;
+                }
+                eyre::Ok(())
+            };
+            if let Err(e) = told.await {
+                tracing::warn!(conversation = %c.id, ask = %ask.id, error = %format!("{e:#}"), "the person couldn't be told of an ask the boss stalled on: the sweep tries again");
             }
         }
     }
@@ -988,12 +1247,25 @@ impl Runner {
     }
 
     /// `c`'s turn stopped: paused until it is resumed, unless it is a
-    /// helper main stopped, which has ended, or one started again since.
-    /// Paused first, as a start lifts the pause in its own step, so a start
-    /// between the two is never left paused.
+    /// helper main stopped, which has ended, or one started again since,
+    /// or Watch, whose pause is main's ([`Self::held`]); a main's Watch's
+    /// turn is stopped with it. Paused first, as a
+    /// start lifts the pause in its own step, so a start between the two is
+    /// never left paused.
     async fn stopped(&self, c: &Conversation) -> Result<()> {
+        if c.is_watch() {
+            return Ok(());
+        }
         let store = self.bosses.store.as_ref();
         store.pause(c.id, PauseWhy::Stop, None).await?;
+        if c.child.is_none() {
+            match super::channels::watching(store, c.id).await {
+                Ok(watch) => self.hands.stop_turns(watch.as_slice()).await,
+                Err(e) => {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be read as main stopped: its turn ends on its own, held while main is");
+                }
+            }
+        }
         let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
         let gone_on = super::helpers::is_helper(c)
             && store
@@ -1111,9 +1383,10 @@ impl Runner {
 
     /// Gives what is pending for `id` to its turn running here, as a
     /// follow-up it takes at its next step (Claude Code) or its next round
-    /// (Codex, once its run ends). A turn that winds down is given
-    /// only what is waited on ([`NoticeKind::WAITED_ON`]), and told that the
-    /// rest is its next turn's.
+    /// (Codex, once its run ends). A main with a Watch is given only the
+    /// person's words ([`Self::lanes`]); any other turn that winds down only
+    /// what is waited on ([`NoticeKind::WAITED_ON`]), and told that the rest
+    /// is its next turn's.
     async fn follow_up(&self, id: Uuid, gives: &tokio::sync::Mutex<Gives>) -> Result<()> {
         let store = self.bosses.store.as_ref();
         let mut gives = gives.lock().await;
@@ -1124,16 +1397,47 @@ impl Runner {
         let Some(c) = store.conversation(id).await? else {
             return Ok(());
         };
-        let pending = store.pending(id, ROUND_NOTICES).await?;
-        let waited_on = NoticeKind::WAITED_ON;
-        let held = turn.winds_down() && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
-        let pending = match held {
-            true => {
-                store
-                    .pending_of(id, Some(&waited_on), ROUND_NOTICES)
-                    .await?
+        // The turn answering for one that left the person's words
+        // unanswered is given only theirs, so its closing words stay their
+        // reply.
+        let alone = |pending: &[Notice]| {
+            turn.answers_for_another() && pending.iter().any(super::inbox::beside)
+        };
+        let (pending, held, alone) = match self.lanes(&c).await {
+            Lanes::Main => {
+                let pending = store.pending_heard(id, Heard::Words, ROUND_NOTICES).await?;
+                match alone(&pending) {
+                    true => (
+                        store
+                            .pending_of(id, Some(&[NoticeKind::Person]), ROUND_NOTICES)
+                            .await?,
+                        false,
+                        true,
+                    ),
+                    false => (pending, false, false),
+                }
             }
-            false => pending,
+            Lanes::Off | Lanes::Watch => {
+                let pending = store.pending(id, ROUND_NOTICES).await?;
+                let waited_on = NoticeKind::WAITED_ON;
+                let held = turn.winds_down()
+                    && pending.iter().any(|n| !waited_on.contains(&n.notice.kind));
+                let alone = alone(&pending);
+                let pending = match (alone, held) {
+                    (true, _) => {
+                        store
+                            .pending_of(id, Some(&[NoticeKind::Person]), ROUND_NOTICES)
+                            .await?
+                    }
+                    (false, true) => {
+                        store
+                            .pending_of(id, Some(&waited_on), ROUND_NOTICES)
+                            .await?
+                    }
+                    (false, false) => pending,
+                };
+                (pending, held, alone)
+            }
         };
         let pending = self.alike(&pending, turn.phones()).await;
         let give = format!("{turn_id}:{}", gives.follow_ups.len() + 1);
@@ -1142,18 +1446,25 @@ impl Runner {
             return Ok(());
         }
         self.shown(&c, &batch, &give).await?;
+        let (text, words) = super::inbox::followed_up(
+            (held || alone).then_some(HELD),
+            &batch,
+            self.hands.timezone(),
+            turn.before(),
+        );
+        turn.followed_up(&given_as(&give), &batch);
+        turn.lays_out(Some(&given_as(&give)), words);
+        let taken = self.hands.follow_up(&c, text, given_as(&give)).await;
         tracing::info!(
             target: super::TIMING,
             conversation = %c.id,
             main = c.child.is_none(),
             notices = batch.len(),
             kinds = %kinds(&batch),
+            taken,
             "a boss turn was followed up"
         );
-        let (text, words) = laid_out(held.then_some(HELD), &batch, self.hands.timezone());
-        turn.followed_up(&given_as(&give), &batch);
-        turn.lays_out(Some(&given_as(&give)), words);
-        match self.hands.follow_up(&c, text, given_as(&give)).await {
+        match taken {
             true => gives.follow_ups.push(give),
             false => {
                 store.withdraw(id, &give).await?;
@@ -1163,53 +1474,130 @@ impl Runner {
     }
 }
 
-/// Logs, under [`super::TIMING`], how long the turn of `c` given `batch`,
-/// its round built from `building` and begun at `begun`, took to end as
-/// `ended`: how long the person's words in it waited for it, for its run to
-/// be set up, step by step, for its model's first reply and for the first
-/// words sent them.
-fn timed(
-    c: &Conversation,
-    batch: &[Notice],
-    [building, begun]: [DateTime<Utc>; 2],
-    ended: &Ended,
-    turn: &BossTurn,
-) {
-    let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
-    let heard = person.clone().map(|n| n.recorded_at).min();
-    let since = |from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>| {
-        from.zip(to)
-            .map(|(from, to)| (to - from).num_milliseconds().max(0))
-    };
-    let (set_up, first_call) = turn.under_way();
-    let [set_up_steps, first_call_steps] = turn.steps_taken(begun);
-    let how = match ended {
+/// A round of a conversation's turns as it is timed, from its claim or
+/// the round before: each step it reached and, of the turn it ran, what
+/// it was given and how it ended, "unfinished" when it failed or was
+/// dropped. Logged however the round ends, unless it owed no turn and was
+/// quick.
+struct Timing {
+    conversation: Uuid,
+    lane: Option<&'static str>,
+    from: DateTime<Utc>,
+    marks: Marks,
+    owed: bool,
+    given: Option<Given>,
+    run: Option<(DateTime<Utc>, Arc<BossTurn>)>,
+    ended: Option<(&'static str, DateTime<Utc>)>,
+}
+
+/// What a timed turn was given.
+struct Given {
+    notices: usize,
+    kinds: String,
+    person: usize,
+    heard: Option<DateTime<Utc>>,
+}
+
+impl Timing {
+    fn starting(conversation: Uuid, from: DateTime<Utc>) -> Self {
+        Self {
+            conversation,
+            lane: None,
+            from,
+            marks: Marks::default(),
+            owed: false,
+            given: None,
+            run: None,
+            ended: None,
+        }
+    }
+
+    fn read(&mut self, c: &Conversation) {
+        self.lane = Some(role_of(c));
+        self.reached("read");
+    }
+
+    fn reached(&mut self, step: &'static str) {
+        self.marks.reached(step);
+    }
+
+    fn owes(&mut self) {
+        self.owed = true;
+    }
+
+    fn given(&mut self, batch: &[Notice]) {
+        let person = batch.iter().filter(|n| n.notice.kind == NoticeKind::Person);
+        self.given = Some(Given {
+            notices: batch.len(),
+            kinds: kinds(batch),
+            person: person.clone().count(),
+            heard: person.map(|n| n.recorded_at).min(),
+        });
+    }
+
+    fn begins(&mut self, turn: &Arc<BossTurn>) {
+        self.run = Some((Utc::now(), Arc::clone(turn)));
+    }
+
+    fn ends(&mut self, how: &'static str) {
+        self.ended = Some((how, Utc::now()));
+    }
+}
+
+impl Drop for Timing {
+    fn drop(&mut self) {
+        let now = Utc::now();
+        if !self.owed && now - self.from < SLOW_ROUND {
+            return;
+        }
+        let since = |from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>| {
+            from.zip(to)
+                .map(|(from, to)| (to - from).num_milliseconds().max(0))
+        };
+        let (how, ended) = self.ended.unwrap_or(("unfinished", now));
+        let begun = self.run.as_ref().map(|(at, _)| *at);
+        let turn = self.run.as_ref().map(|(_, turn)| turn);
+        let (set_up, first_call) = turn.map(|t| t.under_way()).unwrap_or_default();
+        let [set_up_steps, first_call_steps] = self
+            .run
+            .as_ref()
+            .map(|(begun, turn)| turn.steps_taken(*begun))
+            .unwrap_or_default();
+        let given = self.given.as_ref();
+        let heard = given.and_then(|g| g.heard);
+        tracing::info!(
+            target: super::TIMING,
+            conversation = %self.conversation,
+            main = self.lane == Some("main"),
+            lane = self.lane.unwrap_or("unread"),
+            notices = given.map_or(0, |g| g.notices),
+            kinds = given.map_or("", |g| g.kinds.as_str()),
+            person = given.map_or(0, |g| g.person),
+            waited_ms = since(heard, begun),
+            built_ms = since(Some(self.from), begun.or(Some(ended))),
+            built_steps = %self.marks.taken(self.from),
+            set_up_ms = since(begun, set_up),
+            set_up_steps = %set_up_steps,
+            first_call_ms = since(begun, first_call),
+            first_call_steps = %first_call_steps,
+            first_words_ms = since(heard, turn.and_then(|t| t.first_words())),
+            took_ms = since(begun, Some(ended)),
+            ended = how,
+            "a boss turn ended"
+        );
+    }
+}
+
+/// How `ended` is said in a turn's timing.
+fn how(ended: &Ended) -> &'static str {
+    match ended {
         Ended::Kept { .. } => "kept",
         Ended::Stopped => "stopped",
         Ended::Cut => "cut",
         Ended::Unrun => "unrun",
         Ended::Stalled => "stalled",
         Ended::Failed(_) => "failed",
-    };
-    tracing::info!(
-        target: super::TIMING,
-        conversation = %c.id,
-        main = c.child.is_none(),
-        role = role_of(c),
-        notices = batch.len(),
-        kinds = %kinds(batch),
-        person = person.count(),
-        waited_ms = since(heard, Some(begun)),
-        built_ms = since(Some(building), Some(begun)),
-        set_up_ms = since(Some(begun), set_up),
-        set_up_steps = %set_up_steps,
-        first_call_ms = since(Some(begun), first_call),
-        first_call_steps = %first_call_steps,
-        first_words_ms = since(heard, turn.first_words()),
-        took_ms = (Utc::now() - begun).num_milliseconds(),
-        ended = how,
-        "a boss turn ended"
-    );
+    }
 }
 
 /// The main conversation of `c`, when `c` is a retired child.
@@ -1264,10 +1652,54 @@ pub(crate) async fn owed_again(
     tz: Tz,
 ) -> Result<OwedAgain> {
     let items = store.items(c.root(), false).await?;
-    let watches = store.watches(c.id).await?;
     let words = store
         .person_words(c.id, store.now().await? - OWN_AGAIN_FOR)
         .await?;
+    owed_with(store, c, work::regiven(&items), &words, carried, tz).await
+}
+
+/// What a helper of `main` at work on `ask` is briefed with of main's
+/// work (DW-1302 §7.2): the index of the family's other open work, said to
+/// be answered elsewhere, and main's open watches; none of the person's
+/// words, so it answers only its own request.
+pub(crate) async fn owed_again_for(
+    store: &dyn BossStore,
+    main: &Conversation,
+    ask: &WorkItem,
+    tz: Tz,
+) -> Result<OwedAgain> {
+    let items = store.items(main.root(), false).await?;
+    let own: HashSet<Uuid> = std::iter::once(ask.id)
+        .chain(work::under(&items, ask.id).into_iter().map(|i| i.id))
+        .collect();
+    let others: Vec<WorkItem> = items.into_iter().filter(|i| !own.contains(&i.id)).collect();
+    owed_with(
+        store,
+        main,
+        work::regiven_as(NOT_YOURS, &others),
+        &[],
+        None,
+        tz,
+    )
+    .await
+}
+
+/// What heads the index of the rest of the work list a helper is briefed
+/// with, in place of [`work::INDEX`].
+pub(crate) const NOT_YOURS: &str = "[Other requests, being answered elsewhere: not yours]";
+
+/// `listed`, a work list's index, with `c`'s open watches and the person's
+/// own words of `words` ([`own_again`]) but those of the turn `carried`,
+/// their times read in `tz`.
+async fn owed_with(
+    store: &dyn BossStore,
+    c: &Conversation,
+    listed: String,
+    words: &[Notice],
+    carried: Option<&str>,
+    tz: Tz,
+) -> Result<OwedAgain> {
+    let watches = store.watches(c.id).await?;
     let open = match watches.is_empty() {
         true => "No watch is open.".to_string(),
         false => within(
@@ -1288,11 +1720,10 @@ pub(crate) async fn owed_again(
         ),
     };
     let listed = format!(
-        "{}\n\n[Your open watches, newest first, as crew.watch with action list gives \
-         them]\n{open}",
-        work::regiven(&items)
+        "{listed}\n\n[Your open watches, newest first, as crew.watch with action list gives \
+         them]\n{open}"
     );
-    Ok(match own_again(&words, carried, tz) {
+    Ok(match own_again(words, carried, tz) {
         Some(own) => OwedAgain {
             text: format!("{listed}\n\n{}", own.text),
             ..own
@@ -1377,7 +1808,7 @@ fn own_again(words: &[Notice], carried: Option<&str>, tz: Tz) -> Option<OwedAgai
 }
 
 /// What `c`'s boss waits to tell its person: the promises `c` made, or its
-/// whole family's when it is main or a helper (main itself at work on one
+/// whole family's when it is main, Watch or a helper (main itself at work on one
 /// request), their times read in `tz`; `Some(None)`
 /// when none waits, and `None` when the hub keeps no notifications or they
 /// couldn't be read, which leaves them as the boss was last given them,
@@ -1387,8 +1818,7 @@ pub(crate) async fn promised(
     c: &Conversation,
     tz: Tz,
 ) -> Option<Option<String>> {
-    let made_in = c
-        .anchor()
+    let made_in = super::person::own_thread(c)
         .filter(|_| !super::helpers::is_helper(c))
         .map(|thread| super::person::told_target(Some(thread.to_string())).place);
     let lines = open_lines(store?, &c.key.agent, &c.key.person, made_in.as_ref(), tz)

@@ -205,6 +205,10 @@ impl Hands for RemoteHands {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
 
+    async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {
+        Ok(None)
+    }
+
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((state, service, session)) = self.boss(c) else {
             return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
@@ -220,6 +224,7 @@ impl Hands for RemoteHands {
             free_within: FREE_WITHIN,
             front_soft: None,
             crew: None,
+            teller: crate::boss::reply::Teller::Remote(Arc::downgrade(&state)),
         };
         self.turns.run(&service, c, input, turn, work, seat).await
     }
@@ -235,11 +240,26 @@ impl Hands for RemoteHands {
         let Some((state, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) =
-            super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
+        if let Err(e) = super::told(
+            &state,
+            self.bosses.store.as_ref(),
+            &service,
+            c,
+            (&word, false),
+            None,
+            None,
+        )
+        .await
         {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (state, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::told_once(&state, self.bosses.store.as_ref(), &service, c, word).await
     }
 
     async fn compact(&self, c: &Conversation) {
@@ -282,7 +302,7 @@ impl Hands for RemoteHands {
             &target.channel,
             &c.key.person,
             row,
-        ) {
+        )? {
             return Ok(());
         }
         crate::desk_surface::deliver_as(
@@ -318,12 +338,12 @@ impl Hands for RemoteHands {
     /// helpers of its own here: nothing to keep up after its turns.
     async fn keep_up(&self, _: &Conversation) {}
 
-    async fn stop_retired(&self, retired: &[Conversation]) {
-        let service = retired
+    async fn stop_turns(&self, children: &[Conversation]) {
+        let service = children
             .first()
             .zip(self.state.upgrade())
             .and_then(|(c, state)| state.registry.get(&c.key.agent));
-        hands::stopped_retired(service.as_deref(), retired).await;
+        hands::stopped_turns(service.as_deref(), children).await;
     }
 
     fn timezone(&self) -> Tz {

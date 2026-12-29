@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::tools::{Reach, Tool, ToolResult};
+use workforce_desk::update_cadence::Saying;
 
 use crate::boss::deliver::{self, Word};
 use crate::boss::remote::hands::RemoteHands;
@@ -27,7 +28,7 @@ use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
 use crate::boss_links::route::{LinkCall, Unreached};
 use crate::boss_links::{links, merge, tools as classic};
-use crate::desk_crew::conversing::{plainly, route, schema, Call};
+use crate::desk_crew::conversing::{all_in_its_words, plainly, route, schema_served, Call};
 use crate::desk_crew::served::{SERVED_ACT, SERVED_READ};
 use crate::desk_crew::{asks_in_tool, cadence_tool};
 use crate::gateway::GatewayState;
@@ -53,11 +54,13 @@ pub(crate) const NAMES: [&str; 11] = [
 const PICKS: [&str; 3] = ["action", "decision", "kind"];
 
 /// The fields of a local boss's tools that reach what a Desk elsewhere
-/// keeps for itself: another agent, the person's logins, tickets, Desk
+/// keeps for itself: another agent and its DM, the person's logins, tickets, Desk
 /// plans, a session handed between engines, a thread of its DM, the
-/// person's notifications.
-const LOCAL_ONLY: [&str; 12] = [
+/// person's notifications, several sessions closed at once, and a hold,
+/// which names one of the person's directives: it can list none.
+const LOCAL_ONLY: [&str; 17] = [
     "agent_id",
+    "dm_id",
     "logins",
     "ticket",
     "plan_id",
@@ -69,6 +72,10 @@ const LOCAL_ONLY: [&str; 12] = [
     "thread",
     "notifications",
     "older_than",
+    "session_ids",
+    "directive_id",
+    "until",
+    "hold_met",
 ];
 
 /// The fields of a local boss's waits a boss of a Desk elsewhere isn't
@@ -126,6 +133,14 @@ fn call_of(name: &str, input: &Value) -> Result<Call, String> {
         "crew.ask_person" => Ok(Call::Act("crew.escalate", input.clone())),
         _ => route(name, input),
     }
+}
+
+/// Whether an engine serves the crew call named `call`; the rich blocks its
+/// own chat draws are read here.
+fn call_served(call: &str) -> bool {
+    call == crate::desk_crew::rich::NAME
+        || SERVED_READ.contains(&call)
+        || SERVED_ACT.contains(&call)
 }
 
 /// Whether an engine serves the crew call `call` is, or it is the boss's
@@ -222,54 +237,22 @@ impl RemoteTool {
                 .await
             }
             Call::Tell {
-                text, kind, done, ..
+                text,
+                kind,
+                done,
+                about,
+                ..
             } => {
-                const UNTOLD: &str =
-                    "Not told: it couldn't be posted just now; try again in a moment.";
                 let c = self.conversation().await?;
-                let service = state
-                    .registry
-                    .get(&self.key.agent)
-                    .ok_or("Not told: this boss isn't serving now.")?;
-                let unposted = |e: eyre::Report| {
-                    tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-                    UNTOLD.to_string()
-                };
-                let given = crate::boss::dm::last_given(self.store.as_ref(), c.id, None)
-                    .await
-                    .map_err(unposted)?;
-                let answers = given
-                    .as_ref()
-                    .is_some_and(|n| crate::boss::work::asks::given_this_turn(&c, n));
-                let word = Word {
+                let told = Telling {
                     text,
-                    thread: None,
-                    saying: deliver::telling(answers, kind),
-                    event: c.latest_turn(),
+                    kind,
+                    done,
+                    named: &[],
+                    answer: None,
+                    about: about.as_deref(),
                 };
-                let delivered = super::told(
-                    state,
-                    self.store.as_ref(),
-                    &service,
-                    &c,
-                    &word,
-                    Some(c.latest_turn()),
-                )
-                .await
-                .map_err(unposted)?;
-                if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
-                    return Ok(deliver::unsent_answer(unsent));
-                }
-                Ok(json!(
-                    crate::boss::work::asks::told_with(
-                        self.store.as_ref(),
-                        &c,
-                        "Told the person.".into(),
-                        done,
-                        None
-                    )
-                    .await
-                ))
+                tell(state, self.store.as_ref(), &c, told).await
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
@@ -458,6 +441,125 @@ impl RemoteTool {
     }
 }
 
+/// What a boss of a Desk elsewhere tells its person: `text`, of `kind`
+/// when it isn't their answer, finishing what they asked this turn when
+/// `done`, those of their asks `named` when it names any, else the open one
+/// it is `about` when its turn heard none ([`deliver::asked_about`]). A
+/// turn's reply is their `answer`, posted as the id it names once however
+/// often it is told, never held by their settings.
+pub(crate) struct Telling<'a> {
+    pub text: String,
+    pub kind: Option<workforce_desk::update_write::EventKind>,
+    pub done: bool,
+    pub named: &'a [Uuid],
+    pub answer: Option<crate::desk_surface::Once<'a>>,
+    pub about: Option<&'a str>,
+}
+
+/// Tells `c`'s person `told` where their Desk elsewhere shows `c`: what the
+/// boss's tell, and its turn's reply, are answered with.
+pub(crate) async fn tell(
+    state: &GatewayState,
+    store: &dyn BossStore,
+    c: &Conversation,
+    told: Telling<'_>,
+) -> Result<Value, String> {
+    const UNTOLD: &str = "Not told: it couldn't be posted just now; try again in a moment.";
+    let Telling {
+        text,
+        kind,
+        done,
+        named,
+        answer,
+        about,
+    } = told;
+    let service = state
+        .registry
+        .get(&c.key.agent)
+        .ok_or("Not told: this boss isn't serving now.")?;
+    let unposted = |e: eyre::Report| {
+        tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+        UNTOLD.to_string()
+    };
+    let posted = match answer {
+        Some(once) => crate::desk_surface::posted(&service, &c.key.person, &super::target(c), once)
+            .map_err(unposted)?,
+        None => false,
+    };
+    let given = match answer {
+        Some(_) => None,
+        None => crate::boss::dm::last_given(store, c.id, None)
+            .await
+            .map_err(unposted)?,
+    };
+    let heard = given
+        .as_ref()
+        .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
+    let about_ask: Vec<Uuid> = match (heard, named.is_empty(), answer) {
+        (false, true, None) => deliver::asked_about(store, c, about)
+            .await?
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let named = match about_ask.is_empty() {
+        true => named,
+        false => about_ask.as_slice(),
+    };
+    let answers = heard || answer.is_some() || !named.is_empty();
+    let passing = match posted {
+        true => deliver::Passing {
+            text,
+            roundup: false,
+        },
+        false => {
+            deliver::passing(
+                store,
+                service.sessions.as_ref(),
+                c,
+                (&text, kind),
+                (answers, given.as_ref(), named),
+                about,
+                |_| None,
+            )
+            .await?
+        }
+    };
+    let word = Word {
+        text: passing.text,
+        thread: None,
+        saying: match answer {
+            Some(_) => Saying::Answer,
+            None => deliver::telling(answers, kind),
+        },
+        event: c.latest_turn(),
+    };
+    let delivered = super::told(
+        state,
+        store,
+        &service,
+        c,
+        (&word, passing.roundup),
+        Some(c.latest_turn()),
+        answer,
+    )
+    .await
+    .map_err(unposted)?;
+    if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
+        return Ok(deliver::unsent_answer(unsent));
+    }
+    let said = crate::boss::work::asks::told_naming(
+        store,
+        c,
+        "Told the person.".into(),
+        done,
+        None,
+        named,
+    )
+    .await;
+    Ok(json!({ "told": said, (crate::boss::person::LANDED): crate::boss::person::DM }))
+}
+
 /// Refuses a wait `tool` would start on anything but a time: GitHub is read
 /// for a wait as the person on this hub, where a classic boss of a Desk
 /// elsewhere never reads it.
@@ -465,9 +567,9 @@ fn time_only(tool: &str, input: &Value) -> Result<(), String> {
     use crate::boss::{store::WatchKind, watch};
     match tool == watch::WATCH && watch::asked(input).is_ok_and(|a| a.kind != WatchKind::Time) {
         true => Err(
-            "Nothing was done: a boss of a Desk elsewhere waits only on a time \
-                     (minutes); the group's engines tell it how their sessions' pull requests \
-                     and runs go."
+            "Nothing was done: a boss of a Desk elsewhere waits only on a time. \
+                     You hear how a pull request or a run goes only when its session \
+                     says so: to look again, start a wait with crew.watch (minutes)."
                 .into(),
         ),
         false => Ok(()),
@@ -496,7 +598,10 @@ fn unread(e: eyre::Report) -> String {
 /// words an engine serves.
 fn input_schema(name: &str, engines: &[String]) -> Value {
     if name == "crew.ask_person" {
-        return classic::schema("crew.escalate", engines);
+        // A classic boss's input, naming the tools this one has.
+        let mut s = classic::schema("crew.escalate", engines);
+        all_in_its_words(&mut s);
+        return s;
     }
     if name == "crew.preferences" {
         let mut s = cadence_tool::schema();
@@ -508,7 +613,7 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
         s["required"] = json!(["of"]);
         return s;
     }
-    let mut s = schema(name, workforce_desk::engine::startable);
+    let mut s = schema_served(name, workforce_desk::engine::startable, call_served);
     let session = json!({ "type": "string", "description": "A session as crew.sessions names it: <engine>/<id>" });
     if let Some(props) = s["properties"].as_object_mut() {
         for key in LOCAL_ONLY {
@@ -518,6 +623,14 @@ fn input_schema(name: &str, engines: &[String]) -> Value {
             for key in WATCH_LOCAL_ONLY {
                 props.remove(key);
             }
+        }
+        // It has no list of its assignments: a refusal names the one it means.
+        if let Some(replaces) = props.get_mut("replaces") {
+            replaces["description"] = json!("The assignment (a:…, as a refusal names it) this takes over, with its job: its holder is told to stand down first, and this waits until it answers when it may have started");
+        }
+        // It closes none: what the field says a local boss may do then.
+        if let Some(done) = props.get_mut("done").filter(|_| name == "crew.control") {
+            done["description"] = json!("release: true only when the session's work is finished");
         }
         for key in ["session_id", "subject_id"] {
             if props.contains_key(key) {
@@ -563,7 +676,7 @@ fn describe(name: &str) -> &'static str {
         "crew.decide" => "Answer a session's permission request (session_id: <engine>/<id>, approval_id from crew.sessions): allow or deny, with reason. Its engine decides whether you may.",
         "crew.watch" => "Your background waits: start one on a time (minutes from now, with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
         "crew.ask_person" => "Give a question a session asked you to the person (on: the engine it is on; message_id: the question's): say why in reason, offer answers in options, and draft one in draft if you can. For what only they can decide.",
-        "crew.tell_person" => "Tell the person something in your conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it, and it is the only way your words do: anything you write outside it, between your calls or ending your turn, is a working note they may never see.",
+        "crew.tell_person" => "Tell the person something in your conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it. Your other words reach no one, except those you end a turn that carries their words alone with, which reach them as your reply: so tell them now what can't wait for that, what a turn without their words has for them, and your answer in a turn that carries other notices beside their words.",
         "crew.preferences" => "How and when you update the person (of: updates): with nothing else, their settings, the next roundup and what waits for it; roundup_now: true sends their roundup now. Change them only when they say so in their own message to you: a preset (as_it_happens, balanced, roundups_only, very_quiet), or any of needs_you, problems, finished, progress, routine and stopped (right_away, roundup, ask; needs_you ask is Off), roundup (30m, 1h, 2h, meals, never), quiet_hours (\"22:00-07:00\", or \"\" for none), quiet_needs_you, decisions (important, important_right_away, all, ask), also_to (desk, slack, iphone) and working_notes (off, important, all). They are the person's own, kept over the group's boss's; then tell them in one line what you changed. Where an agent's approval requests from its jobs and monitors open (of: approvals, agent: its id, asks_in: boss or agent) reads with no asks_in, and changes only when they say so in their own message to you.",
         _ => "",
     }

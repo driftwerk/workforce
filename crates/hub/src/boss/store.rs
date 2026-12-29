@@ -105,6 +105,12 @@ impl PauseWhy {
         }
     }
 
+    /// Whether `self` is the person's stop: of one conversation, or of
+    /// everything. A main's holds its Watch too (DW-1302 §3.3).
+    pub fn stops(self) -> bool {
+        matches!(self, Self::Stop | Self::GlobalStop)
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {
@@ -189,6 +195,18 @@ impl Conversation {
     /// The main conversation of its family: its parent's, or its own.
     pub fn root(&self) -> Uuid {
         self.child.as_ref().map_or(self.id, |c| c.parent)
+    }
+
+    /// Whether it is its family's Watch.
+    pub fn is_watch(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.watch)
+    }
+
+    /// Whether it is its family's Watch, open.
+    pub fn is_open_watch(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|c| c.watch && c.state == ChannelState::Open)
     }
 
     /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
@@ -290,10 +308,11 @@ impl Child {
         self.item.filter(|_| self.helper)
     }
 
-    /// Whether the person's words in its thread reach it: a helper's and
-    /// the Watch's do, a channel's or a plain thread's reach main.
+    /// Whether the person's words in its thread reach it, and Desk lists
+    /// it: a helper's do; Watch's, a channel's or a plain thread's reach
+    /// main, as Watch hears only Desk's own lane (DW-1302 §3.2).
     pub fn hears_the_person(&self) -> bool {
-        self.helper || self.watch
+        self.helper
     }
 
     /// Whether it was retired.
@@ -384,6 +403,9 @@ impl NoticeKind {
     /// What a turn takes in however far on it is: the person's words, and
     /// what a session stands still for until its boss answers.
     pub const WAITED_ON: [Self; 3] = [Self::Person, Self::Asked, Self::Request];
+
+    /// The person's own words, wherever they wrote them.
+    pub const WORDS: [Self; 2] = [Self::Person, Self::PersonElsewhere];
 
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
@@ -999,7 +1021,9 @@ pub trait BossStore: Send + Sync {
     /// person's words that started it) recorded for it and its pauses of
     /// [`PauseWhy::STARTED`] lifted. The helper as it
     /// is now, or `None` when another start came first, it is open and at
-    /// work on `ask` already (it holds it and has notices not done), or it
+    /// work on `ask` already (it holds it and has notices not done), the
+    /// person's words in `given` were recorded for another of its family
+    /// already (one never started put by then, ended and for no ask), or it
     /// is no helper; an error when `ask` can't be handed to it.
     async fn start_helper(
         &self,
@@ -1175,6 +1199,11 @@ pub trait BossStore: Send + Sync {
     /// known by `dedupe` was recorded for, the first when more were; until
     /// it is pruned.
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>>;
+    /// Records `notice` for its conversation while that is a helper at
+    /// work, its end waiting until it is: whether it wasn't recorded
+    /// already, `None` when the conversation is no open helper or another
+    /// of its family has it recorded already.
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.pending_of(conversation, None, limit).await
@@ -1186,6 +1215,19 @@ pub trait BossStore: Send + Sync {
         kinds: Option<&[NoticeKind]>,
         limit: usize,
     ) -> Result<Vec<Notice>>;
+    /// [`BossStore::pending`], those `heard` takes alone
+    /// ([`super::inbox::Heard`]).
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: super::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>>;
+    /// Hands `watch` the notices pending for `main` whose lane is Watch's
+    /// ([`super::inbox::lane`]), in one step any replica may take however
+    /// often: one already there by its `dedupe`, or that `watch` told main
+    /// itself, is done instead. How many it handed.
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// The phones whose words its running turn was given.
@@ -1347,9 +1389,15 @@ pub trait BossStore: Send + Sync {
     /// Has the open item come back to the boss to carry on at `at`, unless
     /// it is owed already; whether this call owed it.
     async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the item come back to the boss no times yet, and owed at no
-    /// time: should it stall again, it comes back afresh.
-    async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// Has the open item the boss holds, owed at `carry_at`, wait on the
+    /// person for `waits_on`, come back no times yet and owed at no time:
+    /// should it stall again, it comes back afresh. Whether it was still so.
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool>;
     /// Has the boss replied to the person on the items `ids` at `at`.
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()>;
     /// Has the boss not replied to the person on the items `ids`.
@@ -1478,6 +1526,8 @@ pub trait BossStore: Send + Sync {
     /// whose `about` an open one of the conversation's has; whether this
     /// call kept it. An id another conversation's row has is an error.
     async fn hold(&self, held: &Held) -> Result<bool>;
+    /// Whether a held row was kept as `id`, whatever became of it since.
+    async fn was_held(&self, id: Uuid) -> Result<bool>;
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;
@@ -1537,7 +1587,8 @@ pub trait BossStore: Send + Sync {
     async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool>;
     /// Marks the roundup `id` told as the DM row `row_id`, the
     /// conversation's open held rows `folded` as in it, and its notice done
-    /// if it was never given, at once, while `claim` holds. Whether it was.
+    /// if it was never given, in the conversation or its Watch, at once,
+    /// while `claim` holds. Whether it was.
     async fn tell_roundup(
         &self,
         id: Uuid,

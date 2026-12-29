@@ -1,7 +1,7 @@
-//! `crew.helper` (DW-1231 §2.3): main starts a helper on one of the
-//! person's asks, tells a running one what the person added, stops one
-//! they called off, and lists them. Each call answers at once: the helper
-//! runs beside main, and main hears when it ends.
+//! `crew.helper` (DW-1231 §2.3): main, or Watch beside it, starts a helper
+//! on one of the person's asks, tells a running one what the person added,
+//! stops one they called off, and lists them. Each call answers at once: the
+//! helper runs beside main, and Watch hears when it ends.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -55,6 +55,8 @@ struct Reached<'a> {
     crew: &'a Arc<CrewHub>,
     bosses: &'a Bosses,
     main: Conversation,
+    /// The conversation whose turn this is: main, or Watch beside it.
+    by: Conversation,
 }
 
 impl HelperTool {
@@ -71,19 +73,28 @@ impl HelperTool {
             .map_err(|_| "action is start, tell, stop or list.".to_string())?;
         let crew = self.crew.upgrade().ok_or(NOT_RUNNING)?;
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
-        let main = crate::boss::this_turns(self.store.as_ref())
+        let caller = crate::boss::this_turns(self.store.as_ref())
             .await
             .map_err(unread)?
             .filter(|c| c.key.agent == self.agent)
             .ok_or(
                 "Helpers are started beside your boss conversation, and this turn isn't one of it.",
             )?;
-        if is_helper(&main) {
-            return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
-        }
-        if main.child.is_some() {
-            return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell and wake: true.".into());
-        }
+        let main = match caller.child.as_ref().map(|k| (k.watch, k.parent)) {
+            None => caller.clone(),
+            Some((true, main)) => self
+                .store
+                .conversation(main)
+                .await
+                .map_err(unread)?
+                .ok_or(NOT_RUNNING)?,
+            Some(_) if is_helper(&caller) => {
+                return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
+            }
+            Some(_) => {
+                return Err("Only your main conversation and Watch start and steer helpers: tell Watch what you need with crew.channel tell and wake: true.".into());
+            }
+        };
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         if crate::boss::remote::is_remote(&service, &main) {
             return Err("Helpers are kept beside a conversation on the person's own Desk, not a Desk group's elsewhere: do this work here.".into());
@@ -92,6 +103,7 @@ impl HelperTool {
             crew: &crew,
             bosses,
             main,
+            by: caller,
         };
         match act {
             Act::Start => started(&r, input).await,
@@ -175,7 +187,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    match super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
+    match super::tell(r.bosses, &r.by, &helper, said, handed.as_ref())
         .await
         .map_err(unkept)?
     {

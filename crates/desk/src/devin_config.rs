@@ -682,7 +682,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// [`write_private`]; with `new`, only where nothing is.
-fn write_private_with(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
+pub(crate) fn write_private_with(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     match new {
         true => opts.write(true).create_new(true),

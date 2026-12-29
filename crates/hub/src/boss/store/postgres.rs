@@ -151,6 +151,67 @@ impl PostgresBossStore {
     async fn changed(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
         Ok(self.pool.get().await?.execute(sql, params).await?)
     }
+
+    /// [`BossStore::hand_to_watch`] once: it fails when a notice it moves
+    /// is recorded for Watch meanwhile, which once more settles.
+    async fn handed_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
+        let handed: Vec<bool> = self
+            .many(
+                &format!(
+                    "UPDATE inbox i SET \
+                     conversation = CASE WHEN h.there THEN i.conversation ELSE $4 END, \
+                     state = CASE WHEN h.there THEN 'done' ELSE i.state END, \
+                     done_at = CASE WHEN h.there THEN now() ELSE i.done_at END \
+                     FROM (SELECT m.seq, COALESCE(m.about = $5, false) OR EXISTS (SELECT 1 \
+                             FROM inbox w WHERE w.conversation = $4 AND w.dedupe = m.dedupe) AS there \
+                         FROM inbox m WHERE {WATCH_LANE_PENDING} \
+                         ORDER BY m.seq FOR UPDATE) h \
+                     WHERE i.seq = h.seq RETURNING NOT h.there"
+                ),
+                &[
+                    &main,
+                    &crate::boss::inbox::Heard::Front.kinds(),
+                    &crate::boss::inbox::Heard::Front.events(),
+                    &watch,
+                    &crate::boss::channels::about(watch),
+                ],
+                |row| Ok(row.try_get(0)?),
+            )
+            .await?;
+        Ok(u64::try_from(handed.into_iter().filter(|h| *h).count())?)
+    }
+
+    /// Whether `main` has a notice of Watch's lane pending: read alone, as
+    /// most rounds and sweeps have none to hand.
+    async fn watch_lane_pending(&self, main: Uuid) -> Result<bool> {
+        Ok(self
+            .first(
+                &format!("SELECT 1 FROM inbox m WHERE {WATCH_LANE_PENDING} LIMIT 1"),
+                &[
+                    &main,
+                    &crate::boss::inbox::Heard::Front.kinds(),
+                    &crate::boss::inbox::Heard::Front.events(),
+                ],
+                |_| Ok(()),
+            )
+            .await?
+            .is_some())
+    }
+}
+
+/// The notices `m` pending for the main conversation `$1` of Watch's lane:
+/// none of the kinds `$2` of main's own, nor a channel's words of the events
+/// `$3`.
+const WATCH_LANE_PENDING: &str = "m.conversation = $1 AND m.state = 'pending' \
+     AND m.kind <> ALL($2) \
+     AND NOT (m.kind = 'channel' AND starts_with(m.dedupe, 'channel:') \
+         AND split_part(m.dedupe, ':', 3) = ANY($3))";
+
+/// Whether `e` is a row a unique index already had.
+fn unique_violation(e: &eyre::Report) -> bool {
+    e.downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::code)
+        == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
 }
 
 /// The hands in `family`, main's work, locked for the rest of `tx`: one at
@@ -730,6 +791,27 @@ async fn stops_locked(tx: &Transaction<'_>, person: &str) -> Result<()> {
     Ok(())
 }
 
+/// The keys of the person's words among `given`, each locked on `tx` first
+/// of all, in their order, so that one replica recording them for a
+/// helper at work and another starting a helper with them take turns.
+async fn words_locked<'n>(tx: &Transaction<'_>, given: &'n [NewNotice]) -> Result<Vec<&'n str>> {
+    let mut words: Vec<&str> = given
+        .iter()
+        .filter(|n| n.kind == NoticeKind::Person)
+        .map(|n| n.dedupe.as_str())
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    for dedupe in &words {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('boss.words:' || $1, 0))",
+            &[dedupe],
+        )
+        .await?;
+    }
+    Ok(words)
+}
+
 /// Brings `person`'s conversations in line with their stop of all of them,
 /// held by [`stops_locked`]: while it lasts each other pause is kept
 /// beneath it, and once it lifts each is back. Those it changed.
@@ -988,6 +1070,7 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Option<Conversation>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
+        let words = words_locked(&tx, given).await?;
         let Some(there) = tx
             .query_opt("SELECT * FROM conversations WHERE id = $1", &[&id])
             .await?
@@ -997,6 +1080,25 @@ impl BossStore for PostgresBossStore {
         else {
             return Ok(None);
         };
+        let parent = there.child.as_ref().map(|k| k.parent);
+        let heard_beside = tx
+            .query_opt(
+                "SELECT 1 FROM inbox i JOIN conversations c ON c.id = i.conversation \
+                 WHERE c.parent = $1 AND c.id <> $2 AND i.dedupe = ANY($3) LIMIT 1",
+                &[&parent, &id, &words],
+            )
+            .await?;
+        if heard_beside.is_some() {
+            tx.execute(
+                "UPDATE conversations SET channel_state = 'archived', item = NULL, \
+                     done_at = COALESCE(done_at, now()), archived_at = COALESCE(archived_at, now()) \
+                 WHERE id = $1 AND role = $2 AND starts = 0 AND channel_state = 'open'",
+                &[&id, &HELPER_ROLE],
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
         let scope = there.key.helper_for(ask).scope;
         if tx
             .query_opt(
@@ -1650,6 +1752,29 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        words_locked(&tx, std::slice::from_ref(notice)).await?;
+        let open = tx
+            .query_opt(
+                "SELECT 1 FROM conversations c \
+                 WHERE c.id = $1 AND role = $2 AND c.channel_state = 'open' \
+                   AND NOT EXISTS (SELECT 1 FROM inbox i \
+                       JOIN conversations o ON o.id = i.conversation \
+                       WHERE o.parent = c.parent AND o.id <> c.id AND i.dedupe = $3) \
+                 FOR SHARE OF c",
+                &[&notice.conversation, &HELPER_ROLE, &notice.dedupe],
+            )
+            .await?;
+        if open.is_none() {
+            return Ok(None);
+        }
+        let seq = record_in(&*tx, notice).await?;
+        tx.commit().await?;
+        Ok(Some(seq.is_some()))
+    }
+
     async fn pending_of(
         &self,
         conversation: Uuid,
@@ -1667,6 +1792,38 @@ impl BossStore for PostgresBossStore {
             notice_of,
         )
         .await
+    }
+
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: crate::boss::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
+             AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
+                 AND split_part(dedupe, ':', 3) = ANY($4))) \
+             ORDER BY seq LIMIT $2",
+            &[
+                &conversation,
+                &self::limit(limit),
+                &heard.kinds(),
+                &heard.events(),
+            ],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64> {
+        if !self.watch_lane_pending(main).await? {
+            return Ok(0);
+        }
+        match self.handed_to_watch(main, watch).await {
+            Err(e) if unique_violation(&e) => self.handed_to_watch(main, watch).await,
+            handed => handed,
+        }
     }
 
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>> {
@@ -2380,13 +2537,29 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
-    async fn uncarry(&self, id: Uuid) -> Result<()> {
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool> {
         self.changed(
-            "UPDATE work_items SET carries = 0, carry_at = NULL WHERE id = $1",
-            &[&id],
+            &format!(
+                "UPDATE work_items SET state = $3, holder = $4, waits_on = $5, carries = 0, \
+                     carry_at = NULL, updated_at = now() \
+                 WHERE id = $1 AND carry_at = $2 AND holder = $6 AND {OPEN_ITEM}"
+            ),
+            &[
+                &id,
+                &carry_at,
+                &ItemState::Waiting.as_str(),
+                &Holder::Person.to_string(),
+                &waits_on,
+                &Holder::Boss.to_string(),
+            ],
         )
         .await
-        .map(drop)
+        .map(|n| n > 0)
     }
 
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
@@ -2619,6 +2792,13 @@ impl BossStore for PostgresBossStore {
         Ok(kept)
     }
 
+    async fn was_held(&self, id: Uuid) -> Result<bool> {
+        Ok(self
+            .first("SELECT * FROM held WHERE id = $1", &[&id], held_of)
+            .await?
+            .is_some())
+    }
+
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>> {
         self.many(
             "SELECT * FROM held \
@@ -2836,8 +3016,9 @@ impl BossStore for PostgresBossStore {
         .await?;
         tx.execute(
             "UPDATE inbox SET state = 'done', done_at = now() \
-             WHERE conversation = $1 AND dedupe = $2 AND state = 'pending'",
-            &[&conversation, &RoundupSlot::dedupe(&slot)],
+             WHERE dedupe = $2 AND state = 'pending' AND (conversation = $1 OR conversation = \
+             (SELECT id FROM conversations WHERE parent = $1 AND role = $3))",
+            &[&conversation, &RoundupSlot::dedupe(&slot), &WATCH_ROLE],
         )
         .await?;
         tx.commit().await?;

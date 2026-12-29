@@ -888,6 +888,8 @@ fn settled_proposing(
         model_switches: Vec::new(),
         budget_capped: false,
         hit_round_cap: false,
+        refused: false,
+        footer: String::new(),
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,
@@ -2272,6 +2274,62 @@ fn a_streamed_turn_learns_from_its_question_and_answer_when_its_save_merged() {
     assert!(turn.messages.iter().any(|m| m.id == notice));
 }
 
+/// The marks a turn put on the rows that carry the person's words and its
+/// board are kept by its save, though a quick reply posted during the turn
+/// moved the session on and the save merged into it.
+fn a_turns_marks_survive_a_save_that_merged(
+    sessions: &std::sync::Arc<dyn workforce_common::session::SessionStore>,
+) {
+    use workforce_common::session::WordsAt;
+    let mut turn = sessions.get_or_create("desk", "u", "agent-a").unwrap();
+    let base = turn.messages.len();
+    let asked = turn.add_user_message("what's in release 12?", None);
+    sessions.save_refreshing(&mut turn).unwrap();
+
+    let mut quick = sessions.get(&turn.id).unwrap().unwrap();
+    quick.add_assistant_message("On it.", 1);
+    quick
+        .metadata_object_mut()
+        .insert("channel_name".into(), serde_json::json!("DM"));
+    sessions.save(&quick).unwrap();
+    turn.hold_person_words(&asked, vec![WordsAt::new("dm:m1".into(), "release 12?", 0)]);
+    turn.hold_board(&asked, 42);
+    turn.add_assistant_message("It carries the new sign-in.", 3);
+    super::save_turn(sessions, &mut turn, base..).unwrap();
+
+    let stored = sessions.get(&turn.id).unwrap().unwrap();
+    assert_eq!(stored.person_words(), [asked.clone()].into_iter().collect());
+    assert_eq!(stored.words_at().get(&asked).map(Vec::len), Some(1));
+    assert_eq!(stored.boards().get(&asked), Some(&42));
+    assert_eq!(
+        stored.metadata.get("channel_name"),
+        Some(&serde_json::json!("DM")),
+        "the other write's metadata is kept beside them"
+    );
+}
+
+#[test]
+fn a_turns_marks_survive_a_save_that_merged_in_the_file_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    a_turns_marks_survive_a_save_that_merged(&jsonl_store(tmp.path()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turns_marks_survive_a_save_that_merged_in_postgres() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store = PostgresSessionStore::with_pool(pool, "agent-a")
+                .await
+                .expect("store");
+            let sessions: std::sync::Arc<dyn workforce_common::session::SessionStore> = store;
+            a_turns_marks_survive_a_save_that_merged(&sessions);
+        },
+    )
+    .await;
+}
+
 /// A follow-up sent now into a turn that is then stopped is still the
 /// person's: kept, as said, once the turn's task is gone.
 #[tokio::test(flavor = "multi_thread")]
@@ -2722,6 +2780,102 @@ async fn a_follow_up_left_behind_a_rollover_is_not_run() {
         asked_before,
         "no model was asked"
     );
+}
+
+/// A follow-up whose look refuses it as its turn begins is not answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_its_look_refuses_is_not_answered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = crate::serve::testing::service_on_mock_llm_with(tmp.path(), |config| {
+        config.desk.enabled = true;
+    })
+    .await;
+    let (asked, steered) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let session = left_with_follow_up(&service, asked, steered);
+    let asked_before = completions(&server).await;
+
+    let refuses: crate::turn_loop::kept_if::Look = std::sync::Arc::new(|| {
+        futures::FutureExt::boxed(std::future::ready(Err(eyre::eyre!("not now"))))
+    });
+    let answers = crate::turn_loop::next_turn::answer_left(
+        std::sync::Arc::clone(&service),
+        next_for(&session.id, asked, steered),
+    );
+    crate::turn_loop::kept_if::kept_if(Some(refuses), answers).await;
+
+    let after = service.sessions.get(&session.id).unwrap().unwrap();
+    assert_eq!(after.messages.len(), session.messages.len());
+    assert_eq!(completions(&server).await, asked_before);
+}
+
+/// What a refused turn leaves is kept only once the turn another copy of the
+/// hub has in the DM lets it go, after that turn's answer, and no copy has a
+/// turn there until it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_refused_turn_leaves_is_kept_after_another_copys_answer() {
+    use crate::session_turn_claim::SessionTurnClaim;
+    use crate::turn_loop::next_turn::{keep_left, LeftInDm};
+    use std::sync::Arc;
+    use workforce_common::channels::desk::DESK_CHANNEL;
+    use workforce_common::session::SessionStore;
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "scout")
+                .await
+                .expect("store");
+            let copy = |name: &str| -> Arc<dyn SessionStore> {
+                PostgresSessionStore::with_shared_pool_as(pool.clone(), "scout", name)
+            };
+            let (here, there) = (copy("hub-1"), copy("hub-2"));
+            let mut dm = there
+                .get_or_create(DESK_CHANNEL, "identity-1", "scout")
+                .unwrap();
+            there.save(&dm).unwrap();
+            let claim = SessionTurnClaim::acquire_or_held(&there, &dm.id).unwrap();
+
+            let (asked, typed) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4().to_string());
+            let left = LeftInDm {
+                agent: "scout".into(),
+                owner: "identity-1".into(),
+                after: vec![heard_now("and the docs?", Some(&typed))],
+                trust_level: None,
+                desk: Some(dm_turn(asked)),
+            };
+            let free = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let look: crate::turn_loop::kept_if::Look = {
+                let (there, id, free) = (Arc::clone(&there), dm.id.clone(), Arc::clone(&free));
+                Arc::new(move || {
+                    let claimed = there.try_claim_turn(&id, "another", 60).unwrap();
+                    free.lock().push(claimed);
+                    futures::FutureExt::boxed(std::future::ready(Ok(())))
+                })
+            };
+            let mut keeps = Box::pin(keep_left(&here, left, &look));
+            // Polled once, it has tried for the DM.
+            assert!(futures::poll!(keeps.as_mut()).is_pending());
+            assert!(free.lock().is_empty(), "not looked at while the DM is held");
+
+            dm.add_user_message("what of the build?", Some(&asked.to_string()));
+            dm.add_assistant_message("It is green.", 3);
+            there.save(&dm).unwrap();
+            claim.release().await;
+            let kept_in = keeps.await.unwrap();
+
+            assert_eq!(kept_in, dm.id);
+            assert_eq!(*free.lock(), [false], "held while it is looked at and kept");
+            let now = there.get(&dm.id).unwrap().unwrap();
+            let said: Vec<&str> = now.messages.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(
+                said,
+                ["what of the build?", "It is green.", "and the docs?"]
+            );
+            assert_eq!(crate::turn_loop::unanswered_question(&now, &typed), Some(2));
+            assert!(there.try_claim_turn(&dm.id, "next", 60).unwrap(), "let go");
+        },
+    )
+    .await;
 }
 
 /// A follow-up left while the session stays held, however long, is
@@ -3361,4 +3515,97 @@ fn a_turn_s_context_is_sized_by_its_named_parts() {
         "notes=8000,memories=1500,crew=2500"
     );
     assert_eq!(super::context_parts(&[]), "");
+}
+
+/// A DM is claimed again after what may pass, never after what won't.
+#[test]
+fn a_dm_is_waited_for_while_another_turn_has_it_or_the_store_is_away() {
+    use crate::turn_loop::next_turn::may_come;
+    use workforce_postgres::PostgresError;
+
+    assert!(may_come(&crate::hub_core::live_turns::TurnBusy.into()));
+    for passing in [
+        PostgresError::Starved("none given back in time".into()),
+        PostgresError::Connection("reset".into()),
+        PostgresError::Interrupted("shutting down".into()),
+    ] {
+        assert!(may_come(&eyre::Report::new(passing).wrap_err("claiming")));
+    }
+    let refused = PostgresError::Query("no such table".into());
+    assert!(!may_come(&refused.into()));
+}
+
+/// What a refused turn leaves is kept, once, through a pool that gives no
+/// connection in time as the DM is claimed, and again as it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_refused_turn_leaves_is_kept_through_a_busy_pool() {
+    use crate::turn_loop::next_turn::{keep_left, LeftInDm};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use workforce_common::channels::desk::DESK_CHANNEL;
+    use workforce_common::session::SessionStore;
+    use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+    use workforce_postgres::{PoolWaits, PostgresConfig};
+
+    const SHORT: Duration = Duration::from_millis(200);
+    workforce_postgres::test_support::with_test_database(|config| async move {
+        let migrated = PostgresSessionStore::build_pool(&config).expect("build pool");
+        run_session_migrations(&migrated).await.expect("migrate");
+        // One connection, given up on soon.
+        let pool = PostgresSessionStore::build_pool(&PostgresConfig {
+            pool_size: 1,
+            waits: PoolWaits {
+                borrow: SHORT,
+                ..PoolWaits::default()
+            },
+            ..config
+        })
+        .expect("build the busy pool");
+        let sessions: Arc<dyn SessionStore> =
+            PostgresSessionStore::with_shared_pool(pool.clone(), "scout");
+        let dm = sessions
+            .get_or_create(DESK_CHANNEL, "identity-1", "scout")
+            .unwrap();
+
+        let typed = uuid::Uuid::new_v4().to_string();
+        let left = LeftInDm {
+            agent: "scout".into(),
+            owner: "identity-1".into(),
+            after: vec![heard_now("and the docs?", Some(&typed))],
+            trust_level: None,
+            desk: Some(dm_turn(uuid::Uuid::new_v4())),
+        };
+        // Takes the pool's one connection for longer than it is waited for.
+        let busy = move || {
+            let pool = pool.clone();
+            async move {
+                let held = pool.get().await.expect("the one connection");
+                tokio::spawn(async move {
+                    tokio::time::sleep(SHORT * 3).await;
+                    drop(held);
+                });
+            }
+        };
+        busy().await;
+        let look: crate::turn_loop::kept_if::Look = Arc::new(move || {
+            let busy = busy();
+            futures::FutureExt::boxed(async move {
+                busy.await;
+                eyre::Ok(())
+            })
+        });
+        let keeping =
+            tokio::time::timeout(Duration::from_secs(60), keep_left(&sessions, left, &look));
+        let kept_in = keeping.await.expect("kept in time").expect("kept");
+
+        assert_eq!(kept_in, dm.id);
+        let now = sessions.get(&dm.id).unwrap().unwrap();
+        let said: Vec<&str> = now.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(said, ["and the docs?"]);
+        assert!(
+            sessions.try_claim_turn(&dm.id, "next", 60).unwrap(),
+            "let go"
+        );
+    })
+    .await;
 }

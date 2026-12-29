@@ -65,18 +65,18 @@ async fn plan_cards(b: &Boss, id: uuid::Uuid) -> usize {
 }
 
 /// The notice the boss's conversation was given known by `dedupe`, whether
-/// or not a turn took it since.
+/// or not a turn took it since, or its Watch was handed it.
 async fn told(b: &Boss, dedupe: &str) -> Option<crate::boss::store::NewNotice> {
-    b.store
-        .noticed(b.conversation, dedupe)
+    crate::boss::channels::noticed(b.store.as_ref(), b.conversation, dedupe)
         .await
         .unwrap()
         .map(|n| n.notice)
 }
 
-/// The `plan` notices waiting for the boss's conversation that say `said`.
+/// The `plan` notices waiting for the boss's conversation or its Watch
+/// that say `said`.
 async fn plan_notices(b: &Boss, said: &str) -> Vec<crate::boss::store::NewNotice> {
-    b.notices()
+    b.heard()
         .await
         .into_iter()
         .filter(|n| n.kind == NoticeKind::Plan && n.text.contains(said))
@@ -530,6 +530,42 @@ async fn an_approved_plan_starts_its_tickets_held_for_the_conversation_boss() {
     .await;
 }
 
+/// DW-1302: a plan said left once more, as by another hub or one started
+/// again that forgot it said so, after its notice went to Watch, is kept
+/// once there: main gains no row of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_said_left_again_once_watch_has_its_notice_adds_nothing_to_main() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
+        let plan = b.d.plan(id).await.unwrap().summary.plan;
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(uuid::Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        let dedupe = left_dedupe(id);
+
+        b.crew.plan_left(&plan).await;
+        b.store.hand_to_watch(main.id, watch.id).await.unwrap();
+        b.crew.plans_left_keep(&std::collections::HashSet::new());
+        b.crew.plan_left(&plan).await;
+
+        assert_eq!(b.store.noticed(main.id, &dedupe).await.unwrap(), None);
+        let in_watch = b
+            .pending_in(watch.id)
+            .await
+            .into_iter()
+            .filter(|n| n.dedupe == dedupe)
+            .count();
+        assert_eq!(in_watch, 1, "kept once, in Watch");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the_person_approves_it_since(
 ) {
@@ -546,6 +582,12 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the
             crate::boss::BossKey::MAIN,
         )
         .await;
+        // Held, as main's Stop holds Watch too, no turn takes its notices
+        // before they are counted.
+        b.store
+            .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
+            .await
+            .unwrap();
         b.open_dm();
         let plan = async || b.d.plan(old).await.unwrap().summary.plan;
         let runs = async || b.crew.runs_plan(&plan().await).await;

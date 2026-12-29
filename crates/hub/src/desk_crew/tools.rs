@@ -26,10 +26,13 @@ use super::actions::{Action, Gate, Target};
 use super::watcher::reported;
 use super::{apart, CrewHub};
 
+/// The live picture of a boss's sessions.
+pub const OVERVIEW: &str = "crew.overview";
+
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
 pub const READ: [&str; 32] = [
-    "crew.overview",
+    OVERVIEW,
     LOGINS,
     "crew.activity",
     "crew.account",
@@ -1493,7 +1496,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::assignments::CLOSE => act(
             props(json!({
                 "id": { "type": "string", "description": "The assignment, as a:… from crew.assignments" },
-                "state": { "type": "string", "enum": ["done", "cancelled", "release"] },
+                "state": { "type": "string", "enum": ["done", "release"], "description": "done: its work is finished, which Desk checks before it closes it. release: a held one goes to its new holder" },
                 "note": { "type": "string", "description": "Why, in a sentence the person reads" }
             })),
             &["id", "state", "note"],
@@ -1615,7 +1618,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
                     "view": { "type": "string", "enum": ["terminal"], "description": "Where it runs (default terminal)" },
                     "worktree": { "type": "string", "description": "A new branch to work on, in a worktree of its own" },
                     "new": { "type": "boolean", "description": "true only when the person asked for a new session: none already there gets the work" },
-                    "review_of": { "type": "object", "description": "To start a review session of a pull request: Desk asks it for its verdict at the PR's head now, which crew.record_review records",
+                    "review_of": { "type": "object", "description": "To start a review session of a pull request: Desk asks it for its verdict at the PR's head now",
                         "properties": {
                             "repo": { "type": "string", "description": "owner/name" },
                             "number": { "type": "integer" }
