@@ -319,7 +319,8 @@ pub struct CrewHub {
     /// turn's reply then isn't also kept as a question of its own.
     asked_person: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The asks at Act fully already checked against the person's own
-    /// instructions, by boss and matter, and when.
+    /// instructions, by boss and matter, and when: only without the
+    /// bosses' store, which keeps them for every replica.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The boss turns, by key, that gave a session an instruction having
     /// read outside content, and what they had read: their instructions in

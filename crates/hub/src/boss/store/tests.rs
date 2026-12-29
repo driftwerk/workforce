@@ -3716,6 +3716,35 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+/// An ask at Act fully is checked once while it is asked again within its
+/// window, the window running from its last ask; anew once that passed,
+/// or once pruned.
+async fn asks_checked(store: &dyn BossStore) {
+    let hour = Duration::from_secs(60 * 60);
+    let matter = unique("matter");
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "first asked");
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again"
+    );
+    let other = unique("matter");
+    assert!(
+        store.check_ask(&other, hour).await.unwrap(),
+        "another matter"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        store.check_ask(&matter, Duration::ZERO).await.unwrap(),
+        "its window passed"
+    );
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again since"
+    );
+    store.prune(Utc::now() + minutes(1)).await.unwrap();
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "pruned");
+}
+
 async fn work_names(store: &dyn BossStore) {
     let main = conversation(store, &unique("ann"), "main").await;
     let added = store
@@ -4736,7 +4765,8 @@ mod memory {
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked
     );
 
     #[tokio::test]
@@ -4821,6 +4851,21 @@ mod postgres {
                 on_postgres(|store, _, _, _| async move { super::$name(&*store).await }).await;
             }
         )+};
+    }
+
+    /// Two replicas asked the same ask at Act fully at once check it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_asked_at_once_check_an_ask_once() {
+        on_postgres(|a, b, _, _| async move {
+            let hour = Duration::from_secs(60 * 60);
+            for _ in 0..20 {
+                let matter = unique("matter");
+                let (one, two) =
+                    tokio::join!(a.check_ask(&matter, hour), b.check_ask(&matter, hour));
+                assert!(one.unwrap() ^ two.unwrap(), "one of them checks it");
+            }
+        })
+        .await;
     }
 
     /// Two replicas taking at once the person's reply sent again, once the
@@ -5073,7 +5118,8 @@ mod postgres {
         helper_starts_and_ends,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked
     );
 
     #[tokio::test(flavor = "multi_thread")]
