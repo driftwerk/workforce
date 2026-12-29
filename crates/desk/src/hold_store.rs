@@ -299,6 +299,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            drop(client);
             assert_eq!(store.holds().await.unwrap(), vec![h]);
         })
         .await;

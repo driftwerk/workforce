@@ -1635,7 +1635,9 @@ impl CrewHub {
         }
         let boss = service.agent_id.as_str();
         if self.persons_to_settle(boss, session, hold).await {
-            return Err("a question about it still waits on the person".into());
+            return Err(
+                "a question about it still waits on the person: only once that is settled".into(),
+            );
         }
         let action = Action::Nudge {
             to: Target::Session(session),
@@ -1722,7 +1724,10 @@ impl CrewHub {
             match store.hold_over(&h).await {
                 // Nothing left to ask: closed as a met condition's is.
                 Ok(true) => {
-                    let why = "The directive it was asked for no longer stands.";
+                    let why = match open {
+                        true => "The directive it was asked for no longer stands.",
+                        false => "The session it was about is closed.",
+                    };
                     if let Err(e) = store.item_close(h.question, ClosedBy::Boss, why).await {
                         tracing::warn!(session = %h.session, error = %format!("{e:#}"), "an ended hold's question wasn't closed");
                     }
@@ -1772,7 +1777,7 @@ impl CrewHub {
 
     /// Leaves it to the boss that runs `h`'s session to tell it that `h` is
     /// over, as Desk couldn't (`untold`); to the person when that boss isn't
-    /// on here.
+    /// on here, by the one that is for its group, so that it is posted.
     pub(super) async fn hold_untold(&self, h: &Hold, untold: &str) {
         let boss = self
             .desk
@@ -1790,11 +1795,14 @@ impl CrewHub {
             return;
         }
         let text = format!("{text}. Tell {name} it may go on.");
-        let mut new = NewItem::ask(&h.boss, OpenKind::Todo, Some(h.session), &text);
+        let by = self
+            .overseer_of_session(h.session)
+            .map_or_else(|| h.boss.clone(), |(s, _)| s.agent_id.as_str().to_string());
+        let mut new = NewItem::ask(&by, OpenKind::Todo, Some(h.session), &text);
         new.dedupe_key = key;
         match self.desk.store().item_open(&new).await {
             Ok(Opened::New(i)) => {
-                self.post_item(&h.boss, &i, super::items::needs_you(&i), Vec::new())
+                self.post_item(&by, &i, super::items::needs_you(&i), Vec::new())
                     .await;
             }
             Ok(Opened::Again(_)) => {}

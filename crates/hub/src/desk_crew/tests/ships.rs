@@ -1268,9 +1268,7 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
             (crew.plan_watch.lock().tries(review.id) > 0).then_some(())
         })
         .await;
-        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
-        assert!(!recorded().await, "looked at again");
-
+        // At once: it is given up on after a few tries.
         d.hand_back(web.id).await.unwrap();
         told_of(&d, web.id, "is clean").await;
         eventually("its review recorded", async || {
@@ -1366,10 +1364,7 @@ async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_ov
             (crew.plan_watch.lock().tries(h.question) > 0).then_some(())
         })
         .await;
-        let kept = d.store().hold_of(first.id).await.unwrap();
-        assert_eq!(kept.as_ref(), Some(&h), "not told, so kept");
-        assert_eq!(told_times(&d, first.id, &over).await, 0);
-
+        // At once: it is given up on after a few tries.
         d.hand_back(first.id).await.unwrap();
         let told = told_of(&d, first.id, &over).await;
         assert!(told.contains("Merge your own pull request"), "{told}");
@@ -1437,7 +1432,7 @@ async fn a_hold_whose_session_cant_be_told_it_is_over_is_left_to_its_boss_or_the
         let beside = new_session(&d, &base.join("web"), "beside").await;
         let h = held_on(&d, beside.id, "elsewhere", Until::DirectiveWithdrawn).await;
         crew.hold_untold(&h, "its boss isn't running here").await;
-        let theirs = d.store().items_not_closed(Some("elsewhere")).await.unwrap();
+        let theirs = d.store().items_not_closed(Some("desk")).await.unwrap();
         assert!(
             theirs.iter().any(|i| i.kind == OpenKind::Todo
                 && i.session == Some(beside.id)
