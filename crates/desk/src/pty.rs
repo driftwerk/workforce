@@ -984,12 +984,18 @@ impl Shell {
     }
 }
 
-/// The hub's own child in a PTY; killed when dropped.
-pub(crate) struct Local {
-    master: Mutex<Box<dyn MasterPty + Send>>,
+/// A terminal's side of its PTY, given up (its descriptors closed) once its
+/// process has ended, however long the [`Pty`] is kept.
+struct Tty {
+    master: Box<dyn MasterPty + Send>,
     /// To the thread that writes to the terminal, so a terminal that isn't
     /// reading never blocks whoever types into it.
     input: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+/// The hub's own child in a PTY; killed when dropped.
+pub(crate) struct Local {
+    tty: Arc<Mutex<Option<Tty>>>,
     shell: Arc<Shell>,
     pub(crate) pid: Option<u32>,
 }
@@ -1051,8 +1057,12 @@ impl Local {
             })
             .context("starting the terminal writer")?;
         let screen = Screen::with(cols, rows, history, palette, unseen);
+        let tty = Arc::new(Mutex::new(Some(Tty {
+            master: pair.master,
+            input,
+        })));
 
-        let (sink, answer) = (Arc::clone(&screen), input.clone());
+        let (sink, answer) = (Arc::clone(&screen), Arc::clone(&tty));
         // Dropped when the reader has taken the last of the output, so the
         // exit watcher can tell the output is all in the screen.
         let (drained, drained_rx) = std::sync::mpsc::channel::<()>();
@@ -1066,14 +1076,16 @@ impl Local {
                         break;
                     }
                     if let Some(replies) = sink.push(&buf[..n]) {
-                        let _ = answer.send(replies);
+                        if let Some(tty) = answer.lock().as_ref() {
+                            let _ = tty.input.send(replies);
+                        }
                     }
                 }
             })
             .context("starting the terminal reader")?;
 
         let (exit_tx, exit_rx) = oneshot::channel();
-        let (ended, waited) = (Arc::clone(&screen), Arc::clone(&shell));
+        let (ended, waited, given_up) = (Arc::clone(&screen), Arc::clone(&shell), Arc::clone(&tty));
         std::thread::Builder::new()
             .name("desk-pty-wait".into())
             .spawn(move || {
@@ -1113,34 +1125,29 @@ impl Local {
                     reap();
                     state.reaped = true;
                 }
+                given_up.lock().take();
             })
             .context("starting the exit watcher")?;
 
-        Ok((
-            Self {
-                master: Mutex::new(pair.master),
-                input,
-                shell,
-                pid,
-            },
-            screen,
-            exit_rx,
-        ))
+        Ok((Self { tty, shell, pid }, screen, exit_rx))
     }
 }
 
 impl Io for Local {
     fn write(&self, input: &[u8]) -> Result<()> {
-        self.input
-            .send(input.to_vec())
-            .map_err(|_| eyre::eyre!("the terminal is closed"))
+        self.tty
+            .lock()
+            .as_ref()
+            .and_then(|tty| tty.input.send(input.to_vec()).ok())
+            .ok_or_else(|| eyre::eyre!("the terminal is closed"))
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        self.master
-            .lock()
-            .resize(size(cols, rows))
-            .map_err(failed("resizing the terminal"))
+        self.tty.lock().as_ref().map_or(Ok(()), |tty| {
+            tty.master
+                .resize(size(cols, rows))
+                .map_err(failed("resizing the terminal"))
+        })
     }
 
     fn kill(&self) {
@@ -1151,6 +1158,7 @@ impl Io for Local {
 impl Drop for Local {
     fn drop(&mut self) {
         self.kill();
+        self.tty.lock().take();
     }
 }
 
@@ -1239,6 +1247,38 @@ pub(crate) mod tests {
         (Arc::new(pty), exit)
     }
 
+    /// How many files this process has open. Only a test in a process of
+    /// its own (as nextest runs each) can tell what its own terminals hold.
+    pub(crate) fn open_files() -> usize {
+        std::fs::read_dir("/dev/fd").unwrap().count()
+    }
+
+    /// How many files this process has open once that stops changing.
+    pub(crate) async fn open_files_settled() -> usize {
+        let mut was = open_files();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = open_files();
+            if now == was {
+                return now;
+            }
+            was = now;
+        }
+    }
+
+    /// How many files this process has open once no more than `before`
+    /// are, or 5 s on.
+    pub(crate) async fn open_files_down_to(before: usize) -> usize {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = open_files();
+            if now <= before || Instant::now() > until {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub(crate) async fn wait_for(pty: &Pty, needle: &str) -> String {
         for _ in 0..100 {
             let text = pty.text();
@@ -1317,6 +1357,19 @@ pub(crate) mod tests {
         }
         assert!(told);
         wait_for(&pty, "033[?997;2n").await;
+    }
+
+    #[tokio::test]
+    async fn an_ended_terminal_gives_up_its_files_while_it_is_still_kept() {
+        let (_warm, exit) = spawn("exit 0");
+        exit.await.unwrap();
+        let before = open_files_settled().await;
+        let (pty, exit) = spawn("printf 'last words\\n'; exit 4");
+        assert_eq!(exit.await.unwrap(), Some(4));
+        assert!(open_files_down_to(before).await <= before);
+        assert!(pty.text().contains("last words"));
+        assert!(pty.write(b"x").is_err());
+        pty.resize(100, 30).unwrap();
     }
 
     #[tokio::test]
