@@ -1930,12 +1930,12 @@ impl CrewHub {
 
     /// Asks the person, as `by`, to do `text` about `session`, raised as
     /// `key`: in its DM, and among what needs them until it is done. Whether
-    /// that is kept. One raised before isn't raised again, a hub started
-    /// again or not, once they or its boss closed it: only one that went as
+    /// that is kept. One raised before, by whichever boss, isn't raised again,
+    /// a hub started again or not, once they or its boss closed it: only one that went as
     /// its session closed, or as it was no longer so
     /// ([`Self::unasked_past`]), is.
     async fn persons_to_tell(&self, by: &str, session: Uuid, key: String, text: &str) -> bool {
-        match self.desk.store().item_newest_said(by, &key).await {
+        match self.desk.store().item_newest_said(&key).await {
             Ok(Some(i))
                 if !matches!(i.closed_by, Some(ClosedBy::Session | ClosedBy::Superseded)) =>
             {

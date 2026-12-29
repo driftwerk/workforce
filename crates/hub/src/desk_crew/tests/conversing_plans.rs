@@ -969,6 +969,30 @@ async fn a_hold_nothing_asks_about_is_the_persons_to_see_to_until_they_close_it(
     .await;
 }
 
+/// VEL-88: a to-do on a held session the person closed isn't raised again by
+/// another boss that runs the session since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_to_do_the_person_closed_isnt_raised_again_by_another_boss() {
+    use workforce_desk::open_item::{ClosedBy, NewItem, DONE_WHY};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = Boss::stopped(&base, pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let web = new_session(&b.d, &base, "web").await.id;
+        let h = held_unasked(&b, web, "Releases need my OK").await;
+        let mut theirs = NewItem::ask("before", OpenKind::Todo, Some(web), "web is on hold");
+        theirs.dedupe_key = format!("unasked:{web}:{}", h.question);
+        let theirs = b.d.store().item_open(&theirs).await.unwrap().item().id;
+        let closed = b.d.store().item_close(theirs, ClosedBy::Person, DONE_WHY);
+        assert!(closed.await.unwrap().is_some());
+
+        b.crew.sweep_holds().await;
+        assert_eq!(todos_about(&b, web).await.len(), 0, "closed already");
+    })
+    .await;
+}
+
 /// VEL-88: until a hub just started has read what Act fully spent today, it
 /// doesn't know the level it is at: a clean review and a hold nothing asks
 /// about wait for it, neither lost nor said wrong.
