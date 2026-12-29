@@ -705,6 +705,66 @@ async fn after_a_quick_reply_a_helper_s_holding_words_reach_no_one_and_its_answe
     .await;
 }
 
+/// A request a helper answered is answered: named again, without finishing
+/// it or beside another, nothing is told; the same answer told again is
+/// known as told, and the other is answered by a word that names it alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_tells_nothing_more_on_a_request_it_answered() {
+    const ANSWER: &str = "The release flow is build, then ship.";
+    const NEXT: &str = "Billing ships on Friday.";
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, ask) = main.helped(&store, "Draw me the release flow.").await;
+        heard(&store, &helper, "dm:m2", "When does billing ship?").await;
+        let handle = crate::boss::work::handle;
+        let other = crate::boss::work::asks::ask_id(helper.id, "dm:m2");
+        let (first, second) = (handle(ask.id), handle(other));
+        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&helper.key.agent, &oversight.scope)
+            .unwrap();
+        let tell = async |text: &str, done: bool, asks: &[String]| {
+            let telling = crate::desk_crew::conversing::Telling {
+                text,
+                place: None,
+                kind: None,
+                done,
+                asks,
+                answer: None,
+                about: None,
+            };
+            main.crew.tell_person(&bound, &helper, telling).await
+        };
+        let alone = [first.clone()];
+        tell(ANSWER, true, &alone).await.unwrap();
+
+        for (done, asks) in [
+            (false, vec![first.clone()]),
+            (true, vec![first.clone(), second.clone()]),
+        ] {
+            let refused = tell(NEXT, done, &asks).await.unwrap_err();
+            assert!(
+                refused.contains(&format!("their answer to ask {first} already")),
+                "done: {done}: {refused}"
+            );
+        }
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER]);
+        let open = store.item(other).await.unwrap().unwrap();
+        assert!(open.state.is_open(), "{open:?}");
+
+        let again = tell(ANSWER, true, &alone).await.unwrap();
+        let said = again["told"].as_str().unwrap_or_default();
+        assert!(said.starts_with("Told the person already"), "{said}");
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER], "posted once");
+        tell(NEXT, true, &[second]).await.unwrap();
+        assert_eq!(told(&main.rows(&main.c)), [ANSWER, NEXT]);
+        let answered = store.item(other).await.unwrap().unwrap();
+        assert_eq!(answered.state, ItemState::Done);
+    })
+    .await;
+}
+
 /// A helper's word of where it stands, naming no message, answers the
 /// person's words given to its turn as well as the request it helps with:
 /// none of them is left for a turn after it to answer again.

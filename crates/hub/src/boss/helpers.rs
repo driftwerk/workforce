@@ -955,8 +955,9 @@ pub(crate) async fn answered(
 
 /// The asks `handles` names among the open ones of `c`'s family, by their
 /// ids: an answer, said to the boss, when one is no ask of the person's. A
-/// helper may name one it holds and marked done too, as its answer can come
-/// after ([`answered`]).
+/// helper may name one it holds and closed too: its answer can come after it
+/// marked it done ([`answered`]), and one told again names what it answered,
+/// any other word on which is refused ([`none_answered`]).
 pub(crate) async fn asks_named(
     store: &dyn BossStore,
     c: &Conversation,
@@ -984,6 +985,28 @@ pub(crate) async fn asks_named(
             }
         })
         .collect()
+}
+
+/// Nothing when none of `answers`, the requests a helper's tell `named`, was
+/// answered whole already ([`asks::answered_whole`]), or it named none; else
+/// why it is refused, naming each, so the person isn't answered twice. Not
+/// for the same answer told again, which is known by [`answer_id`].
+pub(crate) fn none_answered(
+    named: &[Uuid],
+    answers: &[WorkItem],
+) -> std::result::Result<(), String> {
+    let already: Vec<String> = answers
+        .iter()
+        .filter(|a| named.contains(&a.id) && asks::answered_whole(a))
+        .map(|a| work::handle(a.id))
+        .collect();
+    match already.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "Not told: the person has their answer to ask {} already; name only what this answers that they still wait on, if anything.",
+            already.join(", ")
+        )),
+    }
 }
 
 /// Nothing when a tell of `c`'s said done in `place` closes at most one of

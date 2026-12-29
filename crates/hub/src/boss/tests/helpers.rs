@@ -10,6 +10,10 @@ use super::*;
 use crate::boss::store::{ChannelState, NoticeState};
 use crate::boss::work::{self, asks};
 
+/// What only the Watch's rounds are sent, of the prompt it is told it is
+/// itself by.
+const TO_THE_WATCH: &str = "You are Watch, a conversation of your own";
+
 /// The id of the person's message `text` in main's DM.
 fn message_of(text: &str) -> String {
     Uuid::new_v5(&Uuid::nil(), text.as_bytes()).to_string()
@@ -1087,7 +1091,7 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_to_the_watch_which_ste
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains(back))
+                .any(|b| b.contains(back) && b.contains(TO_THE_WATCH))
                 .then_some(())
         })
         .await;
@@ -1163,6 +1167,96 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_to_the_watch_which_ste
                 "{own}, of its own running, is not its family's"
             );
         }
+    })
+    .await;
+}
+
+/// A helper said where it stood, marked its request done and failed before
+/// it told the person the answer: the request is open again, main's, and the
+/// Watch alone is given it to see to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_given_to_the_watch() {
+    on_postgres(|pool, kept| async move {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Find why the export is slow.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
+        )
+        .await;
+        for (tool, arguments) in [
+            (
+                "crew.tell_person",
+                json!({ "text": "The export is slow on its index.", "ask": [handle] }),
+            ),
+            (
+                "crew.work",
+                json!({ "action": "done", "id": handle, "evidence": "its index is missing" }),
+            ),
+        ] {
+            hub.calls(&brief_of(&handle), tool, arguments).await;
+        }
+        // Its round after those two calls fails.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(brief_of(&handle)))
+            .and(body_string_contains("shown by: its index is missing"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "error": { "message": "this request can't be served", "type": "invalid_request_error" } }),
+            ))
+            .with_priority(1)
+            .mount(&hub.llm)
+            .await;
+
+        says(&hub, &c, asked, true).await;
+
+        let helper = helper_on(&kept, &c, asked).await;
+        let again = "Open again, marked done but maybe never answered";
+        super::chained::eventually_or(
+            "the Watch given the request opened again",
+            async || {
+                hub.sent()
+                    .await
+                    .iter()
+                    .any(|b| b.contains(again) && b.contains(TO_THE_WATCH))
+                    .then_some(())
+            },
+            async || format!("; its calls were answered: {:#?}", tools_said(&hub).await),
+        )
+        .await;
+        let sent = hub.sent().await;
+        let marked = format!("[done] ask {handle}");
+        assert!(
+            sent.iter()
+                .any(|b| b.contains(&brief_of(&handle)) && b.contains(&marked)),
+            "marked done by its helper before it failed"
+        );
+        assert!(
+            sent.iter()
+                .filter(|b| b.contains(again))
+                .all(|b| b.contains(TO_THE_WATCH) && b.contains(&format!("ask {handle}"))),
+            "given to the Watch alone, by its handle"
+        );
+        let watch = hub.watch().await;
+        assert!(
+            kept.texts(watch.id, "channel")
+                .await
+                .iter()
+                .any(|t| t.contains(again)),
+            "in the Watch's own inbox"
+        );
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert_eq!(now.child.unwrap().state, ChannelState::Archived);
+        let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        assert!(asks::unreplied(&ask), "open, and still owed them: {ask:?}");
+        assert_eq!(ask.held_by, c.holds(), "main's");
     })
     .await;
 }

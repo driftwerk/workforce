@@ -447,9 +447,9 @@ pub(crate) async fn named_for_start(
     Ok(())
 }
 
-/// Closes as answered the asks `named` that `c` holds open, or those
-/// [`given_open`] gives when it names none, now `c`'s boss has told the
-/// person it is done with them; their handles.
+/// Closes as answered the asks `named` that `c` may close by name
+/// ([`closes_named`]), or those [`given_open`] gives when it names none, now
+/// `c`'s boss has told the person it is done with them; their handles.
 async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -462,7 +462,7 @@ async fn told(
         named => {
             let mut held = Vec::with_capacity(named.len());
             for id in named {
-                held.extend(store.item(*id).await?.filter(|i| holds(c, i)));
+                held.extend(store.item(*id).await?.filter(|i| closes_named(c, i)));
             }
             held
         }
@@ -480,6 +480,17 @@ async fn told(
 /// Whether `ask` is one of the person's that `c` holds open itself.
 fn holds(c: &Conversation, ask: &WorkItem) -> bool {
     ask.conversation == c.root() && ask.held_by == c.holds() && the_boss_holds(ask)
+}
+
+/// Whether `c`, done with `ask` and naming it, closes it: one it holds open
+/// itself ([`holds`]), or, the Watch, one its main does, as a request a
+/// helper handed back is main's while the Watch sees to it.
+fn closes_named(c: &Conversation, ask: &WorkItem) -> bool {
+    let mains = c.is_watch()
+        && ask.conversation == c.root()
+        && ask.held_by.is_none()
+        && the_boss_holds(ask);
+    holds(c, ask) || mains
 }
 
 /// `said`, what a post of the boss's to the person of `c` that reached

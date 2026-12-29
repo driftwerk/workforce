@@ -1173,6 +1173,57 @@ pub(super) async fn main_replies_by_name_to_what_a_helper_has_or_left(store: Arc
     assert!(ok, "{said}");
 }
 
+/// The Watch's answer that finishes a request main holds and names it closes
+/// it, as one a helper handed back is main's while the Watch sees to it;
+/// never one it doesn't name, only reports on, or a helper has.
+pub(super) async fn the_watch_closes_a_request_of_main_s_it_names(store: Arc<dyn BossStore>) {
+    let main = conversation(store.as_ref()).await;
+    let back = asked(store.as_ref(), &main, "m1", "why is the export slow?").await;
+    let other = asked(store.as_ref(), &main, "m2", "and the import?").await;
+    let helped = asked(store.as_ref(), &main, "m3", "is the release out?").await;
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, helped.id, "row-1")
+        .await
+        .unwrap();
+    assert!(store.hand(helped.id, helper.id).await.unwrap());
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let tells = |done: bool, named: Vec<Uuid>| {
+        let (store, watch) = (Arc::clone(&store), watch.clone());
+        async move {
+            let (said, place) = (
+                "Told the person.".to_string(),
+                Some(crate::boss::person::DM),
+            );
+            asks::told_naming(store.as_ref(), &watch, said, done, place, &named).await
+        }
+    };
+    let kept = |id: Uuid| {
+        let store = Arc::clone(&store);
+        async move { store.item(id).await.unwrap().unwrap() }
+    };
+
+    for (done, named) in [
+        (true, Vec::new()),
+        (false, vec![back.id]),
+        (true, vec![helped.id]),
+    ] {
+        assert_eq!(tells(done, named).await, "Told the person.");
+    }
+    for ask in [&back, &other, &helped] {
+        assert!(kept(ask.id).await.state.is_open(), "{}", ask.title);
+    }
+
+    let said = tells(true, vec![back.id]).await;
+
+    let closed = format!("Closed as answered: ask {}.", handle(back.id));
+    assert_eq!(said, format!("Told the person. {closed}"));
+    assert!(asks::answered_whole(&kept(back.id).await));
+    assert!(kept(other.id).await.state.is_open(), "it named the one");
+}
+
 /// Main answered what its helper has itself and marked it done, the helper
 /// having marked it so first or not: it is main's from then on, so nothing
 /// of that helper's opens it again. What it only changes stays with the
@@ -1805,6 +1856,7 @@ mod memory {
         the_turn_answering_for_an_unanswered_one_closes_its_asks,
         an_ask_closes_only_once_a_reply_reached_the_person,
         main_replies_by_name_to_what_a_helper_has_or_left,
+        the_watch_closes_a_request_of_main_s_it_names,
         an_ask_answered_unnamed_closes_without_another_tell,
         what_main_closes_of_a_helper_s_is_main_s,
         a_full_imported_list_never_blocks_an_ask
@@ -1874,6 +1926,7 @@ mod postgres {
             the_turn_answering_for_an_unanswered_one_closes_its_asks(Arc::clone(&store)).await;
             an_ask_closes_only_once_a_reply_reached_the_person(Arc::clone(&store)).await;
             main_replies_by_name_to_what_a_helper_has_or_left(Arc::clone(&store)).await;
+            the_watch_closes_a_request_of_main_s_it_names(Arc::clone(&store)).await;
             an_ask_answered_unnamed_closes_without_another_tell(Arc::clone(&store)).await;
             what_main_closes_of_a_helper_s_is_main_s(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;

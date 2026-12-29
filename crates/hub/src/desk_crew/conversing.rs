@@ -1227,6 +1227,9 @@ impl CrewHub {
             None => false,
         };
         if !posted {
+            if answer.is_none() {
+                helpers::none_answered(named, &answers)?;
+            }
             deliver::helper_passing(
                 store,
                 b.service.sessions.as_ref(),
