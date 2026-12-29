@@ -289,6 +289,11 @@ impl Access {
         })
     }
 
+    /// `text` without the key, should the provider quote it back.
+    pub fn hidden(&self, text: &str) -> String {
+        scrub(text, &[&self.key])
+    }
+
     /// The word for where the account is reached.
     pub fn region(&self) -> &'static str {
         self.region
