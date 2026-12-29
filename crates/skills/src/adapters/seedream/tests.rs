@@ -191,11 +191,22 @@ async fn an_account_with_no_default_is_told_the_models_and_nothing_is_sent() {
 #[tokio::test]
 async fn a_set_keeps_what_was_made_and_says_what_was_not() {
     let f = Fake::new().await;
+    for (at, bytes) in [
+        ("/files/1", PNG),
+        ("/files/2", &b"<html>"[..]),
+        ("/files/3", PNG),
+    ] {
+        Mock::given(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(&f.server)
+            .await;
+    }
+    let url = |n: u8| json!({ "url": format!("{}/files/{n}", f.server.uri()) });
     let answer = json!({ "data": [
-        { "b64_json": b64(PNG) },
+        url(1),
         { "error": { "code": "OutputImageSensitiveContentDetected", "message": "not allowed" } },
-        { "b64_json": b64(b"<html>") },
-        { "b64_json": b64(PNG) },
+        url(2),
+        url(3),
     ]});
     f.answers(ResponseTemplate::new(200).set_body_json(answer), 1)
         .await;
@@ -204,8 +215,14 @@ async fn a_set_keeps_what_was_made_and_says_what_was_not() {
     let done = f.call("seedream.image", input).await;
     assert!(done.success, "{:?}", done.error);
     assert_eq!(parse_generated_images(&done.output).len(), 2);
+    let missing = done.output["not_made"].to_string();
     assert_eq!(done.output["not_made"].as_array().unwrap().len(), 2);
+    assert!(
+        !missing.contains("/files/"),
+        "no address is shown: {missing}"
+    );
     let sent = f.sent().await;
+    assert_eq!(sent["response_format"], "url");
     assert_eq!(sent["sequential_image_generation"], "auto");
     assert_eq!(sent["sequential_image_generation_options"]["max_images"], 4);
 }

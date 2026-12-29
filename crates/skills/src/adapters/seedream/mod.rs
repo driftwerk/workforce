@@ -103,8 +103,11 @@ async fn image(access: Access, input: Value) -> Result<Value> {
     let mut body = given(&input, &["size", "background"]);
     body.insert("model".into(), json!(model));
     body.insert("prompt".into(), json!(prompt));
-    // The images come in the answer itself, so nothing is fetched after.
-    body.insert("response_format".into(), json!("b64_json"));
+    let set = input["set"].as_u64().filter(|n| *n > 1);
+    // One image comes in the answer itself. A set could outgrow it, and all
+    // be lost, so each of its images is fetched from its own address.
+    let format = if set.is_some() { "url" } else { "b64_json" };
+    body.insert("response_format".into(), json!(format));
     body.insert("watermark".into(), json!(input["watermark"] == true));
     if let Some(format) = text(&input, "format") {
         body.insert("output_format".into(), json!(format));
@@ -118,7 +121,7 @@ async fn image(access: Access, input: Value) -> Result<Value> {
             body.insert("image".into(), json!(images));
         }
     }
-    if let Some(set) = input["set"].as_u64().filter(|n| *n > 1) {
+    if let Some(set) = set {
         body.insert("sequential_image_generation".into(), json!("auto"));
         body.insert(
             "sequential_image_generation_options".into(),
@@ -129,7 +132,7 @@ async fn image(access: Access, input: Value) -> Result<Value> {
         .request(Method::POST, "/images/generations")
         .json(&body);
     let answer = access.make_json(request, PATIENCE).await?;
-    let (made, failed) = files(&answer)?;
+    let (made, failed) = files(&access, &answer).await?;
     let mut out = finish_all(&access, "seedream.image", &model, &input, &prompt, made)?;
     if !failed.is_empty() {
         out["not_made"] = json!(failed);
@@ -138,20 +141,23 @@ async fn image(access: Access, input: Value) -> Result<Value> {
 }
 
 /// The images `answer` carries, and why each other one of a set isn't here.
-fn files(answer: &Value) -> Result<(Vec<Media>, Vec<String>)> {
+async fn files(access: &Access, answer: &Value) -> Result<(Vec<Media>, Vec<String>)> {
     let mut made = Vec::new();
     let mut missing = Vec::new();
     // One that was made, and charged for, and can't be used.
     let mut lost = false;
     for one in answer["data"].as_array().into_iter().flatten() {
-        match one["b64_json"].as_str() {
-            Some(b64) => match decoded(b64) {
-                Ok(media) => made.push(media),
-                Err(why) => {
-                    lost = true;
-                    missing.push(why.to_string());
-                }
-            },
+        let got = match (one["b64_json"].as_str(), one["url"].as_str()) {
+            (Some(b64), _) => Some(decoded(b64)),
+            (None, Some(url)) => Some(access.net.files.fetch(url, Kind::Image).await),
+            (None, None) => None,
+        };
+        match got {
+            Some(Ok(media)) => made.push(media),
+            Some(Err(why)) => {
+                lost = true;
+                missing.push(format!("made, but {why}"));
+            }
             None => {
                 let why = one["error"]["message"].as_str();
                 missing.push(why.unwrap_or("no reason given").chars().take(400).collect());
