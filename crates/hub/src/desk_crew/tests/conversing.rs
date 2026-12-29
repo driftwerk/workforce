@@ -525,6 +525,96 @@ async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
     .await;
 }
 
+/// DW-1308: a turn given two requests sets a session going for both, and
+/// holds the person off with a word about the first by its handle. That
+/// work is the first's alone; the second, given no words, is let go of it
+/// to come back to be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_one_of_two_requests_by_its_handle_ties_their_work_to_it() {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::work::{asks, waits};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let mut seqs = Vec::new();
+        for (dedupe, text) in [("dm:m1", "Rerun the tests."), ("dm:m2", "And the docs build.")] {
+            let seq = b
+                .store
+                .record(&NewNotice {
+                    conversation: main.id,
+                    kind: NoticeKind::Person,
+                    source: "desk".into(),
+                    about: None,
+                    dedupe: dedupe.into(),
+                    text: text.into(),
+                    at: Utc::now(),
+                    digest: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            seqs.push(seq);
+        }
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| seqs.contains(&n.seq))
+            .collect();
+        asks::track(b.store.as_ref(), &main, &given).await.unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let id = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &seqs, &id).await.unwrap();
+        let turn = BossTurn::new(id, &given);
+        let [first, second] = ["dm:m1", "dm:m2"].map(|d| asks::ask_id(main.id, d));
+        let call = |tool: &str, input: serde_json::Value| {
+            let tool = b.overseer.tools.get(tool).unwrap();
+            let calling = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(main.id.to_string(), async move { tool.execute(input).await });
+            crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), calling)
+        };
+        let sent = call(
+            "crew.send",
+            json!({ "session_id": s.id, "message": "Rerun the tests and the docs build.", "reason": "They asked." }),
+        )
+        .await
+        .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let held = call(
+            "crew.tell_person",
+            json!({
+                "text": "On it: rerunning the tests now.",
+                "kind": "problem",
+                "about": crate::boss::work::handle(first),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(held.success, "{held:?}");
+        waits::turn_ended(b.store.as_ref(), &turn.work(|w| w.take_ending()), true)
+            .await
+            .unwrap();
+        let first = b.store.item(first).await.unwrap().unwrap();
+        let second = b.store.item(second).await.unwrap().unwrap();
+        assert!(
+            waits::work_waited(&first)
+                && first.work.len() == 1
+                && first.work.iter().all(|w| w.tied),
+            "the work is the one named's: {first:?}"
+        );
+        assert!(
+            !waits::work_waited(&second) && second.carry_at.is_some(),
+            "given no words, let go of it: {second:?}"
+        );
+    })
+    .await;
+}
+
 /// DW-1308: a held job its boss lets go goes to its new holder, so the
 /// person's request the turn letting it go was given waits on that work.
 #[tokio::test(flavor = "multi_thread")]

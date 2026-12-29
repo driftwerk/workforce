@@ -495,7 +495,7 @@ fn without_line(text: &str, line: &str) -> String {
             .filter(|after| !after.starts_with(char::is_alphanumeric))
             .map(str::trim_start)
     }
-    let paragraphs: Vec<&str> = text.trim().split("\n\n").map(str::trim).collect();
+    let paragraphs: Vec<&str> = text.trim().split("\n\n").collect();
     let at = paragraphs.iter().position(|p| after(p, line).is_some());
     paragraphs
         .into_iter()
@@ -1006,7 +1006,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_is_left_out_of_the_first_paragraph_alone_and_only_whole() {
+    fn a_line_is_left_out_of_the_first_paragraph_opening_with_it_and_only_whole() {
         let line = "Ship the release?";
         assert_eq!(
             without_line(

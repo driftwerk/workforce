@@ -2569,7 +2569,9 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
             .text
             .contains("weren't told what the work of s2 came to")
             && partly.text.contains("s1: green")
-            && !partly.text.contains("tell them nothing more"),
+            && !partly
+                .text
+                .contains("They were told what it came to, as below"),
         "{}",
         partly.text
     );
@@ -2581,11 +2583,24 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         now,
     );
     assert!(
-        wholly.text.contains("tell them nothing more")
+        wholly
+            .text
+            .contains("They were told what it came to, as below")
             && wholly.text.contains("s1: green")
             && wholly.text.contains("s2: pass"),
         "{}",
         wholly.text
+    );
+    let going = crate::boss::store::Waited {
+        ended: None,
+        ..waited("s2", None)
+    };
+    let owed = asks::carry_notice(&ask(vec![waited("s1", None), going]), now);
+    assert!(
+        owed.text
+            .contains("still owed what the ended work of s1 came to"),
+        "{}",
+        owed.text
     );
 }
 

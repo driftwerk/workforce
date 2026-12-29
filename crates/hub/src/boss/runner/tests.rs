@@ -1436,6 +1436,21 @@ async fn going_on(store: &dyn BossStore, id: Uuid, due: DateTime<Utc>) -> bool {
         && ask.work.iter().all(|w| w.ended.is_none())
 }
 
+/// Marks done what `c` still has to give its boss, so that no sweep of a
+/// later test of the same store runs a turn of it.
+async fn nothing_left(store: &dyn BossStore, c: &Conversation) {
+    let turn = crate::boss::newer_word::turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let seqs: Vec<i64> = store
+        .pending(c.id, 40)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &seqs, &turn).await.unwrap();
+    store.settle(c.id, &turn).await.unwrap();
+}
+
 /// DW-1302 §7.2: the end of a request's work, heard by a turn that never
 /// ran, goes on as it was, and is heard again by the next turn; that one
 /// kept, telling nothing of it, the request is owed back to the boss, still
@@ -1466,7 +1481,6 @@ pub(super) async fn the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_
                 .is_some_and(|at| at - Utc::now() < chrono::Duration::minutes(2)),
         "told nothing of it: owed back, still to be answered, {owed:?}"
     );
-    // Closed, so that no sweep of a later test of the same store carries it on.
     assert!(store
         .close_item(&owed, "answered", Utc::now())
         .await
@@ -1490,6 +1504,7 @@ pub(super) async fn the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on(
         going_on(store.as_ref(), ask, due).await,
         "heard by a failed turn: going on as it was"
     );
+    nothing_left(store.as_ref(), &c).await;
 }
 
 /// DW-1302 §7.2: a turn that heard a request's work end, set other work
@@ -1535,6 +1550,7 @@ pub(super) async fn work_a_failed_turn_heard_end_and_set_going_waits_on_both(
             && sessions == [(x.as_str(), false), (y.as_str(), false)],
         "its end heard by a failed turn goes on, and the work it set going is kept: {after:?}"
     );
+    nothing_left(store.as_ref(), &c).await;
 }
 
 /// DW-1302 §7.2: the end of a request's work given a running turn of a
@@ -1559,6 +1575,7 @@ pub(super) async fn the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_o
         going_on(store.as_ref(), ask, due).await,
         "never taken: going on as it was"
     );
+    nothing_left(store.as_ref(), &c).await;
 }
 
 /// The 14 Dec shape: the person asks for a clean-up, and the boss's turn
@@ -1656,7 +1673,10 @@ pub(super) async fn an_ask_the_boss_keeps_leaving_is_said_to_the_person_once(
         );
         r.swept(Duration::ZERO).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(fake.inputs().len(), work::asks::CARRIES_MAX as usize + 1);
+        assert_eq!(
+            fake.inputs_of(c.id).len(),
+            work::asks::CARRIES_MAX as usize + 1
+        );
         assert_eq!(fake.said.lock().len(), 1, "told once");
 
         // Taken back by the boss and left again, it is said again.

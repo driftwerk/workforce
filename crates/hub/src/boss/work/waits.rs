@@ -1476,6 +1476,36 @@ mod tests {
                 &[Became::Closes],
             ),
             (
+                "F3: its work ended, set going again beside another: both wait",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[0, 1]),
+                    End(0),
+                    send(1),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "F3: that work told of, both come back, the first end still owed",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[0, 1]),
+                    End(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    about(1, pass),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(pass)), Became::Back(Some(pass))],
+            ),
+            (
                 "F4: answered at a partial end, it is owed its last outcome",
                 &[
                     given(&[0]),

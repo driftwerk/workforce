@@ -539,7 +539,7 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              nothing more. The words you end this turn with reach no one: tell them what you \
              found with crew.tell_person (done: true closes it). \
              Time {time} of \
-             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}{}",
+             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}{}{}",
             fenced(
                 &std::iter::once(line(item))
                     .chain((!item.detail.is_empty()).then(|| item.detail.clone()))
@@ -552,6 +552,13 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
                     "\nWhat the person was told of its work, by session:\n{}",
                     fenced(&told.join("\n"))
                 ),
+            },
+            match (owed.is_empty(), going.is_empty()) {
+                (false, false) => format!(
+                    "\nThey are still owed what the ended work of {} came to.",
+                    owed.join(", ")
+                ),
+                _ => String::new(),
             }
         ),
         at,
