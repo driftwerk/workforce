@@ -937,6 +937,18 @@ struct SwitchBody {
     warns_of_cost: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckAnywayBody {
+    /// The account; `null`, the CLI's own sign-in. Left out, it is refused:
+    /// the read may be charged, so it is never of a login not named.
+    #[serde(default, deserialize_with = "crate::model::present")]
+    account: Option<Option<Uuid>>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+}
+
 /// Reads one Claude login at its limit, once, when the person, warned that
 /// the read may be charged as extra usage, says yes (`mayCost`): Check now's
 /// `askAnyway`.
@@ -944,20 +956,19 @@ async fn check_anyway(
     State(s): S,
     h: HeaderMap,
     Query(q): Q,
-    Json(b): Json<SwitchBody>,
+    Json(b): Json<CheckAnywayBody>,
 ) -> Response {
     holder_only!(s, h, q, ONLY_YOU_SPEND);
+    let Some(account) = b.account else {
+        return DeskError::Invalid("Say which login to check: `account`.".into()).into_response();
+    };
     if !b.may_cost {
         return DeskError::Invalid(
             "This check may be charged as extra usage: it needs your yes.".into(),
         )
         .into_response();
     }
-    s.desk
-        .check_anyway(b.account)
-        .await
-        .map(Json)
-        .into_response()
+    s.desk.check_anyway(account).await.map(Json).into_response()
 }
 
 /// Moves a session to another account: now when it is idle, once its turn

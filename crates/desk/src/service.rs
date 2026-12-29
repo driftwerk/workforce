@@ -330,7 +330,7 @@ pub enum DeskError {
 pub(crate) enum MayCost {
     No,
     /// A move by hand from an app that can't show the warning: checked with
-    /// one call, as it was before the warning, whatever the login's limit.
+    /// a call, as it was before the warning, whatever the login's limit.
     OlderApp,
     /// The person's own yes, given once warned.
     PersonSaidYes,
@@ -8848,8 +8848,14 @@ impl Desk {
             identities::Waiting::Hit(id, hit.cloned(), now).wait(st);
             return None;
         }
-        // It can't go on there, whatever the person said yes to.
-        st.kept_at_limit.remove(&id);
+        // It can't go on there, whatever the person said yes to. A yes to
+        // another login, where it moves as this turn ends, stands.
+        let kept_there = st.kept_at_limit.get(&id).is_some_and(|(side, _)| {
+            Self::side_of_raw(st, raw) == Some(Self::canonical(st, *side))
+        });
+        if kept_there {
+            st.kept_at_limit.remove(&id);
+        }
         // Only the plan's own window fills the account. A model's weekly
         // window holds that model alone; extra usage or credits spent stops
         // no plan session.

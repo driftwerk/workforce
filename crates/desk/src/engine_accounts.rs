@@ -807,7 +807,8 @@ impl Standing {
 /// window, not yet begun again.
 const SAME_RESET: chrono::Duration = chrono::Duration::minutes(10);
 
-/// How long a stop on the limit counts when no window says when it resets.
+/// How long a stop on the limit counts when nothing says when it resets, nor
+/// which window it was on.
 const HIT_FOR: chrono::Duration = chrono::Duration::hours(5);
 
 impl Standing {
@@ -933,8 +934,9 @@ impl Standing {
 impl Standing {
     /// The plan limit the account may still be at `now`, so that a call on
     /// it could be charged as extra usage: a window last read at 100%, or a
-    /// stop, until its reset has passed by [`usage::RESET_GRACE`] (the latest
-    /// it could be, when none was said). Unlike [`Self::full_by`], a call
+    /// stop, until its reset has passed by [`usage::RESET_GRACE`]. With no
+    /// reset said, that is the latest its window could end; with no window
+    /// said either, [`HIT_FOR`] after the stop. Unlike [`Self::full_by`], a call
     /// that served, or a session started, since ends neither: extra usage
     /// may have paid for it. A later reading with room does.
     pub fn at_limit(&self, now: DateTime<Utc>) -> Option<Full> {
@@ -969,7 +971,7 @@ impl Standing {
             read_at: self.read_at,
             hit_at,
             hit_until: self.hit_until.or_else(|| {
-                hit_at.map(|hit| latest(hit, self.hit_window.unwrap_or(PLAN_WINDOW_MAX)))
+                hit_at.map(|hit| self.hit_window.map_or(hit + HIT_FOR, |w| latest(hit, w)))
             }),
             hit_window: self.hit_window,
             windows,
@@ -1619,7 +1621,7 @@ mod tests {
             "another sign-in's reading"
         );
         let stopped = Standing {
-            hit_at: Some(now - mins(400)),
+            hit_at: Some(now - mins(290)),
             ok_at: Some(now - mins(5)),
             ..Default::default()
         };
@@ -1629,7 +1631,21 @@ mod tests {
                 until: None,
                 minutes: None
             }),
-            "a stop that said neither its window nor its reset may be the week's"
+            "served since: extra usage may have paid"
+        );
+        assert_eq!(
+            stopped.at_limit(now + mins(12)),
+            None,
+            "neither its window nor its reset said: over after five hours"
+        );
+        assert!(
+            Standing {
+                hit_window: Some(10_080),
+                ..stopped.clone()
+            }
+            .at_limit(now + mins(5_000))
+            .is_some(),
+            "the week's, its reset not said: held for its length"
         );
         let until = Standing {
             hit_until: Some(now + mins(3_000)),
@@ -1668,13 +1684,13 @@ mod tests {
         let now = Utc::now();
         let stop = Standing {
             hit_at: Some(now - chrono::Duration::hours(6)),
-            hit_window: Some(300),
+            hit_window: Some(10_080),
             ..Default::default()
         };
-        assert_eq!(stop.at_limit(now), None, "its five hours have gone by");
+        assert!(stop.at_limit(now).is_some(), "its week hasn't gone by");
         let merged = Standing::default().merged(&stop);
-        assert_eq!(merged.hit_window, Some(300));
-        assert_eq!(merged.at_limit(now), None);
+        assert_eq!(merged.hit_window, Some(10_080));
+        assert_eq!(merged.at_limit(now), stop.at_limit(now));
     }
 
     #[test]
@@ -1719,17 +1735,26 @@ mod tests {
         };
         let hour = chrono::Duration::hours(1);
         let reset_ago = |secs| stopped(hour, Some(now - chrono::Duration::seconds(secs)));
-        // Hour 6 of a stop that said no reset, and the minute after one said.
-        for held in [stopped(hour * 6, None), reset_ago(30)] {
+        // Hour 6 of a weekly stop that said no reset, and the minute after a
+        // reset that was said.
+        let weekly = Standing {
+            hit_window: Some(10_080),
+            ..stopped(hour * 6, None)
+        };
+        for held in [weekly, reset_ago(30)] {
             assert_eq!(held.full_by(now), None);
             let n = asked(held, Some(work.id), &[]);
             assert!(matches!(&n[..], [AccountNeed::AllFull { .. }]), "{n:?}");
         }
-        let n = asked(reset_ago(61), Some(work.id), &[]);
-        assert!(
-            matches!(&n[..], [AccountNeed::Limit { to, .. }] if to.id == Some(spare.id)),
-            "{n:?}"
-        );
+        // One is again after that, and at hour 6 of a stop that said neither
+        // its window nor its reset.
+        for over in [reset_ago(61), stopped(hour * 6, None)] {
+            let n = asked(over, Some(work.id), &[]);
+            assert!(
+                matches!(&n[..], [AccountNeed::Limit { to, .. }] if to.id == Some(spare.id)),
+                "{n:?}"
+            );
+        }
         // Nor back to one, until that minute has gone by.
         let moved = [MovedOff {
             engine: Engine::Claude,

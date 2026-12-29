@@ -2166,6 +2166,16 @@ fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
     out
 }
 
+/// Which sessions on a login a move of them all takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    /// Every one: the person's Switch all.
+    All,
+    /// Those Desk moves by itself ([`Desk::moving_off`]): not one the person
+    /// chose to leave there, nor one already on its way elsewhere.
+    MovingOff,
+}
+
 /// What moving every session off an account did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2550,6 +2560,32 @@ impl Desk {
         by: By,
         may: MayCost,
     ) -> Result<SwitchedAll, DeskError> {
+        self.switch_those(engine, from, to, by, may, Taking::All)
+            .await
+    }
+
+    /// [`Self::switch_all`] for Desk's own move off a login that can't
+    /// serve: only the sessions that move takes ([`Self::moving_off`]).
+    pub(super) async fn move_all_off(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+    ) -> Result<SwitchedAll, DeskError> {
+        self.switch_those(engine, from, to, by, MayCost::No, Taking::MovingOff)
+            .await
+    }
+
+    async fn switch_those(
+        &self,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        by: By,
+        may: MayCost,
+        taking: Taking,
+    ) -> Result<SwitchedAll, DeskError> {
         if from == to {
             return Err(DeskError::Invalid("they are the same account".into()));
         }
@@ -2583,6 +2619,13 @@ impl Desk {
         for (id, own_terminal, live) in ids {
             if own_terminal {
                 done.in_terminals.push(id);
+                continue;
+            }
+            // Asked of each as its turn comes: the person may have moved it
+            // while those before it did.
+            if taking == Taking::MovingOff
+                && !Self::moving_off(&self.0.state.lock(), engine, from).contains(&id)
+            {
                 continue;
             }
             match self.switch_account_as(id, to, Some(by.clone()), may).await {

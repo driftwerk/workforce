@@ -144,7 +144,7 @@ impl Desk {
     /// One that may be at its limit isn't called, and is refused, unless the
     /// person said it `may` cost: then, its sign-in read, until when what is
     /// moved there is left there. A move by hand from an app that can't warn
-    /// them is checked with the one call, and goes where that serves.
+    /// them is checked with a call, and goes where that serves.
     pub(super) async fn verify_login(
         &self,
         engine: Engine,
@@ -256,10 +256,14 @@ impl Desk {
     }
 
     /// Whether the person moved session `id` to the login it is on knowing
-    /// it is at its limit, which hasn't reset since: Desk leaves it there.
+    /// it is at its limit, which hasn't reset since: Desk leaves it there,
+    /// unless its provider has turned that login away.
     pub(super) fn kept_at_limit(st: &super::State, id: Uuid, now: DateTime<Utc>) -> bool {
         st.kept_at_limit.get(&id).is_some_and(|(side, until)| {
-            now < *until && Self::side_of_session(st, id) == Some(Self::canonical(st, *side))
+            let side = Self::canonical(st, *side);
+            now < *until
+                && Self::side_of_session(st, id) == Some(side)
+                && side.is_none_or(|login| !st.refused.contains_key(&login))
         })
     }
 
@@ -610,7 +614,7 @@ impl Desk {
     /// not in a terminal of their own, not kept there by the person
     /// ([`Self::kept_at_limit`]), and not already moving (one waiting for its
     /// turn to end is moved, and told of, once).
-    fn moving_off(st: &super::State, engine: Engine, side: Option<Uuid>) -> Vec<Uuid> {
+    pub(super) fn moving_off(st: &super::State, engine: Engine, side: Option<Uuid>) -> Vec<Uuid> {
         let now = Utc::now();
         st.records
             .values()
@@ -673,7 +677,7 @@ impl Desk {
             step.to.name
         ));
         let done = match self
-            .switch_all(step.engine, step.from.id, step.to.id, by)
+            .move_all_off(step.engine, step.from.id, step.to.id, by)
             .await
         {
             Ok(done) => done,
