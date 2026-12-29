@@ -3517,14 +3517,95 @@ fn a_turn_s_context_is_sized_by_its_named_parts() {
     assert_eq!(super::context_parts(&[]), "");
 }
 
+/// A DM is claimed again after what may pass, never after what won't.
 #[test]
-fn a_dm_is_waited_for_while_another_turn_or_a_busy_store_has_it() {
+fn a_dm_is_waited_for_while_another_turn_has_it_or_the_store_is_away() {
     use crate::turn_loop::next_turn::may_come;
     use workforce_postgres::PostgresError;
 
-    let starved = PostgresError::Starved("none given back in time".into());
     assert!(may_come(&crate::hub_core::live_turns::TurnBusy.into()));
-    assert!(may_come(&eyre::Report::new(starved).wrap_err("claiming")));
+    for passing in [
+        PostgresError::Starved("none given back in time".into()),
+        PostgresError::Connection("reset".into()),
+        PostgresError::Interrupted("shutting down".into()),
+    ] {
+        assert!(may_come(&eyre::Report::new(passing).wrap_err("claiming")));
+    }
     let refused = PostgresError::Query("no such table".into());
     assert!(!may_come(&refused.into()));
+}
+
+/// What a refused turn leaves is kept, once, through a pool that gives no
+/// connection in time as the DM is claimed, and again as it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_refused_turn_leaves_is_kept_through_a_busy_pool() {
+    use crate::turn_loop::next_turn::{keep_left, LeftInDm};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use workforce_common::channels::desk::DESK_CHANNEL;
+    use workforce_common::session::SessionStore;
+    use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+    use workforce_postgres::{PoolWaits, PostgresConfig};
+
+    const SHORT: Duration = Duration::from_millis(200);
+    workforce_postgres::test_support::with_test_database(|config| async move {
+        let migrated = PostgresSessionStore::build_pool(&config).expect("build pool");
+        run_session_migrations(&migrated).await.expect("migrate");
+        // One connection, given up on soon.
+        let pool = PostgresSessionStore::build_pool(&PostgresConfig {
+            pool_size: 1,
+            waits: PoolWaits {
+                borrow: SHORT,
+                ..PoolWaits::default()
+            },
+            ..config
+        })
+        .expect("build the busy pool");
+        let sessions: Arc<dyn SessionStore> =
+            PostgresSessionStore::with_shared_pool(pool.clone(), "scout");
+        let dm = sessions
+            .get_or_create(DESK_CHANNEL, "identity-1", "scout")
+            .unwrap();
+
+        let typed = uuid::Uuid::new_v4().to_string();
+        let left = LeftInDm {
+            agent: "scout".into(),
+            owner: "identity-1".into(),
+            after: vec![heard_now("and the docs?", Some(&typed))],
+            trust_level: None,
+            desk: Some(dm_turn(uuid::Uuid::new_v4())),
+        };
+        // Takes the pool's one connection for longer than it is waited for.
+        let busy = move || {
+            let pool = pool.clone();
+            async move {
+                let held = pool.get().await.expect("the one connection");
+                tokio::spawn(async move {
+                    tokio::time::sleep(SHORT * 3).await;
+                    drop(held);
+                });
+            }
+        };
+        busy().await;
+        let look: crate::turn_loop::kept_if::Look = Arc::new(move || {
+            let busy = busy();
+            futures::FutureExt::boxed(async move {
+                busy.await;
+                eyre::Ok(())
+            })
+        });
+        let keeping =
+            tokio::time::timeout(Duration::from_secs(60), keep_left(&sessions, left, &look));
+        let kept_in = keeping.await.expect("kept in time").expect("kept");
+
+        assert_eq!(kept_in, dm.id);
+        let now = sessions.get(&dm.id).unwrap().unwrap();
+        let said: Vec<&str> = now.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(said, ["and the docs?"]);
+        assert!(
+            sessions.try_claim_turn(&dm.id, "next", 60).unwrap(),
+            "let go"
+        );
+    })
+    .await;
 }

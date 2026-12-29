@@ -282,12 +282,9 @@ pub(crate) async fn keep_left(
         look().await?;
         let from = dm.messages.len();
         super::records::keep_heard(&mut dm, after, trust_level, desk.as_ref());
-        for said in crate::serve::save_refreshing_archiving(sessions, &mut dm, from..)? {
-            // Kept in the conversation, it is answered all the same.
-            if let Err(e) = sessions.append_to_archive(&dm.id, &said) {
-                tracing::warn!(session = %dm.id, error = %e, "archiving a follow-up failed");
-            }
-        }
+        let said = crate::serve::save_left_archiving(sessions, &mut dm, from..)?;
+        // Kept in the conversation, they are answered archived or not.
+        crate::serve::archive_answered(sessions.as_ref(), &dm.id, &said);
         eyre::Ok(dm.id.clone())
     }
     .await;
@@ -302,9 +299,10 @@ fn dm_of(sessions: &Arc<dyn SessionStore>, agent: &str, owner: &str) -> eyre::Re
 }
 
 /// Whether a DM that couldn't be claimed for `error` is tried again: another
-/// turn has it, or the store gave no connection in time to ask.
+/// turn has it, or the store failed in a way that may pass (a busy pool, a
+/// lost connection, a restart).
 pub(crate) fn may_come(error: &eyre::Report) -> bool {
-    held(error) || workforce_postgres::starved(error)
+    held(error) || workforce_postgres::passes(error)
 }
 
 /// `owner`'s DM with `agent` as it stands once claimed. None when it can't
