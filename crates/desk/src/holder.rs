@@ -1102,4 +1102,243 @@ pub(crate) mod tests {
         }
         panic!("the client never noticed the holder went");
     }
+
+    /// How long a closed terminal's processes may take to be gone: within
+    /// the 20 s Desk's smoke test gives them.
+    const GONE_WITHIN: Duration = Duration::from_secs(15);
+
+    fn runs(pid: u32) -> bool {
+        // SAFETY: kill with no signal only asks.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) == 0 }
+    }
+
+    fn end(pid: u32) {
+        // SAFETY: a process this test started and saw still running.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
+    }
+
+    async fn gone(pid: u32) -> bool {
+        let until = tokio::time::Instant::now() + GONE_WITHIN;
+        while runs(pid) {
+            if tokio::time::Instant::now() > until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    fn bash(args: &[&str], home: &Path) -> Spawn {
+        let mut spec = sh("");
+        spec.program = "/bin/bash".into();
+        spec.args = args.iter().map(ToString::to_string).collect();
+        spec.env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        spec.env.insert("TERM".into(), "xterm-256color".into());
+        spec
+    }
+
+    /// The number after `name=` on the terminal's screen, once `up` shows.
+    async fn number(pty: &Pty, name: &str) -> u32 {
+        let text = wait_for(pty, "up").await;
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix('='))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {text:?}"))
+    }
+
+    /// DW-1323 as it happened: a real login bash, closed at every moment
+    /// from its start to its first prompt. A single hang-up that reaches it
+    /// then can go unheeded, and it waits at its prompt for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_login_bash_closed_straight_after_opening_never_stays() {
+        const ROUNDS: u32 = 1000;
+        let (dir, socket, cancel) = holder().await;
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let spec = bash(&["-l"], dir.path());
+        let open = || client.spawn(&spec, 80, 24, 100, json!({ "kind": "terminal" }), None);
+
+        // How long it takes to its first prompt here.
+        let mut starts = Vec::new();
+        for _ in 0..5 {
+            let (pty, _exit) = open().await.unwrap();
+            let began = std::time::Instant::now();
+            while pty.text().trim().is_empty() && began.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            starts.push(began.elapsed());
+            end(pty.pid().unwrap());
+        }
+        starts.sort();
+        let ready = starts[starts.len() / 2];
+
+        let mut closed = Vec::new();
+        for round in 0..ROUNDS {
+            let (pty, exit) = open().await.unwrap();
+            // Finer than the runtime's own timer.
+            let after = ready * (round % 100) / 100;
+            std::thread::sleep(after);
+            pty.kill();
+            closed.push((after, pty.pid().unwrap(), exit));
+        }
+        let until = tokio::time::Instant::now() + GONE_WITHIN;
+        let mut stayed = Vec::new();
+        for (after, pid, exit) in closed {
+            if tokio::time::timeout_at(until, exit).await.is_err() {
+                let ps = std::process::Command::new("ps")
+                    .args(["-o", "pid=,stat=,args=", "-p", &pid.to_string()])
+                    .output()
+                    .unwrap();
+                let ps = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+                stayed.push(format!("closed after {after:?}: {ps}"));
+                end(pid);
+            }
+        }
+        cancel.cancel();
+        assert!(
+            stayed.is_empty(),
+            "{} of {ROUNDS} closed shells still run {GONE_WITHIN:?} later (first prompt after {ready:?}):\n{}",
+            stayed.len(),
+            stayed.join("\n")
+        );
+    }
+
+    /// Not the fault as it happened, but certain: a shell that takes no
+    /// notice of a hang-up at all.
+    #[tokio::test]
+    async fn a_closed_shell_that_ignores_the_hang_up_is_ended() {
+        let (_dir, socket, cancel) = holder().await;
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let script = "trap '' HUP; echo up; while :; do sleep 1; done";
+        let (pty, exit) = client
+            .spawn(&sh(script), 80, 24, 10, json!({}), None)
+            .await
+            .unwrap();
+        wait_for(&pty, "up").await;
+        pty.kill();
+        let ended = tokio::time::timeout(GONE_WITHIN, exit).await.is_ok();
+        if !ended {
+            end(pty.pid().unwrap());
+        }
+        cancel.cancel();
+        assert!(ended, "the shell still runs");
+    }
+
+    /// The shell leaves at the hang-up; its job, in a process group of its
+    /// own as a shell's jobs are, ignores it.
+    #[tokio::test]
+    async fn what_a_closed_shell_started_is_ended_with_it() {
+        let (dir, socket, cancel) = holder().await;
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let script =
+            "set -m; (trap '' HUP; exec sleep 300) & echo \"job=$!\"; sleep 0.5; echo up; wait";
+        let (pty, _exit) = client
+            .spawn(
+                &bash(&["-c", script], dir.path()),
+                80,
+                24,
+                10,
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let job = number(&pty, "job").await;
+        assert!(runs(job));
+        pty.kill();
+        let ended = gone(job).await;
+        if !ended {
+            end(job);
+        }
+        cancel.cancel();
+        assert!(ended, "the closed shell's job still runs");
+    }
+
+    #[tokio::test]
+    async fn a_closed_shell_has_time_to_leave_by_itself() {
+        let (dir, socket, cancel) = holder().await;
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let said = dir.path().join("said");
+        let script = format!(
+            "trap 'sleep 1; echo bye > {}; exit 5' HUP; echo up; while :; do sleep 0.1; done",
+            said.display()
+        );
+        let (pty, exit) = client
+            .spawn(&sh(&script), 80, 24, 10, json!({}), None)
+            .await
+            .unwrap();
+        wait_for(&pty, "up").await;
+        pty.kill();
+        let code = tokio::time::timeout(GONE_WITHIN, exit).await.unwrap();
+        assert_eq!(code.unwrap(), Some(5));
+        assert_eq!(std::fs::read_to_string(&said).unwrap(), "bye\n");
+        cancel.cancel();
+    }
+
+    /// Only closing a terminal ends what its shell left running: a shell
+    /// that exits by itself leaves its background job.
+    #[tokio::test]
+    async fn a_shell_that_exits_by_itself_leaves_its_job_running() {
+        let (dir, socket, cancel) = holder().await;
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let script =
+            "set -m; (trap '' HUP; exec sleep 300) & echo \"job=$!\"; sleep 0.5; echo up; exit 3";
+        let (pty, exit) = client
+            .spawn(
+                &bash(&["-c", script], dir.path()),
+                80,
+                24,
+                10,
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        let job = number(&pty, "job").await;
+        assert_eq!(exit.await.unwrap(), Some(3));
+        drop(pty);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left = runs(job);
+        end(job);
+        cancel.cancel();
+        assert!(left, "its job was ended");
+    }
+
+    /// The holder's process ends as soon as it has stopped serving, so
+    /// its terminals must have ended by then.
+    #[tokio::test]
+    async fn a_stopping_holder_ends_a_shell_that_ignores_the_hang_up_first() {
+        let dir = tempfile::Builder::new()
+            .prefix("h")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("pty.sock");
+        let cancel = CancellationToken::new();
+        let serving = tokio::spawn({
+            let (socket, cancel) = (socket.clone(), cancel.clone());
+            async move { serve(&socket, TOKEN, cancel).await }
+        });
+        while UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let client = Holder::connect(&socket, TOKEN).await.unwrap();
+        let script = "trap '' HUP; echo up; while :; do sleep 1; done";
+        let (pty, _exit) = client
+            .spawn(&sh(script), 80, 24, 10, json!({}), None)
+            .await
+            .unwrap();
+        wait_for(&pty, "up").await;
+        let pid = pty.pid().unwrap();
+        cancel.cancel();
+        tokio::time::timeout(GONE_WITHIN, serving)
+            .await
+            .expect("the holder stops")
+            .unwrap()
+            .unwrap();
+        let left = runs(pid);
+        if left {
+            end(pid);
+        }
+        assert!(!left, "the holder stopped with its shell still running");
+    }
 }
