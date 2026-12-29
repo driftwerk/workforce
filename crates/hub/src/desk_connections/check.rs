@@ -362,7 +362,8 @@ impl Services {
                 message,
                 ..
             }) => Found::Refused(message),
-            Err(e) => Found::Failed(e.to_string()),
+            // With the reason beneath it, as for a rate limit.
+            Err(e) => Found::Failed(format!("{:#}", eyre::Report::new(e))),
         }
     }
 

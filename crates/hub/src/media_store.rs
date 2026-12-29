@@ -1,0 +1,175 @@
+//! What the hub keeps of the media connectors' work (schema `media`): the
+//! paid requests whose outcome isn't known, so that no instance sends one
+//! again by accident ([`ledger`]).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use eyre::{Context, Result};
+use tracing::warn;
+use uuid::Uuid;
+use workforce_common::settings::WorkforceConfig;
+use workforce_postgres::{
+    MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
+};
+use workforce_skills::adapters::media::ledger::{self, Ledger, REMEMBERED};
+
+// Own directory, never a subdir of another embed root: refinery's
+// embed_migrations is recursive.
+mod embedded {
+    refinery::embed_migrations!("migrations_media");
+}
+
+struct Migrations;
+
+#[async_trait]
+impl MigrationRun for Migrations {
+    async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+        workforce_postgres::run_embedded(embedded::migrations::runner(), client).await?;
+        Ok(())
+    }
+}
+
+pub struct PgMediaStore {
+    pool: PostgresPool,
+}
+
+impl PgMediaStore {
+    pub const SCHEMA: &'static str = "media";
+
+    pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(
+            &config.small(),
+            &["SET search_path TO media, public"],
+        )
+    }
+
+    pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
+        MigrationRunner::run(
+            &pool,
+            &[MigrationSet::new(
+                Self::SCHEMA,
+                Box::new(Migrations) as Box<dyn MigrationRun>,
+            )],
+        )
+        .await
+        .context("running the media migrations")?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl Ledger for PgMediaStore {
+    async fn begin(&self, print: &str, again: bool) -> Result<Option<Uuid>> {
+        let conn = self.pool.get().await?;
+        let kept = REMEMBERED.as_secs() as f64;
+        conn.execute(
+            "DELETE FROM paid_requests WHERE sent_at < now() - make_interval(secs => $1)",
+            &[&kept],
+        )
+        .await?;
+        let mark = Uuid::new_v4();
+        let ours = conn
+            .execute(
+                "INSERT INTO paid_requests (print, mark) VALUES ($1, $2) \
+                 ON CONFLICT (print) DO UPDATE SET mark = EXCLUDED.mark, sent_at = now() \
+                 WHERE $3",
+                &[&print, &mark, &again],
+            )
+            .await?;
+        Ok((ours == 1).then_some(mark))
+    }
+
+    async fn settle(&self, print: &str, mark: Uuid) -> Result<()> {
+        let conn = self.pool.get().await?;
+        conn.execute(
+            "DELETE FROM paid_requests WHERE print = $1 AND mark = $2",
+            &[&print, &mark],
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Opens the store once when the hub has Postgres, and hands it to the
+/// media tools. When it can't be opened they are given one that refuses, as
+/// a request that couldn't be written down is not sent.
+pub async fn install(config: &WorkforceConfig) {
+    static OPENED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    OPENED
+        .get_or_init(|| async {
+            let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) else {
+                return;
+            };
+            let opened = match PgMediaStore::build_pool(pg) {
+                Ok(pool) => PgMediaStore::with_pool(pool).await,
+                Err(e) => Err(e.into()),
+            };
+            match opened {
+                Ok(store) => ledger::install(Arc::new(store)),
+                Err(e) => {
+                    warn!(
+                        error = %format!("{e:#}"),
+                        "media store unavailable; the media connectors make nothing until the hub restarts with it"
+                    );
+                    ledger::install(Arc::new(Closed));
+                }
+            }
+        })
+        .await;
+}
+
+struct Closed;
+
+#[async_trait]
+impl Ledger for Closed {
+    async fn begin(&self, _: &str, _: bool) -> Result<Option<Uuid>> {
+        eyre::bail!("this hub's database for media requests isn't open")
+    }
+
+    async fn settle(&self, _: &str, _: Uuid) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workforce_postgres::test_support::with_test_pool;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paid_request_is_down_for_every_instance_until_its_outcome_is_known() {
+        with_test_pool(PgMediaStore::build_pool, |pool| async move {
+            let one = PgMediaStore::with_pool(pool.clone()).await.unwrap();
+            let two = PgMediaStore::with_pool(pool).await.unwrap();
+            let first = one.begin("p", false).await.unwrap().unwrap();
+            assert!(two.begin("p", false).await.unwrap().is_none());
+
+            let again = two.begin("p", true).await.unwrap().unwrap();
+            one.settle("p", first).await.unwrap();
+            assert!(one.begin("p", false).await.unwrap().is_none());
+            two.settle("p", again).await.unwrap();
+            assert!(one.begin("p", false).await.unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_a_day_old_is_let_go() {
+        with_test_pool(PgMediaStore::build_pool, |pool| async move {
+            let store = PgMediaStore::with_pool(pool).await.unwrap();
+            store.begin("p", false).await.unwrap().unwrap();
+            let conn = store.pool.get().await.unwrap();
+            conn.execute(
+                "UPDATE paid_requests SET sent_at = now() - interval '25 hours'",
+                &[],
+            )
+            .await
+            .unwrap();
+            drop(conn);
+            assert!(store.begin("p", false).await.unwrap().is_some());
+        })
+        .await;
+    }
+}

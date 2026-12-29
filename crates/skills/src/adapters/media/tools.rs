@@ -2,21 +2,19 @@
 //! account to use; one that makes something also takes `model`, `title`,
 //! `deliver` and `again`.
 
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use eyre::{bail, eyre, Result};
 use futures::future::BoxFuture;
-use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use workforce_agent::llm::environment::{resolve_instance, InstanceSource};
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
+use super::ledger;
 use super::stage::{self, Media};
 use crate::adapters::utils::{
     unknown_instance, LiveInstances, WorkspacesTool, LIVE_INSTANCE_DESCRIPTION,
@@ -270,17 +268,8 @@ pub fn finish_all(
     Ok(out)
 }
 
-// ── Never paying twice ──────────────────────────────────────────────────────
-
-/// How long an unclear request is remembered.
-const REMEMBERED: Duration = Duration::from_secs(24 * 3600);
-const MAX_REMEMBERED: usize = 4096;
-
-/// Requests whose outcome isn't known, by who made them and what they
-/// asked: the same one is refused until the person says to repeat it.
-static UNCLEAR: LazyLock<Mutex<HashMap<u64, Instant>>> = LazyLock::new(Mutex::default);
-
-fn print_of(tool: &str, account: &str, input: &Value) -> u64 {
+/// What tells this request from every other, for [`ledger`].
+fn print_of(tool: &str, account: &str, input: &Value) -> String {
     use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
     let mut asked = input.clone();
     if let Some(map) = asked.as_object_mut() {
@@ -291,26 +280,15 @@ fn print_of(tool: &str, account: &str, input: &Value) -> u64 {
     let who = |local: &'static tokio::task::LocalKey<String>| {
         local.try_with(Clone::clone).unwrap_or_default()
     };
-    let mut hasher = DefaultHasher::new();
-    (
-        who(&CURRENT_AGENT_ID),
-        who(&CURRENT_USER_ID),
-        tool,
-        account,
-        asked.to_string(),
+    ledger::print_of(
+        &[
+            &who(&CURRENT_AGENT_ID),
+            &who(&CURRENT_USER_ID),
+            tool,
+            account,
+        ],
+        &asked,
     )
-        .hash(&mut hasher);
-    hasher.finish()
-}
-
-fn remember(print: u64) {
-    let mut unclear = UNCLEAR.lock();
-    unclear.retain(|_, at| at.elapsed() < REMEMBERED);
-    if unclear.len() >= MAX_REMEMBERED {
-        let oldest = unclear.iter().min_by_key(|(_, at)| **at).map(|(p, _)| *p);
-        oldest.and_then(|p| unclear.remove(&p));
-    }
-    unclear.insert(print, Instant::now());
 }
 
 /// `spec`'s inputs with the ones every tool of its kind has.
@@ -363,22 +341,27 @@ impl MediaTool {
         }
         stage::ready()?;
         let print = print_of(self.spec.name, &account.name, &input);
-        let known = UNCLEAR
-            .lock()
-            .get(&print)
-            .is_some_and(|at| at.elapsed() < REMEMBERED);
-        if known && input["again"] != true {
+        let ledger = ledger::ledger();
+        // Down before it is sent: a turn stopped while it waits, or a hub
+        // that goes down, leaves it there.
+        let mark = ledger
+            .begin(&print, input["again"] == true)
+            .await
+            .map_err(|e| eyre!("nothing was sent, as it couldn't be written down first: {e:#}"))?;
+        let Some(mark) = mark else {
             bail!(
-                "This same request was sent before and may have been made and charged for, so it \
-                 wasn't sent again. Ask the person; if they say to repeat it, pass `again`: true."
+                "This same request was sent before and may have been made and charged for, or is \
+                 still being made, so it wasn't sent again. Ask the person; if they say to repeat \
+                 it, pass `again`: true."
             );
-        }
+        };
         let done = (self.spec.run)(access, input).await;
-        match &done {
-            Err(e) if matches!(e.downcast_ref(), Some(Trouble::Unclear(_))) => remember(print),
-            Err(_) => {}
-            Ok(_) => {
-                UNCLEAR.lock().remove(&print);
+        let unclear = done
+            .as_ref()
+            .is_err_and(|e| matches!(e.downcast_ref(), Some(Trouble::Unclear(_))));
+        if !unclear {
+            if let Err(e) = ledger.settle(&print, mark).await {
+                tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't written down");
             }
         }
         done

@@ -410,3 +410,16 @@ async fn a_refresh_shows_a_music_model_released_since() {
     let after = music(access().models(true).await.unwrap());
     assert!(after.contains(&"song_3".to_string()), "{after:?}");
 }
+
+/// The person stops the turn while ElevenLabs is still making it.
+#[tokio::test]
+async fn a_request_the_turn_stopped_waiting_for_is_not_sent_again() {
+    let f = Fake::new().await;
+    let slow = mp3().set_delay(std::time::Duration::from_secs(20));
+    f.answers("/v1/text-to-speech/v1", slow, 1).await;
+    let waited = std::time::Duration::from_secs(2);
+    let stopped = tokio::time::timeout(waited, f.call("robin", "elevenlabs.speech", say("studio")));
+    assert!(stopped.await.is_err());
+    let again = f.call("robin", "elevenlabs.speech", say("studio")).await;
+    assert!(error(&again).contains("wasn't sent again"));
+}

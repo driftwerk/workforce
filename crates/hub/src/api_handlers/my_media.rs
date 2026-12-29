@@ -16,7 +16,7 @@ use workforce_skills::adapters::media::choice::{choices, keepable, Choices};
 use workforce_skills::adapters::utils::is_instance_name;
 use workforce_skills::adapters::{media_connector, media_connectors};
 
-use super::my_settings::enforce_action_rate_limit;
+use super::my_settings::{enforce_action_rate_limit, is_allowed_path};
 use crate::gateway::GatewayState;
 use crate::vault::{Vault, VaultOp};
 
@@ -151,7 +151,8 @@ impl Mine<'_> {
     async fn add(&self, id: &str, new: &AddAccount) -> Result<Added, Refused> {
         let service = Self::service(id)?;
         let name = new.name.trim();
-        if !is_instance_name(name) {
+        let path = format!("skills/{}/workspaces/{name}/api_key", service.id);
+        if !is_instance_name(name) || !is_allowed_path(&path) {
             return Err(refuse(
                 StatusCode::BAD_REQUEST,
                 "Name the account with letters, digits, - and _",
@@ -175,23 +176,23 @@ impl Mine<'_> {
         let key = new.api_key.trim();
         let access = Access::given(service, key, region, self.net.clone())
             .map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
-        let account = (service.check)(&access)
-            .await
-            .map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        let account = (service.check)(&access).await.map_err(|e| {
+            let why = format!("{:#}", eyre::Report::new(e));
+            refuse(StatusCode::UNPROCESSABLE_ENTITY, why)
+        })?;
 
-        let region_at = self.at(service, name, "region");
-        let mut ops = vec![VaultOp::Insert {
+        self.write(&[VaultOp::Insert {
             path: &key_at,
             value: key,
-        }];
-        ops.extend(region.map(|value| VaultOp::Insert {
-            path: &region_at,
-            value,
-        }));
-        self.write(&ops)?;
-        // Another request kept one of this name meanwhile.
+        }])?;
+        // Another request kept one of this name meanwhile. Its region is
+        // its own, so ours is written only once the name is.
         if self.vault.get(&key_at).as_deref() != Some(key) {
             return Err(taken());
+        }
+        if let Some(value) = region {
+            let path = self.at(service, name, "region");
+            self.write(&[VaultOp::Set { path: &path, value }])?;
         }
         Ok(Added {
             name: name.to_string(),
@@ -213,7 +214,7 @@ impl Mine<'_> {
         let access = self.access(id, account)?;
         choices(&access, refresh)
             .await
-            .map_err(|e| refuse(StatusCode::BAD_GATEWAY, e))
+            .map_err(|e| refuse(StatusCode::BAD_GATEWAY, format!("{e:#}")))
     }
 
     async fn choose(
@@ -240,7 +241,7 @@ impl Mine<'_> {
             Some(value) => {
                 keepable(&access, &choice.makes, value)
                     .await
-                    .map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
+                    .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
                 VaultOp::Set { path: &path, value }
             }
             None => VaultOp::Delete { path: &path },
@@ -250,11 +251,14 @@ impl Mine<'_> {
     }
 }
 
-/// `$mine` for the caller of `$state`, in the hub's vault.
+/// The caller, the hub's vault and the way to the providers; `limited`
+/// counts the call against the caller's limit on changes.
 macro_rules! mine {
-    ($state:expr, $headers:expr) => {{
+    ($state:expr, $headers:expr, limited: $limited:expr) => {{
         let person = super::identity::require_identity(&$state, &$headers)?;
-        enforce_action_rate_limit(&$state, &person)?;
+        if $limited {
+            enforce_action_rate_limit(&$state, &person)?;
+        }
         let vault = $state
             .vault
             .clone()
@@ -290,7 +294,7 @@ pub async fn add(
     Path(connector): Path<String>,
     Json(body): Json<AddAccount>,
 ) -> Result<Json<Added>, Refused> {
-    let (person, vault, net) = mine!(state, headers);
+    let (person, vault, net) = mine!(state, headers, limited: true);
     let mine = Mine {
         vault: &vault,
         person: &person,
@@ -304,7 +308,7 @@ pub async fn remove(
     headers: HeaderMap,
     Path((connector, account)): Path<(String, String)>,
 ) -> Result<StatusCode, Refused> {
-    let (person, vault, net) = mine!(state, headers);
+    let (person, vault, net) = mine!(state, headers, limited: true);
     let mine = Mine {
         vault: &vault,
         person: &person,
@@ -320,7 +324,7 @@ pub async fn models(
     Path((connector, account)): Path<(String, String)>,
     Query(again): Query<Again>,
 ) -> Result<Json<Choices>, Refused> {
-    let (person, vault, net) = mine!(state, headers);
+    let (person, vault, net) = mine!(state, headers, limited: again.refresh);
     let mine = Mine {
         vault: &vault,
         person: &person,
@@ -337,7 +341,7 @@ pub async fn choose(
     Path((connector, account)): Path<(String, String)>,
     Json(body): Json<ChooseModel>,
 ) -> Result<Json<Choices>, Refused> {
-    let (person, vault, net) = mine!(state, headers);
+    let (person, vault, net) = mine!(state, headers, limited: true);
     let mine = Mine {
         vault: &vault,
         person: &person,

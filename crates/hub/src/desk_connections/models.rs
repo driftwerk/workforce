@@ -66,7 +66,7 @@ impl Connections {
         let (_, _, _, access) = self.media_access(person, id, conn)?;
         choices(&access, refresh)
             .await
-            .map_err(|e| Refusal::Unavailable(e.to_string()))
+            .map_err(|e| Refusal::Unavailable(format!("{e:#}")))
     }
 
     /// Keeps `model` as the one connection `conn` makes `makes` with, or
@@ -88,7 +88,7 @@ impl Connections {
         if let Some(model) = model {
             keepable(&access, makes, model)
                 .await
-                .map_err(|e| Refusal::Invalid(e.to_string()))?;
+                .map_err(|e| Refusal::Invalid(format!("{e:#}")))?;
         }
         let path = key_at(tier, person, &c.at(&conn_at.key, field));
         let op = match model {
