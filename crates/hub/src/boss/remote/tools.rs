@@ -565,10 +565,10 @@ pub(crate) async fn tell(
     )
     .await
     .map_err(unposted)?;
+    waits::told(store, c, (&text, kind, done), named, None, about).await;
     if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
         return Ok(deliver::unsent_answer(unsent));
     }
-    waits::told(store, c, (&text, kind, done), named, None, about).await;
     let said = crate::boss::work::asks::told_naming(
         store,
         c,

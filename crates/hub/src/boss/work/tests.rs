@@ -1618,8 +1618,9 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
 
 /// The re-review's shape: a turn given two requests hears the work of one
 /// end, sets another session going beside them both, and replies to
-/// neither. That work was never theirs; the outcome of the ended work is
-/// still owed, so the request comes back to the boss rather than closing.
+/// neither. That work is kept by both, as either may be its; the outcome
+/// of the ended work is still owed, so once the new work ends the request
+/// comes back to the boss rather than closing.
 pub(super) async fn work_set_going_after_an_end_keeps_the_outcome_still_owed(
     store: Arc<dyn BossStore>,
 ) {
@@ -1646,23 +1647,31 @@ pub(super) async fn work_set_going_after_an_end_keeps_the_outcome_still_owed(
         [(x.as_str(), true), (y.as_str(), false)],
         "the ended work's outcome is still owed: {both:?}"
     );
-
-    let unserved = turn.work(|w| w.take_unserved());
-    assert_eq!(unserved.len(), 2, "replied to neither");
-    waits::unserved(store.as_ref(), &unserved).await.unwrap();
     assert!(
-        settled(store.as_ref(), &turn).await.is_empty(),
-        "not closed"
+        turn.work(|w| w.take_unserved()).is_empty(),
+        "tied to neither and replied to neither: kept by both"
+    );
+    assert!(settled(store.as_ref(), &turn).await.is_empty());
+    assert!(waits::work_waited(
+        &store.item(beside.id).await.unwrap().unwrap()
+    ));
+
+    let last = BossTurn::new("t:2".into(), &[]);
+    let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &y).await;
+    hears(store.as_ref(), &last, &c, &end, "t:2").await;
+    let (kept, at, about) = (Arc::clone(&store), c.clone(), y.clone());
+    in_turn(&last, async move {
+        tells_about(&kept, &at, "The docs build finished green.", &about).await;
+    })
+    .await;
+    assert!(
+        !settled(store.as_ref(), &last).await.contains(&ask.id),
+        "its first work's outcome never told: not closed"
     );
     let owed = store.item(ask.id).await.unwrap().unwrap();
     assert!(
         owed.state.is_open() && owed.waits_on.is_none() && owed.carry_at.is_some(),
         "owed back, still to be told what its work came to: {owed:?}"
-    );
-    let let_go = store.item(beside.id).await.unwrap().unwrap();
-    assert!(
-        let_go.waits_on.is_none() && let_go.carry_at.is_some(),
-        "never its work: back to be answered, {let_go:?}"
     );
 }
 
@@ -1712,6 +1721,24 @@ pub(super) async fn ends_of_a_requests_work_heard_at_once_both_count(store: Arc<
     assert!(!waits::work_waited(
         &store.item(both.id).await.unwrap().unwrap()
     ));
+}
+
+/// Work counted from before its call was sent ends by an end made before
+/// that call answered: the session was quick, not at other work.
+pub(super) async fn work_ended_before_its_call_answered_ends_it(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let session = Uuid::new_v4().to_string();
+    let ask = asked(store.as_ref(), &c, "m1", "rerun the nightly build").await;
+    let (c, _) = given_words(store.as_ref(), &c, &["m1"]).await;
+    let sent = store.now().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let quick = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+    let going = waits::Going::of(&session, None, false).map(|g| g.since(Some(sent)));
+    waits::set_going(store.as_ref(), &c, going).await;
+    let released = waits::work_ended(store.as_ref(), &c, &quick, "t:1")
+        .await
+        .unwrap();
+    assert_eq!(released.iter().map(|r| r.ask).collect::<Vec<_>>(), [ask.id]);
 }
 
 /// DW-1302 §7.2: work sent behind the turn its session is in waits past
@@ -1853,10 +1880,12 @@ async fn carried_on(store: &dyn BossStore, c: &Conversation, asks: &[Uuid]) -> V
         .collect()
 }
 
-/// Of the person's requests a kept turn was given, or come back to carry
-/// on, more than one, only those it told more than to hold on keep waiting
-/// on the work it set going: one it only held off, or never replied to,
-/// was never that work's, and comes back to be answered.
+/// Of the person's requests a kept turn was given more than one, only
+/// those it told more than to hold on keep waiting on the work it set
+/// going once it did so for any: one it only held off was never that
+/// work's, and comes back to be answered. Holding off them all, it lets go
+/// of none, as either may be that work's; and those come back to carry on
+/// are each that work's.
 pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     store: Arc<dyn BossStore>,
 ) {
@@ -1885,18 +1914,45 @@ pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     let let_go = store.item(beside.id).await.unwrap().unwrap();
     assert!(
         asks::closed_by_reply(&c, &let_go) && let_go.due_at.is_none() && let_go.carry_at.is_some(),
-        "only held off: it waits on nothing, owed back, {let_go:?}"
+        "only held off beside one replied to: it waits on nothing, owed back, {let_go:?}"
     );
 
     let c = conversation(store.as_ref()).await;
-    let [sent_for, other] = [
+    let held = [
         asked(store.as_ref(), &c, "m3", "rerun the nightly build").await,
         asked(store.as_ref(), &c, "m4", "and the docs build").await,
     ];
-    let given = carried_on(store.as_ref(), &c, &[sent_for.id, other.id]).await;
+    let (c, id) = given_words(store.as_ref(), &c, &["m3", "m4"]).await;
+    let turn = BossTurn::new(id, &[]);
+    let (kept, at, session) = (Arc::clone(&store), c.clone(), Uuid::new_v4().to_string());
+    in_turn(&turn, async move {
+        waits::set_going(kept.as_ref(), &at, waits::Going::of(&session, None, false)).await;
+        let held_off = ("On it: checking the failed CI run now.", None, false);
+        waits::told(kept.as_ref(), &at, held_off, &[], None, None).await;
+    })
+    .await;
+    assert!(
+        turn.work(|w| w.take_unserved()).is_empty(),
+        "held off both: neither let go"
+    );
+    for ask in &held {
+        let waiting = store.item(ask.id).await.unwrap().unwrap();
+        assert!(
+            waits::work_waited(&waiting) && waiting.carry_at.is_none(),
+            "{waiting:?}"
+        );
+    }
+
+    let c = conversation(store.as_ref()).await;
+    let carried = [
+        asked(store.as_ref(), &c, "m5", "rerun the nightly build").await,
+        asked(store.as_ref(), &c, "m6", "and the docs build").await,
+    ];
+    let ids: Vec<Uuid> = carried.iter().map(|a| a.id).collect();
+    let given = carried_on(store.as_ref(), &c, &ids).await;
     let turn = BossTurn::new("t:carried".into(), &given);
     let (kept, at) = (Arc::clone(&store), c.clone());
-    let (session, named) = (Uuid::new_v4().to_string(), sent_for.id);
+    let (session, named) = (Uuid::new_v4().to_string(), ids[0]);
     in_turn(&turn, async move {
         waits::set_going(kept.as_ref(), &at, waits::Going::of(&session, None, false)).await;
         let said = (
@@ -1910,14 +1966,12 @@ pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     waits::unserved(store.as_ref(), &turn.work(|w| w.take_unserved()))
         .await
         .unwrap();
-    assert!(
-        waits::work_waited(&store.item(sent_for.id).await.unwrap().unwrap()),
-        "the one of two come back that its tell named keeps its work"
-    );
-    assert!(
-        !waits::work_waited(&store.item(other.id).await.unwrap().unwrap()),
-        "the other was never tied to it"
-    );
+    for ask in &carried {
+        assert!(
+            waits::work_waited(&store.item(ask.id).await.unwrap().unwrap()),
+            "come back to carry on, each is that work's"
+        );
+    }
 }
 
 /// DW-1302 §7.2: a request whose work is never heard to end, due while a
@@ -2018,6 +2072,147 @@ pub(super) async fn a_request_whose_work_never_ends_comes_back_when_due(store: A
         stuck.iter().map(|a| a.id).collect::<Vec<_>>(),
         [ask.id],
         "given up as ever, for the person to be told"
+    );
+}
+
+/// DW-1302 §7.2: work still at work when due is put off no further than
+/// [`waits::WORK_RUNS_MAX`] from when it was set going; past that, the
+/// request comes back to the boss all the same, saying its work still runs,
+/// without its sessions being looked at again.
+pub(super) async fn work_running_past_its_most_comes_back_all_the_same(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
+    let now = Utc::now().trunc_subsecs(6);
+    let session = Uuid::new_v4().to_string();
+    let since = now - waits::WORK_RUNS_MAX + Duration::minutes(10);
+    let waiting = waits::waiting_on(&session, since, now - Duration::seconds(1));
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let asked_of = std::sync::Mutex::new(0);
+    let skipping = HashSet::new();
+    let sweep = || {
+        tell_due(store.as_ref(), 100, &skipping, |sessions: Vec<String>| {
+            *asked_of.lock().unwrap() += usize::from(sessions.contains(&session));
+            async { Some(true) }
+        })
+    };
+    assert!(sweep().await.unwrap().failed.is_empty());
+    let put_off = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        waits::work_waited(&put_off) && put_off.due_at == Some(since + waits::WORK_RUNS_MAX),
+        "still at work: put off to its most, no further, {put_off:?}"
+    );
+
+    let long = waits::waiting_on(
+        &session,
+        now - waits::WORK_RUNS_MAX - Duration::minutes(1),
+        now - Duration::seconds(1),
+    );
+    assert!(store.rewait(&put_off, &long).await.unwrap());
+    assert!(sweep().await.unwrap().failed.is_empty());
+    assert_eq!(
+        *asked_of.lock().unwrap(),
+        1,
+        "past its most, not looked at again"
+    );
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        back.waits_on.is_none() && back.carry_at.is_some(),
+        "back to the boss: {back:?}"
+    );
+    told_carried(&store).await;
+    let carried: Vec<Notice> = store
+        .pending(c.id, 40)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::CarryOn)
+        .collect();
+    assert!(
+        carried.iter().any(|n| n
+            .notice
+            .text
+            .contains("has run for over 4 hours without being heard to end")),
+        "{carried:?}"
+    );
+}
+
+/// Work added to a request's is due no sooner than the longest wait from
+/// when it was set going, nor sooner than the request was due already.
+pub(super) async fn a_request_given_more_work_is_due_after_the_last_of_it(
+    store: Arc<dyn BossStore>,
+) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
+    let (c, _) = given_words(store.as_ref(), &c, &["m1"]).await;
+    let [first, second, third] = [(); 3].map(|_| Uuid::new_v4().to_string());
+    let soon = Utc::now().trunc_subsecs(6) + Duration::minutes(1);
+    assert!(store
+        .rewait(&ask, &waits::waiting_on(&first, Utc::now(), soon))
+        .await
+        .unwrap());
+    waits::set_going(store.as_ref(), &c, waits::Going::of(&second, None, false)).await;
+    let later = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        later.work.len() == 2 && later.due_at.unwrap() - Utc::now() > Duration::minutes(60),
+        "due after the longest wait from its last work: {later:?}"
+    );
+    let far = later.due_at.unwrap() + Duration::hours(3);
+    assert!(store
+        .rewait(
+            &later,
+            &crate::boss::store::WorkWait {
+                due_at: Some(far),
+                ..later.work_wait()
+            }
+        )
+        .await
+        .unwrap());
+    waits::set_going(store.as_ref(), &c, waits::Going::of(&third, None, false)).await;
+    let still = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (still.work.len(), still.due_at),
+        (3, Some(far)),
+        "due later already: no sooner"
+    );
+}
+
+/// A request whose work wait another replica changes between its read and
+/// its write is read again, and changed from what it is then.
+pub(super) async fn a_request_changed_meanwhile_is_read_again(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
+    let (at, due) = (Utc::now(), Utc::now().trunc_subsecs(6) + Duration::hours(1));
+    let [first, second] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let changed = waits::rewaited(store.as_ref(), ask.id, |item| {
+        if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            let meanwhile = waits::waiting_on(&first, at, due);
+            let elsewhere = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(store.rewait(item, &meanwhile))
+            });
+            assert!(elsewhere.unwrap(), "another replica's change");
+        }
+        let more = waits::waiting_on(&second, at, due);
+        Some(crate::boss::store::WorkWait {
+            work: item.work.iter().cloned().chain(more.work.clone()).collect(),
+            ..more
+        })
+    })
+    .await
+    .unwrap();
+    let (was, now) = changed.expect("changed");
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "read again once"
+    );
+    let sessions = |i: &WorkItem| i.work.iter().map(|w| w.session.clone()).collect::<Vec<_>>();
+    assert_eq!(sessions(&was), [first.clone()]);
+    let stored = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(sessions(&stored), [first, second]);
+    assert_eq!(
+        (stored.work_wait(), stored.work_rev),
+        (now.work_wait(), now.work_rev)
     );
 }
 
@@ -2549,6 +2744,12 @@ async fn a_save_lost_to_another_conversation_names_who_took_it() {
 mod memory {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_changed_meanwhile_is_read_again() {
+        super::a_request_changed_meanwhile_is_read_again(Arc::new(MemoryBossStore::default()))
+            .await;
+    }
+
     macro_rules! contract {
         ($($name:ident),+) => {$(
             #[tokio::test]
@@ -2575,9 +2776,12 @@ mod memory {
         work_set_going_after_an_end_keeps_the_outcome_still_owed,
         ends_of_a_requests_work_heard_at_once_both_count,
         work_sent_behind_a_sessions_turn_ends_with_the_turn_after,
+        work_ended_before_its_call_answered_ends_it,
         work_set_going_for_a_request_come_back_or_helped_holds_it,
         work_set_going_beside_a_request_never_replied_to_is_let_go,
         a_request_whose_work_never_ends_comes_back_when_due,
+        work_running_past_its_most_comes_back_all_the_same,
+        a_request_given_more_work_is_due_after_the_last_of_it,
         a_save_leaves_a_requests_work_wait_as_it_stands,
         a_full_imported_list_never_blocks_an_ask
     );
@@ -2654,9 +2858,13 @@ mod postgres {
             work_set_going_after_an_end_keeps_the_outcome_still_owed(Arc::clone(&store)).await;
             ends_of_a_requests_work_heard_at_once_both_count(Arc::clone(&store)).await;
             work_sent_behind_a_sessions_turn_ends_with_the_turn_after(Arc::clone(&store)).await;
+            work_ended_before_its_call_answered_ends_it(Arc::clone(&store)).await;
             work_set_going_for_a_request_come_back_or_helped_holds_it(Arc::clone(&store)).await;
             work_set_going_beside_a_request_never_replied_to_is_let_go(Arc::clone(&store)).await;
             a_request_whose_work_never_ends_comes_back_when_due(Arc::clone(&store)).await;
+            work_running_past_its_most_comes_back_all_the_same(Arc::clone(&store)).await;
+            a_request_given_more_work_is_due_after_the_last_of_it(Arc::clone(&store)).await;
+            a_request_changed_meanwhile_is_read_again(Arc::clone(&store)).await;
             a_save_leaves_a_requests_work_wait_as_it_stands(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);

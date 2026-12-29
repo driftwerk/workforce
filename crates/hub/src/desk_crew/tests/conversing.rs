@@ -525,6 +525,76 @@ async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
     .await;
 }
 
+/// DW-1308: a held job its boss lets go goes to its new holder, so the
+/// person's request the turn letting it go was given waits on that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_job_let_go_sets_its_new_holder_to_work_for_the_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let in_folder = |name| super::assignments::session_in(&b.d, dir.path(), "harbor", name);
+        let (old, new) = (
+            in_folder("harbor-release-3").await,
+            in_folder("harbor-auth-reset").await,
+        );
+        let held = super::assignments::moved_and_held(&b.crew, &b.d, old.id, new.id).await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Ship release 4.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let release = json!({
+            "action": "close",
+            "id": workforce_desk::assignment::short(held.id),
+            "state": "release",
+            "note": "Its old holder never started it.",
+        });
+        let let_go = workforce_agent::runner::CURRENT_USER_ID
+            .scope(PERSON.to_string(), b.call("crew.assignments", release))
+            .await
+            .unwrap();
+        assert!(let_go.to_string().contains("let a:"), "{let_go}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask) && sessions == [new.id.to_string()],
+            "{ask:?}"
+        );
+    })
+    .await;
+}
+
 /// §15.5: nothing silently drops a send. The same words twice are sent
 /// twice, each said where it stands; one to a session that isn't there
 /// is refused in words.

@@ -844,13 +844,17 @@ pub(crate) async fn answered(
         return Ok(Vec::new());
     }
     let mut closed = Vec::new();
-    for ask in answers
-        .iter()
-        .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
-    {
-        if asks::close(store, ask.clone(), asks::HELPER_ANSWERED, now).await? {
-            channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
-            closed.push(work::handle(ask.id));
+    for id in ids {
+        let Some(ask) = store
+            .item(id)
+            .await?
+            .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
+        else {
+            continue;
+        };
+        if asks::close(store, ask, asks::HELPER_ANSWERED, now).await? {
+            channels::tell_main(bosses, helper, Event::Answered, &id.to_string(), text).await?;
+            closed.push(work::handle(id));
         }
     }
     Ok(closed)

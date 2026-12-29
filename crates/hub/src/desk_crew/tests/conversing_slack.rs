@@ -776,11 +776,11 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
 }
 
 /// DW-1308: a word about a session whose work ended tells its outcome
-/// only once it reached the person, and only when it is more than holding
-/// them off: one held for the roundup tells none, nor one that only holds
-/// them off, though it goes under the session's name.
+/// once it is sent the person or kept to reach them, held for the roundup
+/// as much as posted now; one that only holds them off tells none, though
+/// it goes under the session's name.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
+async fn a_report_kept_for_the_roundup_tells_the_outcome_of_work_and_holding_words_none() {
     use crate::boss::closing::BossTurn;
     use crate::boss::store::{NewNotice, Notice, NoticeKind, NoticeState};
     use crate::boss::work::waits;
@@ -850,15 +850,6 @@ async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
             let item = store.item(ask).await.unwrap().unwrap();
             item.work.iter().all(|w| w.ended.is_some() && w.told)
         };
-        let held = tell("acme-web merged ticket 3.", "finished").await.unwrap();
-        assert!(
-            held.success
-                && held.output["unsent"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("Held for the")),
-            "{held:?}"
-        );
-        assert!(!told(ask.id).await, "held: its outcome is still owed");
         let holding = tell("On it: checking the failed CI run now.", "problem")
             .await
             .unwrap();
@@ -870,14 +861,18 @@ async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
             !told(ask.id).await,
             "only holding them off, though said under the session's name"
         );
-        let failed = tell("CI is red on the docs lint.", "problem")
-            .await
-            .unwrap();
+        let held = tell("acme-web merged ticket 3.", "finished").await.unwrap();
         assert!(
-            failed.success && failed.output.get("unsent").is_none(),
-            "{failed:?}"
+            held.success
+                && held.output["unsent"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Held for the")),
+            "{held:?}"
         );
-        assert!(told(ask.id).await, "what its work came to reached them");
+        assert!(
+            told(ask.id).await,
+            "kept for the roundup, it reaches them: what its work came to is told"
+        );
     })
     .await;
 }

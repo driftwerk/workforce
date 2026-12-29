@@ -224,23 +224,16 @@ fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     }
 }
 
-/// Saves `ask` done at `now`, shown by `evidence`: whether it was, not when
-/// it is gone or another conversation took it meanwhile.
+/// Closes `ask` done at `now`, shown by `evidence`: whether it was, not
+/// when it is gone, another conversation took it, or its wait changed since
+/// it was read ([`BossStore::close_item`]).
 pub(crate) async fn close(
     store: &dyn BossStore,
     ask: WorkItem,
     evidence: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    Ok(store
-        .save_item(&WorkItem {
-            state: ItemState::Done,
-            evidence: Some(evidence.into()),
-            done_at: Some(now),
-            ..ask
-        })
-        .await?
-        .is_some())
+    store.close_item(&ask, evidence, now).await
 }
 
 /// How far back the person's words a running turn was given are looked for.
@@ -488,10 +481,18 @@ pub(super) fn carry_wait(carries: i32) -> chrono::Duration {
 /// back, saying what became of the work it waited on, when it did.
 fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
-    let why = match (item.work.is_empty(), item.work.iter().all(|w| w.ended.is_some())) {
-        (true, _) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.",
-        (false, true) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.",
-        (false, false) => "Back from its work: the person asked this, and the work you set going for it wasn't heard to end by when it was due: see where it stands.",
+    let going: Vec<_> = item.work.iter().filter(|w| w.ended.is_none()).collect();
+    let runs_long = going
+        .iter()
+        .any(|w| at - w.since >= super::waits::WORK_RUNS_MAX);
+    let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
+        (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
+        (false, true, _) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.".to_string(),
+        (false, false, true) => format!(
+            "Back from its work: the person asked this, and the work you set going for it has run for over {} hours without being heard to end: see where it stands, and tell them it is still running.",
+            super::waits::WORK_RUNS_MAX.num_hours()
+        ),
+        (false, false, false) => "Back from its work: the person asked this, and the work you set going for it wasn't heard to end by when it was due: see where it stands.".to_string(),
     };
     NewNotice {
         conversation: item.acting(),

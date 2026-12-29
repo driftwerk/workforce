@@ -4,12 +4,13 @@
 //! Once a turn of the family hears all of a request's work end, it closes
 //! as replied when the person was told what it came to, and else comes
 //! back to the boss still owed its answer; as it does when due, should its
-//! end never be heard while none of its sessions is at work.
+//! end never be heard while none of its sessions is at work, and once its
+//! work ran past [`WORK_RUNS_MAX`] whatever it is at.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_desk::update_write::EventKind;
@@ -29,6 +30,10 @@ const ENDS_WORK: [NoticeKind; 2] = [NoticeKind::TurnEnd, NoticeKind::Failed];
 /// How many times a request's work is read again while other replicas
 /// change it, before it is let be.
 const REWAITS: usize = 8;
+
+/// How long a request waits on work still at work, once it was due,
+/// before it comes back to the boss all the same.
+pub(crate) const WORK_RUNS_MAX: Duration = Duration::hours(4);
 
 /// Session `id` as the hub names it: its uuid as one is written, under the
 /// machine or engine it was named on (`devbox/<id>`); none when it names no
@@ -82,17 +87,27 @@ pub(crate) fn work_waited(ask: &WorkItem) -> bool {
     ask.waits_on.as_deref() == Some(WORK_WAIT)
 }
 
+/// The crew tool that restarts a session, cutting the turn it is in.
+const RESTART: &str = "crew.restart";
 /// The crew tools whose call sets a session it names to work: a message
 /// or a question sent to it, a resume, a restart, taking it on.
 pub(crate) const SETS_GOING: [&str; 5] = [
     "crew.nudge",
     "crew.ask_session",
     "crew.resume",
-    "crew.restart",
+    RESTART,
     "crew.take_on",
 ];
 /// The crew tools whose call starts a session, which its answer names.
 const STARTS: [&str; 3] = ["crew.start_session", "crew.handoff", "crew.assign_ticket"];
+
+/// Whether the work a call of crew tool `tool` sets going counts from
+/// before it is sent ([`Going::since`]): what that call sets going may end
+/// before it answers. Not a restart's: the end of the turn it cuts, heard
+/// as it goes, is of the work before it.
+pub(crate) fn counts_before(tool: &str) -> bool {
+    tool != RESTART && (SETS_GOING.contains(&tool) || STARTS.contains(&tool))
+}
 /// What a served call's answer says, true, when what it sent its session
 /// goes in only once the turn that session is in ends.
 pub(crate) const BEHIND: &str = "behind";
@@ -105,6 +120,9 @@ pub(crate) struct Going {
     started: bool,
     /// Whether what it was sent goes in only once its turn now ends.
     behind: bool,
+    /// When its work counts from: what is heard of it from before then is
+    /// of other work.
+    since: Option<DateTime<Utc>>,
 }
 
 impl Going {
@@ -116,6 +134,7 @@ impl Going {
             session,
             started,
             behind: false,
+            since: None,
         })
     }
 
@@ -123,6 +142,12 @@ impl Going {
     /// when `behind`.
     pub(crate) fn behind(self, behind: bool) -> Self {
         Self { behind, ..self }
+    }
+
+    /// As it is, its work counted from `since`, when the call that set it
+    /// going was sent then; else from when it is noted.
+    pub(crate) fn since(self, since: Option<DateTime<Utc>>) -> Self {
+        Self { since, ..self }
     }
 
     /// The session a done call of crew tool `tool` with `input` set to
@@ -152,7 +177,8 @@ impl Going {
 pub(crate) struct TurnWork {
     /// The requests whose work it heard end ([`work_ended`]).
     released: Vec<Released>,
-    /// Those it left waiting on work it set going ([`set_going`]).
+    /// The work it set going, with those it left waiting on it
+    /// ([`set_going`]).
     working: Vec<Working>,
     /// Those come back to carry on that it was given.
     carried_on: Vec<Uuid>,
@@ -194,13 +220,21 @@ impl TurnWork {
         taken
     }
 
-    /// Takes the work it set going for requests it was not tied to and
-    /// told nothing more than to hold on: it was never theirs
-    /// ([`unserved`]).
+    /// Takes, of the work it set going for another request it was tied to
+    /// or told more than to hold on, the requests it was neither: that
+    /// work was never theirs ([`unserved`]). Work none of whose requests
+    /// it was either for is kept by them all.
     pub(crate) fn take_unserved(&mut self) -> Vec<Working> {
+        let replied = &self.replied;
+        let theirs = |(ask, tied): &(Uuid, bool)| *tied || replied.contains(ask);
         std::mem::take(&mut self.working)
             .into_iter()
-            .filter(|w| !w.tied && !self.replied.contains(&w.ask))
+            .filter(|w| w.asks.iter().any(theirs))
+            .map(|w| Working {
+                asks: w.asks.into_iter().filter(|a| !theirs(a)).collect(),
+                ..w
+            })
+            .filter(|w| !w.asks.is_empty())
             .collect()
     }
 }
@@ -208,7 +242,7 @@ impl TurnWork {
 /// Reads item `id` and has it wait as `to` gives for it, read again while
 /// others change it meanwhile: it as it was and as it is then, when open,
 /// and `to` gives it a wait.
-async fn rewaited(
+pub(super) async fn rewaited(
     store: &dyn BossStore,
     id: Uuid,
     to: impl Fn(&WorkItem) -> Option<WorkWait>,
@@ -226,6 +260,14 @@ async fn rewaited(
         }
     }
     Err(eyre!("item {id} kept changing as its work was"))
+}
+
+/// What `changed`, a change of request `ask`'s work wait, came to: none,
+/// its error logged, when it failed, so those after it still change.
+fn logged<T>(ask: Uuid, changed: Result<T>) -> Option<T> {
+    changed
+        .inspect_err(|e| tracing::warn!(ask = %ask, error = %format!("{e:#}"), "a request's work wait wasn't changed: it is left as it was"))
+        .ok()
 }
 
 /// `wait`, with its work `work`, waiting on nothing, due at no time, and
@@ -248,21 +290,25 @@ fn owed(w: &Waited) -> bool {
     w.ended.is_some() && !w.told
 }
 
-/// `ask` waiting on `going`'s session too, set going at `now`: due at
-/// `due_at` when it waited on nothing, and keeping the ended work whose
-/// outcome the person is still owed. None when the boss doesn't hold it,
-/// or it waits on, or is watched for, anything else.
+/// `ask` waiting on `going`'s session too, its work counted from `since`:
+/// due at `due_at`, or later when it was due later already, and keeping
+/// the ended work whose outcome the person is still owed. None when the
+/// boss doesn't hold it, or it waits on, or is watched for, anything else.
 fn work_for(
     ask: &WorkItem,
     going: &Going,
-    now: DateTime<Utc>,
+    since: DateTime<Utc>,
     due_at: DateTime<Utc>,
 ) -> Option<WorkWait> {
     let waiting = work_waited(ask);
     let free = ask.waits_on.is_none() && ask.due_at.is_none();
     (ask.holder == Holder::Boss && ask.watch.is_none() && (waiting || free)).then(|| WorkWait {
         waits_on: Some(WORK_WAIT.to_string()),
-        due_at: ask.due_at.filter(|_| waiting).or(Some(due_at)),
+        due_at: Some(
+            ask.due_at
+                .filter(|_| waiting)
+                .map_or(due_at, |was| was.max(due_at)),
+        ),
         due_told_at: None,
         carry_at: None,
         work: ask
@@ -272,7 +318,7 @@ fn work_for(
             .cloned()
             .chain(std::iter::once(Waited {
                 session: going.session.clone(),
-                since: now,
+                since,
                 ended: None,
                 told: false,
                 behind: going.behind.then_some(Behind::Turn),
@@ -393,40 +439,39 @@ pub(crate) async fn set_going(store: &dyn BossStore, c: &Conversation, going: Op
     let Some(going) = going else {
         return;
     };
-    let waited = async {
-        let asks = served(store, c, &going).await?;
-        if asks.is_empty() {
-            return Ok(());
+    let read = async { eyre::Ok((served(store, c, &going).await?, store.now().await?)) };
+    let (asks, now) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, session = %going.session, error = %format!("{e:#}"), "the requests a session was set to work for weren't left waiting on it: they come back to the boss as any");
+            return;
         }
-        let now = store.now().await?;
-        let due_at = now + carry_wait(CARRIES_MAX);
-        let turn = crate::boss::hands::boss_turn();
-        for (ask, tied) in asks {
-            let set = rewaited(store, ask, |item| work_for(item, &going, now, due_at)).await?;
-            if let (Some(_), Some(turn)) = (set, &turn) {
-                turn.work(|w| {
-                    w.working.push(Working {
-                        ask,
-                        session: going.session.clone(),
-                        tied,
-                    });
-                });
-            }
-        }
-        eyre::Ok(())
     };
-    if let Err(e) = waited.await {
-        tracing::warn!(conversation = %c.id, session = %going.session, error = %format!("{e:#}"), "the requests a session was set to work for weren't left waiting on it: they come back to the boss as any");
+    let (since, due_at) = (going.since.unwrap_or(now), now + carry_wait(CARRIES_MAX));
+    let mut left = Vec::new();
+    for (ask, tied) in asks {
+        let set = rewaited(store, ask, |item| work_for(item, &going, since, due_at)).await;
+        if logged(ask, set).flatten().is_some() {
+            left.push((ask, tied));
+        }
+    }
+    if let Some(turn) = crate::boss::hands::boss_turn().filter(|_| !left.is_empty()) {
+        turn.work(|w| {
+            w.working.push(Working {
+                session: going.session.clone(),
+                asks: left,
+            });
+        });
     }
 }
 
 /// The person's requests the work `going` sets going in `c`'s running turn
 /// is for, each with whether it is tied to it: the one a session it
 /// started is for, when it is for one alone ([`asks::started_for`]), or a
-/// helper helps with; else those come back to carry on, those whose work
-/// in that same session the turn heard end ([`work_ended`]), and those `c`
-/// holds open that the turn was given in their words, tied when they are
-/// one alone.
+/// helper helps with; else, tied, those come back to carry on that the
+/// turn was given and those whose work in that same session it heard end
+/// ([`work_ended`]), and those `c` holds open that the turn was given in
+/// their words, tied when one alone is served.
 async fn served(
     store: &dyn BossStore,
     c: &Conversation,
@@ -441,7 +486,7 @@ async fn served(
     if let Some(own) = c.child.as_ref().and_then(|k| k.helps()) {
         return Ok(vec![(own, true)]);
     }
-    let carried: BTreeSet<Uuid> = crate::boss::hands::boss_turn()
+    let tied: BTreeSet<Uuid> = crate::boss::hands::boss_turn()
         .map(|turn| {
             turn.work(|w| {
                 w.carried_on
@@ -457,24 +502,27 @@ async fn served(
             })
         })
         .unwrap_or_default();
-    let served: BTreeSet<Uuid> = asks::given_open(store, c, None)
+    let given: BTreeSet<Uuid> = asks::given_open(store, c, None)
         .await?
         .into_iter()
         .map(|ask| ask.id)
-        .chain(carried)
+        .filter(|id| !tied.contains(id))
         .collect();
-    let tied = served.len() == 1;
-    Ok(served.into_iter().map(|id| (id, tied)).collect())
+    let alone = tied.is_empty() && given.len() == 1;
+    Ok(tied
+        .into_iter()
+        .map(|id| (id, true))
+        .chain(given.into_iter().map(|id| (id, alone)))
+        .collect())
 }
 
-/// A request a running turn left waiting on a session it set to work
-/// ([`set_going`]).
+/// The work a call of a running turn set going ([`set_going`]): its
+/// session, and the requests it left waiting on it, each with whether that
+/// work is for it alone ([`served`]).
 #[derive(Debug, Clone)]
 pub(crate) struct Working {
-    ask: Uuid,
     session: String,
-    /// Whether that work is for it alone ([`served`]).
-    tied: bool,
+    asks: Vec<(Uuid, bool)>,
 }
 
 /// Lets go of the work a turn set going for requests it never served
@@ -484,8 +532,14 @@ pub(crate) async fn unserved(store: &dyn BossStore, unserved: &[Working]) -> Res
         return Ok(());
     }
     let now = store.now().await?;
-    for (id, sessions) in by_ask(unserved.iter().map(|w| (w.ask, &w.session))) {
-        rewaited(store, id, |ask| unworked(ask, &sessions, now)).await?;
+    let work = unserved
+        .iter()
+        .flat_map(|w| w.asks.iter().map(move |(ask, _)| (*ask, &w.session)));
+    for (id, sessions) in by_ask(work) {
+        logged(
+            id,
+            rewaited(store, id, |ask| unworked(ask, &sessions, now)).await,
+        );
     }
     Ok(())
 }
@@ -511,7 +565,7 @@ pub(crate) struct Released {
 
 /// Ends, for the turn given `given` as `give`, in the order they came, the
 /// work of each session whose end they tell, for each open request of
-/// `c`'s family set it.
+/// `c`'s family set it: those it ended, though one could not be.
 pub(crate) async fn work_ended(
     store: &dyn BossStore,
     c: &Conversation,
@@ -539,7 +593,8 @@ pub(crate) async fn work_ended(
     let mut released = Vec::new();
     for (session, n) in &ends {
         for &ask in &asks {
-            let Some((was, now)) = rewaited(store, ask, |i| heard(i, session, n)).await? else {
+            let changed = rewaited(store, ask, |i| heard(i, session, n)).await;
+            let Some((was, now)) = logged(ask, changed).flatten() else {
                 continue;
             };
             let ended = now
@@ -562,14 +617,23 @@ pub(crate) async fn work_ended(
     Ok(released)
 }
 
-/// Notes what a word told the person by `c`'s running turn, once it
-/// reached them, does for the person's requests: `said`, its text, the
-/// event it reports, and whether it finishes what they asked, to `asks`,
-/// or, naming none, a helper's own and those the turn was given in their
-/// words where it was told, `place`. Saying more than to hold on, it
-/// replies to them; saying what work came to, it answers them, but for
-/// those it only replies to while it is `about` something, and tells what
-/// the ended work of the session it is about came to.
+/// Whether a word to the person, `text`, of the event `kind`, finishing
+/// what they asked when `done`, tells them what work came to: more than to
+/// hold them off, as an answer, a finish or a problem.
+pub(crate) fn tells_outcome(text: &str, kind: Option<EventKind>, done: bool) -> bool {
+    !crate::quick_reply::holds_off(text)
+        && (done || matches!(kind, None | Some(EventKind::Finished | EventKind::Problem)))
+}
+
+/// Notes what a word for the person by `c`'s running turn, once it was
+/// sent them or kept to reach them, does for the person's requests:
+/// `said`, its text, the event it reports, and whether it finishes what
+/// they asked, to `asks`, or, naming none, a helper's own and those the
+/// turn was given in their words where it was told, `place`. Saying more
+/// than to hold on, it replies to them; telling what work came to
+/// ([`tells_outcome`]), it answers them, but for those it only replies to
+/// while it is `about` something, and tells what the ended work of the
+/// session it is about came to.
 pub(crate) async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -584,7 +648,7 @@ pub(crate) async fn told(
     if crate::quick_reply::holds_off(text) {
         return;
     }
-    let outcome = done || matches!(kind, None | Some(EventKind::Finished | EventKind::Problem));
+    let outcome = tells_outcome(text, kind, done);
     let noted = async {
         let replied = match asks.is_empty() {
             false => asks.to_vec(),
@@ -616,7 +680,7 @@ pub(crate) async fn told(
                 .collect();
             let told = [session];
             for ask in of {
-                rewaited(store, ask, |i| told_of(i, &told)).await?;
+                logged(ask, rewaited(store, ask, |i| told_of(i, &told)).await);
             }
         }
         eyre::Ok(())
@@ -638,17 +702,18 @@ fn by_ask<'a>(work: impl Iterator<Item = (Uuid, &'a String)>) -> BTreeMap<Uuid, 
 /// turn it was released for answered as its last work ended, or whose
 /// every session's outcome the person was told, to be closed as replied,
 /// which it gives; the rest back to the boss in their time, still owed
-/// their answer.
+/// their answer. One that can't be read or changed is let be, to come back
+/// when it was due.
 pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Result<Vec<WorkItem>> {
     let answered = released.iter().filter(|r| r.answered);
     for (ask, sessions) in by_ask(answered.map(|r| (r.ask, &r.session))) {
-        rewaited(store, ask, |i| told_of(i, &sessions)).await?;
+        logged(ask, rewaited(store, ask, |i| told_of(i, &sessions)).await);
     }
     let now = store.now().await?;
     let ended: BTreeSet<Uuid> = released.iter().filter(|r| r.all).map(|r| r.ask).collect();
     let mut closing = Vec::new();
     for id in ended {
-        let Some(ask) = store.item(id).await?.filter(stalled) else {
+        let Some(ask) = logged(id, store.item(id).await).flatten().filter(stalled) else {
             continue;
         };
         let told = released.iter().any(|r| r.ask == id && r.all && r.answered)
@@ -656,9 +721,7 @@ pub(crate) async fn settle(store: &dyn BossStore, released: &[Released]) -> Resu
         match told {
             true => closing.push(ask),
             false => {
-                store
-                    .carry(ask.id, ask.carry_at, owed_at(&ask, now))
-                    .await?;
+                logged(id, store.carry(id, ask.carry_at, owed_at(&ask, now)).await);
             }
         }
     }
@@ -675,15 +738,16 @@ pub(crate) async fn unrelease(store: &dyn BossStore, released: &[Released]) -> R
         by
     });
     for (ask, ended) in by {
-        rewaited(store, ask, |i| unended(i, &ended)).await?;
+        logged(ask, rewaited(store, ask, |i| unended(i, &ended)).await);
     }
     Ok(())
 }
 
 /// Brings `item`, a request waiting on its work and due now, back to the
-/// boss at `now`, unless `at_work` finds any of its sessions whose work
-/// goes on still at work: then it is due again after the longest wait
-/// between times back.
+/// boss, unless `at_work` finds any of its sessions whose work goes on
+/// still at work while that work has run less than [`WORK_RUNS_MAX`]: then
+/// it is due again after the longest wait between times back, by that at
+/// the latest.
 pub(crate) async fn come_due<F, Fut>(
     store: &dyn BossStore,
     item: &WorkItem,
@@ -693,23 +757,29 @@ where
     F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = Option<bool>>,
 {
-    let going: Vec<String> = item
-        .work
-        .iter()
-        .filter(|w| w.ended.is_none())
-        .map(|w| w.session.clone())
-        .collect();
-    let on = !going.is_empty() && at_work(going).await == Some(true);
     let now = store.now().await?;
+    let going: Vec<&Waited> = item.work.iter().filter(|w| w.ended.is_none()).collect();
+    let runs_to = going
+        .iter()
+        .map(|w| w.since + WORK_RUNS_MAX)
+        .min()
+        .filter(|at| *at > now);
+    let put_off = match runs_to {
+        Some(at) => {
+            let sessions = going.iter().map(|w| w.session.clone()).collect();
+            (at_work(sessions).await == Some(true)).then_some(at)
+        }
+        None => None,
+    };
     let due_at = item.due_at;
     rewaited(store, item.id, |ask| {
-        (work_waited(ask) && ask.due_at == due_at).then(|| match on {
-            true => WorkWait {
-                due_at: Some(now + carry_wait(CARRIES_MAX)),
+        (work_waited(ask) && ask.due_at == due_at).then(|| match put_off {
+            Some(at) => WorkWait {
+                due_at: Some((now + carry_wait(CARRIES_MAX)).min(at)),
                 due_told_at: None,
                 ..ask.work_wait()
             },
-            false => WorkWait {
+            None => WorkWait {
                 waits_on: None,
                 due_at: None,
                 due_told_at: None,
@@ -798,6 +868,23 @@ mod tests {
             None,
             "a start two share names neither"
         );
+    }
+
+    #[test]
+    fn work_a_call_sets_going_counts_from_before_it_is_sent_but_a_restarts() {
+        for tool in [
+            "crew.nudge",
+            "crew.ask_session",
+            "crew.resume",
+            "crew.start_session",
+        ] {
+            assert!(counts_before(tool), "{tool}");
+        }
+        assert!(
+            !counts_before("crew.restart"),
+            "the turn it cuts ends as it goes"
+        );
+        assert!(!counts_before("crew.approve"), "it sets nothing going");
     }
 
     #[test]

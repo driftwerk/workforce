@@ -630,6 +630,7 @@ fn item(id: u128, parent: Option<u128>, state: ItemState, holder: Holder) -> Wor
         carry_at: None,
         replied_at: None,
         work: Vec::new(),
+        work_rev: 0,
         created_at: t0(),
         updated_at: t0(),
         done_at: None,

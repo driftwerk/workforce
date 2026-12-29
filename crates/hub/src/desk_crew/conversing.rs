@@ -25,7 +25,7 @@ use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
 use self::cards::MadeIn;
-use super::actions::{Action, Gate, Handout, Target};
+use super::actions::{Action, Gate, Handout, Performed, Target};
 use super::assignments::Order;
 use super::read_only::read_only_in;
 use super::refusal::{Refusal, Refused};
@@ -106,29 +106,23 @@ pub(crate) enum Doing {
 pub(crate) enum Outcome {
     /// Done, said as Desk said it.
     Done(Value),
-    /// A message on a session's line, as its row stands now, and what it
-    /// waits on when it isn't in yet.
+    /// A message on a session's line, as its row stands now, what it
+    /// waits on when it isn't in yet, and whether it goes in only once the
+    /// turn its session is in ends ([`behind`]).
     Line {
         session: String,
         message: Box<LineMessage>,
         waits: Option<Wait>,
         urgent: bool,
+        behind: bool,
     },
 }
 
 impl Outcome {
     /// Whether it is a message that goes in only once the turn its session
-    /// is in ends ([`behind`]).
+    /// is in ends.
     pub(crate) fn behind(&self) -> bool {
-        match self {
-            Self::Line {
-                message,
-                waits,
-                urgent,
-                ..
-            } => behind(message.delivery, *waits, *urgent),
-            Self::Done(_) => false,
-        }
+        matches!(self, Self::Line { behind: true, .. })
     }
 }
 
@@ -623,6 +617,7 @@ impl CrewHub {
                         message,
                         waits,
                         urgent,
+                        ..
                     } => delivered(&session, &message, waits, urgent)
                         .map(|said| json!({ "delivery": message.delivery.as_str(), "said": said }))
                         .map_err(Refused::other),
@@ -764,6 +759,7 @@ impl CrewHub {
                 order,
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
+                let since = self.work_since(tool).await;
                 let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await;
                 let started = done.as_ref().map_or_else(|r| r.started, |p| p.started);
                 if let (Some(started), Some(bosses)) = (started, self.bosses()) {
@@ -779,12 +775,12 @@ impl CrewHub {
                     Ok(done) => done,
                     Err(refused) => {
                         let going = started.and_then(|s| Going::of(&s.to_string(), None, true));
-                        self.set_going(c, going).await;
+                        self.set_going(c, going.map(|g| g.since(since))).await;
                         return Err(refused);
                     }
                 };
                 let outcome = self
-                    .sent_line(&prepared.action, done.line, order.urgent)
+                    .sent_line(&prepared.action, &done, order.urgent)
                     .await
                     .unwrap_or_else(|| Outcome::Done(json!(done.said)));
                 let going = match started {
@@ -794,7 +790,7 @@ impl CrewHub {
                         .and_then(|s| Going::of(&s.to_string(), None, false))
                         .map(|going| going.behind(outcome.behind())),
                 };
-                self.set_going(c, going).await;
+                self.set_going(c, going.map(|g| g.since(since))).await;
                 Ok(outcome)
             }
             Doing::Machine {
@@ -804,6 +800,7 @@ impl CrewHub {
                 input,
             } => {
                 let ceiling = self.ceiling_now(agent, &b.oversight);
+                let since = self.work_since(tool).await;
                 let (sent, unheld) = self
                     .with_jobs_held(agent, machine, grant, tool, input.clone(), &ceiling)
                     .await
@@ -825,8 +822,8 @@ impl CrewHub {
                             self.follow_machine_close(machine, agent, input, &answer.body);
                         }
                         let on = Some(machine.as_str());
-                        self.set_going(c, Going::by_call(tool, input, &answer.body, on))
-                            .await;
+                        let going = Going::by_call(tool, input, &answer.body, on);
+                        self.set_going(c, going.map(|g| g.since(since))).await;
                         Ok(Outcome::Done(json!(said)))
                     }
                     super::served::ServedStatus::Refused => {
@@ -856,6 +853,13 @@ impl CrewHub {
                 Ok(Outcome::Done(done))
             }
         }
+    }
+
+    /// When the work a call of crew tool `tool` sets going counts from, read
+    /// before it is sent ([`waits::counts_before`]): none for any other.
+    async fn work_since(&self, tool: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let bosses = self.bosses().filter(|_| waits::counts_before(tool))?;
+        bosses.store.now().await.ok()
     }
 
     /// Leaves the person's requests of `c` that `going` serves waiting on
@@ -920,39 +924,49 @@ impl CrewHub {
         by
     }
 
-    /// Line message `id` to session `s`, as its row stands now.
-    async fn line_outcome(&self, s: Uuid, id: Uuid, urgent: bool) -> Outcome {
+    /// Line message `id` to session `s`, as its row stands now, `steered`
+    /// into its running turn or not.
+    async fn line_outcome(&self, s: Uuid, id: Uuid, urgent: bool, steered: bool) -> Outcome {
         let session = self.session_name(s);
         match self.desk.store().line_message(id).await {
-            Ok(Some(row)) => Outcome::Line {
-                waits: match row.waits() {
+            Ok(Some(row)) => {
+                let waits = match row.waits() {
                     true => self.desk.line_waits(&row).await,
                     false => None,
-                },
-                session,
-                message: Box::new(row),
-                urgent,
-            },
+                };
+                let in_turn = self
+                    .desk
+                    .view(s)
+                    .is_ok_and(|v| v.state.busy() || v.pending.is_some());
+                Outcome::Line {
+                    behind: behind(row.delivery, waits, in_turn, steered),
+                    waits,
+                    session,
+                    message: Box::new(row),
+                    urgent,
+                }
+            }
             _ => Outcome::Done(json!(format!("told {session}"))),
         }
     }
 
-    /// The line message `line` that `action` sent a session, as its row
-    /// stands now ([`Self::line_outcome`]).
+    /// The line message that `action`, `done`, sent a session, as its row
+    /// stands now ([`Self::line_outcome`]): none when it sent none, as a
+    /// resume or a restart, which start a turn of their own, never do.
     pub(crate) async fn sent_line(
         &self,
         action: &Action,
-        line: Option<Uuid>,
+        done: &Performed,
         urgent: bool,
     ) -> Option<Outcome> {
-        match (action, line) {
+        match (action, done.line) {
             (
                 Action::Nudge {
                     to: Target::Session(s),
                     ..
                 },
                 Some(id),
-            ) => Some(self.line_outcome(*s, id, urgent).await),
+            ) => Some(self.line_outcome(*s, id, urgent, done.steered).await),
             _ => None,
         }
     }
@@ -1229,10 +1243,10 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
             UNTOLD.to_string()
         })?;
+        waits::told(store, c, (text, kind, done), &named, place, about).await;
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
-        waits::told(store, c, (text, kind, done), &named, place, about).await;
         let told = match thread {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
@@ -1324,8 +1338,8 @@ impl CrewHub {
             )
             .await?;
         }
-        let said = match posted {
-            true => "Told the person already, under their message.".to_string(),
+        let sent = match posted {
+            true => Ok("Told the person already, under their message.".to_string()),
             false => {
                 let word = Word {
                     text: text.to_string(),
@@ -1365,15 +1379,24 @@ impl CrewHub {
                     tracing::warn!(error = %format!("{e:#}"), "a helper's post to the person failed");
                     UNTOLD.to_string()
                 })?;
-                if let Some(unsent) = delivered.unsent(tz) {
-                    return Ok(deliver::unsent_answer(unsent));
+                match delivered.unsent(tz) {
+                    Some(unsent) => Err(unsent),
+                    None => {
+                        let slack = slack::post(self, &main, slack::Post::Text(text)).await;
+                        Ok(slack::said_with(
+                            "Told the person, under their message.",
+                            slack,
+                        ))
+                    }
                 }
-                let slack = slack::post(self, &main, slack::Post::Text(text)).await;
-                slack::said_with("Told the person, under their message.", slack)
             }
         };
         let answered: Vec<Uuid> = answers.iter().map(|a| a.id).collect();
         waits::told(store, &c, (text, kind, done), &answered, None, about).await;
+        let said = match sent {
+            Ok(said) => said,
+            Err(unsent) => return Ok(deliver::unsent_answer(unsent)),
+        };
         let said = match helpers::answered(bosses, &c, &answers, done, text).await {
             Ok(closed) if !closed.is_empty() => {
                 format!("{said} Closed as answered: ask {}.", closed.join(", "))
@@ -1792,15 +1815,23 @@ fn about(action: &Action) -> Vec<String> {
     session.into_iter().chain(ticket).chain(handed).collect()
 }
 
-/// Whether a line message gone as `delivery`, waiting on `waits`, goes in
-/// only once the turn its session is in now ends: queued behind it, or
-/// behind an earlier message, or a dialog, of that turn.
-pub(crate) fn behind(delivery: Delivery, waits: Option<Wait>, urgent: bool) -> bool {
+/// Whether a line message gone as `delivery`, waiting on `waits`, to a
+/// session `in_turn` or not, goes in only once a turn it isn't in ends:
+/// queued while that session's turn runs, unless it was `steered` into it
+/// or that turn takes it with a call, or queued behind an earlier message,
+/// which starts a turn of its own.
+pub(crate) fn behind(
+    delivery: Delivery,
+    waits: Option<Wait>,
+    in_turn: bool,
+    steered: bool,
+) -> bool {
     delivery == Delivery::Queued
+        && !steered
         && match waits {
-            Some(Wait::Dialog | Wait::Behind) => true,
-            Some(Wait::Working) => !urgent,
-            _ => false,
+            Some(Wait::NextCall | Wait::Awaited) => false,
+            Some(Wait::Behind) => true,
+            _ => in_turn,
         }
 }
 

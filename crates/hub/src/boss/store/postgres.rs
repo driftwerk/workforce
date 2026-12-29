@@ -661,6 +661,7 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         carry_at: row.try_get("carry_at")?,
         replied_at: row.try_get("replied_at")?,
         work: serde_json::from_value(row.try_get("work_sessions")?)?,
+        work_rev: row.try_get("work_rev")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
@@ -2547,17 +2548,17 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
-        let was_work = serde_json::to_value(&was.work)?;
         let to_work = serde_json::to_value(&to.work)?;
         self.changed(
             &format!(
                 "UPDATE work_items SET waits_on = $8, due_at = $9, due_told_at = $10, \
-                     carry_at = $11, work_sessions = $12, updated_at = now() \
+                     carry_at = $11, work_sessions = $12, work_rev = work_rev + 1, \
+                     updated_at = now() \
                  WHERE id = $1 AND state = $2 AND holder = $3 AND {OPEN_ITEM} \
                      AND watch IS NOT DISTINCT FROM $4 \
                      AND waits_on IS NOT DISTINCT FROM $5 AND due_at IS NOT DISTINCT FROM $6 \
                      AND due_told_at IS NOT DISTINCT FROM $7 \
-                     AND carry_at IS NOT DISTINCT FROM $13 AND work_sessions = $14"
+                     AND carry_at IS NOT DISTINCT FROM $13 AND work_rev = $14"
             ),
             &[
                 &was.id,
@@ -2573,7 +2574,29 @@ impl BossStore for PostgresBossStore {
                 &to.carry_at,
                 &to_work,
                 &was.carry_at,
-                &was_work,
+                &was.work_rev,
+            ],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET state = $5, evidence = $6, done_at = $7, updated_at = now() \
+                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $3 \
+                     AND {OPEN_ITEM} AND waits_on IS NOT DISTINCT FROM $4 AND work_rev = $8"
+            ),
+            &[
+                &was.id,
+                &was.conversation,
+                &was.held_by,
+                &was.waits_on,
+                &ItemState::Done.as_str(),
+                &evidence,
+                &at,
+                &was.work_rev,
             ],
         )
         .await
@@ -2645,7 +2668,8 @@ impl BossStore for PostgresBossStore {
         let Some(taken) = tx
             .query_opt(
                 "UPDATE work_items SET carry_at = NULL, carries = carries + $3, \
-                     work_sessions = CASE WHEN $3 = 1 THEN '[]'::jsonb ELSE work_sessions END \
+                     work_sessions = CASE WHEN $3 = 1 THEN '[]'::jsonb ELSE work_sessions END, \
+                     work_rev = work_rev + $3 \
                  WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )

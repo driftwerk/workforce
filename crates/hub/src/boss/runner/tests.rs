@@ -1451,6 +1451,25 @@ pub(super) async fn the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_
     );
 }
 
+/// DW-1302 §7.2: the end of a request's work heard by a turn that ran and
+/// failed goes on as it was, to be heard again by the next.
+pub(super) async fn the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Failed]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let (ask, session, due) = at_work_for(store.as_ref(), &c).await;
+    turn_ended(store.as_ref(), &c, &session).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "a turn ran, and failed");
+    assert!(
+        going_on(store.as_ref(), ask, due).await,
+        "heard by a failed turn: going on as it was"
+    );
+}
+
 /// DW-1302 §7.2: the end of a request's work given a running turn of a
 /// main with no Watch as a follow-up it never takes goes on as it was.
 pub(super) async fn the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_on(
@@ -3234,6 +3253,7 @@ contract!(
     an_ask_that_spans_turns_is_finished_without_the_person_repeating_it,
     the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_is_kept,
     the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_on,
+    the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on,
     an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
     a_hub_stopped_as_it_gives_up_on_an_ask_tells_the_person_once,
     an_ask_given_up_on_is_told_once_the_person_can_be,

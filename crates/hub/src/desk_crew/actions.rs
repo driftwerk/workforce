@@ -2190,6 +2190,7 @@ impl CrewHub {
         Ok(Performed {
             said: with_notes(said, &notes),
             line: done.line.map(|(id, _)| id),
+            steered: done.steered,
             started: done.started,
         })
     }
@@ -2441,6 +2442,13 @@ impl CrewHub {
                         .await
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
+                        done.steered = matches!(
+                            rushed,
+                            Some(
+                                workforce_desk::line::Rushed::Steered
+                                    | workforce_desk::line::Rushed::SaidIn
+                            )
+                        );
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "told", &told, rushed, order.conversing)
@@ -3798,6 +3806,8 @@ impl CrewHub {
 pub(crate) struct Performed {
     pub said: String,
     pub line: Option<Uuid>,
+    /// Its line message was taken into its session's running turn.
+    pub steered: bool,
     /// The session it started.
     pub started: Option<Uuid>,
 }
@@ -3807,6 +3817,7 @@ impl Performed {
         Self {
             said,
             line: None,
+            steered: false,
             started: None,
         }
     }

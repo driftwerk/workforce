@@ -109,6 +109,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpe
                 carry_at: None,
                 replied_at: None,
                 work: Vec::new(),
+                work_rev: 0,
                 created_at: now,
                 updated_at: now,
                 done_at: None,

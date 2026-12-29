@@ -1455,7 +1455,7 @@ impl CrewHub {
                             .await
                             .map_err(String::from)?;
                         let behind = self
-                            .sent_line(&action, done.line, order.urgent)
+                            .sent_line(&action, &done, order.urgent)
                             .await
                             .is_some_and(|line| line.behind());
                         (done.said, None, behind)

@@ -2045,6 +2045,7 @@ impl BossStore for MemoryBossStore {
                 .parent
                 .map_or(item.held_by, |parent| rows.items[&parent].held_by),
             work: Vec::new(),
+            work_rev: 0,
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
@@ -2082,6 +2083,7 @@ impl BossStore for MemoryBossStore {
             carry_at: kept.carry_at,
             replied_at: kept.replied_at,
             work: kept.work.clone(),
+            work_rev: kept.work_rev,
             created_at: kept.created_at,
             updated_at: Utc::now(),
             held_by: kept.held_by,
@@ -2206,6 +2208,7 @@ impl BossStore for MemoryBossStore {
                     && i.state == was.state
                     && i.holder == was.holder
                     && i.watch == was.watch
+                    && i.work_rev == was.work_rev
                     && i.work_wait() == was.work_wait()
             })
             .map(|i| {
@@ -2213,6 +2216,28 @@ impl BossStore for MemoryBossStore {
                     updated_at: Utc::now(),
                     ..i.with_wait(to.clone())
                 }
+            })
+            .is_some())
+    }
+
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&was.id)
+            .filter(|i| {
+                i.state.is_open()
+                    && i.conversation == was.conversation
+                    && i.held_by == was.held_by
+                    && i.waits_on == was.waits_on
+                    && i.work_rev == was.work_rev
+            })
+            .map(|i| {
+                i.state = ItemState::Done;
+                i.evidence = Some(evidence.into());
+                i.done_at = Some(at);
+                i.updated_at = Utc::now();
             })
             .is_some())
     }
@@ -2296,7 +2321,10 @@ impl BossStore for MemoryBossStore {
         if let Some(item) = rows.items.get_mut(&id) {
             item.carry_at = None;
             item.carries += i32::from(notice.is_some());
-            item.work.retain(|_| notice.is_none());
+            if notice.is_some() {
+                item.work.clear();
+                item.work_rev += 1;
+            }
         }
         Ok(seq)
     }

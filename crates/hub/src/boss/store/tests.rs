@@ -101,6 +101,7 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         carry_at: None,
         replied_at: None,
         work: Vec::new(),
+        work_rev: 0,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -3717,6 +3718,75 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+/// A request's work wait changes only from the read it was last changed
+/// to: a write, or a close, made from a read before that changes nothing,
+/// a jsonb read back as written or not; one made from it does.
+async fn rewaits(store: &dyn BossStore) {
+    let c = conversation(store, &unique("sam"), "main").await.id;
+    let ask = store.add_item(&item(c, "Rerun", 0)).await.unwrap();
+    let session = Uuid::new_v4().to_string();
+    let waiting = WorkWait {
+        waits_on: Some("the sessions at work for it".into()),
+        due_at: Some(exact(Utc::now() + minutes(60))),
+        due_told_at: None,
+        carry_at: None,
+        work: vec![Waited {
+            session: session.clone(),
+            since: exact(Utc::now()),
+            ended: None,
+            told: false,
+            behind: None,
+        }],
+    };
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let read = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (read.work_wait(), read.work_rev),
+        (waiting.clone(), ask.work_rev + 1)
+    );
+    let ended = WorkWait {
+        work: vec![Waited {
+            ended: Some("end:1".into()),
+            ..waiting.work[0].clone()
+        }],
+        ..waiting.clone()
+    };
+    assert!(
+        !store.rewait(&ask, &ended).await.unwrap(),
+        "a stale read changes nothing"
+    );
+    assert!(
+        !store
+            .close_item(&ask, "done", exact(Utc::now()))
+            .await
+            .unwrap(),
+        "nor closes it"
+    );
+    assert!(store.rewait(&read, &ended).await.unwrap());
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(store.rewait(&back, &waiting).await.unwrap());
+    assert!(
+        !store.rewait(&read, &ended).await.unwrap(),
+        "a read from before the last change is stale, though its wait reads alike"
+    );
+    let now = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.work_wait(), now.work_rev),
+        (waiting.clone(), read.work_rev + 2)
+    );
+    let at = exact(Utc::now());
+    assert!(store.close_item(&now, "done", at).await.unwrap());
+    let closed = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (closed.state, closed.evidence.as_deref(), closed.done_at),
+        (ItemState::Done, Some("done"), Some(at))
+    );
+    assert!(
+        !store.rewait(&closed, &waiting).await.unwrap(),
+        "a closed one waits on nothing"
+    );
+}
+
 /// An ask at Act fully is checked once while it is asked again within its
 /// window, the window running from its last ask; anew once that passed,
 /// or once pruned.
@@ -4767,7 +4837,8 @@ mod memory {
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
         work_names,
-        asks_checked
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test]
@@ -5120,7 +5191,8 @@ mod postgres {
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
         work_names,
-        asks_checked
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test(flavor = "multi_thread")]

@@ -395,6 +395,7 @@ pub(crate) fn blank(
         carry_at: None,
         replied_at: None,
         work: Vec::new(),
+        work_rev: 0,
         created_at,
         updated_at: now,
         done_at: None,

@@ -730,9 +730,11 @@ pub struct WorkItem {
     /// When the boss last replied to the person where they asked it, once
     /// it was on the list: the person's ask is answered only once it has.
     pub replied_at: Option<DateTime<Utc>>,
-    /// The sessions at work for it, kept by [`BossStore::work_for`] and the
-    /// calls after it alone.
+    /// The sessions at work for it, kept by [`BossStore::rewait`] alone.
     pub work: Vec<Waited>,
+    /// How many times its work wait was changed: a write of one read
+    /// before the last ([`BossStore::rewait`]) changes nothing.
+    pub work_rev: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
@@ -804,7 +806,7 @@ impl WorkItem {
         }
     }
 
-    /// As it is with `wait`.
+    /// As it is once its work wait is changed to `wait`.
     pub fn with_wait(&self, wait: WorkWait) -> Self {
         Self {
             waits_on: wait.waits_on,
@@ -812,6 +814,7 @@ impl WorkItem {
             due_told_at: wait.due_told_at,
             carry_at: wait.carry_at,
             work: wait.work,
+            work_rev: self.work_rev + 1,
             ..self.clone()
         }
     }
@@ -1473,6 +1476,10 @@ pub trait BossStore: Send + Sync {
     /// it was read as `was`, its state, holder or watch included; whether
     /// it was so, so of replicas changing it at once one does.
     async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool>;
+    /// Closes the open item `was` as done at `at`, shown by `evidence`,
+    /// unless its wait changed since it was read as `was`, or another
+    /// conversation of its family took it; whether it did.
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool>;
     /// Has the open item the boss holds, owed at `carry_at`, wait on the
     /// person for `waits_on`, come back no times yet and owed at no time:
     /// should it stall again, it comes back afresh. Whether it was still so.
