@@ -380,6 +380,8 @@ const ROUTES: &[Route] = &[
     never("PATCH", "/api/desk/memory/settings"),
     never("POST", "/api/desk/moves"),
     never("POST", "/api/desk/moves/preview"),
+    never("GET", "/api/desk/mutes"),
+    never("PUT", "/api/desk/mutes"),
     never("GET", "/api/desk/needs-you/sources"),
     never("PUT", "/api/desk/needs-you/sources/{from}"),
     never("GET", "/api/desk/notices"),

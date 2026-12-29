@@ -222,6 +222,9 @@ impl CrewHub {
         extras: Extras,
     ) -> Option<Delivered> {
         let (_, o) = self.overseer_named(boss)?;
+        if self.card_muted(item_id).await {
+            return self.hold_muted(boss, item_id, text, extras).await;
+        }
         if !self.runs_classic(boss) {
             let carded = Carded::Posted {
                 kind: DeliveryKind::Question,
@@ -309,6 +312,9 @@ impl CrewHub {
         text: String,
         extras: Extras,
     ) -> Option<Delivered> {
+        if self.card_muted(item_id).await {
+            return self.hold_muted(boss, item_id, text, extras).await;
+        }
         let (quiet, cap) = (self.quiet(), self.cap());
         let typing = self
             .dm_typing
@@ -382,9 +388,14 @@ impl CrewHub {
             }
             Some(posted)
         };
+        let mut hushed = false;
         if let Some(id) = card.item_id {
             match store.open_item(id).await {
-                Ok(Some(i)) if i.state == OpenState::Open => {}
+                // Its session muted since: it waits until that is over.
+                Ok(Some(i)) if i.state == OpenState::Open && self.item_muted(&i) => {
+                    return self.keep_muted(&card).await.then_some(false);
+                }
+                Ok(Some(i)) if i.state == OpenState::Open => hushed = self.item_hushed(&i),
                 Ok(_) => return done(false).await,
                 Err(e) => {
                     tracing::info!(error = %format!("{e:#}"), "a held needs-you's item couldn't be read: it goes");
@@ -402,6 +413,19 @@ impl CrewHub {
         if self.in_dm(&card.boss, &request) {
             // Posted before a restart cut it short.
             return done(true).await;
+        }
+        // Held by a mute, now over, before the person's update settings
+        // were asked: they say now whether it goes or waits for a roundup.
+        if kept && hushed && !self.runs_classic(&card.boss) {
+            let carded = Carded::Posted {
+                kind,
+                item: card.item_id,
+                text: card.text.clone(),
+                extras: Box::new(card.extras.clone()),
+            };
+            if self.card_waits(&card.boss, &carded).await.is_some() {
+                return done(false).await;
+            }
         }
         if self
             .deliver_card(
@@ -512,6 +536,12 @@ impl CrewHub {
         let delivery = crate::desk_surface::Delivery {
             request_id: request,
             notification: ride.as_ref().map(|r| r.shown.clone()),
+            // A mute held it back: it is there to read, and Desk doesn't
+            // notify them of each now that the mute is over.
+            stamp: self
+                .card_hushed(item)
+                .await
+                .then_some(crate::desk_surface::Stamp::MUTED),
             ..crate::desk_surface::Delivery::text(kind, text.to_string())
         };
         // Its buttons kept first: the person's Desk reads the card whole
@@ -670,7 +700,7 @@ impl CrewHub {
         let waiting: Vec<&OpenItem> = open
             .iter()
             .filter(asks)
-            .filter(|i| i.state == OpenState::Open)
+            .filter(|i| i.state == OpenState::Open && !self.item_muted(i))
             .filter(|i| {
                 i.session
                     .is_none_or(|s| !self.person_in_for(s, i.opened_at, gap))
@@ -679,7 +709,7 @@ impl CrewHub {
         let parked: Vec<ParkedItem> = open
             .iter()
             .filter(asks)
-            .filter(|i| i.state == OpenState::Parked)
+            .filter(|i| i.state == OpenState::Parked && !self.item_muted(i))
             .map(|i| ParkedItem {
                 item_id: i.id.to_string(),
                 text: i.text.clone(),

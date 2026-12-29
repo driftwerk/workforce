@@ -119,11 +119,14 @@ impl CrewHub {
             .await
             .map(|c| nudge_step(item, loudness_of(sources, &item.dedupe_key), &c, &tz, now))
             .unwrap_or_default();
-        let popped = step.pops && self.nudge_popup(item, now).await;
+        // Muted, its nudge neither comes nor counts: the next is planned as
+        // ever, so none is owed all at once when the mute is over.
+        let muted = self.item_muted(item);
+        let popped = step.pops && !muted && self.nudge_popup(item, now).await;
         if let Err(e) = self
             .desk
             .store()
-            .item_nudged(item.id, item.nudges, step.counted, step.next, now)
+            .item_nudged(item.id, item.nudges, step.counted && !muted, step.next, now)
             .await
         {
             tracing::warn!(item = %item.id, error = %format!("{e:#}"), "an item's nudge wasn't kept: its lease lets the next look take it");

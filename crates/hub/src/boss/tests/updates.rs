@@ -1240,6 +1240,54 @@ async fn the_person_moves_where_asks_open_by_their_word_and_only_theirs() {
     .await;
 }
 
+/// A boss conversation mutes a session, or turns it back on, on the
+/// person's own word, and only then.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_mutes_a_session_by_their_word_and_only_theirs() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let s = new_session(&hub.d, dir.path(), "acme-web").await;
+        let c = hub.conversation().await;
+        let watch = hub.watch().await;
+        let done = async |id: Uuid| {
+            eventually("its turn is done", async || {
+                let rows = kept.inbox(id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            })
+            .await
+        };
+        let mute_it = json!({ "of": "mutes", "session_id": s.id, "for": "hour" });
+
+        let idle = "A job of yours finished";
+        hub.calls(idle, "crew.preferences", mute_it.clone()).await;
+        hub.tell(&watch, NoticeKind::TurnEnd, idle).await;
+        done(watch.id).await;
+        assert!(hub.d.muted(s.id).is_none(), "never on a session's word");
+        assert!(hub
+            .sent()
+            .await
+            .iter()
+            .any(|b| b.contains("Only the person")));
+
+        let asked = "Stop telling me about acme-web for an hour";
+        hub.calls(asked, "crew.preferences", mute_it).await;
+        hub.tell(&c, NoticeKind::Person, asked).await;
+        done(c.id).await;
+        assert!(
+            hub.d.muted(s.id).unwrap().until.is_some(),
+            "theirs: at once"
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_in_desk_is_kept_in_the_bosss_config_any_row_left_goes_and_the_boss_is_told() {
     use crate::boss::store::SetBy;

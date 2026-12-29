@@ -600,6 +600,13 @@ fn session_drafts(
                 ),
                 Happened::PersonSaid(_) => return None,
             };
+            let text = match &view.muted {
+                Some(m) => format!(
+                    "{text}\n{}",
+                    crate::desk_crew::mutes::told(&m.until_words(view.updated_at, &tz))
+                ),
+                None => text,
+            };
             Some(Draft {
                 kind,
                 about: Some(about_session(view.id)),

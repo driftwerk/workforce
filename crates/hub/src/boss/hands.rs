@@ -651,7 +651,7 @@ impl Hands for HubHands {
             .await?
             .into_iter()
             .filter(OpenItem::waits_on_answer)
-            .filter(|i| i.said() && i.state == OpenState::Open)
+            .filter(|i| i.said() && i.state == OpenState::Open && !crew.item_muted(i))
             .collect();
         Ok(Beside {
             waiting,

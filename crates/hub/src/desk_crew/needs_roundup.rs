@@ -37,6 +37,7 @@ fn roundup_open(
         items
             .iter()
             .filter(|i| i.boss == boss && loudness_of(sources, &i.dedupe_key) != Route::Ask)
+            .filter(|i| !crew.item_muted(i))
             .filter_map(|i| crew.needs_shown(i, now))
             .filter(|n| n.state == NeedsState::Open)
             .collect(),

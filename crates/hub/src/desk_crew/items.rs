@@ -680,6 +680,12 @@ impl CrewHub {
             Some(s) => Some(workforce_desk::preference::PrefScope::parse(&s)?.text()),
             None => None,
         };
+        if let Some(why) = session.and_then(|s| self.muted_words(s)) {
+            return Ok(json!(format!(
+                "Not asked: {why} Its row says it waits. Ask it again once they turn it back on, \
+                 if it still needs them."
+            )));
+        }
         // The person is in that session themselves: it's theirs.
         if let Some(s) = session {
             // Only while they are at it (the wheel's hold): a later ask is
@@ -2727,8 +2733,14 @@ impl CrewHub {
         };
         self.desk.set_asked_of_you(asks_of_sessions(&items));
         let sources = self.needs_sources_now().await;
-        self.resurface(&items, &sources).await;
-        self.remind_waiting(&items, &sources).await;
+        // What is about a session the person muted isn't said again.
+        let heard: Vec<OpenItem> = items
+            .iter()
+            .filter(|i| !self.item_muted(i))
+            .cloned()
+            .collect();
+        self.resurface(&heard, &sources).await;
+        self.remind_waiting(&heard, &sources).await;
         self.look_at_rechecks(&items).await;
         self.chase_owed().await;
         self.post_held_questions().await;
@@ -2783,6 +2795,11 @@ pub(super) fn items_loop(
                                 Err(e) => tracing::warn!(error = %e, "closing a question's open item failed"),
                             }
                         }
+                    }
+                    // Muted, a session's popups go and it leaves their list;
+                    // turned back on, it is listed again.
+                    Ok(DeskEvent::Setting { key }) if key == workforce_desk::mutes::CHANGED => {
+                        crew.needs_moved().await;
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,

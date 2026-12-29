@@ -138,6 +138,9 @@ mod memory_recall;
 mod model_tests;
 mod modes;
 mod moves;
+mod mutes;
+#[cfg(test)]
+mod mutes_tests;
 mod session_account;
 #[cfg(test)]
 mod session_account_tests;
@@ -861,6 +864,8 @@ fn answerer(by: Option<&By>) -> Answerer {
 
 #[derive(Default)]
 struct State {
+    /// What the person muted ([`crate::mutes`]).
+    mutes: crate::mutes::Mutes,
     /// What Desk last saw inside each working session ([`sight`]).
     sight: HashMap<Uuid, sight::Sample>,
     /// The permission mode each Claude Code session last said it runs in
@@ -1392,6 +1397,8 @@ struct Inner {
     memory_choices: Mutex<crate::memory::MemoryChoices>,
     /// One change of those choices at a time: written, then cached.
     memory_choose: tokio::sync::Mutex<()>,
+    /// One change of what the person muted at a time.
+    mute_write: tokio::sync::Mutex<()>,
     /// The colours Desk draws its terminals in, which their colour queries
     /// are answered from ([`crate::vt::Palette`]).
     palette: crate::vt::Palette,
@@ -2264,6 +2271,7 @@ impl Desk {
             voiced: Default::default(),
             memory_choices: Default::default(),
             memory_choose: Default::default(),
+            mute_write: Default::default(),
             palette,
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),
@@ -2363,6 +2371,8 @@ impl Desk {
         desk.grants_load().await;
         desk.lineage_load().await;
         desk.memory_choices_load().await;
+        // Before anything is said of a session: a muted one stays quiet.
+        desk.mutes_load().await;
         tokio::spawn(persist_loop(store, floor.turns, persist_rx));
         tokio::spawn(desk.clone().read_engines());
         tokio::spawn(desk.clone().look_for_sign_ins());
@@ -2860,6 +2870,7 @@ impl Desk {
         view.waits_on_you = Self::waits_on_you(state, &view);
         view.boss_has = Self::boss_has(state, &view);
         view.waits = Self::waits_in(state, r.id);
+        view.muted = state.mutes.of(r.id, &r.cwd, Utc::now());
         view.untrusted = live
             .filter(|l| l.untrusted && r.state == SessionState::Starting)
             .map(|_| dialogs::untrusted_words(&r.cwd));

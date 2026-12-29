@@ -234,6 +234,19 @@ impl DeskStore {
         Ok(n == 1)
     }
 
+    /// Puts held card `id` off until `by`, no caller holding it: whether it
+    /// was kept to be.
+    pub async fn card_put_off(&self, id: Uuid, by: DateTime<Utc>) -> Result<bool> {
+        let client = self.pool().get().await?;
+        let n = client
+            .execute(
+                "UPDATE boss_held_cards SET post_by = $2, claimed_until = NULL WHERE id = $1",
+                &[&id, &by],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     /// The open items `boss`'s held cards put to the person: a roundup
     /// leaves them to their cards, which come with its buttons.
     pub async fn cards_held_items(&self, boss: &str) -> Result<Vec<Uuid>> {

@@ -435,6 +435,8 @@ impl CrewHub {
             .collect();
         let open: Vec<OpenItem> = all_open
             .iter()
+            // Nor of a session they muted.
+            .filter(|i| !self.item_muted(i))
             // The person in that session now: theirs, nothing said of it,
             // nor counted as said again.
             .filter(|i| {

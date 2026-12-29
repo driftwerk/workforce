@@ -1079,6 +1079,15 @@ impl CrewHub {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
         let answers = heard || !named.is_empty() || answer.is_some();
+        if let (false, Some(about)) = (answers, about) {
+            // News of a session they muted: theirs only when they ask.
+            let muted = deliver::session_about(store, c, about)
+                .await?
+                .and_then(|s| self.muted_words(s));
+            if let Some(why) = muted {
+                return Err(format!("Not told: {why}"));
+            }
+        }
         let target = person::told_in(c, thread.clone());
         let posted = match answer {
             Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
