@@ -7273,6 +7273,26 @@ async fn desk_moves_on_an_answer_with_no_windows_and_repeats_its_check_less_ofte
                 d.0.state.lock().verified.clear();
             }
         }
+        // A call that went unanswered after many that served is the first of
+        // its own: left out for 10 minutes, not for hours.
+        let raw = super::identities::Raw::Account(quiet);
+        d.0.state.lock().told_nothing.get_mut(&raw).unwrap().times = 9;
+        *d.0.probe_wait.lock() = Duration::ZERO;
+        let read = d.read_claude(Some(quiet), super::failover::Probing::Move);
+        read.await.unwrap();
+        {
+            let st = d.0.state.lock();
+            let now = chrono::Utc::now();
+            let mins = chrono::Duration::minutes;
+            assert!(Desk::unchecked_at(&st, Some(quiet), now + mins(9)));
+            assert!(!Desk::unchecked_at(&st, Some(quiet), now + mins(11)));
+        }
+        *d.0.probe_wait.lock() = super::failover::PROBE_WAIT;
+        d.0.state.lock().verified.clear();
+        d.verify_login(Engine::Claude, Some(quiet), super::MayCost::No)
+            .await
+            .unwrap();
+        assert!(stands(1));
         // At its limit since: it stands no longer, nor once it is read.
         stopped_with_no_reset_said(&d, quiet);
         assert!(!stands(1));
@@ -7324,6 +7344,13 @@ async fn signing_this_computers_claude_code_in_again_as_who_it_was_starts_its_re
         // Signed in again inside a session.
         d.signed_in_inside(Uuid::new_v4()).await;
         assert!(due());
+        {
+            // As it falls due, no sooner than before the sign-in.
+            let st = d.0.state.lock();
+            let now = chrono::Utc::now();
+            assert!(!Desk::read_due(&st, ReadOf::Claude(None), now));
+        }
+        d.0.state.lock().usage_tries.clear();
         d.check_usage(None).await;
         assert_eq!(probes_on_own(dir.path()), 2);
         assert!(!due());
@@ -7333,6 +7360,36 @@ async fn signing_this_computers_claude_code_in_again_as_who_it_was_starts_its_re
             d.read_engine_now(Engine::Claude).await;
         }
         assert!(due());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_check_that_fails_after_an_old_wait_is_over_leaves_the_login_out_again() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let broken = paste(&d, "Broken", BROKEN, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        // It didn't answer an hour ago, and prints an error now.
+        d.0.state.lock().told_nothing.insert(
+            super::identities::Raw::Account(broken),
+            super::failover::Untaught {
+                at: chrono::Utc::now() - chrono::Duration::hours(1),
+                times: 1,
+                served: false,
+                for_move: true,
+            },
+        );
+        assert!(!Desk::unchecked_now(&d.0.state.lock(), Some(broken)));
+        assert!(d.switch_account(a, Some(broken), None).await.is_err());
+        assert!(Desk::unchecked_now(&d.0.state.lock(), Some(broken)));
     })
     .await;
 }

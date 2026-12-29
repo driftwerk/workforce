@@ -198,23 +198,17 @@ impl Desk {
     }
 
     /// This computer's own Claude Code was signed in again at `at`, perhaps
-    /// as who it was: what calls on it before then taught nothing of or failed
-    /// at holds back no read or move now, so its plan is read as it falls due.
-    /// A stop on its limit stands: it may be the same plan.
+    /// as who it was: what a call on it before then taught nothing of or
+    /// failed at holds back no read or move now, so its plan is read again as
+    /// it falls due, no sooner. A stop on its limit stands: it may be the
+    /// same plan.
     pub(super) fn own_signed_in_again(&self, at: DateTime<Utc>) {
-        {
-            let mut st = self.0.state.lock();
-            let raw = Self::raw_of(&st, None);
-            let own = ReadOf::Claude(None);
-            if st.told_nothing.get(&raw).is_some_and(|u| u.at <= at) {
-                st.told_nothing.remove(&raw);
-            }
-            if st.usage_tries.get(&own).is_some_and(|t| t.at <= at) {
-                st.usage_tries.remove(&own);
-            }
-            st.unchecked.remove(&None);
+        let mut st = self.0.state.lock();
+        let raw = Self::raw_of(&st, None);
+        if st.told_nothing.get(&raw).is_some_and(|u| u.at <= at) {
+            st.told_nothing.remove(&raw);
         }
-        self.0.usage_kick.notify_one();
+        st.unchecked.remove(&None);
     }
 
     /// Reads every login's plan now (of `kind` alone when given), as the

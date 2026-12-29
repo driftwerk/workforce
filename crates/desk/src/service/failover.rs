@@ -532,7 +532,7 @@ impl Desk {
         let mut st = self.0.state.lock();
         let hung: Vec<identities::Raw> = Self::untaught(&st, side)
             .into_iter()
-            .filter(|(_, untaught)| !untaught.served)
+            .filter(|(_, untaught)| !untaught.served && untaught.waits(Utc::now()))
             .map(|(raw, _)| raw)
             .collect();
         if hung.is_empty() {
@@ -632,7 +632,10 @@ impl Desk {
             if taught_nothing {
                 let before = Self::untaught(&st, side)
                     .into_iter()
-                    .find_map(|(on, untaught)| (on == raw).then_some(untaught));
+                    .find_map(|(on, untaught)| (on == raw).then_some(untaught))
+                    // Its answers may have been many: a call that went
+                    // unanswered since is the first of its own.
+                    .filter(|before| served || !before.served);
                 let untaught = Untaught {
                     at: now,
                     times: before.map_or(0, |b| b.times).saturating_add(1),
