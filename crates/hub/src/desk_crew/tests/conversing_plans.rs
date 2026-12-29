@@ -566,6 +566,45 @@ async fn a_plan_said_left_again_once_watch_has_its_notice_adds_nothing_to_main()
     .await;
 }
 
+/// VEL-88: a plan's notice wakes the conversation it went to: with a Watch
+/// beside main, that is Watch, never main. No runner is up to wake it for
+/// another reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plans_notice_wakes_the_watch_it_was_routed_to() {
+    use futures::StreamExt as _;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let id = proposed(&b.d, dir.path(), 2).await.summary.plan.id;
+        let detail = b.d.plan(id).await.unwrap();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(uuid::Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        let (_, o) = b.crew.overseer_named("desk").unwrap();
+        let mut kicks = b.crew.bosses().unwrap().bus.kicks().await.unwrap();
+
+        let lines = ["DES-1: #7 merged.".to_string()];
+        let went = b.crew.plan_noticed(&o, &detail, None, &lines).await;
+
+        assert_eq!(went, crate::desk_crew::plan::Went::Told);
+        let heard = b.pending_in(watch.id).await;
+        assert!(
+            heard.iter().any(|n| n.text.contains(&lines[0])),
+            "{heard:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while kicks.next().await != Some(watch.id) {}
+        })
+        .await
+        .expect("its Watch woken");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the_person_approves_it_since(
 ) {
