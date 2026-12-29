@@ -16,6 +16,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use eyre::Result;
+use futures::FutureExt;
 use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, Relayer};
@@ -26,11 +27,16 @@ use workforce_desk::conversations::SpeakerKind;
 use workforce_desk::crew::MentionedApproval;
 use workforce_desk::phone::speaker;
 use workforce_desk::Speaker;
+use workforce_nats::chat::ChatProgress;
 
 use super::CrewHub;
 use crate::broadcast::BroadcastMessage;
-use crate::live_turns::Ending;
+use crate::desk_phones::reach::Unreached;
+use crate::gateway::AgentViewer;
+use crate::hub_core::live_turns::{HeardLog, LiveTurn};
+use crate::live_turns::{Ending, Shown};
 use crate::serve::AgentService;
+use crate::turn_loop::kept_if::Look;
 
 pub use crate::broadcast::USER_MESSAGE;
 
@@ -118,6 +124,61 @@ pub(super) async fn told_when_asked<F: Future>(
 }
 
 impl CrewHub {
+    /// Has the follow-ups `owner` typed into a turn of their DM `sid`
+    /// answered next, when its own message was refused: `heard`, its inbox
+    /// closed. The turn, `live` till then, ends once they are kept.
+    async fn answer_heard(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        live: LiveTurn,
+        sid: &str,
+        heard: Option<HeardLog>,
+    ) {
+        let Some(heard) = heard else { return };
+        let looks = self.person_looks(service, owner, sid);
+        let next = crate::turn_loop::next_turn::answer_heard(service, owner, &heard, live, looks);
+        if let Err(e) = next.await {
+            tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a refused turn's follow-ups weren't answered");
+        }
+    }
+
+    /// Whether the agent's access policy lets `owner` talk with it, as the
+    /// look a turn on what they typed is kept by, given the ids of those
+    /// messages. When it doesn't they are told so of each in their DM `sid`,
+    /// on whichever copy of the hub their Desk is connected to.
+    fn person_looks(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        sid: &str,
+    ) -> impl Fn(Vec<String>) -> Look + Send + 'static {
+        let (crew, agent) = (self.me(), service.agent_id.clone());
+        let (owner, sid) = (owner.to_string(), sid.to_string());
+        let shown = Shown::of(&self.state.broadcast_tx, service, &sid);
+        move |ids| {
+            let (crew, agent) = (Arc::clone(&crew), agent.clone());
+            let (owner, sid, shown) = (owner.clone(), sid.clone(), shown.clone());
+            Arc::new(move || {
+                let caller = crate::desk_phones::person_caller(&owner);
+                let refusal = AgentViewer::new(&crew.state, caller).access_refusal(agent.as_str());
+                let (sid, shown, ids) = (sid.clone(), shown.clone(), ids.clone());
+                async move {
+                    let Some(why) = refusal else { return Ok(()) };
+                    for id in ids {
+                        let refused = ChatProgress::Error {
+                            message: why.clone(),
+                            about: Some(id),
+                        };
+                        shown.say(&sid, refused).await;
+                    }
+                    Err(Unreached::Denied(why).into())
+                }
+                .boxed()
+            })
+        }
+    }
+
     /// Runs `prompt` as a turn in `service`'s Desk DM with `owner`, at `hop`
     /// hand-offs; `listed` are the requests a wake-up names. A prompt with
     /// an `author` (a nudge or task sent on) is a message of the DM: kept as
@@ -137,7 +198,11 @@ impl CrewHub {
     }
 
     /// [`Self::run_dm_turn`] on `text`, a message of the person's own that
-    /// has the id `id`: kept under it.
+    /// has the id `id`: kept under it. Sent from a phone, it is refused
+    /// ([`Unreached`]) unless that phone reaches the agent once the turn has
+    /// the DM, and still does as the message is about to be kept. What the
+    /// person typed into the turn meanwhile is then the DM's next turn, if
+    /// they may still talk with the agent.
     pub(super) async fn run_dm_turn_as(
         &self,
         service: &Arc<AgentService>,
@@ -288,6 +353,20 @@ impl CrewHub {
             Ok(begun) => begun,
             Err(busy) => return Err(busy.into()),
         };
+        // Looked at with the DM held, before anything of the turn is shown
+        // or kept and before a command in it runs.
+        let sent_as_message = SAID_AS.try_with(|_| ()).is_ok();
+        let look = speaker()
+            .filter(|_| sent_as_message)
+            .map(|phone| self.phone_look(service, phone));
+        let heard = inbox.heard.clone();
+        if let Some(look) = &look {
+            if let Err(refused) = look().await {
+                drop(inbox);
+                self.answer_heard(service, owner, live, &sid, heard).await;
+                return Err(refused);
+            }
+        }
         let phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
         if hop > 0 {
             self.hops.lock().insert(sid.clone(), hop);
@@ -307,7 +386,15 @@ impl CrewHub {
         // named only once the turn is the crew's (a session busy with the
         // person's own turn is never named).
         let _wake = crate::desk_browser::CrewWake::begin(&sid);
-        let _ = tx.send(BroadcastMessage::new(sid.clone(), "typing", String::new()));
+        let typing = || {
+            let _ = tx.send(BroadcastMessage::new(sid.clone(), "typing", String::new()));
+        };
+        // A message looked at again before it is kept shows nothing until it
+        // is.
+        let shows_once_kept = look.is_some();
+        if !shows_once_kept {
+            typing();
+        }
         let scope = DeskScope {
             target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
             owner: owner.to_string(),
@@ -363,31 +450,34 @@ impl CrewHub {
             work.clone(),
             workforce_agent::runner::with_desk(
                 Some(scope),
-                service.process_message_with_progress(
-                    channel,
-                    owner,
-                    None,
-                    prompt,
-                    relay.as_deref(),
-                    Some(&sid),
-                    None,
-                    told,
-                    None,
-                    None,
-                    Some(inbox),
-                    None,
-                    None,
-                    None,
-                    model.as_deref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(TrustLevel::Paired),
-                    Some(live.cancel_token()),
-                    None,
-                    None,
+                crate::turn_loop::kept_if::kept_if(
+                    look,
+                    service.process_message_with_progress(
+                        channel,
+                        owner,
+                        None,
+                        prompt,
+                        relay.as_deref(),
+                        Some(&sid),
+                        None,
+                        told,
+                        None,
+                        None,
+                        Some(inbox),
+                        None,
+                        None,
+                        None,
+                        model.as_deref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(TrustLevel::Paired),
+                        Some(live.cancel_token()),
+                        None,
+                        None,
+                    ),
                 ),
             ),
         ))
@@ -396,9 +486,17 @@ impl CrewHub {
             Ok(progress) => progress,
             Err(e) => {
                 self.tell_if_stopped(service, work.as_ref()).await;
+                if e.downcast_ref::<Unreached>().is_some() {
+                    // Before the DM is free for a turn on what was typed.
+                    drop(phoned);
+                    self.answer_heard(service, owner, live, &sid, heard).await;
+                }
                 return Err(e);
             }
         };
+        if shows_once_kept {
+            typing();
+        }
         let session_id = progress.session_id.clone();
         if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
             let _ = asked.send(());

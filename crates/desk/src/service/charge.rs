@@ -19,7 +19,7 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::{Desk, DeskError};
+use super::{Desk, DeskError, Live};
 use crate::charge::{self, Charge, How, NotChargeable, Wheel};
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
@@ -915,15 +915,7 @@ impl Desk {
     /// server's), not a permission request.
     pub fn asks_in_dialog(&self, id: Uuid) -> bool {
         let st = self.0.state.lock();
-        let Some(l) = st.live.get(&id) else {
-            return false;
-        };
-        let Some(p) = l.pending.as_ref() else {
-            return false;
-        };
-        l.holder().is_some_and(|h| h.question)
-            || l.open_question.as_ref().is_some_and(|(q, _)| q.id == p.id)
-            || l.codex_question.as_ref().is_some_and(|(_, q)| q.id == p.id)
+        st.live.get(&id).is_some_and(Live::asks_in_dialog)
     }
 
     /// Whether the person has the wheel of `id`, which a boss runs: its
