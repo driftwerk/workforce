@@ -475,6 +475,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!why.to_string().contains("fake-key-wrong"), "{why}");
+        assert_eq!(why["error"], "Fish Audio refused the key: bad key");
         assert!(f.vault.list(None).is_empty());
     }
 
