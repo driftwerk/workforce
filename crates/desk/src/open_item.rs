@@ -486,6 +486,20 @@ pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")
 }
 
+/// `text` without `line` where a paragraph of it opens with it: a card's
+/// line, shown whole, is not said again behind "more".
+fn without_line(text: &str, line: &str) -> String {
+    text.split("\n\n")
+        .map(|p| {
+            p.trim()
+                .strip_prefix(line)
+                .map_or(p.trim(), str::trim_start)
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The key of a session's question on its line.
 pub fn line_key(message: Uuid) -> String {
     format!("line:{message}")
@@ -766,17 +780,21 @@ impl OpenItem {
     }
 
     /// What it says beyond its one line, behind "more": a form's questions
-    /// in words, first so a cut keeps them, its full text when longer, and
-    /// what it holds up. None when there is nothing more.
+    /// in words, first so a cut keeps them, its full text when longer, its
+    /// line not again, and what it holds up. None when there is nothing
+    /// more.
     pub fn detail(&self) -> Option<String> {
         let head = self.headline();
         let mut parts: Vec<String> = Vec::new();
         if !self.layout.questions.is_empty() {
             parts.push(crate::questions::listed(&self.layout.questions));
         }
-        let text = self.text.trim();
-        if crate::open_item::normalised(text) != crate::open_item::normalised(&head) {
-            parts.push(text.to_string());
+        let text = match self.layout.question.as_deref().map(str::trim) {
+            Some(q) if q == head => without_line(&self.text, q),
+            _ => self.text.trim().to_string(),
+        };
+        if !text.is_empty() && normalised(&text) != normalised(&head) {
+            parts.push(text);
         }
         if let Some(h) = self
             .holding_up
