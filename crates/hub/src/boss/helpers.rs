@@ -782,10 +782,12 @@ fn open_again(opened: &[WorkItem]) -> String {
 /// is closed, main told only of the person's words when ending it opens the
 /// ask again, as it was never answered; else ended, its request main's
 /// again, and its family woken to tell the person and start it again if it
-/// should. Each request it marked done and never answered, of words it isn't
-/// left with, as main heard them or an earlier turn of its did, is opened
-/// again first ([`left_unanswered`]), and its family woken for those too.
-/// Left be when it was started again meanwhile.
+/// should, unless its end leaves main the words of that request, which main
+/// alone then answers ([`asks::left_to_main`]). Each request it marked done
+/// and never answered, of words it isn't left with, as main heard them or an
+/// earlier turn of its did, is opened again first ([`left_unanswered`]), and
+/// its family woken for those too. Left be when it was started again
+/// meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
     let store = bosses.store.as_ref();
     // Opened before the helper ends: a hub that stops between the two leaves
@@ -793,8 +795,12 @@ pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) 
     let opened = left_unanswered(store, helper).await?;
     let own = ask_of(store, helper).await?;
     let closed = own.as_ref().filter(|a| !a.state.is_open());
+    // Read before the helper ends, which is done with its words.
+    let words_left = match &own {
+        Some(ask) => asks::left_to_main(store, ask, helper.id).await?,
+        None => false,
+    };
     if let Some(answered) = closed {
-        let words_left = asks::opens_again(store, answered, helper.id).await?;
         if opened.is_empty() && !words_left {
             return finished(bosses, helper, answered).await;
         }
@@ -805,11 +811,12 @@ pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) 
     if !ended(bosses, helper).await? {
         return Ok(());
     }
-    if closed.is_none() || !opened.is_empty() {
+    let its_own = closed.is_none() && !words_left;
+    if its_own || !opened.is_empty() {
         let first = open_again(&opened);
-        let said = match closed {
-            Some(_) => format!("{first}{error}."),
-            None => format!(
+        let said = match its_own {
+            false => format!("{first}{error}."),
+            true => format!(
                 "{first}{error}. Its request is yours again: tell the person, and start a helper on it again with {NAME} start if it should go on."
             ),
         };

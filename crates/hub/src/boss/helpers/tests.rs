@@ -540,9 +540,19 @@ impl Family {
     /// What main is told of its children, in order, once `turn` of
     /// `helper`'s was lost and it failed.
     async fn told_once_failed(&self, helper: &Conversation, turn: &str) -> Vec<(Event, String)> {
+        self.told_once(helper, turn, FAILURE).await
+    }
+
+    /// [`Self::told_once_failed`], `helper` failing with `error`.
+    async fn told_once(
+        &self,
+        helper: &Conversation,
+        turn: &str,
+        error: &str,
+    ) -> Vec<(Event, String)> {
         let store = self.bosses.store.as_ref();
         store.release(helper.id, Some(turn)).await.unwrap();
-        failed(&self.bosses, helper, FAILURE).await.unwrap();
+        failed(&self.bosses, helper, error).await.unwrap();
         let now = store.conversation(helper.id).await.unwrap().unwrap();
         assert!(is_ended(&now));
         let told = store.pending(self.main.id, 50).await.unwrap();
@@ -763,6 +773,62 @@ async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
             .map(|event| event.as_str())
             .collect();
         assert_eq!(told, [hears.as_str()], "said once: {shown}");
+    }
+}
+
+/// A helper failed before it was done with the words it was started on: they
+/// are main's to answer, and only main's, so its family is told nothing else
+/// of that request, though told of another it marked done unanswered.
+#[tokio::test]
+async fn a_request_whose_words_a_failed_helper_left_main_is_said_to_main_alone() {
+    for another in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        f.gives_all(&helper, "turn-1").await;
+        let own = f.ask_of("row-1", "m1");
+        let other = store
+            .add_item(&ask(f.main.id, "dm:m2", "And is it deployed?", ""))
+            .await
+            .unwrap()
+            .id;
+        if another {
+            assert!(store.hand(other, helper.id).await.unwrap());
+            f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+                .await;
+        }
+
+        // Short, so nothing said after it is cut off.
+        let told = f.told_once(&helper, "turn-1", "its model failed").await;
+
+        let wrote: Vec<&str> = told
+            .iter()
+            .filter(|(e, _)| *e == Event::Wrote)
+            .map(|(_, said)| said.as_str())
+            .collect();
+        assert!(
+            matches!(wrote.as_slice(), [said] if said.contains(&work::handle(own))),
+            "main told their words once: {told:?}"
+        );
+        let rest: Vec<&str> = told
+            .iter()
+            .filter(|(e, _)| *e != Event::Wrote)
+            .map(|(_, said)| said.as_str())
+            .collect();
+        assert_eq!(rest.len(), usize::from(another), "{told:?}");
+        for said in rest {
+            assert!(said.contains(&work::handle(other)), "{said}");
+            assert!(
+                !said.contains("Its request is yours again") && !said.contains(&work::handle(own)),
+                "{said}"
+            );
+        }
+        let owed = store.item(own).await.unwrap().unwrap();
+        assert!(asks::unreplied(&owed), "{owed:?}");
+        assert_eq!(owed.held_by, None, "main's");
     }
 }
 

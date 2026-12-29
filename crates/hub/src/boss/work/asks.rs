@@ -190,19 +190,24 @@ pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
     }
 }
 
-/// Whether the end of the child `id` opens `ask`, closed, again
-/// ([`BossStore::end_helper`]): it is of the person's words to `id`, not
-/// done with yet, and still owed them ([`no_longer_owed`]).
-pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+/// Whether the end of the child `id` leaves main the person's words `ask` is
+/// of, to answer ([`BossStore::end_helper`]): they were said to `id`, which
+/// isn't done with them yet, and are still owed them ([`no_longer_owed`]).
+pub(crate) async fn left_to_main(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
     let Some(key) = words_key(ask).filter(|key| ask.id == ask_id(id, key)) else {
         return Ok(false);
     };
-    Ok(!ask.state.is_open()
-        && !no_longer_owed(ask, id)
+    Ok(!no_longer_owed(ask, id)
         && store
             .noticed(id, key)
             .await?
             .is_some_and(|n| n.state != NoticeState::Done))
+}
+
+/// Whether the end of the child `id` opens `ask`, closed, again, as it
+/// leaves main the words it is of ([`left_to_main`]).
+pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    Ok(!ask.state.is_open() && left_to_main(store, ask, id).await?)
 }
 
 /// What the boss is told when it closes an ask it never replied to.
