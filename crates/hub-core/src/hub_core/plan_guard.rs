@@ -41,7 +41,7 @@ use parking_lot::Mutex;
 use workforce_common::settings::PlanGuardConfig;
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::telemetry::TelemetryStore;
-use workforce_common::usage::{account_key, PlanKind, PlanReading, Window, SEVEN_DAY};
+use workforce_common::usage::{self, account_key, PlanKind, PlanReading, Window, SEVEN_DAY};
 #[cfg(test)]
 use workforce_common::work_use::Allowed;
 use workforce_common::work_use::{self, Work, WorkUseRow};
@@ -461,7 +461,8 @@ impl PlanGuard {
     }
 
     /// Whether the freshest reading of `login`'s plan, from any instance,
-    /// was taken after `noted` with room at `now` in every plan window: what
+    /// was taken after `noted` with room at `now` in every plan window, one
+    /// whose reset passed since begun again ([`usage::Window::as_of`]): what
     /// ends a cooldown whose refusal was heard at `noted`. A ChatGPT
     /// workspace's members each have limits of their own, so only the
     /// login's own readings say.
@@ -471,7 +472,7 @@ impl PlanGuard {
             Credential::Token(_) | Credential::Pooled(_) => Self::keys_of(login),
         };
         self.freshest(&keys)
-            .is_some_and(|book| book.at > noted && has_room(&book.windows, now))
+            .is_some_and(|book| book.at > noted && has_room(&usage::as_of(&book.windows, now)))
     }
 
     /// Where `login`'s plan stands at `now`: its fullest live window, if it
@@ -693,12 +694,11 @@ impl PlanGuard {
     }
 }
 
-/// Whether `windows` have room at `now` in every window of the plan's own
-/// (a week or shorter), one past its reset begun again, and say at least
-/// one.
-pub fn has_room(windows: &[Window], now: DateTime<Utc>) -> bool {
+/// Whether `windows` have room in every window of the plan's own (a week
+/// or shorter), and say at least one.
+pub fn has_room(windows: &[Window]) -> bool {
     let plan: Vec<&Window> = windows.iter().filter(|w| w.minutes <= SEVEN_DAY).collect();
-    !plan.is_empty() && plan.iter().all(|w| w.as_of(now).used_percent < 100.0)
+    !plan.is_empty() && plan.iter().all(|w| w.used_percent < 100.0)
 }
 
 /// The key a login's readings are kept under.
@@ -1578,30 +1578,29 @@ mod tests {
             !fresh.room_since(&l, noted + minutes(2), Utc::now()),
             "not taken after it"
         );
-        assert!(
-            !has_room(&[], Utc::now()),
-            "a reading of no window says nothing"
+        assert!(!has_room(&[]), "a reading of no window says nothing");
+        let resets = noted + minutes(4);
+        a.observe(
+            &l,
+            &[Window {
+                used_percent: 100.0,
+                resets_at: Some(resets),
+                minutes: 300,
+            }],
+            noted + minutes(3),
         );
-        let full = |resets_at| Window {
-            used_percent: 100.0,
-            resets_at,
-            minutes: 300,
-        };
-        let now = Utc::now();
+        assert!(!a.room_since(&l, noted, resets), "full on its reset");
         assert!(
-            has_room(&[full(Some(now - minutes(1)))], now),
-            "a full window past its reset has begun again"
-        );
-        assert!(!has_room(&[full(Some(now + minutes(1)))], now));
-        assert!(!has_room(&[full(None)], now), "full, no reset said");
-        a.observe(&l, &[full(Some(noted + minutes(4)))], noted + minutes(3));
-        assert!(
-            !a.room_since(&l, noted, noted + minutes(3)),
-            "full until its reset"
+            !a.room_since(
+                &l,
+                noted,
+                resets + usage::RESET_GRACE - chrono::Duration::seconds(1)
+            ),
+            "a moment for the provider first"
         );
         assert!(
-            a.room_since(&l, noted, noted + minutes(5)),
-            "its window reset since"
+            a.room_since(&l, noted, resets + usage::RESET_GRACE),
+            "its window began again since"
         );
     }
 

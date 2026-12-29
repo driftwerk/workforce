@@ -939,12 +939,16 @@ impl Standing {
         self.read_at.max(self.ok_at)
     }
 
-    /// Whether Desk reads the account's plan itself `now`, its last read
-    /// that answered at `answered` ([`usage::read_due`]): nothing heard or
-    /// read before its last sign-in counts, a call that served says nothing
-    /// of its windows, and a stop counts while the account is full by it,
-    /// and once its reset has passed.
-    pub fn read_due(&self, answered: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    /// Why Desk reads the account's plan itself `now`, if it does, its last
+    /// read that answered at `answered` ([`usage::read_due`]): nothing heard
+    /// or read before its last sign-in counts, a call that served says
+    /// nothing of its windows, and a stop counts while the account is full
+    /// by it, and once its reset has passed.
+    pub fn read_due(
+        &self,
+        answered: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<usage::ReadDue> {
         let stopped = self
             .live_hit()
             .map(|hit| self.hit_until.unwrap_or(hit + HIT_FOR))
@@ -954,13 +958,11 @@ impl Standing {
             at.max(answered)
                 .filter(|at| self.signed_in_at.is_none_or(|signed_in| *at >= signed_in))
         };
-        usage::read_due(
-            since_sign_in(self.heard_at()),
-            since_sign_in(self.read_at),
-            &windows,
-            stopped,
-            now,
-        )
+        let heard = usage::Heard {
+            any: since_sign_in(self.heard_at()),
+            read: since_sign_in(self.read_at),
+        };
+        usage::read_due(heard, &windows, stopped, now)
     }
 }
 
@@ -1390,27 +1392,36 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(Standing::default().read_due(None, now), "nothing heard");
+        assert!(
+            Standing::default().read_due(None, now).is_some(),
+            "nothing heard"
+        );
         assert!(
             Standing {
                 read_at: Some(now - mins(5)),
                 signed_in_at: Some(now - mins(1)),
                 ..Default::default()
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_some(),
             "nothing heard since it was signed in again"
         );
-        assert!(full.read_due(None, now), "full, a quarter of an hour on");
+        assert_eq!(
+            full.read_due(None, now),
+            Some(usage::ReadDue::Limit),
+            "full, a quarter of an hour on"
+        );
         assert!(
-            !Standing {
+            Standing {
                 ok_at: Some(now - mins(2)),
                 ..full.clone()
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_none(),
             "a call served on it lately"
         );
         assert!(
-            !full.read_due(Some(now - mins(2)), now),
+            full.read_due(Some(now - mins(2)), now).is_none(),
             "a read of it answered lately, its windows unsaid"
         );
         let roomy = Standing {
@@ -1423,20 +1434,22 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(
+        assert_eq!(
             roomy.read_due(None, now),
+            Some(usage::ReadDue::Idle),
             "room, unread for half an hour, however lately a call served"
         );
         assert!(
-            !Standing {
+            Standing {
                 read_at: Some(now - mins(20)),
                 ..roomy.clone()
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_none(),
             "room, read lately"
         );
         assert!(
-            !roomy.read_due(Some(now - mins(2)), now),
+            roomy.read_due(Some(now - mins(2)), now).is_none(),
             "room, a read of it answered lately"
         );
         let stopped = Standing {
@@ -1445,7 +1458,7 @@ mod tests {
             hit_until: Some(now + mins(60)),
             ..Default::default()
         };
-        assert!(stopped.read_due(None, now), "full by its stop");
+        assert!(stopped.read_due(None, now).is_some(), "full by its stop");
         let began_again = Standing {
             hit_window: Some(300),
             read_at: Some(now - mins(20)),
@@ -1458,7 +1471,7 @@ mod tests {
         };
         assert!(began_again.full(now).is_none());
         assert!(
-            !began_again.read_due(None, now),
+            began_again.read_due(None, now).is_none(),
             "a stop a reading since shows over holds nothing"
         );
         assert!(
@@ -1467,7 +1480,8 @@ mod tests {
                 read_at: Some(now - mins(10)),
                 ..stopped
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_some(),
             "the reset its stop said passed"
         );
     }

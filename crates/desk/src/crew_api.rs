@@ -620,6 +620,7 @@ async fn presence(
         .as_deref()
         .map(str::trim)
         .filter(|d| !d.is_empty());
+    s.desk.attended(b.attending);
     s.crew.presence(b.attending, dm);
     StatusCode::NO_CONTENT.into_response()
 }

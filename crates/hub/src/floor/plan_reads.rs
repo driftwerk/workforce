@@ -95,12 +95,12 @@ fn due(
 ) -> bool {
     waits_until.is_none_or(|until| until <= now)
         && usage::read_due(
-            kept.map(|r| r.observed_at),
-            kept.map(|r| r.observed_at),
+            usage::Heard::reading(kept.map(|r| r.observed_at)),
             kept.map_or(&[], |r| &r.windows),
             cooling,
             now,
         )
+        .is_some()
 }
 
 /// "ChatGPT plan · agents": a login as the person knows it.
@@ -148,7 +148,7 @@ fn check(name: String, read: Result<Vec<Window>, Unread>, now: DateTime<Utc>) ->
     let read = read.map(|windows| usage::as_of(&windows, now));
     let (state, said, until) = match &read {
         Err((state, why)) => (*state, format!("{name} couldn't be read: {why}"), None),
-        Ok(windows) if has_room(windows, now) => (
+        Ok(windows) if has_room(windows) => (
             CheckState::Room,
             format!("{name} has room: {}", windows_said(windows)),
             None,
@@ -317,7 +317,7 @@ impl PlanReads {
         match read {
             Ok((plan, windows)) if !windows.is_empty() => {
                 login.observe_usage(plan.as_deref(), windows.clone());
-                if has_room(&windows, now) {
+                if has_room(&windows) {
                     CooldownStore::global().clear_since(&login.key, began);
                 }
                 self.waits.lock().remove(&login.key);
@@ -712,7 +712,7 @@ mod tests {
                 window(100.0, 300, Some(reset)),
                 window(40.0, 10_080, None),
             ]),
-            reset,
+            reset + usage::RESET_GRACE,
         );
         assert_eq!(
             (reset_since.state, reset_since.said.as_str()),
