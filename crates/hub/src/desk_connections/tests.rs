@@ -5540,19 +5540,20 @@ mod apps {
     #[tokio::test]
     async fn slack_sign_in_with_a_state_desk_didnt_give_keeps_nothing() {
         let h = hub().await;
-        let begin = || async {
-            let started =
-                h.c.start_on(SARAH, "slack", None, "all", None, Some(app_keys(ACME_APP)))
-                    .await
-                    .unwrap();
+        let c = &h.c;
+        let begin = |app: SlackApp| async move {
+            let started = c
+                .start_on(SARAH, "slack", None, "all", None, Some(app_keys(app)))
+                .await
+                .unwrap();
             state_of(started.url.as_deref().unwrap())
         };
-        let state = begin().await;
+        let state = begin(ACME_APP).await;
         for unknown in [Some("made-up"), Some(""), None] {
             assert_eq!(returned(&h, unknown, Some("acme")).await, None);
         }
         // Expired: kept as Desk keeps it, its time gone.
-        let expired = begin().await;
+        let expired = begin(ACME_APP).await;
         let kept = h
             .sign_ins
             .take("desk-connection", &expired)
@@ -5574,7 +5575,8 @@ mod apps {
         assert_eq!(returned(&h, Some(&state), Some("acme")).await, None);
         assert_eq!(keys(&h.global), held);
         // Turned down on Slack's page: spent, nothing kept.
-        let refused = begin().await;
+        // (Acme's own app is taken by now.)
+        let refused = begin(ACME_APP_2).await;
         assert_eq!(
             returned(&h, Some(&refused), None).await,
             Some(StatusCode::BAD_REQUEST)
