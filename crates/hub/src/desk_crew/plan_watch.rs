@@ -67,6 +67,7 @@ use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
 use super::actions::{Action, Gate, Target};
+use super::github;
 use super::github_seen::Pull;
 use super::plan::Went;
 use super::review::{self, short, Reviewing, Step, Unrecorded};
@@ -1736,7 +1737,8 @@ impl CrewHub {
     /// `pr` at `head` is clean ([`Self::wait_over`]): the person's rules may
     /// have it wait on that, and nothing else says so. Nothing is left to
     /// tell one that closed, that `service`'s boss doesn't run, or whose
-    /// pull request is no longer open as GitHub says it now.
+    /// pull request is no longer open as GitHub says it now, given only so
+    /// long ([`github::in_time`]): the other looks wait on this one.
     pub(super) async fn clean_told(
         &self,
         service: &Arc<AgentService>,
@@ -1750,7 +1752,8 @@ impl CrewHub {
         {
             return Ok(());
         }
-        if self.pull_now(service, pr).await?["state"] != "open" {
+        let pull = github::in_time(self.pull_now(service, pr)).await?;
+        if pull["state"] != "open" {
             return Ok(());
         }
         let message = review::clean_message(pr, head, self.desk.merging(work, boss).await);

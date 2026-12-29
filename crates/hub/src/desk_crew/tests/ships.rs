@@ -1380,6 +1380,39 @@ async fn a_clean_review_left_to_its_boss_is_tried_again_only_to_be_kept() {
     .await;
 }
 
+/// VEL-88: telling a session its review is clean is given up on in time when
+/// GitHub takes what it is asked and never answers: a later look tells it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_review_github_never_answers_about_is_given_up_on_in_time() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        let web = implementing(&d, &overseer, &base).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/web/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(&gh.server)
+            .await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        let within = super::super::github::READ_WITHIN + Duration::from_secs(10);
+        let tell = crew.clean_told(&service, &o, web.id, &pr, &head);
+        let untold = tokio::time::timeout(within, tell)
+            .await
+            .expect("answered though GitHub isn't");
+        assert!(
+            matches!(&untold, Err(Untold::Failed(why)) if why.contains("didn't answer within")),
+            "{untold:?}"
+        );
+        assert_eq!(told_times(&d, web.id, "is clean").await, 0);
+    })
+    .await;
+}
+
 /// VEL-88: a session the person drives as its CI goes green isn't taken as
 /// told: it is once they hand it back.
 #[tokio::test(flavor = "multi_thread")]
