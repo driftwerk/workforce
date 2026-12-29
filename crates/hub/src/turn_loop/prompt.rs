@@ -303,7 +303,7 @@ pub(crate) fn render_loadable_skills(
             .filter(|meta| status(meta) == word)
             .map(|meta| meta.name)
             .collect();
-        (!names.is_empty()).then(|| format!("- **{}**: Make audio [{word}]\n", names.join(", ")))
+        (!names.is_empty()).then(|| format!("- **{}**: Make media [{word}]\n", names.join(", ")))
     });
     let lines: String = others
         .iter()
