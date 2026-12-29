@@ -588,7 +588,7 @@ async fn a_word_about_one_of_two_requests_by_its_handle_ties_their_work_to_it() 
         let held = call(
             "crew.tell_person",
             json!({
-                "text": "On it: rerunning the tests now.",
+                "text": "On it: checking the test run now.",
                 "kind": "problem",
                 "about": crate::boss::work::handle(first),
             }),
@@ -596,9 +596,7 @@ async fn a_word_about_one_of_two_requests_by_its_handle_ties_their_work_to_it() 
         .await
         .unwrap();
         assert!(held.success, "{held:?}");
-        waits::turn_ended(b.store.as_ref(), &turn.work(|w| w.take_ending()), true)
-            .await
-            .unwrap();
+        waits::turn_left(b.store.as_ref(), &turn, true).await.unwrap();
         let first = b.store.item(first).await.unwrap().unwrap();
         let second = b.store.item(second).await.unwrap().unwrap();
         assert!(

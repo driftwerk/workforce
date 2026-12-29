@@ -508,12 +508,13 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let owed: Vec<&str> = item
         .work
         .iter()
-        .filter(|w| w.ended.is_some() && w.told.is_none())
+        .filter(|w| super::waits::owed(w))
         .map(|w| w.session.as_str())
         .collect();
+    let told_all = !item.work.is_empty() && going.is_empty() && owed.is_empty();
     let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
         (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
-        (false, true, _) if owed.is_empty() => "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, as below, though not as the answer to this alone: if that answers it, close it with crew.work done and tell them nothing more.".to_string(),
+        (false, true, _) if told_all => "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, as below, though not as the answer to this alone.".to_string(),
         (false, true, _) if !told.is_empty() => format!(
             "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what the work of {} came to; what they were told of the rest is below.",
             owed.join(", ")
@@ -532,14 +533,23 @@ pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         about: Some(format!("item:{}", item.id)),
         dedupe: format!("carry_on:{}:{}", item.id, at.timestamp_micros()),
         text: format!(
-            "{why} Carry it on to its end now: do it, or hand it to a session, and \
-             mark it done with crew.work once it is; if it waits on something, update it to \
-             waiting with what it waits on, and a watch or a due time. If you told the person the \
-             whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. The words you end this turn with reach no one: tell them what you \
-             found with crew.tell_person (done: true closes it). \
-             Time {time} of \
+            "{why} {} Time {time} of \
              {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}{}{}",
+            match told_all {
+                true =>
+                    "If that answers it, close it with crew.work done and tell them nothing \
+                         more. If it doesn't, find what is still owed them and tell them only \
+                         that with crew.tell_person (done: true closes it): the words you end \
+                         this turn with reach no one.",
+                false =>
+                    "Carry it on to its end now: do it, or hand it to a session, and \
+                          mark it done with crew.work once it is; if it waits on something, \
+                          update it to waiting with what it waits on, and a watch or a due time. \
+                          If you told the person the whole answer with crew.tell_person already, \
+                          mark it done with crew.work and tell them nothing more. The words you \
+                          end this turn with reach no one: tell them what you found with \
+                          crew.tell_person (done: true closes it).",
+            },
             fenced(
                 &std::iter::once(line(item))
                     .chain((!item.detail.is_empty()).then(|| item.detail.clone()))

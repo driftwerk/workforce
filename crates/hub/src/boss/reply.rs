@@ -414,10 +414,11 @@ pub(crate) async fn closed_as_replied(
 }
 
 /// Notes on `turn` what its reply to the person, `told`, said to the
-/// requests it replies to ([`work::waits::TurnWork::replied`]).
-pub(crate) fn answered_released(turn: &BossTurn, told: Option<&Reply>) {
+/// requests it replies to, and what that tells of their work
+/// ([`work::waits::reply_told`]).
+pub(crate) async fn reply_told(store: &dyn BossStore, turn: &BossTurn, told: Option<&Reply>) {
     if let Some(reply) = told {
-        turn.work(|w| w.replied(&reply.answers, &reply.text));
+        work::waits::reply_told(store, turn, &reply.answers, &reply.text).await;
     }
 }
 

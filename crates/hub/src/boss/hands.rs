@@ -678,7 +678,7 @@ impl Hands for HubHands {
         self.crew.upgrade()?.at_work(&sessions)
     }
 
-    async fn went_in(&self, lines: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>> {
+    async fn went_in(&self, lines: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
         match self.crew.upgrade() {
             Some(crew) => crew.went_in(&lines).await,
             None => BTreeMap::new(),
@@ -1176,7 +1176,7 @@ async fn attempt(
                 still,
             ))
             .await;
-            super::reply::answered_released(turn, told.as_ref());
+            super::reply::reply_told(store, turn, told.as_ref()).await;
             (
                 Ended::Kept {
                     took: result

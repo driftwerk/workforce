@@ -515,21 +515,9 @@ pub(crate) async fn tell(
     let heard = given
         .as_ref()
         .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
-    let about_ask: Vec<Uuid> = match (named.is_empty(), answer) {
-        (true, None) => deliver::asked_about(store, c, about)
-            .await?
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    };
-    let words_of = match named.is_empty() {
-        true => about_ask.as_slice(),
-        false => named,
-    };
-    let named = match heard {
-        false => words_of,
-        true => named,
-    };
+    let (words_of, named) =
+        deliver::tell_names(store, c, named, answer.is_some(), about, heard).await?;
+    let named = named.as_slice();
     let answers = heard || answer.is_some() || !named.is_empty();
     let passing = match posted {
         true => deliver::Passing {
@@ -573,7 +561,7 @@ pub(crate) async fn tell(
         store,
         c,
         (&text, kind, done),
-        (words_of, answer.is_none()),
+        (&words_of, answer.is_none()),
         None,
         about,
     )

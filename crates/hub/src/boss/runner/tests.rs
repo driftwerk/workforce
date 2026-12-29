@@ -440,7 +440,7 @@ impl Hands for Fake {
         None
     }
 
-    async fn went_in(&self, _: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>> {
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
         BTreeMap::new()
     }
 

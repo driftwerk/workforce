@@ -172,9 +172,9 @@ pub(crate) trait Hands: Send + Sync {
     /// working, or waiting on a question of its own; none when that can't
     /// be told of one not found at work.
     async fn at_work(&self, sessions: Vec<String>) -> Option<bool>;
-    /// When each of `lines`, line messages to sessions, went in: none for
-    /// one still to, or that can't be read here.
-    async fn went_in(&self, lines: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>>;
+    /// When each of `lines`, line messages to sessions, went in, as
+    /// [`waits::WentIn`] has it.
+    async fn went_in(&self, lines: Vec<Uuid>) -> waits::WentIn;
     /// Stops the turn of each of `children`, wherever it runs, and tells
     /// their person's Desks: children just retired
     /// ([`super::channels::retire`]), or the Watch of a main the person
@@ -1225,34 +1225,21 @@ impl Runner {
     /// back when they were due.
     async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice], give: &str) {
         let went_in = |lines: Vec<Uuid>| self.hands.went_in(lines);
-        match waits::work_ended(self.bosses.store.as_ref(), c, given, give, went_in).await {
-            Ok(released) => turn.work(|w| w.release(released)),
-            Err(e) => {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests waiting on work a turn heard end weren't released");
-            }
+        let store = self.bosses.store.as_ref();
+        if let Err(e) = waits::hear_ends(store, c, turn, (given, give), went_in).await {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests waiting on work a turn heard end weren't released");
         }
     }
 
     /// Settles what `turn` of `c` heard end and set going, however it
-    /// ended: once it was `kept`, ties the work its words tied and lets go
-    /// of the work it never served ([`waits::turn_ended`]), then settles
-    /// what it heard end by what it told the person ([`waits::settle`]);
-    /// else first puts back to wait on their work the requests it heard it
-    /// end for ([`waits::unrelease`]), and only lets go.
+    /// ended, `kept` or not ([`waits::turn_left`]), closing as replied the
+    /// requests that answered.
     async fn left_over(&self, c: &Conversation, turn: &BossTurn, kept: bool) {
-        let (released, ending) = turn.work(|w| (w.take_released(|_| true), w.take_ending()));
-        if released.is_empty() && ending.is_empty() {
-            return;
-        }
         let store = self.bosses.store.as_ref();
         let left = async {
-            if !kept {
-                waits::unrelease(store, &released).await?;
-                return waits::turn_ended(store, &ending, kept).await;
-            }
-            waits::turn_ended(store, &ending, kept).await?;
+            let closing = waits::turn_left(store, turn, kept).await?;
             let now = store.now().await?;
-            for ask in waits::settle(store, &released).await? {
+            for ask in closing {
                 let id = ask.id;
                 if let Err(e) = super::reply::closed_as_replied(&self.bosses, c, ask, now).await {
                     tracing::warn!(conversation = %c.id, ask = %id, error = %format!("{e:#}"), "a request whose work's outcome was told wasn't closed: it comes back to the boss");
@@ -1266,10 +1253,9 @@ impl Runner {
     }
 
     /// Puts back to wait on their work the requests released for `turn` of
-    /// `c` by `give`, which it never took ([`waits::unrelease`]).
+    /// `c` by `give`, which it never took ([`waits::untaken`]).
     async fn untaken(&self, c: &Conversation, turn: &BossTurn, give: &str) {
-        let released = turn.work(|w| w.take_released(|r| r.give == give));
-        if let Err(e) = waits::unrelease(self.bosses.store.as_ref(), &released).await {
+        if let Err(e) = waits::untaken(self.bosses.store.as_ref(), turn, give).await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests a give never taken released weren't put back to wait on their work: they come back when due");
         }
     }

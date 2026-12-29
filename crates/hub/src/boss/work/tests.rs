@@ -1473,14 +1473,13 @@ pub(super) async fn a_request_answered_at_a_partial_end_is_owed_its_last_outcome
     let first = BossTurn::new("t:1".into(), &[]);
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await;
     hears(store.as_ref(), &first, &c, &end, "t:1").await;
-    first.work(|w| {
-        w.said(
-            &[ask.id],
-            false,
-            &[ask.id],
-            "The first build finished green.",
-        )
-    });
+    waits::reply_told(
+        store.as_ref(),
+        &first,
+        &[ask.id],
+        "The first build finished green.",
+    )
+    .await;
     assert!(settled(store.as_ref(), &first).await.is_empty());
 
     let last = BossTurn::new("t:2".into(), &[]);
@@ -1618,14 +1617,13 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     let first = BossTurn::new("t:1".into(), &[]);
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await;
     hears(store.as_ref(), &first, &c, &end, "t:1").await;
-    first.work(|w| {
-        w.said(
-            &[both.id],
-            false,
-            &[both.id],
-            "The first build finished green.",
-        )
-    });
+    waits::reply_told(
+        store.as_ref(),
+        &first,
+        &[both.id],
+        "The first build finished green.",
+    )
+    .await;
     assert!(settled(store.as_ref(), &first).await.is_empty());
     let last = BossTurn::new("t:2".into(), &[]);
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &two).await;
@@ -1674,7 +1672,7 @@ pub(super) async fn work_set_going_after_an_end_keeps_the_outcome_still_owed(
         "the ended work's outcome is still owed: {both:?}"
     );
     assert!(
-        turn.work(|w| w.take_ending()).is_empty(),
+        turn.work(|w| w.take_ending(true, Utc::now())).is_empty(),
         "tied to neither and told neither: kept by both"
     );
     assert!(settled(store.as_ref(), &turn).await.is_empty());
@@ -1725,9 +1723,7 @@ pub(super) async fn a_request_told_of_untied_work_comes_back_and_closes_quietly(
         waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
     })
     .await;
-    waits::turn_ended(store.as_ref(), &turn.work(|w| w.take_ending()), true)
-        .await
-        .unwrap();
+    waits::turn_left(store.as_ref(), &turn, true).await.unwrap();
 
     let watch = store
         .ensure_watch(Uuid::new_v4(), &c, "watch-row")
@@ -1909,7 +1905,7 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
         "come back to carry on: it waits on its work"
     );
     assert!(
-        turn.work(|w| w.take_ending()).is_empty(),
+        turn.work(|w| w.take_ending(true, Utc::now())).is_empty(),
         "come back alone, it is that work's"
     );
 
@@ -1925,7 +1921,13 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
     let end = ended(store.as_ref(), watch.id, NoticeKind::TurnEnd, &session).await;
     let heard = BossTurn::new("w:1".into(), &[]);
     hears(store.as_ref(), &heard, &watch, &end, "w:1").await;
-    heard.work(|w| w.said(&[ask.id], false, &[ask.id], "The nightly build is green."));
+    waits::reply_told(
+        store.as_ref(),
+        &heard,
+        &[ask.id],
+        "The nightly build is green.",
+    )
+    .await;
     let answered = waits::settle(store.as_ref(), &heard.work(|w| w.take_released(|_| true)))
         .await
         .unwrap();
@@ -2018,9 +2020,7 @@ pub(super) async fn work_set_going_beside_a_request_given_no_words_is_let_go(
         waits::told(kept.as_ref(), &at, said, (&[naming], true), None, None).await;
     })
     .await;
-    waits::turn_ended(store.as_ref(), &turn.work(|w| w.take_ending()), true)
-        .await
-        .unwrap();
+    waits::turn_left(store.as_ref(), &turn, true).await.unwrap();
     let tied = |ask: &WorkItem| waits::work_waited(ask) && ask.work.iter().all(|w| w.tied);
     assert!(tied(&store.item(named.id).await.unwrap().unwrap()));
     let held = store.item(beside.id).await.unwrap().unwrap();
@@ -2044,7 +2044,7 @@ pub(super) async fn work_set_going_beside_a_request_given_no_words_is_let_go(
     })
     .await;
     assert!(
-        turn.work(|w| w.take_ending()).is_empty(),
+        turn.work(|w| w.take_ending(true, Utc::now())).is_empty(),
         "held off both, naming neither: neither let go"
     );
     for ask in &held {
@@ -2067,13 +2067,11 @@ pub(super) async fn work_set_going_beside_a_request_given_no_words_is_let_go(
     let (session, naming) = (Uuid::new_v4().to_string(), ids[0]);
     in_turn(&turn, async move {
         waits::set_going(kept.as_ref(), &at, waits::Going::of(&session, None)).await;
-        let said = ("On it: rerunning the nightly now.", None, false);
+        let said = ("On it: checking the nightly run now.", None, false);
         waits::told(kept.as_ref(), &at, said, (&[naming], true), None, None).await;
     })
     .await;
-    waits::turn_ended(store.as_ref(), &turn.work(|w| w.take_ending()), true)
-        .await
-        .unwrap();
+    waits::turn_left(store.as_ref(), &turn, true).await.unwrap();
     assert!(tied(&store.item(ids[0]).await.unwrap().unwrap()));
     let let_go = store.item(ids[1]).await.unwrap().unwrap();
     assert!(
@@ -3603,4 +3601,805 @@ fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_a_reply_or_a_r
         ..closed(asks::ANSWERED)
     };
     assert!(!asks::answered_whole(&dropped));
+}
+
+/// DW-1308's table of a request's work wait, run against a store.
+mod table {
+    use super::*;
+
+    /// What a request's work wait meets, in the table below: sessions and
+    /// requests are named by their place.
+    #[derive(Debug, Clone, Copy)]
+    enum Event {
+        /// A turn begins, given the person's words of `given` and `carried`
+        /// come back to carry on.
+        Turn {
+            given: &'static [usize],
+            carried: &'static [usize],
+        },
+        /// The boss closes a request.
+        Close(usize),
+        /// A call sets session `s` to work, by a line message the hub reads
+        /// when `line`.
+        Send { s: usize, line: bool },
+        /// The line message last sent session `s` goes in.
+        GoesIn(usize),
+        /// A tell of `text` to `to`, those given when none, which names them
+        /// when `named`, about session `about`.
+        Tell {
+            to: &'static [usize],
+            named: bool,
+            text: &'static str,
+            about: Option<usize>,
+        },
+        /// The turn's closing words to those it was given.
+        Reply(&'static str),
+        /// Session `s`'s turn ends.
+        End(usize),
+        /// Session `s`'s turn ends, heard by a follow-up the turn never takes.
+        Untaken(usize),
+        /// The turn ends, kept.
+        TurnEnd,
+        /// The turn ends unkept.
+        Fails,
+        /// `minutes` pass, then what is due comes due, `at_work` finding its
+        /// sessions so.
+        Due { minutes: i64, at_work: Option<bool> },
+    }
+    use Event::*;
+
+    /// What became of a request.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Became {
+        /// It waits on its work.
+        Waits,
+        /// It is closed.
+        Closes,
+        /// It comes back to the boss once, with what the person was told of
+        /// its work, if anything.
+        Back(Option<&'static str>),
+        /// Nothing holds it: it was never set waiting.
+        Open,
+    }
+
+    const HOLDING: &str = "On it: checking that now.";
+
+    /// The words of the table's tells, as a request keeps them.
+    const TOLD: [&str; 3] = [
+        "The build is green.",
+        "The tests pass.",
+        "Fixed and merged.",
+    ];
+
+    /// Three of the person's requests and the boss's turns, as the table's
+    /// events leave them, by the code the runner and the crew tools run.
+    struct World {
+        store: Arc<dyn BossStore>,
+        c: Conversation,
+        asks: [Uuid; 3],
+        sessions: [String; 3],
+        lines: std::collections::BTreeMap<usize, Uuid>,
+        went_in: waits::WentIn,
+        turn: Arc<crate::boss::closing::BossTurn>,
+        given: Vec<Uuid>,
+        clock: chrono::DateTime<Utc>,
+        ends: usize,
+    }
+
+    impl World {
+        async fn new() -> Self {
+            let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+            let c = conversation(store.as_ref()).await;
+            let mut asks = [Uuid::nil(); 3];
+            for (m, ask) in asks.iter_mut().enumerate() {
+                let words = format!("rerun build {m}");
+                *ask = asked(store.as_ref(), &c, &format!("m{m}"), &words).await.id;
+            }
+            Self {
+                store,
+                c,
+                asks,
+                sessions: [(); 3].map(|_| Uuid::new_v4().to_string()),
+                lines: std::collections::BTreeMap::new(),
+                went_in: waits::WentIn::new(),
+                turn: crate::boss::closing::BossTurn::new("t:0".into(), &[]),
+                given: Vec::new(),
+                clock: Utc::now(),
+                ends: 0,
+            }
+        }
+
+        fn ids(&self, of: &[usize]) -> Vec<Uuid> {
+            of.iter().map(|&at| self.asks[at]).collect()
+        }
+
+        /// The end of session `s`'s turn, as given.
+        async fn ending(&self, s: usize) -> Vec<Notice> {
+            let session = &self.sessions[s];
+            let seq = self
+                .store
+                .record(&NewNotice {
+                    conversation: self.c.id,
+                    kind: NoticeKind::TurnEnd,
+                    source: "crew".into(),
+                    about: Some(format!("session:{session}")),
+                    dedupe: format!("end:{session}:{}", self.ends),
+                    text: "A session finished its turn.".into(),
+                    at: self.clock,
+                    digest: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let pending = self.store.pending(self.c.id, 40).await.unwrap();
+            pending.into_iter().filter(|n| n.seq == seq).collect()
+        }
+
+        async fn apply(&mut self, event: Event) {
+            self.clock += Duration::minutes(1);
+            let store = Arc::clone(&self.store);
+            let store = store.as_ref();
+            match event {
+                Turn { given, carried } => {
+                    let words: Vec<String> = given.iter().map(|m| format!("m{m}")).collect();
+                    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                    let (c, id) = given_words(store, &self.c, &words).await;
+                    self.c = c;
+                    self.turn = crate::boss::closing::BossTurn::new(id, &[]);
+                    let carried = self.ids(carried);
+                    self.turn.work(|w| w.carried(carried));
+                    self.given = self.ids(given);
+                }
+                Close(at) => {
+                    let ask = store.item(self.asks[at]).await.unwrap().unwrap();
+                    let now = store.now().await.unwrap();
+                    assert!(store.close_item(&ask, "done", now).await.unwrap());
+                }
+                Send { s, line } => {
+                    let line = line.then(Uuid::new_v4);
+                    if let Some(line) = line {
+                        self.lines.insert(s, line);
+                        self.went_in.insert(line, None);
+                    }
+                    let going = waits::Going::of(&self.sessions[s], None).map(|g| g.line(line));
+                    let (kept, at) = (Arc::clone(&self.store), self.c.clone());
+                    in_turn(&self.turn, async move {
+                        waits::set_going(kept.as_ref(), &at, going).await;
+                    })
+                    .await;
+                }
+                GoesIn(s) => {
+                    self.went_in.insert(self.lines[&s], Some(self.clock));
+                }
+                Tell {
+                    to,
+                    named,
+                    text,
+                    about,
+                } => {
+                    let asks = self.ids(to);
+                    let about = about.map(|s| self.sessions[s].clone());
+                    let (kept, at) = (Arc::clone(&self.store), self.c.clone());
+                    in_turn(&self.turn, async move {
+                        let told = (text, None, false);
+                        waits::told(
+                            kept.as_ref(),
+                            &at,
+                            told,
+                            (&asks, named),
+                            None,
+                            about.as_deref(),
+                        )
+                        .await;
+                    })
+                    .await;
+                }
+                Reply(text) => waits::reply_told(store, &self.turn, &self.given, text).await,
+                End(s) | Untaken(s) => {
+                    self.ends += 1;
+                    let given = self.ending(s).await;
+                    let give = match event {
+                        Untaken(_) => "follow-up".to_string(),
+                        _ => self.turn.id().to_string(),
+                    };
+                    let went_in = self.went_in.clone();
+                    let heard = (given.as_slice(), give.as_str());
+                    waits::hear_ends(
+                        store,
+                        &self.c,
+                        &self.turn,
+                        heard,
+                        |_| async move { went_in },
+                    )
+                    .await
+                    .unwrap();
+                    if matches!(event, Untaken(_)) {
+                        waits::untaken(store, &self.turn, &give).await.unwrap();
+                    }
+                }
+                TurnEnd | Fails => {
+                    let kept = matches!(event, TurnEnd);
+                    for ask in waits::turn_left(store, &self.turn, kept).await.unwrap() {
+                        let now = store.now().await.unwrap();
+                        assert!(store.close_item(&ask, "answered", now).await.unwrap());
+                    }
+                }
+                Due { minutes, at_work } => {
+                    self.clock += Duration::minutes(minutes);
+                    let back = Duration::minutes(minutes);
+                    for id in self.asks {
+                        let earlier = |ask: &WorkItem| {
+                            waits::work_waited(ask).then(|| crate::boss::store::WorkWait {
+                                due_at: ask.due_at.map(|due| due - back),
+                                work: ask
+                                    .work
+                                    .iter()
+                                    .map(|w| crate::boss::store::Waited {
+                                        since: w.since - back,
+                                        ..w.clone()
+                                    })
+                                    .collect(),
+                                ..ask.work_wait()
+                            })
+                        };
+                        let moved = waits::rewaited(store, id, earlier).await.unwrap();
+                        let now = store.now().await.unwrap();
+                        if let Some((_, due)) =
+                            moved.filter(|(_, ask)| ask.due_at.is_some_and(|d| d <= now))
+                        {
+                            waits::come_due(store, &due, |_| async move { at_work })
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+
+        async fn became(&self, at: usize) -> Became {
+            let ask = self.store.item(self.asks[at]).await.unwrap().unwrap();
+            match (ask.state.is_open(), waits::work_waited(&ask), ask.carry_at) {
+                (false, ..) => Became::Closes,
+                (true, true, _) => Became::Waits,
+                (true, false, Some(_)) => Became::Back(
+                    TOLD.iter()
+                        .copied()
+                        .find(|t| ask.work.iter().any(|w| w.told.as_deref() == Some(*t))),
+                ),
+                (true, false, None) => Became::Open,
+            }
+        }
+    }
+
+    fn tell(to: &'static [usize], named: bool, text: &'static str, about: Option<usize>) -> Event {
+        Tell {
+            to,
+            named,
+            text,
+            about,
+        }
+    }
+
+    fn about(s: usize, text: &'static str) -> Event {
+        tell(&[], false, text, Some(s))
+    }
+
+    const fn given(given: &'static [usize]) -> Event {
+        Turn {
+            given,
+            carried: &[],
+        }
+    }
+
+    const NOTICES: Event = Turn {
+        given: &[],
+        carried: &[],
+    };
+
+    const fn send(s: usize) -> Event {
+        Send { s, line: false }
+    }
+
+    /// DW-1308: each row's events, run by the code the runner and the crew
+    /// tools run against a store, leave each request as its rules say.
+    #[tokio::test]
+    async fn a_requests_work_wait_waits_closes_or_comes_back_as_its_rules_say() {
+        let (green, pass, fixed) = (TOLD[0], TOLD[1], TOLD[2]);
+        let rows: &[(&str, &[Event], &[Became])] = &[
+            (
+                "one request, its work told: it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    Reply(HOLDING),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "F3: set going again, its second end told, not its first: it comes back",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    about(1, pass),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(pass))],
+            ),
+            (
+                "F3: told of both ends, it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    about(1, pass),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "F3: its work ended, set going again beside another: both wait",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[1]),
+                    End(0),
+                    send(1),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "F3: that work told of, both come back, the first end still owed",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    given(&[1]),
+                    End(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    about(1, pass),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(pass)), Became::Back(Some(pass))],
+            ),
+            (
+                "F4: answered at a partial end, it is owed its last outcome",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(green))],
+            ),
+            (
+                "F4: told its last outcome too, it closes",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    about(1, pass),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "F6: two carried, a send named for one: the other, given no words, is let go",
+                &[
+                    Turn {
+                        given: &[],
+                        carried: &[0, 1],
+                    },
+                    send(0),
+                    tell(&[0], true, HOLDING, None),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Back(None)],
+            ),
+            (
+                "F6: two carried, a send naming neither: both wait",
+                &[
+                    Turn {
+                        given: &[],
+                        carried: &[0, 1],
+                    },
+                    send(0),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "M1: two requests, a holding reply only: both wait, and both come back",
+                &[given(&[0, 1]), send(0), Reply(HOLDING), TurnEnd],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "M1: their work ends untold",
+                &[
+                    given(&[0, 1]),
+                    send(0),
+                    Reply(HOLDING),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None), Became::Back(None)],
+            ),
+            (
+                "rule 3: the other answered, the one given no words is let go",
+                &[
+                    Turn {
+                        given: &[0],
+                        carried: &[1],
+                    },
+                    send(0),
+                    tell(&[0], true, fixed, None),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Back(None)],
+            ),
+            (
+                "rule 3: the other answered unnamed, the one given no words is let go",
+                &[
+                    Turn {
+                        given: &[0],
+                        carried: &[1],
+                    },
+                    send(0),
+                    Reply(fixed),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Back(None)],
+            ),
+            (
+                "M3: running past due while at work, it waits",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: Some(true),
+                    },
+                ],
+                &[Became::Waits],
+            ),
+            (
+                "M3: running past its most, it comes back all the same",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: Some(true),
+                    },
+                    Due {
+                        minutes: 180,
+                        at_work: Some(true),
+                    },
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "M3: due, none of it at work, it comes back",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: Some(false),
+                    },
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "M3: work added late, it is due after the last of it",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 30,
+                        at_work: Some(false),
+                    },
+                    Turn {
+                        given: &[],
+                        carried: &[0],
+                    },
+                    send(1),
+                    TurnEnd,
+                    Due {
+                        minutes: 40,
+                        at_work: Some(false),
+                    },
+                ],
+                &[Became::Waits],
+            ),
+            (
+                "H2-A: two kept by S, a tell about S: neither closes, both come back told",
+                &[
+                    given(&[0, 1]),
+                    send(0),
+                    Reply(HOLDING),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(green)), Became::Back(Some(green))],
+            ),
+            (
+                "H2-B: carried A, new B named in a holding tell: A let go, B closes told",
+                &[
+                    Turn {
+                        given: &[1],
+                        carried: &[0],
+                    },
+                    send(0),
+                    tell(&[1], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, fixed),
+                    TurnEnd,
+                ],
+                &[Became::Back(None), Became::Closes],
+            ),
+            (
+                "H2-B: a holding reply naming neither: both wait, both come back told",
+                &[
+                    Turn {
+                        given: &[1],
+                        carried: &[0],
+                    },
+                    send(0),
+                    Reply(HOLDING),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, fixed),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(fixed)), Became::Back(Some(fixed))],
+            ),
+            (
+                "H2: a tell naming both ties neither",
+                &[
+                    given(&[0, 1]),
+                    send(0),
+                    tell(&[0, 1], true, HOLDING, None),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(green)), Became::Back(Some(green))],
+            ),
+            (
+                "H3: a machine's session the hub can't tell is at work: it waits",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: None,
+                    },
+                ],
+                &[Became::Waits],
+            ),
+            (
+                "H3: past its most, unknown or not, it comes back",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 120,
+                        at_work: None,
+                    },
+                    Due {
+                        minutes: 180,
+                        at_work: None,
+                    },
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "M-a: steered into a turn that ends with no call, that end is not its",
+                &[
+                    given(&[0]),
+                    Send { s: 0, line: true },
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Waits],
+            ),
+            (
+                "M-a: the end of the turn it went in at the idle is",
+                &[
+                    given(&[0]),
+                    Send { s: 0, line: true },
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    GoesIn(0),
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "M-a: what went in before its turn ended counts that end",
+                &[
+                    given(&[0]),
+                    Send { s: 0, line: true },
+                    GoesIn(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "rule 2: carried two, one closed before the send: the other's alone",
+                &[
+                    Turn {
+                        given: &[],
+                        carried: &[0, 1],
+                    },
+                    Close(1),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes, Became::Closes],
+            ),
+            (
+                "same session set going again, its first end untold: it comes back",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, pass),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(pass))],
+            ),
+            (
+                "same session set going again for another named: the first's end still owed",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    Turn {
+                        given: &[],
+                        carried: &[1],
+                    },
+                    End(0),
+                    send(0),
+                    tell(&[1], true, HOLDING, None),
+                    TurnEnd,
+                ],
+                &[Became::Back(None), Became::Waits],
+            ),
+            (
+                "answered alone at its last end, an earlier end untold: it comes back",
+                &[
+                    given(&[0]),
+                    send(0),
+                    send(1),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(1),
+                    tell(&[0], false, fixed, None),
+                    TurnEnd,
+                ],
+                &[Became::Back(Some(fixed))],
+            ),
+            (
+                "told in a turn that then fails: heard again, it closes, told once",
+                &[
+                    given(&[0]),
+                    send(0),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    tell(&[0], true, green, None),
+                    Fails,
+                    NOTICES,
+                    End(0),
+                    TurnEnd,
+                ],
+                &[Became::Closes],
+            ),
+            (
+                "a failed turn lets go of nothing it set going",
+                &[
+                    Turn {
+                        given: &[],
+                        carried: &[0, 1],
+                    },
+                    send(0),
+                    tell(&[0], true, HOLDING, None),
+                    Fails,
+                ],
+                &[Became::Waits, Became::Waits],
+            ),
+            (
+                "an end heard in a follow-up never taken goes on",
+                &[given(&[0]), send(0), TurnEnd, NOTICES, Untaken(0), TurnEnd],
+                &[Became::Waits],
+            ),
+        ];
+        for &(row, events, became) in rows {
+            let mut world = World::new().await;
+            for event in events {
+                world.apply(*event).await;
+            }
+            let mut now = Vec::new();
+            for at in 0..became.len() {
+                now.push(world.became(at).await);
+            }
+            assert_eq!(now, became, "{row}");
+        }
+    }
 }

@@ -339,7 +339,7 @@ impl Hands for RemoteHands {
     }
 
     /// No line of a Desk elsewhere is read here.
-    async fn went_in(&self, _: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>> {
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
         BTreeMap::new()
     }
 

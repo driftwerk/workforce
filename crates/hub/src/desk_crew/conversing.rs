@@ -874,21 +874,19 @@ impl CrewHub {
         (working || elsewhere.is_empty()).then_some(working)
     }
 
-    /// When each of `lines`, line messages to sessions here, went in: none
-    /// for one still to, or that can't be read.
-    pub(crate) async fn went_in(
-        &self,
-        lines: &[Uuid],
-    ) -> std::collections::BTreeMap<Uuid, chrono::DateTime<chrono::Utc>> {
+    /// When each of `lines`, line messages to sessions here, went in, as
+    /// [`waits::WentIn`] has it: one gone no way it can, or unread, isn't.
+    pub(crate) async fn went_in(&self, lines: &[Uuid]) -> waits::WentIn {
         let store = self.desk.store();
         let read = futures::future::join_all(lines.iter().map(|&id| async move {
             match store.line_message(id).await {
-                Ok(row) => row
-                    .filter(|m| m.delivery == Delivery::Delivered)
-                    .and_then(|m| m.delivered_at)
-                    .map(|at| (id, at)),
+                Ok(row) => row.and_then(|m| match m.delivery {
+                    Delivery::Delivered => m.delivered_at.map(|at| (id, Some(at))),
+                    _ if m.waits() => Some((id, None)),
+                    _ => None,
+                }),
                 Err(e) => {
-                    tracing::warn!(line = %id, error = %format!("{e:#}"), "when a line message went in couldn't be read: an end its session is heard to have is not its work's");
+                    tracing::warn!(line = %id, error = %format!("{e:#}"), "when a line message went in couldn't be read: an end its session is heard to have counts as its work's");
                     None
                 }
             }
@@ -1177,21 +1175,8 @@ impl CrewHub {
             .as_ref()
             .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
             || crate::boss::dm::answered_on_card(c, &words);
-        let about_ask: Vec<Uuid> = match (named.is_empty(), answer) {
-            (true, None) => deliver::asked_about(store, c, about)
-                .await?
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
-        };
-        let words_of = match named.is_empty() {
-            true => about_ask,
-            false => named.clone(),
-        };
-        let named = match heard {
-            false => words_of.clone(),
-            true => named,
-        };
+        let (words_of, named) =
+            deliver::tell_names(store, c, &named, answer.is_some(), about, heard).await?;
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
