@@ -116,39 +116,58 @@ impl DeskStore {
 
     /// The hold `session` is under now, if any: one whose directive was
     /// withdrawn, or whose question the person answered when that ends it,
-    /// is over and ended. One put in its place meanwhile is left as it is.
+    /// is over. Read alone, it is dropped by neither: an answer that didn't
+    /// reach its boss opens its question again, and the hold stands with it;
+    /// a session is told of a directive withdrawn before its hold goes
+    /// ([`Self::hold_over`]).
     pub async fn hold_standing(&self, session: Uuid) -> Result<Option<Hold>> {
         let Some(h) = self.hold_of(session).await? else {
             return Ok(None);
         };
-        let withdrawn = matches!(self.directive_of(&h.owner, h.directive_id).await, Ok(None));
-        let answered = h.until == Until::PersonAnswers
-            && self
-                .items_not_closed(Some(&h.boss))
-                .await
-                .is_ok_and(|items| !items.iter().any(|i| i.id == h.question));
-        if withdrawn || answered {
-            return match self.hold_over(&h).await {
-                // Nothing dropped: another took its place, or it went.
-                Ok(false) => self.hold_of(session).await,
-                Ok(true) => Ok(None),
-                Err(e) => {
-                    tracing::warn!(%session, error = %format!("{e:#}"), "an ended hold wasn't dropped");
-                    Ok(None)
-                }
-            };
-        }
-        Ok(Some(h))
+        // What can't be read ends no hold.
+        let over = matches!(self.hold_withdrawn(&h).await, Ok(true))
+            || matches!(self.hold_answered(&h).await, Ok(true));
+        Ok((!over).then_some(h))
     }
 
-    /// Drops `h`, over, unless its session is held on another question by
-    /// now: whether it did.
-    async fn hold_over(&self, h: &Hold) -> Result<bool> {
+    /// Whether the directive `h` is on no longer stands.
+    pub async fn hold_withdrawn(&self, h: &Hold) -> Result<bool> {
+        Ok(self.directive_of(&h.owner, h.directive_id).await?.is_none())
+    }
+
+    /// Whether the person's answer ends `h`, and its question is closed now.
+    pub async fn hold_answered(&self, h: &Hold) -> Result<bool> {
+        if h.until != Until::PersonAnswers {
+            return Ok(false);
+        }
+        let open = self.items_not_closed(Some(&h.boss)).await?;
+        Ok(!open.iter().any(|i| i.id == h.question))
+    }
+
+    /// Every hold kept, over or not.
+    pub async fn holds(&self) -> Result<Vec<Hold>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT session_id, boss, owner, directive_id, question, until, condition \
+                 FROM boss_holds ORDER BY session_id",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(hold)
+            .collect()
+    }
+
+    /// Drops `h`, over, unless its session is held on another directive or
+    /// question by now: whether it did.
+    pub async fn hold_over(&self, h: &Hold) -> Result<bool> {
         let client = self.pool().get().await?;
         let dropped = client
             .execute(
-                "DELETE FROM boss_holds WHERE session_id = $1 AND question = $2",
-                &[&h.session, &h.question],
+                "DELETE FROM boss_holds \
+                 WHERE session_id = $1 AND question = $2 AND directive_id = $3",
+                &[&h.session, &h.question, &h.directive_id],
             )
             .await?;
         Ok(dropped > 0)
@@ -175,6 +194,9 @@ mod tests {
     use workforce_postgres::test_support::with_test_pool;
 
     use super::*;
+    use crate::open_item::{ClosedBy, NewItem, OpenKind};
+    use crate::preference::{PrefState, MAIN};
+    use crate::rooms::YOU;
 
     fn held(session: Uuid, until: Until) -> Hold {
         Hold {
@@ -210,8 +232,50 @@ mod tests {
         .await;
     }
 
-    /// A hold read as over is dropped by its own question: one put in its
-    /// place since it was read stays.
+    /// VEL-88: a hold the person's answer ends is over once they answered,
+    /// and stands again when that answer didn't reach its boss and its
+    /// question opens again: reading it in between never drops it.
+    #[tokio::test]
+    async fn a_hold_stands_again_when_the_answer_that_ended_it_is_taken_back() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let s = Uuid::new_v4();
+            let directive = store
+                .directive_own(YOU, MAIN, "Releases need my OK")
+                .await
+                .unwrap()
+                .unwrap();
+            let ask = NewItem::ask("sarah", OpenKind::Ask, Some(s), "Merge it now?");
+            let question = store.item_open(&ask).await.unwrap().item().id;
+            let h = Hold {
+                owner: YOU.into(),
+                directive_id: directive.id,
+                question,
+                ..held(s, Until::PersonAnswers)
+            };
+            store.hold_put(&h).await.unwrap();
+            assert_eq!(store.hold_standing(s).await.unwrap(), Some(h.clone()));
+
+            let answered = store.item_close(question, ClosedBy::Person, "You answered: Merge");
+            assert!(answered.await.unwrap().is_some());
+            assert_eq!(store.hold_standing(s).await.unwrap(), None);
+
+            assert!(store.item_reopen(question).await.unwrap());
+            assert_eq!(store.hold_standing(s).await.unwrap(), Some(h.clone()));
+
+            // Its directive withdrawn, it is over whatever its question.
+            store
+                .preference_set_state(directive.id, PrefState::Retired)
+                .await
+                .unwrap();
+            assert_eq!(store.hold_standing(s).await.unwrap(), None);
+            assert_eq!(store.holds().await.unwrap(), vec![h]);
+        })
+        .await;
+    }
+
+    /// A hold read as over is dropped by its own question and directive:
+    /// one put in its place since it was read stays.
     #[tokio::test]
     async fn a_hold_that_is_over_never_takes_the_one_that_replaced_it_with_it() {
         with_test_pool(crate::store::build_pool, |pool| async move {
@@ -222,6 +286,12 @@ mod tests {
             store.hold_put(&old).await.unwrap();
             store.hold_put(&new).await.unwrap();
             assert!(!store.hold_over(&old).await.unwrap());
+            // On the same question, for another directive.
+            let of_another = Hold {
+                question: new.question,
+                ..old
+            };
+            assert!(!store.hold_over(&of_another).await.unwrap());
             assert_eq!(store.hold_of(s).await.unwrap(), Some(new.clone()));
             assert!(store.hold_over(&new).await.unwrap());
             assert_eq!(store.hold_of(s).await.unwrap(), None);

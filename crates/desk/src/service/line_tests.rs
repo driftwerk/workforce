@@ -4390,7 +4390,7 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
             .await
             .unwrap();
         assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
-        assert_eq!(store.hold_of(s.id).await.unwrap(), None);
+        assert_eq!(store.hold_standing(s.id).await.unwrap(), None);
 
         // The rule forgotten, it may merge its own again; one for another
         // repository, or of theirs alone, is read for what it covers.
