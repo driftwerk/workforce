@@ -281,7 +281,12 @@ pub(crate) fn render_loadable_skills(
     catalog: &[crate::skill_loader::BuiltinSkillMeta],
     ready_by_name: &std::collections::HashMap<String, bool>,
 ) -> Option<String> {
-    let lines: String = catalog
+    let status = |meta: &crate::skill_loader::BuiltinSkillMeta| match meta.managed_by {
+        crate::skill_loader::CredManaged::Oauth => "per-user",
+        _ if ready_by_name.get(meta.name).copied().unwrap_or(false) => "ready",
+        _ => "not configured",
+    };
+    let (media, others): (Vec<_>, Vec<_>) = catalog
         .iter()
         // `obscura` is opt-in only — its HTTP client truncates large responses
         // to 0 bytes (verified 2026-05-28 against a React SPA: assets/index-*.js
@@ -290,14 +295,27 @@ pub(crate) fn render_loadable_skills(
         // `system.enable_skill('obscura')` still works on explicit user request,
         // but is not advertised so agents don't auto-discover it.
         .filter(|meta| meta.name != "obscura")
+        .partition(|meta| workforce_skills::adapters::media_connector(meta.name).is_some());
+    // The connectors that make media share a line: every opening carries it.
+    let shared = ["ready", "not configured"].into_iter().filter_map(|word| {
+        let names: Vec<&str> = media
+            .iter()
+            .filter(|meta| status(meta) == word)
+            .map(|meta| meta.name)
+            .collect();
+        (!names.is_empty()).then(|| format!("- **{}**: Make audio [{word}]\n", names.join(", ")))
+    });
+    let lines: String = others
+        .iter()
         .map(|meta| {
-            let status = match meta.managed_by {
-                crate::skill_loader::CredManaged::Oauth => "per-user",
-                _ if ready_by_name.get(meta.name).copied().unwrap_or(false) => "ready",
-                _ => "not configured",
-            };
-            format!("- **{}**: {} [{status}]\n", meta.name, meta.description)
+            format!(
+                "- **{}**: {} [{}]\n",
+                meta.name,
+                meta.description,
+                status(meta)
+            )
         })
+        .chain(shared)
         .collect();
     (!lines.is_empty()).then(|| {
         format!(

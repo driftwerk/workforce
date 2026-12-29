@@ -407,7 +407,7 @@ async fn voices(access: Access, input: Value) -> Result<Value> {
             wrap_fields_in_place(
                 &mut voice,
                 &["name", "description", "labels"],
-                "elevenlabs.voice",
+                "elevenlabs.voices",
             );
             voice
         })

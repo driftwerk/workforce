@@ -184,7 +184,7 @@ async fn voices(access: Access, input: Value) -> Result<Value> {
         .map(|v| {
             let mut voice = Value::Object(given(v, &["title", "description", "languages"]));
             voice["voice_id"] = v["_id"].clone();
-            wrap_fields_in_place(&mut voice, &["title", "description"], "fish_audio.voice");
+            wrap_fields_in_place(&mut voice, &["title", "description"], "fish_audio.voices");
             voice
         })
         .collect();
