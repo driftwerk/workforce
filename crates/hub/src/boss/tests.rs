@@ -271,6 +271,30 @@ impl Hub {
         llm: Arc<wiremock::MockServer>,
         timing: Timing,
     ) -> Self {
+        let cancel = CancellationToken::new();
+        Self::until(cancel, dir, pool, kept, overseer, llm, timing).await
+    }
+
+    /// [`Hub::start`], its crew's loops and its runner stopped from the
+    /// start: nothing sweeps but the test.
+    async fn stopped(dir: &Path, pool: PostgresPool, kept: &Kept, oversight: &str) -> Self {
+        let (overseer, llm) = agent(dir, BOSS, "ok").await;
+        write_config(&overseer, oversight);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        Self::until(cancel, dir, pool, kept, overseer, Arc::new(llm), FAST).await
+    }
+
+    /// [`Hub::over`], its loops running until `cancel`.
+    async fn until(
+        cancel: CancellationToken,
+        dir: &Path,
+        pool: PostgresPool,
+        kept: &Kept,
+        overseer: Arc<AgentService>,
+        llm: Arc<wiremock::MockServer>,
+        timing: Timing,
+    ) -> Self {
         let dm = overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, overseer.agent_id.as_str())
@@ -278,7 +302,6 @@ impl Hub {
         overseer.sessions.save(&dm).unwrap();
         let d = desk(pool, dir).await;
         let bosses = Bosses::local(Arc::clone(&kept.store));
-        let cancel = CancellationToken::new();
         let crew = CrewHub::start(
             hub_with(std::slice::from_ref(&overseer), Some(bosses.clone())),
             d.clone(),
