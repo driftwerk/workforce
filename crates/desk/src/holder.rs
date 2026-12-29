@@ -453,21 +453,16 @@ async fn connection(state: Arc<HolderState>, stream: UnixStream, cancel: Cancell
             (Msg::Attach { id }, _) => {
                 attached.retain(|_, task| !task.is_finished());
                 if let Some(old) = attached.remove(&id) {
+                    // Its viewer gone first, so the new one is active.
                     old.abort();
+                    let _ = old.await;
                 }
                 let found = state.ptys.lock().get(&id).map(|e| match &e.kept {
                     Kept::Live { pty, .. } => Attaching::Live(Arc::clone(pty), e.exit.clone()),
                     Kept::Ended {
                         cols, rows, screen, ..
                     } => {
-                        let mut frames = encode(
-                            &Msg::Snapshot {
-                                id,
-                                cols: *cols,
-                                rows: *rows,
-                            },
-                            screen,
-                        );
+                        let mut frames = snapshot_frame(id, *cols, *rows, screen);
                         let code = (*e.exit.borrow()).flatten();
                         frames.extend(encode(&Msg::Exited { id, code }, &[]));
                         Attaching::Ended(frames)
@@ -544,7 +539,7 @@ fn pty_of(state: &HolderState, id: Uuid) -> Option<Arc<Pty>> {
 }
 
 /// A hub knows terminal `id` ended: it is forgotten, at once if its process
-/// was reaped, else as soon as it is ([`see_out`]).
+/// was reaped, else as soon as it is ([`on_end`]).
 fn seen(state: &HolderState, id: Uuid) {
     let mut ptys = state.ptys.lock();
     match ptys.get_mut(&id) {
@@ -591,7 +586,7 @@ fn spawn(
             },
         },
     );
-    tokio::spawn(see_out(Arc::clone(state), id, pty, exit, code_tx));
+    tokio::spawn(on_end(Arc::clone(state), id, pty, exit, code_tx));
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
     Ok(pid)
 }
@@ -599,8 +594,10 @@ fn spawn(
 /// Tells a terminal's end to whoever waits on `code`, and once its process
 /// is reaped (what a closed shell left running has been ended), gives up
 /// its files: forgotten when a hub was told it ended, else kept as its last
-/// screen, and the oldest ended beyond [`ENDED_KEPT`] forgotten.
-async fn see_out(
+/// screen, and the oldest ended beyond [`ENDED_KEPT`] forgotten. One whose
+/// exit watcher never says it was reaped is given up as a stopping holder
+/// gives up waiting: unreaped, its number can't be another's.
+async fn on_end(
     state: Arc<HolderState>,
     id: Uuid,
     pty: Arc<Pty>,
@@ -608,28 +605,34 @@ async fn see_out(
     code: watch::Sender<Option<Exit>>,
 ) {
     let _ = code.send(Some(exit.await.ok().flatten()));
+    let until = tokio::time::Instant::now() + crate::pty::ENDED_WITHIN;
     while !pty.reaped() {
+        if tokio::time::Instant::now() >= until {
+            tracing::warn!(%id, pid = ?pty.pid(), "an ended terminal's process was never reaped; giving it up");
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let (cols, rows, screen) = pty.screen().snapshot(true);
     let mut ptys = state.ptys.lock();
-    let seen = match ptys.get(&id).map(|e| &e.kept) {
-        Some(Kept::Live { pty: kept, seen }) if Arc::ptr_eq(kept, &pty) => *seen,
-        _ => return,
-    };
-    if seen {
-        ptys.remove(&id);
-        return;
+    match ptys.get_mut(&id) {
+        Some(entry) if matches!(entry.kept, Kept::Live { seen: false, .. }) => {
+            entry.kept = Kept::Ended {
+                cols,
+                rows,
+                screen,
+                at: Instant::now(),
+            };
+            forget_oldest_ended(&mut ptys);
+        }
+        Some(Entry {
+            kept: Kept::Live { seen: true, .. },
+            ..
+        }) => {
+            ptys.remove(&id);
+        }
+        _ => {}
     }
-    if let Some(entry) = ptys.get_mut(&id) {
-        entry.kept = Kept::Ended {
-            cols,
-            rows,
-            screen,
-            at: Instant::now(),
-        };
-    }
-    forget_oldest_ended(&mut ptys);
 }
 
 fn forget_oldest_ended(ptys: &mut HashMap<Uuid, Entry>) {
@@ -675,6 +678,10 @@ fn list(state: &HolderState) -> Vec<Held> {
     all
 }
 
+fn snapshot_frame(id: Uuid, cols: u16, rows: u16, screen: &[u8]) -> Vec<u8> {
+    encode(&Msg::Snapshot { id, cols, rows }, screen)
+}
+
 /// Sends one terminal's screen and then its output to a client, its viewer
 /// held meanwhile, a fresh snapshot whenever the client falls behind, and
 /// its end — after which the holder forgets it, since a hub has seen it.
@@ -688,7 +695,7 @@ async fn forward(
 ) {
     let snapshot = |pty: &Pty| {
         let (cols, rows, bytes, rx) = pty.screen().snapshot_and_subscribe(true);
-        (encode(&Msg::Snapshot { id, cols, rows }, &bytes), rx)
+        (snapshot_frame(id, cols, rows, &bytes), rx)
     };
     let (mut cols, mut rows, mut bytes) = (0, 0, Vec::new());
     for frame in first {
@@ -698,8 +705,11 @@ async fn forward(
             _ => {}
         }
     }
-    let snap = encode(&Msg::Snapshot { id, cols, rows }, &bytes);
-    if out.send(snap).await.is_err() {
+    if out
+        .send(snapshot_frame(id, cols, rows, &bytes))
+        .await
+        .is_err()
+    {
         return;
     }
     let output = |bytes: &[u8]| encode(&Msg::Output { id }, bytes);
@@ -1024,7 +1034,9 @@ pub fn socket_in(run_dir: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::pty::tests::{open_files_down_to, open_files_settled, sh, wait_for};
+    use crate::pty::tests::{
+        assert_open_files_back_to, gives_up_its_tty, open_files_settled, sh, wait_for,
+    };
     use serde_json::json;
 
     pub(crate) const TOKEN: &str = "a-holder-token-for-tests";
@@ -1230,17 +1242,80 @@ pub(crate) mod tests {
         panic!("terminal {id} never ended");
     }
 
+    fn holder_state() -> Arc<HolderState> {
+        Arc::new(HolderState {
+            token: TOKEN.into(),
+            ptys: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Starts `script` in `state` with no client attached to it.
+    fn start(state: &Arc<HolderState>, script: &str) -> (Uuid, Arc<Pty>) {
+        let id = Uuid::new_v4();
+        spawn(state, id, &sh(script), 80, 24, 10, json!({})).unwrap();
+        let pty = Arc::clone(state.ptys.lock()[&id].live().unwrap());
+        (id, pty)
+    }
+
+    /// Whether the holder lets go of `pty` within 5 s, so that only the
+    /// caller holds it.
+    async fn let_go_of(pty: &Arc<Pty>) -> bool {
+        for _ in 0..250 {
+            if Arc::strong_count(pty) == 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn a_terminal_that_ends_with_no_client_attached_gives_up_its_files() {
-        let (_dir, socket, cancel) = holder().await;
-        let client = Holder::connect(&socket, TOKEN).await.unwrap();
-        let warm = spawn_unwatched(&client, "exit 0").await;
-        ended(&client, warm).await;
+        let state = holder_state();
+        let (_, warm) = start(&state, "exit 0");
+        assert!(let_go_of(&warm).await);
         let before = open_files_settled().await;
-        let id = spawn_unwatched(&client, "exit 7").await;
-        assert_eq!(ended(&client, id).await.code, Some(7));
-        assert!(open_files_down_to(before).await <= before);
-        cancel.cancel();
+        let (id, pty) = start(&state, "exit 7");
+        assert!(let_go_of(&pty).await);
+        assert!(gives_up_its_tty(&pty).await);
+        {
+            let ptys = state.ptys.lock();
+            assert!(matches!(ptys[&id].kept, Kept::Ended { .. }));
+            assert_eq!(*ptys[&id].exit.borrow(), Some(Some(7)));
+        }
+        drop((warm, pty));
+        assert_open_files_back_to(before, "a terminal that ended unwatched").await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_ends_watched_is_let_go_of_with_its_viewer() {
+        let state = holder_state();
+        let (id, pty) = start(&state, "sleep 0.2; exit 0");
+        let exit = state.ptys.lock()[&id].exit.clone();
+        let (viewer, first, rx) = pty.attach();
+        let (out, mut sent) = mpsc::channel(256);
+        let forwarding = tokio::spawn(forward(
+            Arc::clone(&state),
+            id,
+            (Arc::clone(&pty), viewer),
+            exit,
+            out,
+            (first, rx),
+        ));
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+                .await
+                .unwrap()
+                .expect("forwarded to its end");
+            let msg = read_frame(&mut &frame[..]).await.unwrap();
+            if matches!(msg, Some((Msg::Exited { .. }, _))) {
+                break;
+            }
+        }
+        forwarding.await.unwrap();
+        assert!(let_go_of(&pty).await);
+        assert!(gives_up_its_tty(&pty).await);
+        assert!(!state.ptys.lock().contains_key(&id));
     }
 
     #[tokio::test]
@@ -1262,10 +1337,7 @@ pub(crate) mod tests {
             watched.push(pty);
             ended(&client, spawn_unwatched(&client, "exit 0").await).await;
         }
-        assert!(
-            open_files_down_to(before).await <= before,
-            "{ROUNDS} ended terminals still hold files"
-        );
+        assert_open_files_back_to(before, "terminals opened and ended over and over").await;
         assert!(client.list().await.unwrap().len() <= ENDED_KEPT);
         cancel.cancel();
     }
@@ -1284,7 +1356,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(code, Some(7));
         assert!(pty.text().contains("last words"), "{}", pty.text());
-        // Seen: forgotten.
         assert!(other.list().await.unwrap().iter().all(|h| h.id != id));
         cancel.cancel();
     }
