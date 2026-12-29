@@ -328,6 +328,7 @@ const SLACK_HELD: &[&str] = &[
     "skills/slack/workspaces/default/user_id",
     "skills/slack/workspaces/default/url",
     "skills/slack/workspaces/default/client_id",
+    "skills/slack/workspaces/default/client_secret",
 ];
 const DATADOG_HELD: &[&str] = &[
     "skills/datadog/api_key",
@@ -516,6 +517,7 @@ pub const CATALOG: &[Connector] = &[
             "user_id",
             "url",
             "client_id",
+            "client_secret",
         ],
         primary_sub: "user_token",
         site: None,

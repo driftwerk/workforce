@@ -1,13 +1,25 @@
 //! Slack connections as the readers use them: each workspace a person
 //! signed in to, its team and their own token, and what goes once they
-//! signed out of it everywhere.
+//! signed out of it everywhere. Each keeps the Slack app it signs in on
+//! beside its token; the one app an earlier Desk kept for the whole hub
+//! goes to the connections signed in on it.
 
+use std::sync::Arc;
+
+use tracing::{info, warn};
 use workforce_common::secret::Secret;
-use workforce_common::settings::VaultSource;
+use workforce_common::settings::{VaultActor, VaultSource};
 use workforce_desk::connections::Level;
 
 use super::catalog::{self, Connector};
 use super::{key_at, per_user, Conn, Connections};
+use crate::vault::{Vault, VaultOp};
+
+/// Where an earlier Desk kept its one Slack app, for the whole hub.
+const HUB_APP: [&str; 2] = [
+    "skills/slack/oauth_client/client_id",
+    "skills/slack/oauth_client/client_secret",
+];
 
 /// A Slack workspace a person signed in to, as the readers use it.
 #[derive(Debug, Clone)]
@@ -33,7 +45,92 @@ fn slack() -> &'static Connector {
     catalog::find("slack").expect("Slack is in the catalog")
 }
 
+/// Where each Slack connection in `vault` is kept, anyone's:
+/// `users/sarah/skills/slack/workspaces/acme/`.
+fn slack_connections(vault: &Vault) -> Vec<String> {
+    let c = slack();
+    let prefix = c.prefix.unwrap_or_default();
+    vault
+        .list(None)
+        .into_iter()
+        .filter_map(|path| {
+            let dir = path.strip_suffix(c.primary_sub)?;
+            let logical = match dir.strip_prefix("users/") {
+                Some(rest) => rest.split_once('/')?.1,
+                None => dir,
+            };
+            let key = logical.strip_prefix(prefix)?.strip_suffix('/')?;
+            super::is_key(key).then(|| dir.to_string())
+        })
+        .collect()
+}
+
 impl Connections {
+    /// [`Self::adopt_hub_app`], where no migration is under way.
+    pub(super) async fn adopt_slack_app(&self, person: &str) {
+        let _one = self.migrating.lock().await;
+        self.adopt_hub_app(person);
+    }
+
+    /// Gives the one Slack app an earlier Desk kept for the whole hub to
+    /// every connection signed in on it, whoever's it is, then removes it:
+    /// each keeps working without being set up again, and no later workspace
+    /// ever takes it. One no connection signed in on stays where it is,
+    /// unused. Runs again harmlessly. `person` is who asked.
+    pub(super) fn adopt_hub_app(&self, person: &str) {
+        let Some(global) = self.global.as_ref() else {
+            return;
+        };
+        let [Some(id), Some(secret)] = HUB_APP.map(|path| global.get(path)) else {
+            return;
+        };
+        let actor = || VaultActor::User(person);
+        let vaults: Vec<Arc<Vault>> = std::iter::once(Arc::clone(global))
+            .chain(self.agents.all().into_iter().filter_map(|a| a.vault))
+            .collect();
+        let mut adopted = 0;
+        for vault in &vaults {
+            for dir in slack_connections(vault) {
+                let (id_at, secret_at) = (format!("{dir}client_id"), format!("{dir}client_secret"));
+                let kept = vault.get(&id_at);
+                if kept.as_ref().is_some_and(|kept| *kept != id) {
+                    continue;
+                }
+                adopted += 1;
+                if kept.is_some() && vault.get(&secret_at).is_some() {
+                    continue;
+                }
+                let own = [
+                    VaultOp::Set {
+                        path: &id_at,
+                        value: &id,
+                    },
+                    VaultOp::Set {
+                        path: &secret_at,
+                        value: &secret,
+                    },
+                ];
+                if let Err(e) = vault.apply(&own, actor()) {
+                    warn!(error = %format!("{e:#}"), "a Slack connection didn't take the hub's app; the app stays until it does");
+                    return;
+                }
+            }
+        }
+        if adopted == 0 {
+            return;
+        }
+        let gone = HUB_APP.map(|path| VaultOp::Delete { path });
+        match global.apply(&gone, actor()) {
+            Ok(_) => info!(
+                connections = adopted,
+                "the hub's one Slack app went to the connections signed in on it"
+            ),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "the hub's one Slack app stayed beside the connections that took it")
+            }
+        }
+    }
+
     /// The Slack workspaces `person` signed in to that `agent` reaches (its
     /// own first), or, with none, every one of theirs at any level: each
     /// team once. Only their own: a token kept where everyone's would be

@@ -14,7 +14,8 @@ const ORG_WIDE_PREFIXES: &[&str] = &[
     // Read by `google_oauth_callback::complete_exchange` via the raw
     // global vault.
     "skills/google/oauth_client/",
-    // Read by Desk's Slack sign-in through the raw global vault.
+    // The one Slack app an earlier Desk kept for the whole hub, until the
+    // connections signed in on it take it.
     "skills/slack/oauth_client/",
     // Forward compat for any future Claude Code OAuth callback.
     "claude_code/oauth_client/",
@@ -119,6 +120,11 @@ pub enum AgentReadDenial {
     /// move: a key moved beside an address the agent chose would be sent
     /// there. Setting or deleting one is still the agent's own setup.
     ConnectionRelocate,
+    /// The path is the Slack app one workspace's connection signs in on
+    /// (`skills/slack/workspaces/acme/client_secret`). Connections keeps it
+    /// with the sign-in: no agent reads its secret, or swaps in another app
+    /// for the person to approve.
+    ConnectionApp,
     /// No `CURRENT_USER_ID` is in scope but the path is per-user. System
     /// jobs must opt into a synthetic identity via
     /// `workforce_agent::runner::with_system_identity` rather than read
@@ -193,6 +199,11 @@ impl std::fmt::Display for AgentReadDenial {
                  tools don't rename, copy or move. Set a connection up with \
                  connections.setup, or ask the person to change it in Settings → Connections"
             ),
+            AgentReadDenial::ConnectionApp => write!(
+                f,
+                "vault path holds the Slack app a workspace signs in on, which no agent \
+                 reads or writes. Set the workspace up with connections.setup"
+            ),
             AgentReadDenial::NoUserIdentity => write!(
                 f,
                 "vault path is per-user but no current user identity is set"
@@ -254,6 +265,9 @@ pub fn agent_can_read(path: &str, current_uid: Option<&str>) -> Result<(), Agent
     }
     if is_calendar_login(path) {
         return Err(AgentReadDenial::CalendarLogin);
+    }
+    if is_connection_app(path) {
+        return Err(AgentReadDenial::ConnectionApp);
     }
     if let Some(rest) = path.strip_prefix("users/") {
         let uid = rest.split('/').next().unwrap_or("");
@@ -348,6 +362,17 @@ pub fn is_connection_address(path: &str) -> bool {
         [field] | [_, _, field] => fields.contains(&field.as_str()),
         _ => false,
     }
+}
+
+/// Whether `path` (shared or under `users/{uid}/`) is the Slack app one
+/// workspace's connection signs in on, however it is spelled.
+pub fn is_connection_app(path: &str) -> bool {
+    skill_segments(path).is_some_and(|segments| {
+        matches!(
+            segments.iter().map(String::as_str).collect::<Vec<_>>()[..],
+            ["slack", "workspaces", _, "client_id" | "client_secret"]
+        )
+    })
 }
 
 /// Whether `path` is inside one of Desk's connections (`skills/jira/...`,
@@ -563,6 +588,38 @@ mod tests {
         assert!(AgentReadDenial::DeskLink
             .to_string()
             .contains("holds a Desk link to another hub"));
+    }
+
+    #[test]
+    fn no_agent_reads_or_writes_a_workspaces_slack_app() {
+        for path in [
+            "skills/slack/workspaces/default/client_secret",
+            "users/sam/skills/slack/workspaces/nebula/client_secret",
+            "users/sam/skills/slack/workspaces/nebula/client_id",
+            "users/sam//skills/Slack/workspaces/./nebula/CLIENT_SECRET",
+        ] {
+            for who in [Some("sam"), Some("system")] {
+                for desk in [true, false] {
+                    assert_eq!(
+                        agent_can_write(path, who, desk),
+                        Err(AgentReadDenial::ConnectionApp),
+                        "{path}"
+                    );
+                }
+                assert_eq!(
+                    agent_can_read(path, who),
+                    Err(AgentReadDenial::ConnectionApp),
+                    "{path}"
+                );
+            }
+        }
+        for path in [
+            "skills/slack/workspaces/default/team",
+            "skills/google/workspaces/default/client_id",
+            "skills/freeagent/workspaces/default/client_id",
+        ] {
+            assert_eq!(agent_can_read(path, Some("sam")), Ok(()), "{path}");
+        }
     }
 
     #[test]

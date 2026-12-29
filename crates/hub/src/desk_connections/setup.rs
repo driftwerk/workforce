@@ -775,6 +775,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
         "approve",
         &match service {
             "freeagent" => "Approve Desk on FreeAgent as <name>".to_string(),
+            "slack" => "Approve Desk on Slack for <name>".to_string(),
             _ => format!("Approve Desk on {}", c.name),
         },
     );
@@ -797,7 +798,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             match service {
                 "freeagent" => "Sign in to FreeAgent's Developer Dashboard in this window, or sign up there for free. Desk never reads or types your password.",
-                "slack" => "Sign in to Slack in this window, to the workspace Desk is to read first. Desk never reads or types your password.",
+                "slack" => "Sign in to Slack in this window, to the <name> workspace. Desk never reads or types your password.",
                 _ => "Sign in to Google in this window. Desk never reads or types your password.",
             },
         )
@@ -809,7 +810,7 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             None,
             &match service {
                 "freeagent" => "On the app's page, read the OAuth identifier with browser.capture_key {connector: \"freeagent\", field: \"client_id\", selector: <the element showing it>}, then the OAuth secret with field: \"client_secret\" and its own element's selector. The two look alike, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot. They never come back to you.".to_string(),
-                "slack" => "On the app's Basic Information page, under App Credentials, read the Client ID with browser.capture_key {connector: \"slack\", field: \"client_id\", selector: <the element showing it>}, then click Show beside Client Secret and read it with field: \"client_secret\" and its own element's selector. The Signing Secret beside it looks the same, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot, never the Signing Secret's. They never come back to you.".to_string(),
+                "slack" => "On the <name> app's Basic Information page, under App Credentials, read the Client ID with browser.capture_key {connector: \"slack\", field: \"client_id\", selector: <the element showing it>}, then click Show beside Client Secret and read it with field: \"client_secret\" and its own element's selector. The Signing Secret beside it looks the same, so Desk can't tell them apart on its own: give each one's selector from browser.snapshot, never the Signing Secret's. They never come back to you.".to_string(),
                 _ => "On the dialog that shows the new client, read the Client ID with browser.capture_key {connector: \"google\", field: \"client_id\"}, then the Client secret with field: \"client_secret\", each with no selector: Desk finds them, and they never come back to you.".to_string(),
             },
         )
@@ -833,17 +834,11 @@ fn app_steps(service: &str, app: super::app::AppState, whose: &str) -> Vec<Step>
             sign_in(),
             app_step(
                 "make",
-                "Make Desk's Slack app",
+                "Make Desk's Slack app in <name>",
                 Some(SLACK_APPS),
-                "On Create an app, pick the workspace Desk is to read first and click Next. Slack shows the app Desk filled in (named Desk, with what it reads): click Next, then Create.",
+                "On Create an app, pick the <name> workspace, never another, and click Next. Slack shows the app Desk filled in (named Desk, with what it reads): click Next, then Create. Each workspace has an app of its own: one made in another workspace can't be used for <name>. If https://api.slack.com/apps lists an app named Desk in <name> already, open that one instead of making another.",
             ),
             key(),
-            app_step(
-                "distribute",
-                "Let Desk be added to your other workspaces",
-                Some(SLACK_APPS),
-                "On the app's page, open Manage Distribution. Under Remove Hard Coded Information, tick that you've reviewed it, then click Activate Public Distribution. This only lets the person add Desk to another workspace of theirs; the app isn't listed anywhere.",
-            ),
             approve,
             check,
         ],
@@ -1162,12 +1157,16 @@ impl Setup {
                     Some((_, x)) if x.id == "approve" => Now {
                         detail: Some(match (service, self.named()) {
                             ("Google", _) => "It's your own app, so Google may say it hasn't verified it: click Advanced, then Go to Desk. Desk carries on as soon as you allow it.".to_string(),
+                            ("Slack", Some(name)) => format!("Slack's page should ask to let Desk into {name}. If it names another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
                             (_, Some(name)) => format!("On {service}'s page, sign in as {name}, then approve. Desk carries on as soon as you do."),
                             _ => "Desk carries on as soon as you approve.".to_string(),
                         }),
                         url: self.approve_url.clone(),
                         action: Some("open_approve"),
-                        ..now(NowKind::Approve, format!("Approve Desk on {service}"))
+                        ..now(NowKind::Approve, match (service, self.named()) {
+                            ("Slack", Some(name)) => format!("Approve Desk on Slack for {name}"),
+                            _ => format!("Approve Desk on {service}"),
+                        })
                     },
                     Some((_, x)) if x.id == "sign_in" => Now {
                         detail: x.instruction.clone(),
@@ -1572,6 +1571,10 @@ impl Setups {
         let name = Connections::name(c, name.as_deref())
             .map_err(refused)?
             .unwrap_or_else(|| c.name.to_string());
+        // Each Slack workspace has its own app and card, which name it.
+        if c.id == "slack" && name.eq_ignore_ascii_case(c.name) {
+            return Err("Say which Slack workspace this is: call connections.setup again with `name`, the workspace's name as Slack shows it. Ask the person if you can't tell.".into());
+        }
         // The one under way here already, for the same connection: the
         // same card. Another of the service here is replaced by this one.
         if let Some(view) = self.again(caller, c.id, &name, &for_agent, write) {
@@ -1618,7 +1621,15 @@ impl Setups {
             "github" => self.connections.services.gh.login().await,
             _ => None,
         };
-        let app = self.connections.app_state(c);
+        // A connection with an app of its own, set up again by its name, is
+        // approved on that app; any other workspace needs one made in it.
+        let own_app = self
+            .connections
+            .app_called(c, &level, &name, &caller.person);
+        let app = match own_app {
+            Some(_) => Some(super::app::AppState::Ready),
+            None => self.connections.app_state(c),
+        };
         let way = match (c.id, &offer, app) {
             (_, _, Some(_)) => Way::App,
             ("github", Some(_), _) => Way::Cli,
@@ -1643,7 +1654,14 @@ impl Setups {
             for_agent,
             steps,
             fields: BTreeMap::new(),
-            secrets: BTreeMap::new(),
+            secrets: own_app
+                .map(|app| {
+                    BTreeMap::from([
+                        ("client_id".to_string(), app.client_id),
+                        ("client_secret".to_string(), app.client_secret),
+                    ])
+                })
+                .unwrap_or_default(),
             way,
             flow: None,
             flow_state: None,
@@ -1836,8 +1854,9 @@ impl Setups {
 
     /// Moves setup `id` of the person's own app on, once every step before
     /// approving is done: the app's id and secret, where they are held,
-    /// kept as the person's app, then the service's sign-in page opened
-    /// for the person to approve.
+    /// kept as the person's app (or, where each connection has its own,
+    /// kept with the connection once it is approved), then the service's
+    /// sign-in page opened for the person to approve.
     async fn advance(self: &Arc<Self>, caller: &Caller, id: &str) -> Result<(), String> {
         let ready = self.with(caller, id, |s| {
             Ok(s.way == Way::App
@@ -1870,11 +1889,20 @@ impl Setups {
             });
             e
         };
+        let own = super::app::of(service).is_some_and(|app| app.per_connection());
+        let mut given = None;
         if let Some((client_id, client_secret)) = app {
-            self.connections
-                .keep_app(&caller.person, service, &client_id, &client_secret)
-                .await
-                .map_err(|r| fail(refused(r)))?;
+            if own {
+                given = Some(super::app::AppKeys {
+                    client_id: Secret::new(client_id),
+                    client_secret: Secret::new(client_secret),
+                });
+            } else {
+                self.connections
+                    .keep_app(&caller.person, service, &client_id, &client_secret)
+                    .await
+                    .map_err(|r| fail(refused(r)))?;
+            }
             self.with(caller, id, |s| {
                 s.secrets.clear();
                 Ok(())
@@ -1890,7 +1918,7 @@ impl Setups {
         let c = catalog::find(service).expect("in the catalog");
         let started = self
             .connections
-            .begin_app(&caller.person, c, level, Some(key), name, false)
+            .begin_app(&caller.person, c, level, Some(key), name, false, given)
             .await
             .map_err(|r| fail(refused(r)))?;
         self.with(caller, id, |s| {
@@ -4087,7 +4115,7 @@ impl Tool for SetupTool {
             "connections.list" => "The person's connections to services (Jira, Linear, GitHub, Datadog, Cloudflare, Metabase, Grafana, Bank, Email, Google, Slack) you can use: each by the name the person gave it, its site and account, whether it is for all their agents or just you, whether you use it, take writes with it, and which is your default. Never a key.",
             "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google, FreeAgent and Slack, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
             "connections.wait" => "Wait while a setup waits on the person (using a sign-in on this computer, approving GitHub's code, signing in to the service in your browser, approving Desk on Google's or FreeAgent's page, doing a step on the card): Desk sees when they have, and checks and turns the connection on itself. Returns what to do next, exactly. Call it again while it says it's still waiting; never message the person meanwhile, the card says what to do.",
-            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent, Slack (reading the person's messages as them, as they allow, one workspace a connection) or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account, FreeAgent business or Slack workspace is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google, FreeAgent and Slack you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email the person connects themselves.",
+            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent, Slack (reading the person's messages as them, as they allow, one workspace a connection, each on a Slack app of its own made in that workspace, so `name` is the workspace's name and is required) or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account, FreeAgent business or Slack workspace is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google, FreeAgent and Slack you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email the person connects themselves.",
             "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Grafana address (its https origin, or one path segment below it), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google, FreeAgent or Slack: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
             "connections.stop" => "Stop a setup that won't be finished: the person asked you to, or you are giving up on it. Its card goes and nothing it held is kept. One left as your work to carry on stops by itself when your turn ends; one waiting on the person (a sign-in, a code, the key they send) goes on.",
             "connections.test" => "Check the setup's keys with the service again, or finish GitHub's sign-in once the person approved its code. Only if it works are they kept, in the vault, for whom the setup is for. A failed check keeps nothing.",
@@ -4105,7 +4133,7 @@ impl Tool for SetupTool {
                 "type": "object",
                 "properties": {
                     "setup": setup,
-                    "step": { "type": "string", "description": "The step's id: where, page, sign_in, key or check; for Google, FreeAgent and Slack also project, apis, branding, audience, access, client, make or distribute" },
+                    "step": { "type": "string", "description": "The step's id: where, page, sign_in, key or check; for Google, FreeAgent and Slack also project, apis, branding, audience, access, client or make" },
                     "state": { "type": "string", "enum": ["current", "waiting", "done"] },
                     "note": { "type": "string", "description": "A few words for the person" }
                 },

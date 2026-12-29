@@ -7,9 +7,11 @@
 //! Desk ships no app of its own (FreeAgent's terms forbid one in public
 //! code; Google's restricted scopes would need a paid assessment for a
 //! shared one). The person's app is kept hub-wide where the adapters read
-//! it, `skills/<service>/oauth_client/`. Its secret is an installed app's,
-//! which is not confidential by its nature: it is still kept only in the
-//! vault and never shown, logged or handed to the model.
+//! it, `skills/<service>/oauth_client/`; Slack's is one a workspace, kept
+//! with that workspace's connection ([`App::per_connection`]). Its secret
+//! is an installed app's, which is not confidential by its nature: it is
+//! still kept only in the vault and never shown, logged or handed to the
+//! model.
 //!
 //! A sign-in's `state` is Connections' own: both hub callbacks hand one to
 //! [`callback`] first, and every other flow goes on as it did.
@@ -22,6 +24,7 @@ use axum::response::{Html, IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, warn};
+use workforce_common::secret::Secret;
 use workforce_common::settings::{SecretStore, VaultActor, VaultSource};
 use workforce_desk::connections::Level;
 use workforce_oauth_client::{
@@ -168,6 +171,14 @@ pub enum AppState {
     Missing,
     /// FreeAgent's app names an older address of this hub.
     Moved,
+}
+
+/// An app's id and secret as the person or their agent gave them, for the
+/// one connection that signs in on it.
+#[derive(Clone)]
+pub struct AppKeys {
+    pub client_id: Secret<String>,
+    pub client_secret: Secret<String>,
 }
 
 /// The person's app, as kept.
@@ -361,6 +372,36 @@ impl PathLayout for Layout {
 impl App {
     fn service(&self) -> &'static Connector {
         catalog::find(self.connector).expect("an app's service is in the catalog")
+    }
+
+    /// Whether each connection signs in on an app of its own, kept with it.
+    /// Slack's: an app that isn't publicly distributed installs only in the
+    /// workspace it was made in. Google's and FreeAgent's one app signs in
+    /// to every account.
+    pub fn per_connection(&self) -> bool {
+        self.kind == Kind::Slack
+    }
+
+    /// `client_id` and `client_secret` as this app's, trimmed; refused when
+    /// they don't look like one.
+    fn given(&self, client_id: &str, client_secret: &str) -> Result<Creds, Refusal> {
+        let name = self.service().name;
+        let (id, secret) = (client_id.trim(), client_secret.trim());
+        if id.is_empty() || secret.is_empty() {
+            return Err(Refusal::Invalid(format!(
+                "Your {name} app's id and secret are both needed"
+            )));
+        }
+        if !self.shaped(id, secret) {
+            return Err(Refusal::Invalid(format!(
+                "That doesn't look like a {name} app's id and secret"
+            )));
+        }
+        Ok(Creds {
+            id: id.to_string(),
+            secret: secret.to_string(),
+            redirect: None,
+        })
     }
 
     fn client_path(&self, field: &str) -> String {
@@ -641,6 +682,15 @@ impl App {
         )
     }
 
+    /// The words for a new connection's app that opened a workspace
+    /// connected already as `name`.
+    fn connected_already(&self, account: &str, name: &str) -> String {
+        format!(
+            "That's {account}, which is connected already as '{name}' on another {} app. Make the app in the workspace you're adding, and sign in to that one.",
+            self.service().name
+        )
+    }
+
     /// The words for approving connection `name` again as another account.
     fn not_this(&self, account: &str, name: &str) -> String {
         match self.kind {
@@ -691,9 +741,14 @@ impl Connections {
         })
     }
 
-    /// Where `c`'s app is, for a service that signs in on one.
+    /// Where `c`'s app is, for a new sign-in to a service that signs in on
+    /// one. Where each connection has its own, a new one's is never kept
+    /// yet: it comes with the sign-in.
     pub fn app_state(&self, c: &Connector) -> Option<AppState> {
         let app = of(c.id)?;
+        if app.per_connection() {
+            return Some(AppState::Missing);
+        }
         Some(match self.app_creds(app) {
             None => AppState::Missing,
             Some(creds)
@@ -704,6 +759,113 @@ impl Connections {
                 AppState::Moved
             }
             Some(_) => AppState::Ready,
+        })
+    }
+
+    /// Where the app connection `conn` of `c` signs in on is, for approving
+    /// it again.
+    pub(super) fn conn_app_state(
+        &self,
+        c: &Connector,
+        conn: &Conn,
+        person: &str,
+    ) -> Option<AppState> {
+        match of(c.id)?.per_connection() {
+            true => Some(match self.own_app(c, conn, person) {
+                Some(_) => AppState::Ready,
+                None => AppState::Missing,
+            }),
+            false => self.app_state(c),
+        }
+    }
+
+    /// The id of the app connection `conn` was signed in on.
+    fn app_id(&self, c: &Connector, conn: &Conn, person: &str) -> Option<String> {
+        let tier = self.held_at(c, &conn.level, &conn.key, person)?;
+        let vault = self.vault_at(tier, &conn.level).ok()?;
+        vault.get(&key_at(tier, person, &c.at(&conn.key, "client_id")))
+    }
+
+    /// The app connection `conn` keeps as its own.
+    fn own_app(&self, c: &Connector, conn: &Conn, person: &str) -> Option<Creds> {
+        let tier = self.held_at(c, &conn.level, &conn.key, person)?;
+        let vault = self.vault_at(tier, &conn.level).ok()?;
+        let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&conn.key, sub)));
+        Some(Creds {
+            id: kept("client_id")?,
+            secret: kept("client_secret")?,
+            redirect: None,
+        })
+    }
+
+    /// The connection of `c` called `name` (its own name, or its account's)
+    /// at every agent's level or `level`.
+    fn conn_called(&self, c: &Connector, level: &Level, name: &str, person: &str) -> Option<Conn> {
+        let mut levels = vec![Level::All];
+        if *level != Level::All {
+            levels.push(level.clone());
+        }
+        levels.into_iter().find_map(|level| {
+            self.instances(c, &level, person)
+                .into_iter()
+                .find(|(key, tier)| {
+                    let label = self.named_at(c, &level, key, *tier, person).0;
+                    let team = self
+                        .vault_at(*tier, &level)
+                        .ok()
+                        .and_then(|v| v.get(&key_at(*tier, person, &c.at(key, "team"))));
+                    [label, team]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| same_name(&n, name))
+                })
+                .map(|(key, _)| Conn {
+                    level: level.clone(),
+                    key,
+                })
+        })
+    }
+
+    /// The app the connection of `c` called `name` signs in on already, for
+    /// setting that same connection up again: never another's.
+    pub(super) fn app_called(
+        &self,
+        c: &Connector,
+        level: &Level,
+        name: &str,
+        person: &str,
+    ) -> Option<AppKeys> {
+        of(c.id).filter(|app| app.per_connection())?;
+        let conn = self.conn_called(c, level, name, person)?;
+        let Creds { id, secret, .. } = self.own_app(c, &conn, person)?;
+        Some(AppKeys {
+            client_id: Secret::new(id),
+            client_secret: Secret::new(secret),
+        })
+    }
+
+    /// The name of `person`'s connection of `c` that signs in on app
+    /// `client_id`, unless it is the one called `name`.
+    fn app_used_by_another(
+        &self,
+        c: &Connector,
+        client_id: &str,
+        name: &str,
+        person: &str,
+    ) -> Option<String> {
+        self.levels().into_iter().find_map(|level| {
+            self.instances(c, &level, person)
+                .into_iter()
+                .find_map(|(key, tier)| {
+                    let vault = self.vault_at(tier, &level).ok()?;
+                    let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&key, sub)));
+                    if kept("client_id")? != client_id {
+                        return None;
+                    }
+                    let names = [kept(catalog::LABEL), kept("team")];
+                    let is_it = names.iter().flatten().any(|n| same_name(n, name));
+                    (!is_it).then(|| names.into_iter().flatten().next().unwrap_or(key))
+                })
         })
     }
 
@@ -721,19 +883,14 @@ impl Connections {
         let app = of(c.id).ok_or_else(|| {
             Refusal::NotFound(format!("{} doesn't sign in on an app of yours", c.name))
         })?;
-        let (client_id, client_secret) = (client_id.trim(), client_secret.trim());
-        if client_id.is_empty() || client_secret.is_empty() {
+        if app.per_connection() {
             return Err(Refusal::Invalid(format!(
-                "Your {} app's id and secret are both needed",
+                "Each {} workspace has an app of its own, kept with its connection. Give the app's id and secret as you add or approve that workspace.",
                 c.name
             )));
         }
-        if !app.shaped(client_id, client_secret) {
-            return Err(Refusal::Invalid(format!(
-                "That doesn't look like a {} app's id and secret",
-                c.name
-            )));
-        }
+        let given = app.given(client_id, client_secret)?;
+        let (client_id, client_secret) = (given.id.as_str(), given.secret.as_str());
         let vault = self.vault_at(VaultSource::Global, &Level::All)?;
         let redirect = app.redirect(&self.gateway, &self.services);
         let (id_path, secret_path, redirect_path) = (
@@ -793,7 +950,10 @@ impl Connections {
 
     /// Sends the person to `c`'s sign-in page on their app, for instance
     /// `key` (`None`: named after its account once signed in) at `level`.
-    /// `again` signs connection `key` in again, keeping its name.
+    /// `again` signs connection `key` in again, keeping its name. `given`
+    /// is the app of a connection that has its own; approving one again
+    /// needs none while it keeps it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_app(
         &self,
         person: &str,
@@ -802,19 +962,29 @@ impl Connections {
         key: Option<String>,
         name: Option<String>,
         again: bool,
+        given: Option<AppKeys>,
     ) -> Result<Started, Refusal> {
         let app = of(c.id).ok_or_else(|| {
             Refusal::Invalid(format!("{} doesn't sign in on an app of yours", c.name))
         })?;
         let redirect = app.redirect(&self.gateway, &self.services);
-        let creds = match self.app_state(c) {
-            Some(AppState::Moved) => return Err(Refusal::Invalid(moved(c, &redirect))),
-            _ => self.app_creds(app).ok_or_else(|| {
-                Refusal::Invalid(format!(
-                    "Your {} app isn't set up yet. Ask your agent to set it up.",
-                    c.name
-                ))
-            })?,
+        let creds = match app.per_connection() {
+            true => {
+                let own = again.then_some(key.as_ref()).flatten().map(|key| Conn {
+                    level: level.clone(),
+                    key: key.clone(),
+                });
+                self.app_for(person, c, app, own.as_ref(), name.as_deref(), given)?
+            }
+            false => match self.app_state(c) {
+                Some(AppState::Moved) => return Err(Refusal::Invalid(moved(c, &redirect))),
+                _ => self.app_creds(app).ok_or_else(|| {
+                    Refusal::Invalid(format!(
+                        "Your {} app isn't set up yet. Ask your agent to set it up.",
+                        c.name
+                    ))
+                })?,
+            },
         };
         self.vault_at(Self::tiers(c, &level)[0], &level)?;
         let web = app
@@ -850,21 +1020,76 @@ impl Connections {
         })
     }
 
-    /// Signs connection `conn` of `id` in again on the person's app: its
-    /// name, its agents' choice of it and its default stay as they are.
+    /// The app a sign-in of a service with one a connection starts on: the
+    /// one `given` for it, or, approving connection `own` again, the one it
+    /// keeps. An app another connection signs in on is refused for a new
+    /// one called `name`: it would only open that other workspace again.
+    fn app_for(
+        &self,
+        person: &str,
+        c: &Connector,
+        app: &App,
+        own: Option<&Conn>,
+        name: Option<&str>,
+        given: Option<AppKeys>,
+    ) -> Result<Creds, Refusal> {
+        let Some(given) = given else {
+            return match own {
+                Some(conn) => self.own_app(c, conn, person).ok_or_else(|| {
+                    Refusal::Invalid(format!(
+                        "Desk doesn't keep the {} app this connection was approved on. Ask your agent to set this workspace up again.",
+                        c.name
+                    ))
+                }),
+                None => Err(Refusal::Invalid(format!(
+                    "Each {} workspace has an app of its own, and this one's isn't set up yet. Ask your agent to set it up.",
+                    c.name
+                ))),
+            };
+        };
+        let creds = app.given(
+            given.client_id.expose_secret(),
+            given.client_secret.expose_secret(),
+        )?;
+        if let (None, Some(name)) = (own, name) {
+            if let Some(other) = self.app_used_by_another(c, &creds.id, name, person) {
+                return Err(Refusal::Invalid(format!(
+                    "That's the {} app '{other}' signs in on. '{name}' needs an app of its own, made in that workspace.",
+                    c.name
+                )));
+            }
+        }
+        Ok(creds)
+    }
+
+    /// [`Self::approve_again_on`], on the app it keeps.
     pub async fn approve_again(
         &self,
         person: &str,
         id: &str,
         conn: &str,
     ) -> Result<Started, Refusal> {
+        self.approve_again_on(person, id, conn, None).await
+    }
+
+    /// Signs connection `conn` of `id` in again on the person's app (`app`,
+    /// where the connection has its own and it is given anew): its name,
+    /// its agents' choice of it and its default stay as they are.
+    pub async fn approve_again_on(
+        &self,
+        person: &str,
+        id: &str,
+        conn: &str,
+        app: Option<AppKeys>,
+    ) -> Result<Started, Refusal> {
         let c = Self::connector(id)?;
         let conn = self.conn(conn)?;
+        self.adopt_slack_app(person).await;
         self.held_at(c, &conn.level, &conn.key, person)
             .ok_or_else(|| {
                 Refusal::NotFound(format!("That {} connection isn't there any more", c.name))
             })?;
-        self.begin_app(person, c, conn.level, Some(conn.key), None, true)
+        self.begin_app(person, c, conn.level, Some(conn.key), None, true, app)
             .await
     }
 
@@ -998,7 +1223,25 @@ impl Connections {
                 )
             }
             (_, key) => match self.same_account(c, app, &f.person, &account, &f.level) {
-                Some((conn, _)) => (conn, true),
+                Some((conn, kept)) => {
+                    // A new app that opened a workspace connected already
+                    // takes that connection's app's place only when the
+                    // person named that workspace.
+                    let other_app = app.per_connection()
+                        && self
+                            .app_id(c, &conn, &f.person)
+                            .is_some_and(|own| own != p.creds.id);
+                    let meant = f
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| same_name(n, &kept) || same_name(n, &account.name));
+                    if other_app && !meant {
+                        return self
+                            .sign_in_failed(&p.flow, app.connected_already(&account.name, &kept))
+                            .await;
+                    }
+                    (conn, true)
+                }
                 None => {
                     // Another sign-in may have kept its key meanwhile: this
                     // one is then a connection of its own, never over it.
@@ -1045,6 +1288,10 @@ impl Connections {
             .chain(account.subs.iter())
             .map(|(sub, v)| (*sub, v.as_str()))
             .chain([("client_id", p.creds.id.as_str())])
+            .chain(
+                app.per_connection()
+                    .then_some(("client_secret", p.creds.secret.as_str())),
+            )
             .chain(label.as_deref().map(|l| (catalog::LABEL, l)))
             .map(|(sub, v)| (at(sub), v))
             .collect();
@@ -1122,6 +1369,42 @@ impl Connections {
         Err(format!("{said} Nothing was saved."))
     }
 
+    /// Checks connection `conn` of `c`, whose token lasts until it is
+    /// revoked (Slack's): asked whose it is, never refreshed. The app it
+    /// signs in on isn't needed for that.
+    async fn test_lasting(
+        &self,
+        app: &App,
+        c: &Connector,
+        conn: &Conn,
+        tier: VaultSource,
+        person: &str,
+    ) -> (Found, Option<String>) {
+        let Ok(vault) = self.vault_at(tier, &conn.level) else {
+            return (
+                Found::Failed("Desk couldn't read this connection".into()),
+                None,
+            );
+        };
+        let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&conn.key, sub)));
+        let Some(token) = kept(c.primary_sub) else {
+            return (Found::Refused(lapsed(c)), None);
+        };
+        match app.account(&self.services, &token).await {
+            Ok(account) => {
+                let note = app.lacking(&account.name, &kept("scopes").unwrap_or_default());
+                (
+                    Found::Works {
+                        account: account.name,
+                    },
+                    note,
+                )
+            }
+            Err(NotAccount::Rejected(_)) => (Found::Refused(lapsed(c)), None),
+            Err(NotAccount::Other(said)) => (Found::Failed(said), None),
+        }
+    }
+
     /// Checks connection `conn` of `c` through the adapter's own token
     /// store, which refreshes only when due and keeps a rotated refresh
     /// token, then asks whose it is. What it lacks is said beside it.
@@ -1136,6 +1419,9 @@ impl Connections {
             return (Found::Failed(format!("{} has no app", c.name)), None);
         };
         let c = app.service();
+        if app.per_connection() {
+            return self.test_lasting(app, c, conn, tier, person).await;
+        }
         let Some(creds) = self.app_creds(app) else {
             return (
                 Found::Refused(format!("Your {} app isn't kept in Desk any more", c.name)),
@@ -1165,18 +1451,6 @@ impl Connections {
                 note,
             )
         };
-        if app.kind == Kind::Slack {
-            // Slack's tokens last until they are revoked: asked whose they
-            // are, never refreshed.
-            let Some(token) = vault.get(&at("user_token")) else {
-                return (Found::Refused(lapsed(c)), None);
-            };
-            return match app.account(&self.services, &token).await {
-                Ok(account) => noted(account),
-                Err(NotAccount::Rejected(_)) => (Found::Refused(lapsed(c)), None),
-                Err(NotAccount::Other(said)) => (Found::Failed(said), None),
-            };
-        }
         let layout: Arc<dyn PathLayout> = Arc::new(Layout {
             c,
             tier,
@@ -1220,33 +1494,46 @@ impl Connections {
     }
 }
 
+/// Whether two names the person reads are the same one.
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 /// Completes a sign-in Connections started, when `state` is one of its:
 /// the page the person's browser ends on. `None` for any other flow, which
 /// its callback completes as before.
 pub async fn callback(state: Option<&str>, code: Option<&str>) -> Option<Response> {
-    let connections = super::installed()?;
-    let pending = match connections.take_pending(state?).await {
-        Ok(pending) => pending?,
-        Err(e) => {
-            error!(error = %format!("{e:#}"), "a sign-in's state couldn't be read");
-            return Some(page(
-                false,
-                "Desk couldn't read this sign-in. Start it again. Nothing was saved.",
-            ));
-        }
-    };
-    Some(match code {
-        None => {
-            connections
-                .settle(&pending.flow, None, FlowState::Cancelled)
-                .await;
-            page(false, "The sign-in was turned down. Nothing was saved.")
-        }
-        Some(code) => match connections.complete(pending, code).await {
-            Ok(said) => page(true, &said),
-            Err(said) => page(false, &said),
-        },
-    })
+    super::installed()?.returned(state, code).await
+}
+
+impl Connections {
+    /// [`callback`], over these connections.
+    pub(super) async fn returned(
+        &self,
+        state: Option<&str>,
+        code: Option<&str>,
+    ) -> Option<Response> {
+        let pending = match self.take_pending(state?).await {
+            Ok(pending) => pending?,
+            Err(e) => {
+                error!(error = %format!("{e:#}"), "a sign-in's state couldn't be read");
+                return Some(page(
+                    false,
+                    "Desk couldn't read this sign-in. Start it again. Nothing was saved.",
+                ));
+            }
+        };
+        Some(match code {
+            None => {
+                self.settle(&pending.flow, None, FlowState::Cancelled).await;
+                page(false, "The sign-in was turned down. Nothing was saved.")
+            }
+            Some(code) => match self.complete(pending, code).await {
+                Ok(said) => page(true, &said),
+                Err(said) => page(false, &said),
+            },
+        })
+    }
 }
 
 /// The page a sign-in ends on: `said`.
