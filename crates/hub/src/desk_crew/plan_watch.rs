@@ -57,7 +57,7 @@ use workforce_desk::crew::PartyKind;
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::merging::{self, Merging, HOLD_STANDS};
 use workforce_desk::model::{Origin, SessionState};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
@@ -80,6 +80,22 @@ pub(crate) const CHECK_FIRST: &str = "Your session ended while your ticket was s
 /// What an item asking the person about a stopped ticket's session is
 /// keyed by: `plan-stopped:{ticket}:{session}`.
 const STOPPED_KEY: &str = "plan-stopped:";
+
+/// What the person's to-do on a hold nothing asks them about is keyed by:
+/// `unasked:{session}:{question}` ([`CrewHub::hold_unasked`]).
+const UNASKED: &str = "unasked:";
+
+fn unasked_key(h: &Hold) -> String {
+    format!("{UNASKED}{}:{}", h.session, h.question)
+}
+
+/// Whether one of `items` asks the person about session `s`: one said to
+/// them, never the watcher's mark of what it told a boss.
+fn asked_of(items: &[OpenItem], s: Uuid) -> bool {
+    items
+        .iter()
+        .any(|i| i.said() && super::items::asks_about(i, s))
+}
 
 /// What the watchdog did, once each, by what it was about.
 #[derive(Default)]
@@ -1912,8 +1928,23 @@ impl CrewHub {
 
     /// Asks the person, as `by`, to do `text` about `session`, raised as
     /// `key`: in its DM, and among what needs them until it is done. Whether
-    /// that is kept.
+    /// that is kept. One raised before isn't raised again, a hub started
+    /// again or not, once they or its boss closed it: only one that went as
+    /// its session closed, or as it was no longer so
+    /// ([`Self::unasked_past`]), is.
     async fn persons_to_tell(&self, by: &str, session: Uuid, key: String, text: &str) -> bool {
+        match self.desk.store().item_newest(by, &key).await {
+            Ok(Some(i))
+                if !matches!(i.closed_by, Some(ClosedBy::Session | ClosedBy::Superseded)) =>
+            {
+                return true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::info!(%session, error = %format!("{e:#}"), "whether the person was asked before couldn't be read");
+                return false;
+            }
+        }
         let mut new = NewItem::ask(by, OpenKind::Todo, Some(session), text);
         new.dedupe_key = key;
         match self.desk.store().item_open(&new).await {
@@ -2011,27 +2042,29 @@ impl CrewHub {
         }
     }
 
-    /// Says once a hub run that `h`, which only the person's answer ends,
-    /// stands with its question closed unanswered (its session was closed,
-    /// and is open again): nothing asks them any more. To its boss, or the
-    /// person, as [`Self::hold_untold`]; its question isn't opened again.
+    /// Says that `h`, which only the person's answer ends, stands with its
+    /// question closed unanswered (its session was closed, and is open
+    /// again), when nothing else asks them about that session. To its boss,
+    /// once a hub run, when it can be woken and ask them again: at Act
+    /// fully, the only level that holds on another question. Else to the
+    /// person, once ([`Self::persons_to_tell`]). Its question isn't opened
+    /// again.
     async fn hold_unasked(&self, h: &Hold) {
         if h.until != Until::PersonAnswers || !self.is_open(h.session) {
             return;
         }
         let store = self.desk.store();
-        match store.open_item(h.question).await {
-            Ok(q) if q.as_ref().is_none_or(|q| q.state == OpenState::Closed) => {}
-            _ => return,
+        let Ok(items) = store.items_not_closed(None).await else {
+            return;
+        };
+        if items.iter().any(|i| i.id == h.question) || asked_of(&items, h.session) {
+            return;
         }
         // After it is known closed: answered, it is its boss's to say.
         if !matches!(store.hold_answered(h).await, Ok(false)) {
             return;
         }
-        let key = format!("unasked:{}", h.question);
-        if !self.plan_watch.lock().done.insert(key.clone()) {
-            return;
-        }
+        let key = unasked_key(h);
         let text = format!(
             "{} is still on hold until the person answers, but the question it waits on closed with no answer, so nothing asks them now",
             self.session_name(h.session)
@@ -2040,12 +2073,45 @@ impl CrewHub {
             "{text}: ask them again with crew.ask_person about that session, then send its hold again with crew.nudge (directive_id {}, until person_answers).",
             h.directive_id
         );
-        let to_person = format!(
-            "{text}. Have your boss ask you again, or withdraw the directive it is held for."
-        );
-        if !self.of_hold(h, &key, to_boss, &to_person).await {
-            self.plan_watch.lock().done.remove(&key);
+        let boss = self.boss_of_hold(h);
+        let full = match self.overseer_named(&boss) {
+            Some((_, o)) => self.full_now(&boss, &o),
+            None => Ok(false),
+        };
+        // Not known yet: a later look says it.
+        let Ok(full) = full else {
+            return;
+        };
+        if full && self.runs_classic(&boss) {
+            if self.plan_watch.lock().done.insert(key.clone()) {
+                self.wake_about(&boss, h.session, key, to_boss);
+            }
+            return;
         }
+        let to_person = match full {
+            true => format!("{text}. Have your boss ask you again and hold it on that question, or withdraw the directive it is held for."),
+            false => format!("{text}. Withdraw the directive it is held for to let it go on, or put your boss at Act fully and have it ask you again."),
+        };
+        self.hold_to_person(h, boss, key, &to_person).await;
+    }
+
+    /// Why to-do `i`, which [`Self::hold_unasked`] raised to the person, is
+    /// past: its hold ended or is on another question, or they are asked
+    /// about its session again. `None` for any other item, and while that
+    /// can't be read.
+    pub(super) async fn unasked_past(&self, i: &OpenItem) -> Option<(ClosedBy, String)> {
+        let session = i.session.filter(|_| i.dedupe_key.starts_with(UNASKED))?;
+        let held = self.hold_on(session).await.ok()?;
+        let items = self.desk.store().items_not_closed(None).await.ok()?;
+        let still = held.is_some_and(|h| {
+            h.until == Until::PersonAnswers
+                && unasked_key(&h) == i.dedupe_key
+                && !items.iter().any(|q| q.id == h.question)
+        }) && !asked_of(&items, session);
+        (!still).then(|| {
+            let why = "Its hold ended, or you are asked about it again.";
+            (ClosedBy::Superseded, why.into())
+        })
     }
 
     /// Tells `h`'s session, as the boss that runs it now, that `h` is over,
@@ -2102,25 +2168,37 @@ impl CrewHub {
     /// group, or the main boss when none is, so that it is posted. Whether it
     /// was said to either.
     async fn of_hold(&self, h: &Hold, key: &str, to_boss: String, to_person: &str) -> bool {
-        let boss = self
-            .desk
-            .charge_of(h.session)
-            .filter(|c| c.live())
-            .map_or_else(|| h.boss.clone(), |c| c.boss);
+        let boss = self.boss_of_hold(h);
         let here = self.overseer_named(&boss).is_some();
         if here && self.runs_classic(&boss) {
             self.wake_about(&boss, h.session, key.to_string(), to_boss);
             return true;
         }
-        let by = match here {
+        self.hold_to_person(h, boss, key.to_string(), to_person)
+            .await
+    }
+
+    /// The boss that runs `h`'s session now, or that held it.
+    fn boss_of_hold(&self, h: &Hold) -> String {
+        self.desk
+            .charge_of(h.session)
+            .filter(|c| c.live())
+            .map_or_else(|| h.boss.clone(), |c| c.boss)
+    }
+
+    /// Asks the person to do `text` about `h`'s session, known by `key`
+    /// ([`Self::persons_to_tell`]): as `boss`, or when that isn't on here as
+    /// the one that is for its group, or the main boss when none is, so that
+    /// it is posted.
+    async fn hold_to_person(&self, h: &Hold, boss: String, key: String, text: &str) -> bool {
+        let by = match self.overseer_named(&boss).is_some() {
             true => boss,
             false => self
                 .overseer_of_session(h.session)
                 .or_else(|| self.overseer_for(&Scope::Ungrouped))
                 .map_or_else(|| h.boss.clone(), |(s, _)| s.agent_id.as_str().to_string()),
         };
-        self.persons_to_tell(&by, h.session, key.to_string(), to_person)
-            .await
+        self.persons_to_tell(&by, h.session, key, text).await
     }
 
     /// Closes review session `r` of `pr` at `head`, its review done, as

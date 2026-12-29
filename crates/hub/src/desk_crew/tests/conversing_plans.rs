@@ -867,3 +867,142 @@ async fn a_hold_that_is_over_is_kept_until_the_person_is_asked_to_say_so() {
     })
     .await;
 }
+
+/// Session `s` run by the boss `b`, held on directive `says` until the
+/// person answers, its question closed as its session was.
+async fn held_unasked(b: &Boss, s: uuid::Uuid, says: &str) -> Hold {
+    use workforce_desk::open_item::{ClosedBy, NewItem};
+    use workforce_desk::{charge::How, crew::Party, preference::MAIN, rooms::YOU};
+    let boss = Party::manager("desk", "Desk");
+    b.d.take_on(s, &boss, How::Handed, &Default::default(), &By::you())
+        .await
+        .unwrap();
+    let store = b.d.store();
+    let ask = NewItem::ask("desk", OpenKind::Ask, Some(s), "Merge it now?");
+    let directive = store.directive_own(YOU, MAIN, says).await;
+    let h = Hold {
+        session: s,
+        boss: "desk".into(),
+        owner: YOU.into(),
+        directive_id: directive.unwrap().unwrap().id,
+        question: store.item_open(&ask).await.unwrap().item().id,
+        until: Until::PersonAnswers,
+    };
+    store.hold_put(&h).await.unwrap();
+    let closed = store.item_close(h.question, ClosedBy::Session, "It ended.");
+    assert!(closed.await.unwrap().is_some());
+    h
+}
+
+/// The person's open to-dos about session `s`: their ids and words.
+async fn todos_about(b: &Boss, s: uuid::Uuid) -> Vec<(uuid::Uuid, String)> {
+    let open = b.d.store().items_not_closed(Some("desk")).await.unwrap();
+    open.into_iter()
+        .filter(|i| i.kind == OpenKind::Todo && i.session == Some(s))
+        .map(|i| (i.id, i.text))
+        .collect()
+}
+
+/// VEL-88: a hold nothing asks the person about any more, under a boss that
+/// can't be woken, is theirs to see to: raised once, closed once they are
+/// asked again or the hold ends, raised again when it is so again, and never
+/// again, by a hub started again either, once they closed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_nothing_asks_about_is_the_persons_to_see_to_until_they_close_it() {
+    use workforce_desk::open_item::{ClosedBy, NewItem, DONE_WHY};
+    use workforce_desk::preference::PrefState;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = Boss::stopped(&base, pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        let web = new_session(&b.d, &base, "web").await.id;
+        let api = new_session(&b.d, &base, "api").await.id;
+        held_unasked(&b, web, "Releases need my OK").await;
+        let ends = held_unasked(&b, api, "Migrations need my OK").await;
+        let look = async || {
+            b.crew.sweep_items(chrono::Duration::zero()).await;
+            b.crew.sweep_holds().await;
+        };
+        let close = async |id: uuid::Uuid, by: ClosedBy, why: &str| {
+            let closed = b.d.store().item_close(id, by, why).await;
+            assert!(closed.unwrap().is_some());
+        };
+
+        b.crew.sweep_holds().await;
+        let first = todos_about(&b, web).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].1.contains("nothing asks them now"), "{first:?}");
+        look().await;
+        assert_eq!(todos_about(&b, web).await, first, "kept, and not doubled");
+        assert_eq!(todos_about(&b, api).await.len(), 1);
+
+        // Asked again: there is nothing for them to see to.
+        let again = NewItem::ask("desk", OpenKind::Ask, Some(web), "Ship it today?");
+        let again = b.d.store().item_open(&again).await.unwrap().item().id;
+        look().await;
+        assert_eq!(todos_about(&b, web).await.len(), 0, "asked again");
+        close(again, ClosedBy::Session, "It ended.").await;
+        look().await;
+        let second = todos_about(&b, web).await;
+        assert_eq!(second.len(), 1, "{second:?}");
+
+        // Its hold over, there isn't either.
+        let gone = b.d.store();
+        let gone = gone.preference_set_state(ends.directive_id, PrefState::Retired);
+        assert!(gone.await.unwrap().is_some());
+        b.crew.sweep_items(chrono::Duration::zero()).await;
+        assert_eq!(todos_about(&b, api).await.len(), 0, "its hold ended");
+
+        // Closed as its session was, it is so again once that is back.
+        close(second[0].0, ClosedBy::Session, "web ended.").await;
+        look().await;
+        let third = todos_about(&b, web).await;
+        assert_eq!(third.len(), 1, "{third:?}");
+
+        // They closed it, and it still stands: that is theirs to leave so.
+        close(third[0].0, ClosedBy::Person, DONE_WHY).await;
+        look().await;
+        look().await;
+        assert_eq!(todos_about(&b, web).await.len(), 0, "never again");
+    })
+    .await;
+}
+
+/// VEL-88: until a hub just started has read what Act fully spent today, it
+/// doesn't know the level it is at: a clean review and a hold nothing asks
+/// about wait for it, neither lost nor said wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_depends_on_act_fully_waits_until_todays_spend_is_read() {
+    use super::super::plan_watch::Untold;
+    use workforce_desk::plan::PrRef;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let full = format!(
+            "{}[oversight.full]\nanywhere = true\nbudget_usd_per_day = 200\n",
+            conversing("full", ACTS)
+        );
+        let b = Boss::stopped(&base, pool, store, &full).await;
+        b.open_dm();
+        let web = new_session(&b.d, &base, "web").await.id;
+        held_unasked(&b, web, "Releases need my OK").await;
+        b.crew.spent_today.lock().clear();
+        b.crew.sweep_holds().await;
+        assert_eq!(todos_about(&b, web).await.len(), 0, "not known yet");
+        let (service, o) = b.crew.overseer_named("desk").unwrap();
+        let pr = PrRef::new("acme", "web", 7);
+        let told = b.crew.clean_told(&service, &o, web, &pr, "abc").await;
+        assert!(matches!(told, Err(Untold::Person(_))), "{told:?}");
+
+        b.crew.read_spent_today(&b.crew.overseers()).await;
+        b.crew.sweep_holds().await;
+        let raised = todos_about(&b, web).await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(
+            raised[0].1.contains("Have your boss ask you again"),
+            "{raised:?}"
+        );
+    })
+    .await;
+}

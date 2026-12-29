@@ -1783,6 +1783,66 @@ async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume
     .await;
 }
 
+/// VEL-88: nothing is said of a hold whose question closed unanswered while
+/// another question asks the person about its session: only once none does.
+/// What the watcher keeps of what it told a boss asks them nothing. Below
+/// Act fully, where asking again moves no hold, the person is told instead
+/// of its boss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_nothing_asks_about_is_said_once_no_question_is_open_and_to_whom_can_act() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh.server).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let key = format!("quiet:{}:1", web.id);
+        crew.mark_raised("desk", &key, "web is quiet", chrono::Utc::now())
+            .await;
+        let again = NewItem::ask("desk", OpenKind::Ask, Some(web.id), "Ship it today?");
+        let again = d.store().item_open(&again).await.unwrap().item().id;
+        let h = held_on(&d, web.id, "desk", Until::PersonAnswers).await;
+        let close = async |id: uuid::Uuid, by: ClosedBy| {
+            let closed = d.store().item_close(id, by, "Closed by the test.").await;
+            assert!(closed.unwrap().is_some());
+        };
+        close(h.question, ClosedBy::Session).await;
+        past_its_tries(&crew).await;
+        let unasked = "closed with no answer, so nothing asks them now";
+        assert_eq!(asked_with(&llm, &[unasked]).await, 0, "one is open");
+        close(again, ClosedBy::Person).await;
+        boss_told(&llm, unasked).await;
+        let todos = async || {
+            let open = d.store().items_not_closed(Some("desk")).await.unwrap();
+            let todo = open.into_iter().filter(|i| i.kind == OpenKind::Todo);
+            todo.filter(|i| i.session == Some(web.id))
+                .map(|i| i.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(todos().await, Vec::<String>::new());
+
+        write_config(
+            &overseer,
+            &UNBOUND.replace("level = \"full\"", "level = \"act\""),
+        );
+        let raised = eventually("the person told", async || {
+            let raised = todos().await;
+            (!raised.is_empty()).then_some(raised)
+        })
+        .await;
+        past_its_tries(&crew).await;
+        assert_eq!(todos().await, raised, "once");
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(
+            raised[0].contains("Withdraw the directive it is held for"),
+            "{raised:?}"
+        );
+        assert_eq!(asked_with(&llm, &[unasked]).await, 1, "its boss once");
+    })
+    .await;
+}
+
 /// VEL-88: a session held again, on another directive, before it was told
 /// that its hold is over isn't told so: it still reads as held.
 #[tokio::test(flavor = "multi_thread")]
