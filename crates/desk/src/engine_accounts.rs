@@ -2148,8 +2148,8 @@ mod tests {
             is_default,
             created_at: at(0),
         };
-        let apple = account("Kingsley Apple", Engine::Claude, true);
-        let codex = account("Kingsley ChatGPT", Engine::Codex, false);
+        let apple = account("Alex Apple", Engine::Claude, true);
+        let codex = account("Alex ChatGPT", Engine::Codex, false);
         let on = HashMap::from([(Some(apple.id), vec![Uuid::new_v4()])]);
         let full = HashMap::from([(Some(apple.id), standing(&[(100.0, Some(900))], 100, None))]);
         let usable: std::collections::HashSet<Uuid> = [apple.id, codex.id].into();
@@ -2172,8 +2172,8 @@ mod tests {
         );
         // Of two of its own with room, the one under the guard, though the
         // other comes first.
-        let busy = account("Kingsley Starmoire", Engine::Claude, false);
-        let gmail = account("Kingsley Gmail", Engine::Claude, false);
+        let busy = account("Alex Spare", Engine::Claude, false);
+        let gmail = account("Alex Gmail", Engine::Claude, false);
         let usable: std::collections::HashSet<Uuid> = [apple.id, busy.id, gmail.id].into();
         let used = HashMap::from([(Some(busy.id), 92.0), (Some(gmail.id), 30.0)]);
         let n = needs(
@@ -2191,7 +2191,7 @@ mod tests {
         let [AccountNeed::Limit { to, .. }] = &n[..] else {
             panic!("{n:?}");
         };
-        assert_eq!(to.name, "Kingsley Gmail");
+        assert_eq!(to.name, "Alex Gmail");
         // One left out of `usable` (turned away) is never moved to.
         let usable: std::collections::HashSet<Uuid> = [apple.id, busy.id].into();
         let n = needs(
@@ -2209,7 +2209,7 @@ mod tests {
         let [AccountNeed::Limit { to, .. }] = &n[..] else {
             panic!("{n:?}");
         };
-        assert_eq!(to.name, "Kingsley Starmoire");
+        assert_eq!(to.name, "Alex Spare");
     }
 
     #[test]
@@ -2290,7 +2290,7 @@ mod tests {
         let gmail = Account {
             id: Uuid::new_v4(),
             engine: Engine::Claude,
-            name: "Kingsley Gmail".into(),
+            name: "Alex Gmail".into(),
             is_default: true,
             created_at: at(0),
         };
