@@ -1603,6 +1603,40 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
     .await;
 }
 
+/// A change being saved goes on without a boss whose conversation can't be
+/// read; a notice told again later is told so, and waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_whose_conversation_cant_be_read_is_said_to_who_can_wait() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, _d, _, _llm) = bossed(dir.path(), pool.clone(), &store, FOLLOWING).await;
+        let told = Arc::clone(crew.conversation_notices().unwrap());
+        let sql = async |sql: &str| pool.get().await.unwrap().batch_execute(sql).await.unwrap();
+        assert!(matches!(told.all_listening().await, Ok(Some(_))));
+
+        // Given up for a moment's reason, as while Postgres restarts.
+        sql("BEGIN;
+             ALTER TABLE boss.conversations RENAME TO conversations_kept;
+             CREATE FUNCTION boss.gives_up() RETURNS boolean LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'refused by the test' USING ERRCODE = '40001'; END $$;
+             CREATE VIEW boss.conversations AS
+                 SELECT * FROM boss.conversations_kept WHERE boss.gives_up();
+             COMMIT;")
+        .await;
+        assert!(told.listening().await.is_none());
+        let unread = told.all_listening().await.err().expect("it isn't read");
+        assert!(workforce_desk::store::told_later(&unread), "{unread:#}");
+
+        sql("BEGIN;
+             DROP VIEW boss.conversations;
+             ALTER TABLE boss.conversations_kept RENAME TO conversations;
+             COMMIT;")
+        .await;
+        assert!(matches!(told.all_listening().await, Ok(Some(_))));
+    })
+    .await;
+}
+
 /// A ticket whose session runs on the other replica is no orphan of this
 /// one's sweep: each replica stamps the sessions it runs where both read
 /// them, and the one it stops running is told once.

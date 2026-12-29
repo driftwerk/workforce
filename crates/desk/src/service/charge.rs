@@ -2653,12 +2653,9 @@ impl Desk {
         self.0.state.lock().charges.placing.contains(&id)
     }
 
-    /// Forgets `id`'s charge: it never ran. Desk is told it is let go, as
-    /// for any charge that ends, so none is left showing.
-    pub(super) fn charge_forget(&self, id: Uuid) {
-        let Some(mut c) = self.0.state.lock().charges.rows.remove(&id) else {
-            return;
-        };
+    /// Says that `c`, the charge of a session that never ran, is forgotten:
+    /// let go, as any charge that ends, so none is left showing.
+    pub(super) fn charge_forgotten(&self, mut c: Charge) {
         let now = crew::now();
         c.released_at = Some(now);
         c.updated_at = now;

@@ -5796,3 +5796,46 @@ async fn a_session_left_on_a_removed_account_starts_on_the_default() {
     })
     .await;
 }
+
+/// The account it was put on, its own sign-in not working, was for the
+/// start that failed alone.
+#[tokio::test]
+async fn a_failed_resume_leaves_a_session_on_its_own_sign_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool.clone());
+        let mut ids = Vec::new();
+        for name in ["runs", "fails"] {
+            let mut r = crate::store::tests::record_fixture(name);
+            r.state = SessionState::Stopped;
+            r.cwd = dir.path().to_string_lossy().into_owned();
+            r.account = None;
+            store.put(&r).await.unwrap();
+            ids.push(r.id);
+        }
+        let keys = Arc::new(MemoryKeys::default());
+        let d = desk(pool, signed_out_options(dir.path(), keys)).await;
+        let work = paste(&d, "Work", GOOD, false).await;
+        let on = |id| d.view(id).unwrap().account.map(|a| a.id);
+
+        d.resume(ids[0], None, None).await.unwrap();
+        assert_eq!(on(ids[0]), Some(work), "what a start is put on");
+
+        // Its file can't be made, which is after its account is chosen.
+        let hook = crate::claude::SessionFiles::of(&dir.path().join("run"), ids[1]).hook;
+        std::fs::create_dir_all(&hook).unwrap();
+        assert!(d.resume(ids[1], None, None).await.is_err());
+        assert_eq!(on(ids[1]), None);
+        d.persisted().await;
+        let kept = d.0.store.get(ids[1]).await.unwrap().unwrap();
+        assert_eq!(kept.account, None);
+
+        // Signed in here again, it runs on that.
+        std::fs::remove_dir(&hook).unwrap();
+        std::fs::remove_file(dir.path().join("signed-out")).unwrap();
+        d.resume(ids[1], None, None).await.unwrap();
+        assert_eq!(on(ids[1]), None);
+    })
+    .await;
+}

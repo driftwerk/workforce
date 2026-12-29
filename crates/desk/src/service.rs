@@ -4182,6 +4182,13 @@ impl Desk {
             .await
     }
 
+    /// Whether session `id` is here, or was and was forgotten: nothing is
+    /// saved of a forgotten one again.
+    fn had(&self, id: Uuid) -> bool {
+        let st = self.0.state.lock();
+        st.records.contains_key(&id) || st.forgotten.contains(&id)
+    }
+
     /// Starts `new`; `deps`: its folder's dependencies are installed as it
     /// starts ([`crate::deps`]): a plan's ticket, its folder vouched for by
     /// the plan's approval, or a folder the person chose.
@@ -4200,7 +4207,7 @@ impl Desk {
         }
         let named = id.is_some();
         let id = match id {
-            Some(id) if self.0.state.lock().records.contains_key(&id) => {
+            Some(id) if self.had(id) => {
                 return Err(DeskError::Conflict(format!(
                     "the session {id} has started already"
                 )))
@@ -4215,9 +4222,7 @@ impl Desk {
             // One closed isn't loaded at the hub's start. A record of any
             // other state that isn't here is what a failed start left.
             let kept = self.0.store.get(id).await?;
-            if kept.is_some_and(|r| r.state == SessionState::Closed)
-                && !self.0.state.lock().forgotten.contains(&id)
-            {
+            if kept.is_some_and(|r| r.state == SessionState::Closed) || self.had(id) {
                 return Err(DeskError::Conflict(format!(
                     "the session {id} has started already"
                 )));
@@ -4478,7 +4483,10 @@ impl Desk {
         }
         steps.reached("auto");
         let launched = match placed {
-            Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
+            Ok(()) => {
+                self.launch(&record, false, prompt.as_deref(), &mut None)
+                    .await
+            }
             Err(e) => Err(e),
         };
         steps.reached("launched");
@@ -4493,14 +4501,21 @@ impl Desk {
                     }
                 }
             }
-            self.0.state.lock().records.remove(&id);
+            // Written down before it failed, or late: it never ran. All of it
+            // goes under one lock, so a next start under its id comes after.
+            let (charge, deleted) = {
+                let mut st = self.0.state.lock();
+                st.records.remove(&id);
+                let charge = boss.and_then(|_| st.charges.rows.remove(&id));
+                (charge, self.send_delete(id))
+            };
+            if let Some(c) = charge {
+                self.charge_forgotten(c);
+            }
             self.not_given(id, given.as_ref()).await;
-            self.start_unplaced(id, group.is_some(), boss.is_some())
-                .await;
-            // Written down before it failed, or late: it never ran. A
-            // boss's went with its charge.
-            if boss.is_none() {
-                self.delete_record(id).await;
+            Self::removal_written(deleted).await;
+            if group.is_some() {
+                self.start_unplaced(id).await;
             }
             return Err(e);
         }
@@ -4606,16 +4621,11 @@ impl Desk {
         }
     }
 
-    /// Undoes [`Self::start_placed`] for a session that didn't run.
-    async fn start_unplaced(&self, id: Uuid, grouped: bool, charged: bool) {
-        if charged {
-            self.charge_forget(id);
-            self.delete_record(id).await;
-        }
-        if grouped {
-            self.born_undo(id).await;
-            self.drop_from_layout(id).await;
-        }
+    /// Takes a session that didn't run out of the group
+    /// [`Self::start_placed`] put it in.
+    async fn start_unplaced(&self, id: Uuid) {
+        self.born_undo(id).await;
+        self.drop_from_layout(id).await;
     }
 
     pub fn update(&self, id: Uuid, patch: SessionPatch) -> Result<SessionView, DeskError> {
@@ -4945,8 +4955,12 @@ impl Desk {
             let giver = Giver::of(by.as_ref().or(carrier));
             Given::around(note.as_deref().unwrap_or_default(), own, "", giver)
         });
+        let mut instead = None;
         let mut launched = match self.give(id, given.as_ref()).await {
-            Ok(()) => self.launch(&r, afresh.is_none(), told.as_deref()).await,
+            Ok(()) => {
+                self.launch(&r, afresh.is_none(), told.as_deref(), &mut instead)
+                    .await
+            }
             Err(e) => Err(e),
         };
         // A Codex thread that never ran a turn has no rollout, and Codex
@@ -4966,7 +4980,7 @@ impl Desk {
                     transcript: None,
                     ..r.clone()
                 };
-                launched = self.launch(&r, false, told.as_deref()).await;
+                launched = self.launch(&r, false, told.as_deref(), &mut instead).await;
                 Some("Started it afresh: its conversation had no turn to go on from.".to_string())
             }
             afresh => afresh,
@@ -5041,6 +5055,10 @@ impl Desk {
                 now.last_prompt = r.last_prompt;
                 now.cli_session_id = r.cli_session_id;
                 now.transcript = r.transcript;
+                // Back on the CLI's own sign-in, which may work again.
+                if instead.is_some() && now.account == instead {
+                    now.account = None;
+                }
             });
             return Err(e);
         }
@@ -6578,11 +6596,14 @@ impl Desk {
         ));
     }
 
+    /// Runs `r`'s CLI. `instead`: the account it is put on when the CLI's
+    /// own sign-in doesn't work, for the caller to undo if it doesn't run.
     async fn launch(
         &self,
         r: &SessionRecord,
         resume: bool,
         prompt: Option<&str>,
+        instead: &mut Option<Uuid>,
     ) -> Result<(), DeskError> {
         let token = Uuid::new_v4().simple().to_string();
         let cwd = Path::new(&r.cwd);
@@ -6620,6 +6641,7 @@ impl Desk {
             // session's so its plan readings and switches are that account's.
             None => match self.instead_of_own(r.engine).await? {
                 Some((account, token)) => {
+                    *instead = Some(account);
                     self.change(r.id, |r, _| r.account = Some(account));
                     Some(token)
                 }

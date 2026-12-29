@@ -24,7 +24,7 @@ use crate::crew::Event;
 use crate::floor::{TurnLog, TurnOp};
 use crate::given::Given;
 use crate::model::{Engine, SessionRecord};
-use crate::store::DeskStore;
+use crate::store::{told_later, DeskStore};
 
 pub(super) enum Persist {
     Terminal(Box<TerminalRecord>),
@@ -209,10 +209,17 @@ impl Desk {
     /// Deletes the record of a session that never ran, after what was sent
     /// of it before.
     pub(super) async fn delete_record(&self, id: Uuid) {
-        let (done, wrote) = oneshot::channel();
-        self.persist(Persist::Delete(id, Some(done)));
         // Late or refused, it is still tried until it is written.
-        let _ = tokio::time::timeout(NOW_WAIT, wrote).await;
+        Self::removal_written(self.send_delete(id)).await;
+    }
+
+    /// Sends [`Self::delete_record`]'s delete: under the lock its record
+    /// leaves Desk under, nothing of a next start of `id` goes before it.
+    /// What it returns hears once it is written.
+    pub(super) fn send_delete(&self, id: Uuid) -> oneshot::Receiver<()> {
+        let (done, written) = oneshot::channel();
+        self.persist(Persist::Delete(id, Some(done)));
+        written
     }
 }
 
@@ -224,18 +231,6 @@ const HELD_WAITS: (Duration, Duration) = (Duration::from_millis(100), Duration::
 const HELD_TRIES: u32 = 15;
 /// The first and longest wait before refused writes are tried again.
 const REFUSED_WAITS: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
-
-/// Whether a notice refused with `e` may be told later: for a moment's
-/// reason, or once a server out of room (class `53`, a full disk) has some
-/// again. Only a notice waits for that: a write that did would hold the
-/// queue.
-fn told_later(e: &eyre::Report) -> bool {
-    workforce_postgres::passes(e)
-        || e.chain()
-            .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
-            .filter_map(tokio_postgres::Error::code)
-            .any(|state| state.code().starts_with("53"))
-}
 
 /// Writes what Desk's changes send, in order.
 pub(super) struct Writer {

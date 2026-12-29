@@ -66,6 +66,12 @@ pub trait BossNotices: Send + Sync {
     /// The bosses that hear of what Desk records now; none while none
     /// does, and Desk then writes as it always has.
     async fn listening(&self) -> Option<Box<dyn Listening>>;
+
+    /// [`Self::listening`], or why a boss that may hear of it couldn't be
+    /// looked up: for what can be told again later, so no boss is missed.
+    async fn all_listening(&self) -> Result<Option<Box<dyn Listening>>> {
+        Ok(self.listening().await)
+    }
 }
 
 /// The bosses that hear of what Desk records, found before the change's

@@ -147,9 +147,22 @@ impl DeskStore {
     }
 
     /// Records the notices `change` makes, apart from the change itself:
-    /// ones that can't be written are an error here, as nothing else is.
+    /// ones that can't be written are an error here, as nothing else is, and
+    /// so is a boss that can't be looked up now but may be later. One that
+    /// never can be is left out, so the others still hear.
     pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
-        match self.addressed(Some(Noticed::Session(change))).await {
+        let Some(bosses) = self.notices.get() else {
+            return Ok(());
+        };
+        let listening = match bosses.all_listening().await {
+            Ok(listening) => listening,
+            Err(e) if told_later(&e) => return Err(e),
+            Err(_) => bosses.listening().await,
+        };
+        let Some(listening) = listening else {
+            return Ok(());
+        };
+        match listening.address(Noticed::Session(change)).await {
             None => Ok(()),
             Some(notices) => {
                 let mut client = self.pool.get().await?;
@@ -391,6 +404,18 @@ pub(crate) fn record(row: &Row) -> Result<SessionRecord> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// Whether a notice refused with `e` may be told later: for a moment's
+/// reason, or once a server out of room (class `53`, a full disk) has some
+/// again. Only a notice waits for that: a write that did would hold the
+/// queue.
+pub fn told_later(e: &eyre::Report) -> bool {
+    workforce_postgres::passes(e)
+        || e.chain()
+            .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+            .filter_map(tokio_postgres::Error::code)
+            .any(|state| state.code().starts_with("53"))
 }
 
 /// Records `notices` on `tx`, the transaction of the change they report.

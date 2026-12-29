@@ -602,7 +602,8 @@ async fn a_charge_for_a_start_that_failed_is_let_go_where_desk_shows_it() {
         d.charge_started(id, &sarah(), None).await.unwrap();
         assert_eq!(d.charges().len(), 1);
         let (_, mut rx) = d.subscribe();
-        d.charge_forget(id);
+        let charge = d.0.state.lock().charges.rows.remove(&id).unwrap();
+        d.charge_forgotten(charge);
         let shown = loop {
             match tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await

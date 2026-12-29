@@ -846,6 +846,192 @@ async fn a_notice_its_inbox_refuses_is_told_later_or_let_go_when_it_never_can_be
     .await;
 }
 
+/// Bosses of whom one's conversation can't be read while `unreadable`
+/// says so: the others hear without it.
+struct OneUnread(PostgresPool);
+
+#[async_trait]
+impl BossNotices for OneUnread {
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        Some(Box::new(Inbox::default()))
+    }
+
+    async fn all_listening(&self) -> eyre::Result<Option<Box<dyn Listening>>> {
+        let client = self.0.get().await?;
+        client.execute("SELECT read_conversation()", &[]).await?;
+        Ok(self.listening().await)
+    }
+}
+
+/// A boss that can't be looked up now is told later with the others; one
+/// that never can be keeps none of them from hearing.
+#[tokio::test]
+async fn a_kept_notice_waits_for_a_boss_that_cant_be_looked_up_now() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        d.change(id, |r, _| r.state = SessionState::Working);
+        d.persisted().await;
+        sql(
+            &pool,
+            "CREATE TABLE inbox (n BIGSERIAL, said TEXT);
+             CREATE TABLE unreadable (code TEXT NOT NULL);
+             CREATE FUNCTION read_conversation() RETURNS void LANGUAGE plpgsql AS $$
+             DECLARE refused TEXT;
+             BEGIN
+                 SELECT code INTO refused FROM unreadable LIMIT 1;
+                 IF refused IS NOT NULL THEN
+                     RAISE EXCEPTION 'refused by the test' USING ERRCODE = refused;
+                 END IF;
+             END $$;
+             ALTER TABLE sessions ADD CONSTRAINT never_done CHECK (state <> 'done') NOT VALID;",
+        )
+        .await;
+        d.store()
+            .notice_bosses_with(std::sync::Arc::new(OneUnread(pool.clone())));
+
+        for (code, waits) in [(PASSING, true), (FULL, true), (REFUSING, false)] {
+            sql(
+                &pool,
+                &format!("DELETE FROM inbox; INSERT INTO unreadable VALUES ('{code}')"),
+            )
+            .await;
+            d.change(id, |r, _| {
+                r.state = SessionState::Done;
+                r.last_reply = Some("All green.".into());
+            });
+            d.change(id, |r, _| r.state = SessionState::Working);
+            assert_eq!(d.flush(Duration::from_secs(5)).await, !waits, "{code}");
+            sql(&pool, "DELETE FROM unreadable").await;
+            assert!(d.flush(Duration::from_secs(5)).await, "{code}");
+            let said: i64 = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one("SELECT count(*) FROM inbox", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(said, 1, "{code}: told once");
+        }
+    })
+    .await;
+}
+
+/// Nothing is saved of a session once it is forgotten, so none runs under
+/// its id again.
+#[tokio::test]
+async fn a_start_named_as_a_forgotten_session_is_refused() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        d.forget(id).await.unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await, None);
+
+        let new = || asking(dir.path(), "again", "Fix the login");
+        assert!(matches!(
+            d.create_handed(new(), id).await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(matches!(
+            d.start_session(new(), Some(id), None, None, false, false)
+                .await,
+            Err(DeskError::Conflict(_))
+        ));
+        assert!(d.view(id).is_err());
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await, None);
+    })
+    .await;
+}
+
+/// The next start comes while the one that failed is still being undone.
+#[tokio::test]
+async fn a_failed_starts_delete_comes_before_the_next_start_under_its_id() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        d.change_layout(|l| l.create("g-acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let start = |name: &str| {
+            let mut new = asking(dir.path(), name, "Fix the login");
+            new.group = Some("g-acme".into());
+            let d = d.clone();
+            async move {
+                let sarah = Party::manager("sarah", "Sarah");
+                let by = By::manager("sarah", "Sarah", "The build is red.");
+                d.start_session(new, Some(id), Some(&sarah), Some(by), false, false)
+                    .await
+            }
+        };
+        // A prompt that never went in is let go only once the test says.
+        sql(
+            &pool,
+            "CREATE FUNCTION prompt_dropped() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM pg_advisory_xact_lock(190);
+                 RETURN OLD;
+             END $$;
+             CREATE TRIGGER prompt_dropped BEFORE DELETE ON session_prompts
+                 FOR EACH ROW EXECUTE FUNCTION prompt_dropped();",
+        )
+        .await;
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("SELECT pg_advisory_lock(190)")
+            .await
+            .unwrap();
+
+        // Written down, it fails as it launches: its file can't be made.
+        let hook = crate::claude::SessionFiles::of(&dir.path().join("run"), id).hook;
+        std::fs::create_dir_all(&hook).unwrap();
+        let failing = tokio::spawn(start("unstarted"));
+        eventually("its undoing", async || {
+            let waiting: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                     AND objid = 190 AND NOT granted AND database = \
+                     (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            (waiting > 0).then_some(())
+        })
+        .await;
+        assert!(d.view(id).is_err());
+        std::fs::remove_dir(&hook).unwrap();
+
+        let starting = tokio::spawn(start("written"));
+        // Time for all it writes, were nothing before it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        client
+            .batch_execute("SELECT pg_advisory_unlock(190)")
+            .await
+            .unwrap();
+        assert!(failing.await.unwrap().is_err());
+        starting.await.unwrap().unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await.as_deref(), Some("written"));
+        assert!(d.0.store.charge(id).await.unwrap().is_some(), "its charge");
+        assert!(d.charge_of(id).is_some(), "its charge, on Desk");
+        let prompts: i64 = client
+            .query_one(
+                "SELECT count(*) FROM session_prompts WHERE session = $1",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(prompts, 1, "its prompt");
+    })
+    .await;
+}
+
 /// A closed session isn't in the hub's memory after its restart.
 #[tokio::test]
 async fn a_start_named_as_a_closed_session_is_refused_and_leaves_it() {
