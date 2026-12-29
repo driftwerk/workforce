@@ -256,6 +256,12 @@ impl HeardLog {
         sent
     }
 
+    /// Notes `said` as arrived, its run never given it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unread(&self, said: Heard) {
+        self.heard.lock().push(said);
+    }
+
     /// The clients' ids of what has arrived so far.
     fn ids(&self) -> Vec<String> {
         let heard = self.heard.lock();

@@ -291,8 +291,8 @@ async fn handed_in(
     Ok(true)
 }
 
-/// Leaves every notice of `id`'s not done done with `note`, recording
-/// first, oldest first, each one `told` words for its main, from the phone
+/// Leaves every notice of `id`'s not done and not [`LEFT`] done with `note`,
+/// recording first, oldest first, each one `told` words for its main, from the phone
 /// it came from: whether any was.
 async fn left_in(
     tx: &Transaction<'_>,
@@ -304,7 +304,8 @@ async fn left_in(
         .query(
             "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
              WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
-                 AND state <> 'done' ORDER BY seq FOR NO KEY UPDATE) \
+                 AND state <> 'done' AND note IS DISTINCT FROM 'left' \
+                 ORDER BY seq FOR NO KEY UPDATE) \
              RETURNING *",
             &[&id, &note],
         )
@@ -355,13 +356,24 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
     Ok(ids)
 }
 
+/// Which rows of `inbox` are the person's own words, as
+/// [`persons_words`](crate::boss::channels::persons_words) says.
+const PERSONS_WORDS: &str = "(kind = 'person' \
+    OR (kind = 'channel' AND dedupe LIKE 'channel:%' AND split_part(dedupe, ':', 3) = 'wrote' \
+        AND (split_part(dedupe, ':', 4) <> 'item' \
+            OR starts_with(split_part(dedupe, ':', 6), 'answered'))) \
+    OR (kind = 'handed' AND starts_with(dedupe, 'moved:')) \
+    OR (kind = 'person_elsewhere' AND starts_with(dedupe, 'item:') \
+        AND starts_with(split_part(dedupe, ':', 3), 'answered')))";
+
 /// Which of a main `$1`'s children [`BossStore::retire`] retires: those
 /// neither a helper nor the Watch not retired, or opened, handed work, sent
-/// a notice or left a question open since ([`Notice::asked_open`], claims
-/// lapsed before `$2`).
+/// a notice not [`LEFT`] or left a question open since
+/// ([`Notice::asked_open`], claims lapsed before `$2`).
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
-     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (i.state IN ('pending', 'given') \
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (\
+         (i.state IN ('pending', 'given') AND i.note IS DISTINCT FROM 'left') \
          OR (i.kind = 'asked' AND i.waited_at IS NULL \
              AND (i.wait_claimed_at IS NULL OR i.wait_claimed_at < $2)))) \
      OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
@@ -1110,7 +1122,8 @@ impl BossStore for PostgresBossStore {
                    AND NOT (c.channel_state = 'open' \
                      AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $4 AND w.held_by = c.id) \
                      AND EXISTS (SELECT 1 FROM inbox i \
-                         WHERE i.conversation = c.id AND i.state <> 'done')) \
+                         WHERE i.conversation = c.id AND i.state <> 'done' \
+                             AND i.note IS DISTINCT FROM 'left')) \
                  RETURNING id",
                 &[&id, &HELPER_ROLE, &starts, &ask, &scope],
             )
@@ -1741,6 +1754,31 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>> {
+        self.many(
+            &format!(
+                "SELECT * FROM inbox WHERE \
+                 (dedupe = $3 OR right(dedupe, length($3) + 1) = ':' || $3) AND {PERSONS_WORDS} \
+                 AND conversation IN (SELECT id FROM conversations \
+                     WHERE agent = $1 AND person = $2) \
+                 ORDER BY seq"
+            ),
+            &[&agent, &person, &id],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn noticed_by(&self, agent: &str, dedupe: &str) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE dedupe = $2 \
+             AND conversation IN (SELECT id FROM conversations WHERE agent = $1) ORDER BY seq",
+            &[&agent, &dedupe],
+            notice_of,
+        )
+        .await
+    }
+
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
         self.first(
             "SELECT conversation FROM inbox \
@@ -1787,7 +1825,7 @@ impl BossStore for PostgresBossStore {
         );
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             AND kind = ANY($3) ORDER BY seq LIMIT $2",
+             AND note IS DISTINCT FROM 'left' AND kind = ANY($3) ORDER BY seq LIMIT $2",
             &[&conversation, &self::limit(limit), &kinds],
             notice_of,
         )
@@ -1802,7 +1840,7 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
+             AND note IS DISTINCT FROM 'left' AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
                  AND split_part(dedupe, ':', 3) = ANY($4))) \
              ORDER BY seq LIMIT $2",
             &[
@@ -1832,7 +1870,8 @@ impl BossStore for PostgresBossStore {
                 "UPDATE inbox SET state = 'given', given_turn = $3, given_at = now(), \
                  gives = gives + 1 \
                  WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
-                     AND seq = ANY($2) AND state = 'pending' ORDER BY seq FOR NO KEY UPDATE) \
+                     AND seq = ANY($2) AND state = 'pending' \
+                     AND note IS DISTINCT FROM 'left' ORDER BY seq FOR NO KEY UPDATE) \
                  RETURNING seq",
                 &[&conversation, &seqs, &turn],
                 |row| Ok(row.try_get(0)?),
@@ -1909,7 +1948,8 @@ impl BossStore for PostgresBossStore {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 \
              AND kind IN ('person', 'person_elsewhere') \
-             AND (state = 'pending' OR given_at > $2) ORDER BY seq",
+             AND ((state = 'pending' AND note IS DISTINCT FROM 'left') OR given_at > $2) \
+             ORDER BY seq",
             &[&conversation, &since],
             notice_of,
         )
@@ -1941,7 +1981,8 @@ impl BossStore for PostgresBossStore {
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
                      < now() - make_interval(secs => $1::double precision) \
-                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE ANY($2))) \
+                 AND NOT (i.state = 'pending' AND (i.note IS NOT DISTINCT FROM 'left' \
+                     OR (i.kind = 'channel' AND i.dedupe LIKE ANY($2))))) \
              ORDER BY c.created_at, c.id",
             &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
@@ -2007,6 +2048,7 @@ impl BossStore for PostgresBossStore {
             .query_one(
                 "SELECT \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'pending' \
+                     AND note IS DISTINCT FROM 'left' \
                      AND NOT (kind = 'channel' AND dedupe LIKE ANY($2))), \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'given'), \
                  (SELECT count(*) FROM work_items WHERE conversation = $1 \
@@ -2032,6 +2074,55 @@ impl BossStore for PostgresBossStore {
             &[&conversation, &note],
         )
         .await
+    }
+
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()> {
+        self.changed(
+            &format!(
+                "UPDATE inbox SET note = CASE WHEN {PERSONS_WORDS} THEN 'left' ELSE $2 END, \
+                 state = CASE WHEN {PERSONS_WORDS} THEN state ELSE 'done' END, \
+                 done_at = CASE WHEN {PERSONS_WORDS} THEN done_at ELSE now() END \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND state <> 'done' AND note IS DISTINCT FROM 'left' \
+                     ORDER BY seq FOR NO KEY UPDATE)"
+            ),
+            &[&conversation, &note],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn mark_left(&self, seq: i64) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET note = 'left' \
+                 WHERE seq = $1 AND state = 'pending' AND gives = 0",
+                &[&seq],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE state <> 'done' AND note = 'left' \
+             AND conversation IN (SELECT id FROM conversations WHERE id = $1 OR parent = $1) \
+             ORDER BY seq",
+            &[&main],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $2, given_turn = NULL \
+                 WHERE seq = $1 AND state <> 'done'",
+                &[&seq, &note],
+            )
+            .await?
+            == 1)
     }
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {

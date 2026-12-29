@@ -37,6 +37,7 @@ use super::roundup::Beside;
 use super::runner::{Ended, Hands};
 use super::store::{BossStore, Conversation, Notice};
 use super::transcript::KeptTranscripts;
+use super::turns_claim::TurnsClaim;
 use super::{conversation, BossKey, Bosses};
 use crate::agent_turn::AgentTurnRig;
 use crate::cli_session::{ran_in, resumable};
@@ -85,6 +86,11 @@ impl HubHands {
         let Some(c) = conversation::ensure(crew, &self.bosses, service, o).await? else {
             return Ok(None);
         };
+        // Switched back, it stays paused until the person's marked words
+        // are closed.
+        if !crew.words_left(&self.bosses, service, &c).await? {
+            return Ok(None);
+        }
         conversation::readied(crew, &self.bosses, &c).await?;
         crew.move_held_cards(&self.bosses, &c).await;
         self.kept_up(service, &c).await;
@@ -109,6 +115,12 @@ impl HubHands {
                 BossKey::of(&c.key.agent, person, &o.scope).scope != c.key.family()
             });
             conversation::switched_off(&self.bosses, &c, left).await?;
+            // Its agent's sessions are read where it is live.
+            if let Some(service) = crew.service(&c.key.agent) {
+                if let Err(e) = crew.words_left(&self.bosses, &service, &c).await {
+                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's lines about words left open couldn't be kept: the next sweep tries again");
+                }
+            }
         }
         Ok(())
     }
@@ -454,7 +466,7 @@ impl Hands for HubHands {
         let (_, service, _) = self
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
-        claim(&service, c, slots)
+        claim(&self.bosses, &service, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -744,15 +756,16 @@ impl Hands for HubHands {
     }
 }
 
-/// The claim on `c`'s turns, among `service`'s sessions, and for a child
-/// one of its family's `slots` too; `None` while another holds it, or every
-/// slot is taken.
+/// The claim on the turns of `c`, one of `bosses`', among `service`'s
+/// sessions, and for a child one of its family's `slots` too; `None` while
+/// another holds it, or every slot is taken.
 pub(crate) fn claim(
+    bosses: &Bosses,
     service: &AgentService,
     c: &Conversation,
     slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    claim_in(&service.sessions, c, slots)
+    claim_in(bosses, &service.sessions, c, slots)
 }
 
 /// The slots of a family this process's turns hold. A fleet claim is its
@@ -763,12 +776,12 @@ static SLOTS_HERE: std::sync::LazyLock<Arc<std::sync::Mutex<HashSet<String>>>> =
 
 /// [`claim`], among `sessions`.
 fn claim_in(
+    bosses: &Bosses,
     sessions: &Arc<dyn SessionStore>,
     c: &Conversation,
     slots: u32,
 ) -> Result<Option<Box<dyn Send + Sync>>> {
-    let take = |key: &str| SessionTurnClaim::try_acquire(sessions, key);
-    let Some(own) = take(&conversation::claim_key(c.id))? else {
+    let Some(own) = TurnsClaim::take(bosses, sessions, c.id)? else {
         return Ok(None);
     };
     if c.child.is_none() {
@@ -778,7 +791,7 @@ fn claim_in(
         .find_map(|n| {
             let key = super::channels::slot_key(c, n);
             let here = InFlightGuard::claim(&SLOTS_HERE, key.clone())?;
-            take(&key)
+            SessionTurnClaim::try_acquire(sessions, &key)
                 .transpose()
                 .map(|fleet| fleet.map(|fleet| (here, fleet)))
         })
@@ -1450,7 +1463,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_familys_children_turn_in_its_slots_while_main_always_turns() {
-        let store = MemoryBossStore::default();
+        let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+        let store = &bosses.store;
         let sessions: Arc<dyn SessionStore> =
             Arc::new(workforce_common::session::InMemorySessionStore::new());
         let family = store
@@ -1479,23 +1493,33 @@ mod tests {
 
         let mut held: Vec<_> = children[..3]
             .iter()
-            .map(|c| claim_in(&sessions, c, 3).unwrap().expect("a slot is free"))
+            .map(|c| {
+                claim_in(&bosses, &sessions, c, 3)
+                    .unwrap()
+                    .expect("a slot is free")
+            })
             .collect();
         assert!(
-            claim_in(&sessions, &children[3], 3).unwrap().is_none(),
+            claim_in(&bosses, &sessions, &children[3], 3)
+                .unwrap()
+                .is_none(),
             "a fourth child waits, though the fleet claim is this process's own to take again"
         );
         assert!(
-            claim_in(&sessions, &family, 3).unwrap().is_some(),
+            claim_in(&bosses, &sessions, &family, 3).unwrap().is_some(),
             "main takes no slot"
         );
         assert!(
-            claim_in(&sessions, &children[4], 3).unwrap().is_some(),
+            claim_in(&bosses, &sessions, &children[4], 3)
+                .unwrap()
+                .is_some(),
             "another family has slots of its own"
         );
         held.pop();
         assert!(
-            claim_in(&sessions, &children[3], 3).unwrap().is_some(),
+            claim_in(&bosses, &sessions, &children[3], 3)
+                .unwrap()
+                .is_some(),
             "a freed slot is taken"
         );
     }

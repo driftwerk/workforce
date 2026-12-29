@@ -2539,6 +2539,7 @@ async fn an_unread_dm_follow_up_runs_as_the_next_turn_with_no_client() {
             trust_level: None,
             desk,
             prompt,
+            kept: vec![steered.to_string()],
         },
     )
     .await;
@@ -2695,6 +2696,7 @@ fn next_for(
         trust_level: None,
         desk,
         prompt,
+        kept: vec![steered.to_string()],
     }
 }
 

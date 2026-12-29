@@ -70,6 +70,7 @@ mod inside;
 mod items;
 mod job_finished;
 pub(crate) mod left;
+pub(crate) mod left_words;
 mod line;
 mod logins;
 pub(crate) mod machine_grants;
@@ -276,6 +277,9 @@ pub struct CrewHub {
     /// keys paid for, never the person's plans. Act fully holds only under
     /// its budget, and not before this is read.
     spent_today: Mutex<HashMap<String, f64>>,
+    /// Since when each boss conversation's marked words wait for their lines
+    /// ([`left_words`]).
+    words_wait: Mutex<HashMap<uuid::Uuid, std::time::Instant>>,
     /// Which read of today's spend each of [`Self::spent_today`] is from.
     spent_order: Mutex<SpentOrder>,
     /// What a test says an overseer spent today, kept over each read.
@@ -1131,6 +1135,7 @@ impl CrewHub {
             sent: Mutex::default(),
             reads: OversightReads::default(),
             spent_today: Mutex::default(),
+            words_wait: Mutex::default(),
             spent_order: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
@@ -1453,6 +1458,16 @@ impl CrewHub {
             .conversing()
             .iter()
             .any(|(s, _)| s.agent_id.as_str() == agent)
+    }
+
+    /// Whether `agent` oversees, as its config says now or may say, when it
+    /// can't be read. Desk isn't told, as with [`Self::runs_classic`].
+    pub(crate) fn may_oversee(&self, agent: &str) -> bool {
+        !self.oversight_read(agent)
+            || self
+                .overseeing()
+                .iter()
+                .any(|(s, _)| s.agent_id.as_str() == agent)
     }
 
     /// The overseers that run as one conversation, and their settings, as

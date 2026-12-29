@@ -49,7 +49,9 @@ use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
+use crate::boss::channels::{answered_key, answered_key_undated};
 use crate::boss::deliver::{card_about, Subject};
+use crate::boss::store::NoticeState;
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::questions::{self, Question};
@@ -1792,10 +1794,8 @@ impl CrewHub {
         let conversing = !self.runs_classic(&closed.boss);
         if conversing && does == Does::TellsBoss {
             let said = answer_said(&closed, answer);
-            // Keyed by a digest: a form's answers outgrow what the key holds.
-            let how = workforce_desk::needs_you::digest(&json!(answer));
-            self.closed_noticed(&closed, &format!("answered:{how}"), said)
-                .await?;
+            let key = answered_key(closed.id, answer, closed.closed_at);
+            self.closed_noticed_as(&closed, key, said).await?;
         }
         let done = match does {
             Does::Limits { .. } => self.plan_limit_answer(&closed, answer).await,
@@ -1846,12 +1846,23 @@ impl CrewHub {
         how: &str,
         text: String,
     ) -> Result<(), ItemRefused> {
+        self.closed_noticed_as(closed, format!("item:{}:{how}", closed.id), text)
+            .await
+    }
+
+    /// [`Self::closed_noticed`], the notice known by `key`.
+    async fn closed_noticed_as(
+        &self,
+        closed: &OpenItem,
+        key: String,
+        text: String,
+    ) -> Result<(), ItemRefused> {
         let untold = match self
             .notice_conversing(
                 &closed.boss,
                 Some(closed.id),
                 closed.session.map(|s| format!("session:{s}")),
-                format!("item:{}:{how}", closed.id),
+                key,
                 text,
             )
             .await
@@ -2020,7 +2031,7 @@ impl CrewHub {
     /// The person's answers given before `before` (this process's start),
     /// within the longest an answer waits for its boss, that never reached
     /// it: the hub stopped while they waited. Each is [`Self::answer_lost`].
-    pub(super) async fn answers_lost_before(&self, before: DateTime<Utc>) {
+    pub(crate) async fn answers_lost_before(&self, before: DateTime<Utc>) {
         let since = before - chrono::Duration::from_std(self.mind_wait_max()).unwrap_or_default();
         let answered = match self
             .desk
@@ -2049,11 +2060,40 @@ impl CrewHub {
                     && goes_to_boss(&item, &answer)
                     && !DELIVERING.lock().contains(&answer_id(&item))
                     && !reached(&service, &owner, &item, &answer).unwrap_or(true))
-                .then_some((service, owner, item))
+                .then_some((service, owner, item, answer))
             })
             .collect();
-        for (service, owner, item) in lost {
+        for (service, owner, item, answer) in lost {
+            if self.answer_kept(&item, &answer).await {
+                continue;
+            }
             self.answer_lost(&service, &owner, &item).await;
+        }
+    }
+
+    /// Whether a conversation of its boss has the person's `answer` to
+    /// `closed`, and it wasn't handed back there: the question isn't asked
+    /// again then. What can't be read is taken to be so.
+    async fn answer_kept(&self, closed: &OpenItem, answer: &str) -> bool {
+        let Some(bosses) = self.bosses() else {
+            return false;
+        };
+        let key = answered_key(closed.id, answer, closed.closed_at);
+        let kept = async {
+            let mut kept = bosses.store.noticed_by(&closed.boss, &key).await?;
+            let undated = answered_key_undated(&key);
+            kept.extend(bosses.store.noticed_by(&closed.boss, undated).await?);
+            eyre::Ok(kept)
+        };
+        match kept.await {
+            Ok(kept) => kept.iter().any(|n| {
+                n.state != NoticeState::Done
+                    || n.note.as_deref() != Some(crate::boss::conversation::HANDED_BACK)
+            }),
+            Err(e) => {
+                tracing::warn!(item = %closed.id, error = %format!("{e:#}"), "whether the person's answer is kept for its boss couldn't be read");
+                true
+            }
         }
     }
 

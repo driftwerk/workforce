@@ -13,8 +13,9 @@ use super::{
     HeldKind, Holder, ItemState, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
     SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
-    CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
+    CLOSING_LINE, DIGEST_ATTEMPTS, LEFT, STOPPED_WAITS_ON,
 };
+use crate::boss::channels::persons_words;
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
@@ -115,7 +116,7 @@ impl Rows {
 }
 
 impl Rows {
-    /// Leaves every notice of `id`'s not done done with `note` at `now`,
+    /// Leaves every notice of `id`'s not done nor [`LEFT`] done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
     /// from the phone it came from: whether any was.
     fn left(
@@ -125,14 +126,15 @@ impl Rows {
         now: DateTime<Utc>,
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
+        let open = |n: &Notice| n.state != NoticeState::Done && !n.left();
         let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
             .inbox
             .values()
-            .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
+            .filter(|n| n.notice.conversation == id && open(n))
             .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
             .collect();
         let said = self.copied(&left)?;
-        for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
+        for n in self.notices(id).filter(|n| open(n)) {
             n.state = NoticeState::Done;
             n.done_at = Some(now);
             n.note = Some(note.into());
@@ -220,7 +222,8 @@ impl Rows {
                     || k.state != ChannelState::Archived
                     || self.inbox.values().any(|n| {
                         n.notice.conversation == c.id
-                            && (n.state != NoticeState::Done || n.asked_open(lapsed_before))
+                            && ((n.state != NoticeState::Done && !n.left())
+                                || n.asked_open(lapsed_before))
                     })
                     || self
                         .items
@@ -745,7 +748,7 @@ impl BossStore for MemoryBossStore {
         let busy = rows
             .inbox
             .values()
-            .any(|n| n.notice.conversation == id && n.state != NoticeState::Done);
+            .any(|n| n.notice.conversation == id && n.state != NoticeState::Done && !n.left());
         if state == ChannelState::Open && busy && held.is_some_and(|(_, by)| by == Some(id)) {
             return Ok(None);
         }
@@ -1317,6 +1320,39 @@ impl BossStore for MemoryBossStore {
             .cloned())
     }
 
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>> {
+        let rows = self.rows.lock();
+        let theirs = |c: &Uuid| {
+            let c = rows.conversations.get(c);
+            c.is_some_and(|c| c.key.agent == agent && c.key.person == person)
+        };
+        let known = |dedupe: &str| {
+            let before = dedupe.strip_suffix(id);
+            before.is_some_and(|before| before.is_empty() || before.ends_with(':'))
+        };
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| known(&n.notice.dedupe) && persons_words(&n.notice))
+            .filter(|n| theirs(&n.notice.conversation))
+            .cloned()
+            .collect())
+    }
+
+    async fn noticed_by(&self, agent: &str, dedupe: &str) -> Result<Vec<Notice>> {
+        let rows = self.rows.lock();
+        let theirs = |c: &Uuid| {
+            let c = rows.conversations.get(c);
+            c.is_some_and(|c| c.key.agent == agent)
+        };
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| n.notice.dedupe == dedupe && theirs(&n.notice.conversation))
+            .cloned()
+            .collect())
+    }
+
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
         let rows = self.rows.lock();
         Ok(rows
@@ -1358,6 +1394,7 @@ impl BossStore for MemoryBossStore {
             .inbox
             .values()
             .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| !n.left())
             .filter(|n| kinds.is_none_or(|kinds| kinds.contains(&n.notice.kind)))
             .take(limit)
             .cloned()
@@ -1376,6 +1413,7 @@ impl BossStore for MemoryBossStore {
             .inbox
             .values()
             .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| !n.left())
             .filter(|n| heard.of(&n.notice))
             .take(limit)
             .cloned()
@@ -1414,7 +1452,7 @@ impl BossStore for MemoryBossStore {
             .rows
             .lock()
             .notices(conversation)
-            .filter(|n| n.state == NoticeState::Pending && seqs.contains(&n.seq))
+            .filter(|n| n.state == NoticeState::Pending && !n.left() && seqs.contains(&n.seq))
             .map(|n| {
                 n.state = NoticeState::Given;
                 n.given_turn = Some(turn.into());
@@ -1568,7 +1606,8 @@ impl BossStore for MemoryBossStore {
                         n.notice.kind,
                         NoticeKind::Person | NoticeKind::PersonElsewhere
                     )
-                    && (n.state == NoticeState::Pending || n.given_at.is_some_and(|at| at > since))
+                    && ((n.state == NoticeState::Pending && !n.left())
+                        || n.given_at.is_some_and(|at| at > since))
             })
             .cloned()
             .collect())
@@ -1583,7 +1622,9 @@ impl BossStore for MemoryBossStore {
                     n.notice.conversation == c.id
                         && match n.state {
                             NoticeState::Pending => {
-                                n.recorded_at < before && crate::boss::channels::wakes(&n.notice)
+                                n.recorded_at < before
+                                    && !n.left()
+                                    && crate::boss::channels::wakes(&n.notice)
                             }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
@@ -1650,20 +1691,20 @@ impl BossStore for MemoryBossStore {
 
     async fn tally(&self, conversation: Uuid) -> Result<Tally> {
         let rows = self.rows.lock();
-        let notices = |state: NoticeState, counted: fn(&NewNotice) -> bool| {
+        let notices = |state: NoticeState, counted: fn(&Notice) -> bool| {
             count(
                 rows.inbox
                     .values()
                     .filter(|n| {
-                        n.notice.conversation == conversation
-                            && n.state == state
-                            && counted(&n.notice)
+                        n.notice.conversation == conversation && n.state == state && counted(n)
                     })
                     .count(),
             )
         };
         Ok(Tally {
-            pending: notices(NoticeState::Pending, crate::boss::channels::wakes),
+            pending: notices(NoticeState::Pending, |n| {
+                !n.left() && crate::boss::channels::wakes(&n.notice)
+            }),
             given: notices(NoticeState::Given, |_| true),
             open_work: count(
                 rows.items
@@ -1689,6 +1730,61 @@ impl BossStore for MemoryBossStore {
                 })
                 .count(),
         ))
+    }
+
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let open = rows.notices(conversation);
+        for n in open.filter(|n| n.state != NoticeState::Done && !n.left()) {
+            if persons_words(&n.notice) {
+                n.note = Some(LEFT.into());
+            } else {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+                n.note = Some(note.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_left(&self, seq: i64) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let ungiven = rows
+            .inbox
+            .get_mut(&seq)
+            .filter(|n| n.state == NoticeState::Pending && n.gives == 0);
+        Ok(ungiven.map(|n| n.note = Some(LEFT.into())).is_some())
+    }
+
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>> {
+        let rows = self.rows.lock();
+        let family = |c: &Uuid| {
+            let c = rows.conversations.get(c);
+            c.is_some_and(|c| c.root() == main)
+        };
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| n.left() && family(&n.notice.conversation))
+            .cloned()
+            .collect())
+    }
+
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let open = rows
+            .inbox
+            .get_mut(&seq)
+            .filter(|n| n.state != NoticeState::Done);
+        Ok(open
+            .map(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(Utc::now());
+                n.note = Some(note.into());
+                n.given_turn = None;
+            })
+            .is_some())
     }
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {

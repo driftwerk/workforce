@@ -1822,16 +1822,21 @@ fn asked_already(service: &AgentService, session_id: &str, id: &str) -> bool {
     let Some(session) = service.sessions.get(session_id).ok().flatten() else {
         return false;
     };
-    let Some(at) = session.messages.iter().rposition(|m| {
-        m.role == workforce_common::session::MessageRole::User
-            && m.external_id.as_deref() == Some(id)
+    // Of one sent again, only a row a turn answers counts.
+    let again = crate::boss::is_again(id);
+    let Some(at) = session.messages.iter().rposition(|m| match again {
+        true => m.asks(id),
+        false => {
+            m.role == workforce_common::session::MessageRole::User
+                && m.external_id.as_deref() == Some(id)
+        }
     }) else {
         return false;
     };
     service.live_turns.running(session_id)
         || session.messages[at + 1..]
             .iter()
-            .any(|m| m.role == workforce_common::session::MessageRole::Assistant)
+            .any(workforce_common::session::SessionMessage::answers)
 }
 
 /// Whether a chat message is first offered to the session's live turn, to
@@ -3475,6 +3480,49 @@ async fn handle_ws(
                             // turn instead, and the client queues it — as does
                             // one sent to queue, files or not, which a live
                             // turn never takes in.
+                            // A message sent again is taken as `resent` says.
+                            #[cfg(feature = "postgres")]
+                            let (desk, had) = {
+                                use crate::boss::resent::{resent, Resent, MAY_HAVE};
+                                let mut desk = desk;
+                                let mut had = false;
+                                let sent = desk
+                                    .as_ref()
+                                    .filter(|d| {
+                                        matches!(d.turn.place, DeskPlace::Dm { .. })
+                                            && !d.turn.is_hand_off()
+                                    })
+                                    .and_then(|d| d.turn.message);
+                                if let (Some(d), Some(id)) = (desk.as_mut(), sent) {
+                                    match resent(&service, session_owner, id).await {
+                                        Ok(Resent::As(now)) if now != id => {
+                                            d.turn.message = Some(now);
+                                            // The thread is on the first.
+                                            d.turn.starts_thread = false;
+                                        }
+                                        Ok(Resent::As(_)) => {}
+                                        Ok(Resent::Had) => had = true,
+                                        Ok(Resent::Unanswered) => {
+                                            let _ = broadcast_tx.send(refused(
+                                                effective_session_id.clone(),
+                                                MAY_HAVE.into(),
+                                            ));
+                                            had = true;
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %format!("{e:#}"), "whether the person's message was sent again couldn't be read");
+                                            let _ = broadcast_tx.send(refused(
+                                                effective_session_id.clone(),
+                                                crate::boss::person::UNKEPT.into(),
+                                            ));
+                                            had = true;
+                                        }
+                                    }
+                                }
+                                (desk, had)
+                            };
+                            #[cfg(not(feature = "postgres"))]
+                            let had = false;
                             // The same DM message again (Desk's Retry sends it
                             // under its own id): once its turn has answered it,
                             // or while that turn runs, it is not asked twice. Its
@@ -3483,13 +3531,14 @@ async fn handle_ws(
                             // id of its own, which its first try saved.
                             if let Some(asked) = desk.as_ref().filter(|d| {
                                 matches!(d.turn.place, DeskPlace::Dm { .. })
-                                    && d.turn.message.is_some_and(|id| {
-                                        asked_already(
-                                            &service,
-                                            &effective_session_id,
-                                            &id.to_string(),
-                                        )
-                                    })
+                                    && (had
+                                        || d.turn.message.is_some_and(|id| {
+                                            asked_already(
+                                                &service,
+                                                &effective_session_id,
+                                                &id.to_string(),
+                                            )
+                                        }))
                             }) {
                                 let _ = broadcast_tx.send(BroadcastMessage::turn_end(
                                     effective_session_id.clone(),
@@ -3529,15 +3578,31 @@ async fn handle_ws(
                                     unseen: None,
                                     spoken: d.turn.spoken,
                                 };
+                                // One sent again is its boss's conversation's
+                                // to take, whichever DM this connection is on.
+                                let again = d
+                                    .turn
+                                    .message
+                                    .is_some_and(|id| crate::boss::is_again(&id.to_string()))
+                                    && crate::boss::resent::conversing(&service);
+                                let now = (again
+                                    && anchor_channel == workforce_common::channels::DESK_CHANNEL)
+                                    .then(|| service.sessions.find(&anchor_channel, session_owner));
+                                let now = now.and_then(|dm| dm.ok().flatten()).map(|dm| dm.id);
                                 let given = crate::boss::person::given(
                                     &state,
                                     &service,
-                                    &effective_session_id,
+                                    now.as_deref().unwrap_or(&effective_session_id),
                                     session_owner,
                                     d,
                                     words,
                                 )
                                 .await;
+                                // Not made yet, or not to be read: no other
+                                // turn takes it.
+                                let given = given.or_else(|| {
+                                    again.then(|| Err(crate::boss::person::UNKEPT.into()))
+                                });
                                 if let Some(given) = given {
                                     let ended = BroadcastMessage::turn_end(
                                         effective_session_id.clone(),
@@ -3736,10 +3801,11 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_live_turn_on(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
+                                        crate::boss::opening(desk.as_ref()).as_deref(),
                                     )
                                     .await
                                 {

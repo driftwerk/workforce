@@ -823,14 +823,28 @@ pub(crate) async fn assemble_code_context(
 /// Where in `session` the person's message kept under the client's id `id`
 /// is, when nothing has answered it yet.
 pub(crate) fn unanswered_question(session: &Session, id: &str) -> Option<usize> {
-    let at = session.messages.iter().rposition(|m| {
-        m.role == workforce_common::session::MessageRole::User
-            && m.external_id.as_deref() == Some(id)
-    })?;
+    let at = session.messages.iter().rposition(|m| m.asks(id))?;
     session.messages[at + 1..]
         .iter()
-        .all(|m| m.role != workforce_common::session::MessageRole::Assistant)
+        .all(|m| !m.answers())
         .then_some(at)
+}
+
+/// `session` as it stands now that this turn alone adds to it, for a message
+/// sent again (`crate::boss::is_again`) to be kept as `id`: an error once it
+/// is answered there, or kept and not `held` for this turn to answer.
+pub(crate) fn sent_again_in(
+    service: &AgentService,
+    session: Session,
+    id: &str,
+    held: bool,
+) -> Result<Session> {
+    let now = service.sessions.get(&session.id)?.unwrap_or(session);
+    let kept = now.messages.iter().any(|m| m.asks(id));
+    if kept && !(held && unanswered_question(&now, id).is_some()) {
+        eyre::bail!("this message was taken already");
+    }
+    Ok(now)
 }
 
 /// Where the turn's question `asked` is in `session`, which may have been
@@ -5466,6 +5480,18 @@ pub(crate) async fn stream_admitted(
         Some(id) => crate::remote_mcp::talk_said::unsaid(service.sessions.as_ref(), session, id)?,
         None => session,
     };
+    let sent_as = desk.and_then(|d| d.turn.message).map(|id| id.to_string());
+    let sent_again = external_id
+        .or(sent_as.as_deref())
+        .filter(|id| crate::boss::is_again(id));
+    if let Some(id) = sent_again {
+        session = sent_again_in(service, session, id, sent_as.as_deref() == Some(id))?;
+        // One the DM holds is a turn's already, whoever its boss runs as now.
+        #[cfg(feature = "postgres")]
+        if !session.messages.iter().any(|m| m.asks(id)) {
+            crate::boss::resent::for_a_classic_turn(service, &session.owner, id).await?;
+        }
+    }
     crate::boss::hands::reached("claimed");
     // A Desk edit of the person's latest message: under the claim, so no
     // turn adds to the conversation meanwhile, the reply to the old version
@@ -5991,6 +6017,15 @@ pub(crate) async fn stream_admitted(
     if let Err(refused) = kept_if::looked().await {
         turn_claim.release().await;
         return Err(refused);
+    }
+    // Its boss may have been switched while this was set up.
+    #[cfg(feature = "postgres")]
+    if let Some(id) = sent_again.filter(|_| held.is_none()) {
+        let owner = &session.owner;
+        if let Err(refused) = crate::boss::resent::for_a_classic_turn(service, owner, id).await {
+            turn_claim.release().await;
+            return Err(refused);
+        }
     }
     // Refresh the CAS baseline so the spawned task's post-turn save of this
     // same value is not demoted to an append-merge, which would strand the
@@ -6566,6 +6601,7 @@ pub(crate) async fn stream_admitted(
                             trust_level: heard_trust,
                             desk,
                             prompt,
+                            kept: next_turn::ids_of(&next_up),
                         },
                     ));
                 }

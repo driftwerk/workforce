@@ -24,6 +24,7 @@ use workforce_desk::phone::{Phone, PhoneRefused};
 
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
+use crate::boss::resent::{resent, Resent, MAY_HAVE};
 use crate::boss::state::{pause_words, pause_words_on_phone};
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
@@ -81,6 +82,16 @@ pub(super) async fn say(
     let service = match Reach::new(&state, &crew, &allowed).talks_with(&agent) {
         Ok(service) => service,
         Err(why) => return why.into_response(),
+    };
+    // Sent again, it may be a message of its own.
+    let id = match resent(&service, &allowed.person, id).await {
+        Ok(Resent::As(id)) => id,
+        Ok(Resent::Had) => return Json(json!({ "kept": true })).into_response(),
+        Ok(Resent::Unanswered) => return refused(StatusCode::CONFLICT, MAY_HAVE),
+        Err(e) => {
+            tracing::warn!(%agent, error = %format!("{e:#}"), "whether a phone's message was sent again couldn't be read");
+            return refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
+        }
     };
     let message = Message {
         crew: &crew,

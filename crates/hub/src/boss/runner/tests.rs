@@ -4,7 +4,6 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::boss::bus::LocalBus;
 use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
@@ -436,10 +435,7 @@ impl Hands for Fake {
 fn runner(store: &Arc<dyn BossStore>, fake: &Arc<Fake>) -> Arc<Runner> {
     Runner::new(
         Arc::clone(fake) as Arc<dyn Hands>,
-        Bosses {
-            store: Arc::clone(store),
-            bus: Arc::new(LocalBus::default()),
-        },
+        Bosses::local(Arc::clone(store)),
         CancellationToken::new(),
     )
 }
@@ -972,10 +968,7 @@ pub(super) async fn stop_pauses_and_keeps_the_notices_until_the_person_speaks(
     );
     assert_eq!(store.pending(c.id, 10).await.unwrap().len(), 2, "they wait");
 
-    let bosses = Bosses {
-        store: Arc::clone(&store),
-        bus: Arc::new(LocalBus::default()),
-    };
+    let bosses = Bosses::local(Arc::clone(&store));
     super::super::conversation::person_spoke(&bosses, &c)
         .await
         .unwrap();
@@ -1101,10 +1094,7 @@ pub(super) async fn writing_to_a_failing_conversation_tries_again_now(store: Arc
     assert_eq!(paused.map(|p| p.why), Some(PauseWhy::Failing));
 
     person(store.as_ref(), &c, "dm:m1", "hello?").await;
-    let bosses = Bosses {
-        store: Arc::clone(&store),
-        bus: Arc::new(LocalBus::default()),
-    };
+    let bosses = Bosses::local(Arc::clone(&store));
     super::super::conversation::person_spoke(&bosses, &c)
         .await
         .unwrap();
@@ -3340,10 +3330,7 @@ async fn main_stays_within_its_front_budget_through_a_hundred_turn_ends_of_thirt
         .await
         .unwrap();
     let digester = crate::boss::digest::Digester::new(
-        Bosses {
-            store: Arc::clone(&store),
-            bus: Arc::new(LocalBus::default()),
-        },
+        Bosses::local(Arc::clone(&store)),
         Arc::new(Steady),
         CancellationToken::new(),
     );

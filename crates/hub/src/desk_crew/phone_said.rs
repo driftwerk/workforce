@@ -89,19 +89,24 @@ impl Drop for Place {
 }
 
 /// Whether the DM `head`, or a session it went on from lately, holds the
-/// message kept under `mark`.
-fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
+/// message kept under `mark`, for a turn of it: not a row that only shows
+/// it, as a boss's conversation keeps before it is given it.
+pub(crate) fn holds(sessions: &dyn SessionStore, head: &str, mark: &str) -> Result<bool> {
     let mut next = sessions.get(head)?;
     for _ in 0..=EARLIER_SESSIONS {
         let Some(session) = next else {
             return Ok(false);
         };
-        let here = session
-            .messages
-            .iter()
-            .any(|m| m.external_id.as_deref() == Some(mark));
-        if here || sessions.archived_as(&session.id, mark)? {
+        if session.messages.iter().any(|m| m.asks(mark)) {
             return Ok(true);
+        }
+        // Asked which of them a turn has only for the few it has at all.
+        if sessions.archived_as(&session.id, mark)? {
+            let (agent, owner) = (&session.agent_id, &session.owner);
+            let asked = sessions.archive_asks(agent, owner, &session.channel, mark)?;
+            if asked.is_some() {
+                return Ok(true);
+            }
         }
         next = match session.prev_session_id() {
             Some(earlier) => sessions.get(earlier)?,
@@ -325,6 +330,7 @@ impl CrewHub {
 
 #[cfg(test)]
 mod tests {
+    use workforce_common::channels::desk::DeskMark;
     use workforce_common::session::{JsonlSessionStore, SessionMessage};
 
     use super::*;
@@ -348,5 +354,16 @@ mod tests {
         sessions.save(&next).unwrap();
         assert!(held(&next.id));
         assert!(!holds(&sessions, &next.id, "m2").unwrap());
+
+        // Only shown there, no turn has it.
+        let mut shown = SessionMessage::user("Merge it.", Some("m3"), None, None);
+        shown.desk = Some(DeskMark {
+            noticed: true,
+            ..DeskMark::default()
+        });
+        next.messages.push(shown.clone());
+        sessions.save(&next).unwrap();
+        sessions.append_to_archive(&next.id, &shown).unwrap();
+        assert!(!holds(&sessions, &next.id, "m3").unwrap());
     }
 }

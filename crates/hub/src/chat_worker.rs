@@ -206,10 +206,11 @@ async fn run_chat_turn(
 ) -> (String, Vec<ChatProgress>, Option<LiveTurn>) {
     let requested = request.session_id.clone();
     let (mut live, inbox) = match service
-        .begin_live_turn(
+        .begin_live_turn_on(
             &requested,
             SelfServe::answerable_if(request.answers_approvals),
             request.desk.as_ref(),
+            crate::boss::opening(request.desk.as_ref()).as_deref(),
         )
         .await
     {
