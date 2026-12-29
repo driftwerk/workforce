@@ -188,9 +188,9 @@ impl Desk {
 
     /// Looks at the needs again once the wait after a call that taught nothing
     /// is over ([`Self::waits_over`]): with every session stopped, nothing
-    /// else would. Only while Desk is in front of the person, as the timer's
-    /// own reads are, since it may lead to a call that is charged: a wait that
-    /// ends before then is kept for when they are back.
+    /// else would. Only while Desk is in front of the person, as the timer
+    /// reads a login read before, since it may lead to a call that is charged: a
+    /// wait that ends before then is kept for when they are back.
     pub(super) async fn look_after_waits(&self, now: DateTime<Utc>) {
         let over = {
             let mut st = self.0.state.lock();
