@@ -41,6 +41,9 @@ pub(crate) enum Call {
         /// The asks it answers, by their handles: none named, those of the
         /// turn.
         asks: Vec<String>,
+        /// What it is about when it isn't their answer: an item's handle,
+        /// or a session's id.
+        about: Option<String>,
     },
     /// The boss's roundup, as it wrote it.
     Roundup(Written),
@@ -176,8 +179,8 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
         ],
         "crew.send" => vec!["crew.nudge"],
         "crew.tickets" => vec![tickets::READ, find::NAME],
-        "crew.ask_person" => vec![items::ASK, items::OPEN, items::CLOSE],
-        "crew.preferences" => vec![
+        crate::boss::tools::ASK_PERSON => vec![items::ASK, items::OPEN, items::CLOSE],
+        preferences::PREFERENCES => vec![
             preferences::PREFER,
             preferences::PREFERENCES,
             directives::NAME,
@@ -285,7 +288,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some(_) => Call::Read(tickets::READ, input.clone()),
             None => Call::Read(find::NAME, input.clone()),
         },
-        "crew.ask_person" => match text(input, "action") {
+        crate::boss::tools::ASK_PERSON => match text(input, "action") {
             None | Some("ask") => Call::Own(items::ASK, input.clone()),
             Some("open") => Call::Own(items::OPEN, input.clone()),
             Some("settle") => Call::Own(items::CLOSE, input.clone()),
@@ -301,6 +304,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 kind: kind.map(report_kind).transpose()?,
                 done: input["done"].as_bool().unwrap_or(false),
                 asks: named_asks(&input["ask"])?,
+                about: text(input, "about").map(str::to_string),
             },
         },
         "crew.react" => Call::React {
@@ -310,7 +314,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .to_string(),
             thread: text(input, "thread").map(str::to_string),
         },
-        "crew.preferences" => preference_call(input)?,
+        preferences::PREFERENCES => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
 }
@@ -664,6 +668,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "array", "description": "kind roundup: one line a session, saying what happened in plain words", "items": { "type": "object", "properties": { "session_id": { "type": "string" }, "text": { "type": "string" }, "covers": { "type": "array", "items": { "type": "string" }, "description": "The held items (h…) and notices (a…) it covers" } }, "required": ["text"] } }),
             ),
             (
+                "about",
+                json!({ "type": "string", "description": "What it is about when it isn't your answer to what they wrote: the work item's handle, or the session's id (machine/id on a machine); one of their requests makes it your answer to it. Needed then, but for a problem, what needs them or what stopped that is about nothing to name: the hub names it to them as their work and session. Say it in their terms: never helper, Watch, notice or a handle" }),
+            ),
+            (
                 "done",
                 json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered, those named in ask alone when it names any. Leave it out while the work goes on" }),
             ),
@@ -711,7 +719,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "The model its sessions run, only when the person named one. propose: for every ticket that doesn't say. update: for new tickets only" }),
             ),
         ],
-        "crew.preferences" => vec![(
+        preferences::PREFERENCES => vec![(
             "of",
             json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals"], "description": "preferences (default), directives, how and when you update them, or where an agent's approval requests from its jobs and monitors open" }),
         )],

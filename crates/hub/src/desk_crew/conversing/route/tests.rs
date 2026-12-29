@@ -151,20 +151,22 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: false,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: None
         })
     );
     assert_eq!(
         route(
             "crew.tell_person",
-            &json!({ "text": "Lint fails.", "kind": " problem " })
+            &json!({ "text": "Lint fails.", "kind": " problem ", "about": " 0a1b2c3d " })
         ),
         Ok(Call::Tell {
             text: "Lint fails.".into(),
             thread: None,
             kind: Some(EventKind::Problem),
             done: false,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: Some("0a1b2c3d".into())
         })
     );
     assert!(route(
@@ -222,7 +224,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: Some("t-1".into()),
             kind: None,
             done: true,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: None
         })
     );
     assert_eq!(
@@ -235,7 +238,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: true,
-            asks: vec!["a1b2c3".into(), "d4e5f6".into()]
+            asks: vec!["a1b2c3".into(), "d4e5f6".into()],
+            about: None
         })
     );
     assert_eq!(
@@ -248,7 +252,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: false,
-            asks: vec!["a1b2c3".into()]
+            asks: vec!["a1b2c3".into()],
+            about: None
         })
     );
     assert!(route("crew.tell_person", &json!({ "text": "x", "ask": 3 })).is_err());

@@ -394,6 +394,8 @@ impl Desk {
         env.insert("DESK_TERMINAL_ID".into(), r.id.to_string());
         let token = r.env.get(HOOK_TOKEN).cloned().unwrap_or_default();
         let hook_url = format!("{}/hook/terminal/{}/{token}", self.0.hook_base, r.id);
+        // A session's own, never a terminal's.
+        env.remove(claude::HOOK_FILE);
         env.insert("DESK_HOOK_BASE".into(), self.0.hook_base.clone());
         env.insert(claude::USAGE_URL.into(), hook_url.clone());
         env.insert("DESK_HOOK_URL".into(), hook_url);

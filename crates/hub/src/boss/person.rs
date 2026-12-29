@@ -127,9 +127,17 @@ pub(crate) fn told_target(thread: Option<String>) -> DeskTarget {
 }
 
 /// Where the words of `c`'s boss go in Desk: `thread` of its main DM, by
-/// default the one `c` is when it is a child.
+/// default its own thread ([`own_thread`]).
 pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
-    told_target(thread.or_else(|| c.anchor().map(str::to_string)))
+    told_target(thread.or_else(|| own_thread(c).map(str::to_string)))
+}
+
+/// The thread of its main DM `c`'s words go to by default: the one a child
+/// is, but Watch's, which hangs on no row there, so its words reach the DM
+/// itself (DW-1302 §3.2).
+pub(crate) fn own_thread(c: &Conversation) -> Option<&str> {
+    c.anchor()
+        .filter(|_| c.child.as_ref().is_some_and(|k| !k.watch))
 }
 
 /// What a boss names its DM by where it may name one of its threads.
@@ -327,7 +335,7 @@ pub(crate) async fn given(
 /// Who hears the person in a thread of their DM.
 #[derive(Debug)]
 enum Hears {
-    /// This conversation: a helper at work, the Watch, or main.
+    /// This conversation: a helper at work, or main.
     Now(Box<Conversation>),
     /// The helper on the row the thread kept in this session is on, started
     /// or started again for them ([`super::helpers::on_row`]).
@@ -337,11 +345,11 @@ enum Hears {
 /// Who hears the person in the thread of `main`'s DM `dm` on its row
 /// `parent`, kept in the session `session`: the helper on that row, found
 /// or started ([`super::helpers::on_row`]), where `helpers` may be started
-/// beside main (DW-1231 §3.1); else its helper's or the Watch's when it is
-/// one's, and main's own for the rest, which answers there. A message
-/// that `started` its thread on itself is a new message of the DM, and
-/// main's. Else why not: it is another's, or on no row of the DM and not
-/// just `started`.
+/// beside main (DW-1231 §3.1); else its helper's when it is one's (Watch
+/// hangs on no row, DW-1302 §3.2), and main's own for the rest, which
+/// answers there. A message that `started` its thread on itself is a new
+/// message of the DM, and main's. Else why not: it is another's, or on no
+/// row of the DM and not just `started`.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,

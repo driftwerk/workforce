@@ -2377,8 +2377,28 @@ fn a_handle_names_the_one_item_whose_id_it_starts() {
     );
 }
 
+/// An ask is replied to only by a word of the boss's that reached the
+/// person after they asked it.
 #[test]
-fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction() {
+fn an_ask_is_replied_to_only_by_a_word_since_its_words() {
+    let asked = item(Uuid::nil(), "Draw the release flow", None, 0);
+    let replied = |at| WorkItem {
+        replied_at: Some(at),
+        ..asked.clone()
+    };
+    assert!(!asks::replied_since(&asked), "no reply at all");
+    assert!(asks::replied_since(&replied(asked.created_at)));
+    assert!(asks::replied_since(&replied(
+        asked.created_at + Duration::seconds(5)
+    )));
+    assert!(
+        !asks::replied_since(&replied(asked.created_at - Duration::seconds(5))),
+        "a reply before they asked it answers something else"
+    );
+}
+
+#[test]
+fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_a_reply_or_a_reaction() {
     let closed = |evidence: &str| WorkItem {
         state: ItemState::Done,
         evidence: Some(evidence.into()),
@@ -2387,6 +2407,7 @@ fn an_ask_is_answered_whole_only_by_a_finishing_tell_its_helper_s_or_a_reaction(
     for evidence in [
         asks::ANSWERED.to_string(),
         asks::HELPER_ANSWERED.to_string(),
+        asks::REPLIED.to_string(),
         asks::reacted("👍"),
     ] {
         assert!(asks::answered_whole(&closed(&evidence)), "{evidence}");

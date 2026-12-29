@@ -153,7 +153,7 @@ fn session(dir: &Path, account: Option<Option<Uuid>>) -> NewSession {
 /// environment and its arguments, which are there whole before its
 /// environment is.
 async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String>, String) {
-    let hook = format!("/hook/{id}/");
+    let hook = format!("/{}.claude-hook", id.simple());
     for _ in 0..400 {
         let mut found: Vec<(PathBuf, String)> = std::fs::read_dir(dir)
             .unwrap()
@@ -2075,7 +2075,7 @@ async fn switches_of_one_session_are_carried_out_one_at_a_time_the_latest_winnin
                     .ok()
                     .filter(|_| e.file_name().to_string_lossy().starts_with("env-"))
             })
-            .filter(|env| env.contains(&format!("/hook/{}/", s.id)))
+            .filter(|env| env.contains(&format!("/{}.claude-hook", s.id.simple())))
             .count();
         assert_eq!(starts, 2, "started, then restarted once");
         assert_ne!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
@@ -3265,7 +3265,7 @@ async fn a_machine_told_an_account_is_full_starts_new_sessions_on_the_next_and_s
 
 /// How many times session `id` was started.
 fn starts(dir: &Path, id: Uuid) -> usize {
-    let hook = format!("/hook/{id}/");
+    let hook = format!("/{}.claude-hook", id.simple());
     std::fs::read_dir(dir)
         .unwrap()
         .flatten()

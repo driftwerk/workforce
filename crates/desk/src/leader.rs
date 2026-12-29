@@ -53,6 +53,69 @@ impl Leader {
     }
 }
 
+/// The processes in the session `leader` leads, besides itself, whatever
+/// process group they are in (an interactive shell gives each job its own).
+/// Only while `leader` hasn't been reaped is its number sure to be its
+/// session's.
+pub(crate) fn session_of(leader: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut found = all_pids();
+    found.retain(|pid| *pid != leader && in_session(*pid, leader));
+    found
+}
+
+/// SIGKILL to `pid`, unless its number is no longer a process's of the
+/// session `leader` leads.
+pub(crate) fn kill_in_session(pid: libc::pid_t, leader: libc::pid_t) {
+    // Held before it is looked at: a process that takes the number after
+    // that isn't the one signalled.
+    let fd = open_pidfd(pid);
+    if !in_session(pid, leader) {
+        return;
+    }
+    match &fd {
+        Some(fd) => {
+            send_by_pidfd(fd, libc::SIGKILL);
+        }
+        // SAFETY: a signal to a process just seen in the session.
+        None => unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        },
+    }
+}
+
+fn in_session(pid: libc::pid_t, leader: libc::pid_t) -> bool {
+    // SAFETY: getsid has no preconditions.
+    pid > 0 && unsafe { libc::getsid(pid) } == leader
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<libc::pid_t> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<libc::pid_t> {
+    // SAFETY: with no buffer it only says how many there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Room for those started since.
+    let mut pids: Vec<libc::pid_t> = vec![0; usize::try_from(count).unwrap_or(0) + 256];
+    let size = libc::c_int::try_from(std::mem::size_of_val(&pids[..])).unwrap_or(0);
+    // SAFETY: it writes at most `size` bytes into `pids`, that long.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(count).unwrap_or(0));
+    pids
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn all_pids() -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
 #[cfg(target_os = "linux")]
 fn open_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
     use std::os::fd::FromRawFd;

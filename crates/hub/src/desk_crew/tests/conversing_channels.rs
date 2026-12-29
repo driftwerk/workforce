@@ -96,10 +96,47 @@ async fn said_to(
     panic!("{text:?} was never told")
 }
 
+/// Watch tells main nothing, told to act on what it watches itself, not to
+/// tell Watch; what channels did beyond tell and read is retired for it as
+/// for main and helpers.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_is_refused_main_s_channel_acts_in_words_of_its_own() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let main = main_of(&boss, store.as_ref(), PERSON).await;
+        let watch = store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        store.begin_turn(watch.id).await.unwrap();
+        let at_watch = |input: Value| call(&boss, watch.id, crate::boss::channels::NAME, input);
+        let refused = at_watch(json!({ "action": "take", "item": Uuid::new_v4().to_string() }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused, crate::boss::channels::RETIRED, "{refused}");
+        let told = at_watch(json!({ "action": "tell", "text": "Ticket 4 merged." }))
+            .await
+            .unwrap_err();
+        assert!(
+            told.starts_with("Not told: main hears only the person")
+                && !told.contains("tell Watch"),
+            "{told}"
+        );
+    })
+    .await;
+}
+
 /// Every action `crew.channel` had beyond tell and read is answered that
 /// channels are retired, from main or a helper, and nothing is written;
-/// main reads a helper and tells it nothing there, and a helper tells main
-/// and reads it.
+/// main reads a helper and Watch and tells them nothing there, and a
+/// helper tells Watch, whose lane it is, and reads main.
 #[tokio::test(flavor = "multi_thread")]
 async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channels_are_retired() {
     with_stores(|pool, store| async move {
@@ -168,7 +205,6 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
                 && read.contains("The guide's first page is done."),
             "{read}"
         );
-
         store.begin_turn(helper.id).await.unwrap();
         let beside = |input: Value| call(&boss, helper.id, crate::boss::channels::NAME, input);
         assert_eq!(
@@ -181,7 +217,7 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             )
             .await
             .unwrap(),
-            "Told main."
+            "Told Watch."
         );
         let told = said_to(
             store.as_ref(),
@@ -197,14 +233,34 @@ async fn crew_channel_only_tells_main_and_reads_and_answers_the_rest_that_channe
             "{told:?}"
         );
         assert!(beside(json!({ "action": "read" })).await.is_ok());
+        let watched = boss
+            .sessions
+            .get_or_create(&dm_thread_channel("row-watch"), PERSON, &main.key.agent)
+            .unwrap();
+        let watch = store
+            .ensure_watch(watched.id.parse().unwrap(), &main, "row-watch")
+            .await
+            .unwrap();
+        assert_eq!(watch.id.to_string(), watched.id, "a Watch of its own");
+        let mut seen = watched.clone();
+        seen.add_assistant_message("CI went green on the billing fix.", 6);
+        boss.sessions.save(&seen).unwrap();
+        let read = channel(json!({ "action": "read", "channel": watch.id.to_string() }))
+            .await
+            .unwrap();
+        assert!(
+            read.starts_with(&format!("{}:", crate::boss::channels::WATCH_NAME))
+                && read.contains("CI went green on the billing fix."),
+            "{read}"
+        );
     })
     .await;
 }
 
 /// A sweep retires the channels an earlier build opened and the plain
 /// threads of the DM, its helpers left be: archived, their work main's
-/// again, main told once of the open work that came back, and a retired
-/// channel told nothing more.
+/// again, main's Watch, whose lane it is, told once of the open work that
+/// came back, and a retired channel told nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_came_back() {
     with_stores(|pool, store| async move {
@@ -252,15 +308,19 @@ async fn a_sweep_retires_main_s_channels_and_tells_main_once_of_the_work_that_ca
             None,
             "its work is main's again"
         );
+        let watch = crate::boss::channels::watching(store.as_ref(), main.id)
+            .await
+            .unwrap()
+            .unwrap();
         let came_back: Vec<String> = store
-            .pending(main.id, 100)
+            .pending(watch.id, 100)
             .await
             .unwrap()
             .into_iter()
             .map(|n| n.notice.text)
             .filter(|t| t.starts_with("Work channels are retired"))
             .collect();
-        assert_eq!(came_back.len(), 1, "told once: {came_back:?}");
+        assert_eq!(came_back.len(), 1, "Watch, whose lane it is, told once: {came_back:?}");
         assert!(came_back[0].contains("“Billing export”"), "{came_back:?}");
 
         assert!(call(
@@ -640,6 +700,137 @@ async fn desk_lists_and_stops_only_the_callers_own_helpers_and_says_channels_are
         )
         .await;
         assert_eq!((status, &read), (StatusCode::GONE, &gone));
+    })
+    .await;
+}
+
+/// A question a channel asked the person outlives the channel: once it is
+/// retired its thread is left out of the DM's threads, while the question
+/// stays in their Needs you, snoozed too, and their answer goes to main.
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main(
+    pool: workforce_postgres::PostgresPool,
+    store: Arc<dyn BossStore>,
+) {
+    use workforce_common::channels::desk::dm_thread_channel;
+    use workforce_desk::crew::NeedsAct;
+    use workforce_desk::needs_you::{NeedsState, Snooze};
+    let dir = tempfile::tempdir().unwrap();
+    let (boss, crew, _d, _llm) = overseeing_conversing_unswept(
+        dir.path(),
+        pool,
+        &conversing("full", "nudge = true"),
+        Arc::clone(&store),
+    )
+    .await;
+    let main = main_of(&boss, store.as_ref(), PERSON).await;
+    store.begin_turn(main.id).await.unwrap();
+    let goal = added(&boss, store.as_ref(), &main, "Release 4.2").await;
+    let bosses = crew.bosses().unwrap();
+    let sessions = boss.sessions.as_ref();
+    let row = Uuid::new_v4().to_string();
+    let channel = crate::boss::channels::legacy(bosses, sessions, &main, Some(&goal), &row).await;
+    let mut thread = sessions
+        .find(&dm_thread_channel(&row), PERSON)
+        .unwrap()
+        .unwrap();
+    thread.add_assistant_message("Shipping it now.", 1);
+    sessions.save(&thread).unwrap();
+    sessions
+        .append_to_archive(&thread.id, thread.messages.last().unwrap())
+        .unwrap();
+    store.begin_turn(channel.id).await.unwrap();
+    let ask = boss.tools.get("crew.ask_person").unwrap();
+    let said = workforce_agent::runner::CURRENT_SESSION_ID
+        .scope(
+            channel.id.to_string(),
+            ask.execute(json!({ "text": "Ship the release today?", "kind": "ask" })),
+        )
+        .await
+        .unwrap();
+    assert!(said.success, "{:?}", said.error);
+    let asked = super::conversing::item_of(&said.output);
+    let acting = async || {
+        crate::boss::channels::tests::acting_on(
+            store.as_ref(),
+            main.id,
+            &[crate::boss::channels::ask_key(asked).as_str()],
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(acting().await, channel.id, "the channel asked it");
+
+    let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+    let listed = async || {
+        conversations
+            .listed(PERSON, "desk", workforce_desk::ThreadsPage::default())
+            .await
+            .unwrap()
+            .threads
+            .iter()
+            .any(|t| t.parent == row)
+    };
+    assert!(listed().await, "its thread, before it is retired");
+    assert!(!crate::boss::channels::retire(bosses, main.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!listed().await, "retired");
+    assert_eq!(acting().await, main.id, "main acts on it");
+
+    let needs = async || {
+        crew.needs_listed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == asked)
+            .map(|n| n.state)
+    };
+    assert_eq!(needs().await, Some(NeedsState::Open));
+    crew.needs_act(asked, NeedsAct::Snooze(Snooze::Hour), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        needs().await,
+        Some(NeedsState::Snoozed),
+        "snoozed, still theirs"
+    );
+
+    assert_eq!(
+        crew.answer_item(asked, "Yes, ship it").await.unwrap(),
+        "Answered."
+    );
+    let answered = store
+        .noticed(
+            main.id,
+            &format!(
+                "item:{asked}:answered:{}",
+                workforce_desk::needs_you::digest(&json!("Yes, ship it"))
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("main is told the answer");
+    assert!(
+        answered.notice.text.contains("Yes, ship it"),
+        "{:?}",
+        answered.notice
+    );
+    assert!(!listed().await, "an answer is no word in its thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main_postgres() {
+    with_stores(a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main_memory() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| {
+        a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_main(
+            pool,
+            Arc::new(crate::boss::store::MemoryBossStore::default()),
+        )
     })
     .await;
 }

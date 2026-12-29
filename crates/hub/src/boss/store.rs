@@ -105,6 +105,12 @@ impl PauseWhy {
         }
     }
 
+    /// Whether `self` is the person's stop: of one conversation, or of
+    /// everything. A main's holds its Watch too (DW-1302 §3.3).
+    pub fn stops(self) -> bool {
+        matches!(self, Self::Stop | Self::GlobalStop)
+    }
+
     /// What pausing for `self` does to a conversation paused for `current`.
     pub fn over(self, current: Option<Self>) -> Pausing {
         match current {
@@ -189,6 +195,18 @@ impl Conversation {
     /// The main conversation of its family: its parent's, or its own.
     pub fn root(&self) -> Uuid {
         self.child.as_ref().map_or(self.id, |c| c.parent)
+    }
+
+    /// Whether it is its family's Watch.
+    pub fn is_watch(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.watch)
+    }
+
+    /// Whether it is its family's Watch, open.
+    pub fn is_open_watch(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|c| c.watch && c.state == ChannelState::Open)
     }
 
     /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
@@ -290,10 +308,11 @@ impl Child {
         self.item.filter(|_| self.helper)
     }
 
-    /// Whether the person's words in its thread reach it: a helper's and
-    /// the Watch's do, a channel's or a plain thread's reach main.
+    /// Whether the person's words in its thread reach it, and Desk lists
+    /// it: a helper's do; Watch's, a channel's or a plain thread's reach
+    /// main, as Watch hears only Desk's own lane (DW-1302 §3.2).
     pub fn hears_the_person(&self) -> bool {
-        self.helper || self.watch
+        self.helper
     }
 
     /// Whether it was retired.
@@ -384,6 +403,9 @@ impl NoticeKind {
     /// What a turn takes in however far on it is: the person's words, and
     /// what a session stands still for until its boss answers.
     pub const WAITED_ON: [Self; 3] = [Self::Person, Self::Asked, Self::Request];
+
+    /// The person's own words, wherever they wrote them.
+    pub const WORDS: [Self; 2] = [Self::Person, Self::PersonElsewhere];
 
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
@@ -1201,6 +1223,19 @@ pub trait BossStore: Send + Sync {
         kinds: Option<&[NoticeKind]>,
         limit: usize,
     ) -> Result<Vec<Notice>>;
+    /// [`BossStore::pending`], those `heard` takes alone
+    /// ([`super::inbox::Heard`]).
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: super::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>>;
+    /// Hands `watch` the notices pending for `main` whose lane is Watch's
+    /// ([`super::inbox::lane`]), in one step any replica may take however
+    /// often: one already there by its `dedupe`, or that `watch` told main
+    /// itself, is done instead. How many it handed.
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
     /// The phones whose words its running turn was given.
@@ -1566,7 +1601,8 @@ pub trait BossStore: Send + Sync {
     async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool>;
     /// Marks the roundup `id` told as the DM row `row_id`, the
     /// conversation's open held rows `folded` as in it, and its notice done
-    /// if it was never given, at once, while `claim` holds. Whether it was.
+    /// if it was never given, in the conversation or its Watch, at once,
+    /// while `claim` holds. Whether it was.
     async fn tell_roundup(
         &self,
         id: Uuid,

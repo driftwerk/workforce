@@ -139,9 +139,10 @@ pub fn scrub_env(env: &mut BTreeMap<String, String>) {
 pub(crate) const DEVIN_KEPT: [&str; 2] = ["DEVIN_MODEL", "DEVIN_PERMISSION_MODE"];
 
 /// What Desk sets for Claude Code sessions alone, and its own tokens.
-const NOT_FOR_DEVIN: [&str; 6] = [
+const NOT_FOR_DEVIN: [&str; 7] = [
     "CLAUDE_CODE_PLUGIN_DIRS",
     claude::USAGE_URL,
+    claude::HOOK_FILE,
     "CLAUDE_CODE_OAUTH_TOKEN",
     "DESK_HOOK_TOKEN",
     "DESK_HOOK_URL",
@@ -335,15 +336,19 @@ pub fn made_after(
 /// straight, never through a proxy the environment names, and by plain
 /// HTTP only (the hub's own address), so no redirect takes it elsewhere.
 pub fn curl_config(hook_url: &str) -> Result<String> {
-    if !hook_url.starts_with("http://")
-        || hook_url
-            .chars()
-            .any(|c| c == '"' || c == '\\' || c.is_control())
-    {
+    Ok(format!(
+        "{}header = \"Content-Type: application/json\"\n",
+        curl_address(hook_url)?
+    ))
+}
+
+/// The curl config that says where to post, and only that.
+pub(crate) fn curl_address(url: &str) -> Result<String> {
+    if !url.starts_with("http://") || url.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
         eyre::bail!("a hook URL Desk wouldn't write");
     }
     Ok(format!(
-        "url = \"{hook_url}\"\nheader = \"Content-Type: application/json\"\nnoproxy = \"*\"\nproto = \"=http\"\n"
+        "url = \"{url}\"\nnoproxy = \"*\"\nproto = \"=http\"\n"
     ))
 }
 
@@ -386,7 +391,7 @@ pub fn hook_command(
 
 /// The `curl` hooks run: the system's own, by its path, never one a
 /// folder early on the session's `PATH` puts first.
-fn curl_program() -> &'static str {
+pub(crate) fn curl_program() -> &'static str {
     static CURL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     CURL.get_or_init(|| {
         [
@@ -399,7 +404,7 @@ fn curl_program() -> &'static str {
         .find(|p| Path::new(p).is_file())
         .unwrap_or_else(|| {
             tracing::warn!(
-                "no curl where the system keeps it: Devin's hooks run the one on their PATH"
+                "no curl where the system keeps it: sessions' hooks run the one on their PATH"
             );
             "curl"
         })

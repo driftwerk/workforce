@@ -44,11 +44,12 @@ pub(crate) use route::{
 };
 
 /// What the boss tells the person with `crew.tell_person`: `text`, in the
-/// thread of its DM `place` names, or the DM; of `kind` when it isn't their
-/// answer; finishing what they asked when `done`, those of their messages
-/// `asks` names by their handles when it names any. A turn's reply is
-/// their `answer`, naming its asks itself, posted once however often it is
-/// told ([`crate::desk_surface::posted`]), never held by their settings.
+/// thread of its DM `place` names, or the DM; of `kind` and about what
+/// `about` names when it isn't their answer; finishing what they asked when
+/// `done`, those of their messages `asks` names by their handles when it
+/// names any. A turn's reply is their `answer`, naming its asks itself,
+/// posted once however often it is told ([`crate::desk_surface::posted`]),
+/// never held by their settings.
 pub(crate) struct Telling<'a> {
     pub text: &'a str,
     pub place: Option<&'a str>,
@@ -56,6 +57,7 @@ pub(crate) struct Telling<'a> {
     pub done: bool,
     pub asks: &'a [String],
     pub answer: Option<crate::desk_surface::Once<'a>>,
+    pub about: Option<&'a str>,
 }
 
 /// What a tell Desk couldn't post just now is answered with.
@@ -1002,16 +1004,20 @@ impl CrewHub {
     }
 
     /// Posts `told`'s words to the person of `c`, the boss `b`'s
-    /// conversation, in its own words, as their update settings let it: its
-    /// answer to them always, a report of its kind (progress unsaid) right
-    /// away, held for the roundup or kept for when they ask. In its Desk DM,
-    /// or the thread of it `told` names, by default the one the person's
-    /// words this turn answers were said in last; then in its Slack thread
-    /// when they have it there. The asks given this turn where it is told,
-    /// those it names alone when it names any, are closed as answered when
-    /// it says it finishes them; with several open and none named, nothing
-    /// is told, so one answer never closes another. A helper's words are its
-    /// answer, under the person's message ([`Self::helper_tells`]).
+    /// conversation, in its own words, as their update settings let it and
+    /// only as [`deliver::for_person`] lets it: its answer to them always,
+    /// but one that only holds them off once they were acknowledged; a
+    /// report naming its subject in their terms, under that subject's name,
+    /// of its kind (progress unsaid) right away or at the roundup as that
+    /// says, held for the roundup or kept for when they ask. In its Desk
+    /// DM, or the thread of it `told` names, by default the one the
+    /// person's words this turn answers were said in last; then in its
+    /// Slack thread when they have it there. The asks given this turn where
+    /// it is told, those it names alone when it names any, are closed as
+    /// answered when it says it finishes them; with several open and none
+    /// named, nothing is told, so one answer never closes another. A
+    /// helper's words are its answer, under the person's message
+    /// ([`Self::helper_tells`]).
     pub(crate) async fn tell_person(
         &self,
         b: &Bound,
@@ -1033,14 +1039,16 @@ impl CrewHub {
             kind,
             done,
             answer,
+            about,
             ..
         } = told;
-        let given = crate::boss::dm::last_given(store, c.id, place)
+        let words = crate::boss::dm::words_given(store, c.id)
             .await
             .map_err(|e| {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where a boss answers the person couldn't be read");
                 UNTOLD.to_string()
             })?;
+        let given = crate::boss::dm::last_of(&words, place);
         if let (None, Some(named)) = (&given, place.filter(|p| *p != person::DM)) {
             return Err(format!("Not told: {}", person::unwritten(named)));
         }
@@ -1048,22 +1056,21 @@ impl CrewHub {
             .as_ref()
             .and_then(|n| person::thread_of(&n.notice.dedupe));
         let answered = thread.clone().unwrap_or_else(|| person::DM.to_string());
+        let heard = given
+            .as_ref()
+            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
+            || crate::boss::dm::answered_on_card(c, &words);
+        let named = match (heard, named.is_empty(), answer) {
+            (false, true, None) => deliver::asked_about(store, c, about)
+                .await?
+                .into_iter()
+                .collect(),
+            _ => named,
+        };
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
-        let answers = given
-            .as_ref()
-            .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
-        let word = Word {
-            text: text.to_string(),
-            thread: thread.clone(),
-            saying: match answer {
-                Some(_) => Saying::Answer,
-                None => deliver::telling(answers, kind),
-            },
-            event: c.latest_turn(),
-        };
-        let tz = self.desk().timezone();
+        let answers = heard || !named.is_empty() || answer.is_some();
         let target = person::told_in(c, thread.clone());
         let posted = match answer {
             Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
@@ -1073,15 +1080,41 @@ impl CrewHub {
                 })?,
             None => false,
         };
-        let delivered = match posted {
-            true => deliver::Delivered::Now,
-            false => deliver::deliver(
-                store,
-                c,
-                &b.oversight.updates.cadence,
-                tz,
-                &word,
-                |stamp| async {
+        let passing = match posted {
+            true => deliver::Passing {
+                text: text.to_string(),
+                roundup: false,
+            },
+            false => {
+                deliver::passing(
+                    store,
+                    b.service.sessions.as_ref(),
+                    c,
+                    (text, kind),
+                    (answers, given.as_ref(), named.as_slice()),
+                    about,
+                    |id| self.desk.view(id).ok().map(|v| v.label().to_string()),
+                )
+                .await?
+            }
+        };
+        let text = passing.text.as_str();
+        let word = Word {
+            text: passing.text.clone(),
+            thread: thread.clone(),
+            saying: match answer {
+                Some(_) => Saying::Answer,
+                None => deliver::telling(answers, kind),
+            },
+            event: c.latest_turn(),
+        };
+        let tz = self.desk().timezone();
+        let cadence = &b.oversight.updates.cadence;
+        let delivered = match (posted, passing.roundup) {
+            (true, _) => Ok(deliver::Delivered::Now),
+            (false, true) => deliver::deliver_at_roundup(store, c, cadence, tz, &word).await,
+            (false, false) => {
+                deliver::deliver(store, c, cadence, tz, &word, |stamp| async {
                     let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
                         .stamped(stamp)
                         .once(answer);
@@ -1094,14 +1127,14 @@ impl CrewHub {
                     )
                     .await
                     .map(drop)
-                },
-            )
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
-                UNTOLD.to_string()
-            })?,
-        };
+                })
+                .await
+            }
+        }
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
+            UNTOLD.to_string()
+        })?;
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
@@ -1185,6 +1218,16 @@ impl CrewHub {
                 .map_err(unread)?,
             None => false,
         };
+        if !posted {
+            deliver::helper_passing(
+                store,
+                b.service.sessions.as_ref(),
+                &main,
+                (text, kind),
+                &answers,
+            )
+            .await?;
+        }
         let said = match posted {
             true => "Told the person already, under their message.".to_string(),
             false => {
@@ -1376,13 +1419,14 @@ impl CrewHub {
                     .map(String::as_str)
                     .chain(about.as_deref())
                     .collect();
-                let to = crate::boss::channels::acting_on(bosses.store.as_ref(), c.id, &abouts)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "who asked couldn't be read: main is told");
-                        c.id
-                    });
-                match self.notice(to, about, dedupe, text).await {
+                let notice = crate::boss::channels::routed_by(
+                    bosses.store.as_ref(),
+                    elsewhere(c.id, about.clone(), dedupe, text),
+                    &abouts,
+                )
+                .await;
+                let to = notice.conversation;
+                match self.keep_notice(&notice).await {
                     true => Ok(to),
                     false => Err(Untold::Unreached),
                 }
@@ -1513,14 +1557,14 @@ impl CrewHub {
         Some(asking)
     }
 
-    /// Tells the main of `c`, when it is a channel, what it just `said` to
-    /// the person, and points main's DM to it as the person's settings let
-    /// it (DW-927 §6).
+    /// Tells the main of `c`, when it is a channel or a helper, what it just
+    /// `said` to the person, and points main's DM to it as the person's
+    /// settings let it (DW-927 §6). Watch's words are in the DM itself.
     async fn told_main(&self, c: &Conversation, said: &Said<'_>) {
         let Some(bosses) = self.state.boss.as_ref() else {
             return;
         };
-        if c.child.is_none() {
+        if c.child.as_ref().is_none_or(|k| k.watch) {
             return;
         }
         let store = bosses.store.as_ref();
@@ -1556,20 +1600,18 @@ impl CrewHub {
         dedupe: String,
         text: String,
     ) -> bool {
+        self.keep_notice(&elsewhere(conversation, about, dedupe, text))
+            .await
+    }
+
+    /// Records `notice`, and wakes its conversation for it: whether it was
+    /// kept.
+    async fn keep_notice(&self, notice: &crate::boss::store::NewNotice) -> bool {
         let Some(bosses) = self.state.boss.as_ref() else {
             return false;
         };
-        let notice = crate::boss::store::NewNotice {
-            conversation,
-            kind: crate::boss::store::NoticeKind::PersonElsewhere,
-            source: "desk".into(),
-            about,
-            dedupe,
-            text,
-            at: chrono::Utc::now(),
-            digest: None,
-        };
-        match bosses.store.record(&notice).await {
+        let conversation = notice.conversation;
+        match bosses.store.record(notice).await {
             Ok(recorded) => {
                 if recorded.is_some() {
                     bosses.bus.kick(conversation).await;
@@ -1581,6 +1623,25 @@ impl CrewHub {
                 false
             }
         }
+    }
+}
+
+/// The person's doing elsewhere, as a notice for `conversation`.
+fn elsewhere(
+    conversation: Uuid,
+    about: Option<String>,
+    dedupe: String,
+    text: String,
+) -> crate::boss::store::NewNotice {
+    crate::boss::store::NewNotice {
+        conversation,
+        kind: crate::boss::store::NoticeKind::PersonElsewhere,
+        source: "desk".into(),
+        about,
+        dedupe,
+        text,
+        at: chrono::Utc::now(),
+        digest: None,
     }
 }
 
