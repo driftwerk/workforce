@@ -2603,6 +2603,22 @@ fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
         "{}",
         owed.text
     );
+    let rerun = asks::carry_notice(
+        &ask(vec![
+            waited("s1", Some("green")),
+            waited("s1", None),
+            waited("s1", None),
+        ]),
+        now,
+    );
+    assert!(
+        rerun.text.contains(
+            "weren't told what the work of the latest run of s1 (an earlier run of it was \
+             told) came to;"
+        ) && rerun.text.contains("s1: green"),
+        "{}",
+        rerun.text
+    );
 }
 
 #[test]
@@ -3627,6 +3643,9 @@ mod table {
         SendTo { s: usize, line: bool },
         /// The line message last sent session `s` goes in.
         GoesIn(usize),
+        /// That message goes in as the next event happens, too near it to
+        /// tell which came first.
+        GoesInNext(usize),
         /// A tell of `text` to `to`, those given when none, which names them
         /// when `named`, about session `about`.
         Tell {
@@ -3793,6 +3812,10 @@ mod table {
                 }
                 GoesIn(s) => {
                     self.went_in.insert(self.lines[&s], Some(self.clock));
+                }
+                GoesInNext(s) => {
+                    let next = self.clock + Duration::minutes(1);
+                    self.went_in.insert(self.lines[&s], Some(next));
                 }
                 Tell {
                     to,
@@ -4518,6 +4541,40 @@ mod table {
                     TurnEnd,
                 ],
                 &[Became::Closes, Became::Closes],
+            ),
+            (
+                "an end too near its line message to tell: due soon, it comes back",
+                &[
+                    given(&[0]),
+                    SendTo { s: 0, line: true },
+                    TurnEnd,
+                    NOTICES,
+                    GoesInNext(0),
+                    End(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 4,
+                        at_work: Some(false),
+                    },
+                ],
+                &[Became::Back(None)],
+            ),
+            (
+                "an end too near its line message to tell, its session at work: it waits",
+                &[
+                    given(&[0]),
+                    SendTo { s: 0, line: true },
+                    TurnEnd,
+                    NOTICES,
+                    GoesInNext(0),
+                    End(0),
+                    TurnEnd,
+                    Due {
+                        minutes: 4,
+                        at_work: Some(true),
+                    },
+                ],
+                &[Became::Waits],
             ),
         ];
         for &(row, events, became) in rows {
