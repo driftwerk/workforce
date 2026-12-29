@@ -1286,7 +1286,8 @@ pub trait BossStore: Send + Sync {
     /// stale: an ask, or a session no hub sees running that holds no open
     /// work of its family; and what was kept in a Slack line before it, its
     /// boss not having been back to be given it; and the turn digests
-    /// recorded before it whose card is settled.
+    /// recorded before it whose card is settled; and the asks checked
+    /// last before it.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Keeps `digest` unless its id is kept already: whether this call did.
@@ -1540,6 +1541,10 @@ pub trait BossStore: Send + Sync {
     async fn claim_owed(&self, conversation: Uuid, what: &str) -> Result<bool>;
     /// Owes `conversation` `what` again, its payment having failed.
     async fn owe_again(&self, conversation: Uuid, what: &str) -> Result<()>;
+    /// Notes `matter`, an ask at Act fully, asked now: whether this call
+    /// found it not asked within `within` (none asked it, or last longer
+    /// ago), so of replicas asked at once one does.
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool>;
 
     /// Keeps `held`, open whatever its `roundup` and `settled_at` say,
     /// unless its id is kept already, or it is a card needing the person

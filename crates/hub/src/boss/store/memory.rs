@@ -317,6 +317,8 @@ struct Rows {
     fetches: HashMap<i64, i32>,
     update_settings: HashMap<Uuid, UpdateSettings>,
     owed: HashSet<(Uuid, String)>,
+    /// The asks at Act fully checked, by matter, and when last asked.
+    asks_checked: HashMap<String, DateTime<Utc>>,
     held: BTreeMap<Uuid, Held>,
     roundups: BTreeMap<Uuid, RoundupSlot>,
     digests: BTreeMap<Uuid, TurnDigest>,
@@ -1739,7 +1741,10 @@ impl BossStore for MemoryBossStore {
         for n in rows.inbox.values_mut() {
             n.notice.digest = n.notice.digest.filter(|d| kept.contains(d));
         }
-        Ok(count(had - left + pruned + lines + digests))
+        let checked = rows.asks_checked.len();
+        rows.asks_checked.retain(|_, at| *at >= before);
+        let checked = checked - rows.asks_checked.len();
+        Ok(count(had - left + pruned + lines + digests + checked))
     }
 
     async fn record_digest(&self, digest: &NewDigest) -> Result<bool> {
@@ -2438,6 +2443,17 @@ impl BossStore for MemoryBossStore {
             .owed
             .insert((conversation, what.to_string()));
         Ok(())
+    }
+
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
+        let now = Utc::now();
+        let within = chrono::TimeDelta::from_std(within)?;
+        let was = self
+            .rows
+            .lock()
+            .asks_checked
+            .insert(matter.to_string(), now);
+        Ok(was.is_none_or(|at| now - at > within))
     }
 
     async fn hold(&self, held: &Held) -> Result<bool> {

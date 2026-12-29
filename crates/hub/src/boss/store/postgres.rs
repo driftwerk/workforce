@@ -2051,6 +2051,8 @@ impl BossStore for PostgresBossStore {
             "DELETE FROM turn_digests WHERE id IN (SELECT id FROM turn_digests \
                  WHERE recorded_at < $1 AND state IN ('ready', 'plain') \
                  ORDER BY recorded_at LIMIT $2)",
+            "DELETE FROM asks_checked WHERE matter IN (SELECT matter FROM asks_checked \
+                 WHERE checked_at < $1 ORDER BY checked_at LIMIT $2)",
             "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
                  WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
                      WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
@@ -2806,6 +2808,29 @@ impl BossStore for PostgresBossStore {
         )
         .await
         .map(drop)
+    }
+
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
+        let within = within.as_secs_f64();
+        let recent = self
+            .changed(
+                "UPDATE asks_checked SET checked_at = now() WHERE matter = $1 \
+                 AND checked_at >= now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?;
+        if recent == 1 {
+            return Ok(false);
+        }
+        Ok(self
+            .changed(
+                "INSERT INTO asks_checked (matter) VALUES ($1) \
+                 ON CONFLICT (matter) DO UPDATE SET checked_at = now() \
+                 WHERE asks_checked.checked_at < now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?
+            == 1)
     }
 
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {
