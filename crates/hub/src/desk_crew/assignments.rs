@@ -2483,9 +2483,11 @@ impl CrewHub {
             subject,
             format!("let {} go: {note}", short(id)),
         ));
-        Ok(
-            json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
-        )
+        Ok(json!({
+            "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)),
+            "session_id": a.session,
+            "machine": a.machine,
+        }))
     }
 
     /// Closes `a`, one of the boss `b`'s, as done, when Desk finds its work

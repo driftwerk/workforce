@@ -51,6 +51,7 @@ use super::conversing::cards::{self, MadeIn};
 use super::watcher::reported;
 use super::CrewHub;
 use crate::boss::notices::remote::{self, Linked};
+use crate::boss::work::waits;
 
 /// The reading tools served.
 pub const SERVED_READ: [&str; 4] = [
@@ -1428,7 +1429,7 @@ impl CrewHub {
             }
             Gate::Suggest(why) => Ok(self.served_suggestion(&left, &why).await),
             Gate::Run => {
-                let (done, started) = match launch {
+                let (done, started, behind) = match launch {
                     // Recorded as any order (its goal, its declared job),
                     // with the session it started.
                     Some(launch) => {
@@ -1447,16 +1448,25 @@ impl CrewHub {
                             Box::pin(self.assign_after(r, &who, None, id, started.is_ok())).await;
                         }
                         let (said, id) = started?;
-                        (said, Some(id))
+                        (said, Some(id), false)
                     }
-                    None => (
-                        Box::pin(self.perform_with(&action, by, &order)).await?,
-                        None,
-                    ),
+                    None => {
+                        let done = Box::pin(self.perform_judged(&action, by, &order))
+                            .await
+                            .map_err(String::from)?;
+                        let behind = self
+                            .sent_line(&action, done.line, order.urgent)
+                            .await
+                            .is_some_and(|line| line.behind());
+                        (done.said, None, behind)
+                    }
                 };
                 let mut answer = json!({ "done": done });
                 if let Some(id) = started {
                     answer["session_id"] = json!(id);
+                }
+                if behind {
+                    answer[waits::BEHIND] = json!(true);
                 }
                 Ok((ServedStatus::Ok, answer))
             }

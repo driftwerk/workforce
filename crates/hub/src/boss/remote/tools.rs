@@ -246,24 +246,14 @@ impl RemoteTool {
             } => {
                 let c = self.conversation().await?;
                 let told = Telling {
-                    text: text.clone(),
+                    text,
                     kind,
                     done,
                     named: &[],
                     answer: None,
                     about: about.as_deref(),
                 };
-                let posted = tell(state, self.store.as_ref(), &c, told).await?;
-                let tell = waits::Tell {
-                    text: &text,
-                    names: &[],
-                    about: about.as_deref(),
-                    kind,
-                    done,
-                    place: None,
-                };
-                waits::told(self.store.as_ref(), &c, &tell).await;
-                Ok(posted)
+                tell(state, self.store.as_ref(), &c, told).await
             }
             Call::Roundup(written) => {
                 let c = self.conversation().await?;
@@ -578,6 +568,7 @@ pub(crate) async fn tell(
     if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
         return Ok(deliver::unsent_answer(unsent));
     }
+    waits::told(store, c, (&word.text, kind, done), named, None, about).await;
     let said = crate::boss::work::asks::told_naming(
         store,
         c,

@@ -836,13 +836,19 @@ pub struct Told {
 /// Records the `due` notice of up to `limit` items whose time has come,
 /// each once however many replicas sweep, past the items in `skipping`
 /// (ones that failed of late), so they never hold up the rest. An ask whose
-/// work was never heard to end has no notice: it is released to come back
-/// to the boss now, as one whose work ended ([`waits::work_ended`]).
-pub async fn tell_due(
+/// work was never heard to end has no notice: it is due again while
+/// `at_work` finds one of its sessions still at work, else it comes back
+/// to the boss now ([`waits::come_due`]).
+pub async fn tell_due<F, Fut>(
     store: &dyn BossStore,
     limit: usize,
     skipping: &HashSet<Uuid>,
-) -> Result<Told> {
+    at_work: F,
+) -> Result<Told>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
     let mut told = Told::default();
     let due = store.due_items(limit + skipping.len()).await?;
     for item in due
@@ -852,16 +858,7 @@ pub async fn tell_due(
     {
         let Some(due_at) = item.due_at else { continue };
         let fired = match waits::work_waited(&item) {
-            true => {
-                async {
-                    let now = store.now().await?;
-                    store
-                        .back_from_work(item.id, waits::WORK_WAIT, due_at, now)
-                        .await
-                        .map(|_| None)
-                }
-                .await
-            }
+            true => waits::come_due(store, &item, &at_work).await.map(|()| None),
             false => {
                 store
                     .fire_due(item.id, due_at, &due_notice(&item, due_at))

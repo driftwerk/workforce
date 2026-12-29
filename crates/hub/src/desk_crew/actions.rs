@@ -1889,6 +1889,7 @@ impl CrewHub {
     ) -> Result<String, String> {
         Box::pin(self.perform_judged(action, by, order))
             .await
+            .map(|p| p.said)
             .map_err(String::from)
     }
 
@@ -1900,11 +1901,9 @@ impl CrewHub {
         action: &Action,
         by: By,
         order: &super::assignments::Order,
-    ) -> Result<String, Refused> {
+    ) -> Result<Performed, Refused> {
         let to = Self::lane_of(action, &by).map(|s| (by.party.id.clone(), s));
-        let done = Box::pin(self.perform_typed(action, by, order))
-            .await
-            .map(|p| p.said);
+        let done = Box::pin(self.perform_typed(action, by, order)).await;
         // What became of a boss's step for a session whose refused next
         // step its full turn has (`super::idle`).
         if let Some((boss, s)) = to {

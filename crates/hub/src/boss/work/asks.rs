@@ -484,9 +484,15 @@ pub(super) fn carry_wait(carries: i32) -> chrono::Duration {
     CARRY_FIRST * CARRY_GROWS.pow(u32::try_from(carries.clamp(0, CARRIES_MAX)).unwrap_or(0))
 }
 
-/// The `carry_on` notice of `item`, owed at `at`: one per time it comes back.
+/// The `carry_on` notice of `item`, owed at `at`: one per time it comes
+/// back, saying what became of the work it waited on, when it did.
 fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
+    let why = match (item.work.is_empty(), item.work.iter().all(|w| w.ended.is_some())) {
+        (true, _) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.",
+        (false, true) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.",
+        (false, false) => "Back from its work: the person asked this, and the work you set going for it wasn't heard to end by when it was due: see where it stands.",
+    };
     NewNotice {
         conversation: item.acting(),
         kind: NoticeKind::CarryOn,
@@ -494,8 +500,7 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         about: Some(format!("item:{}", item.id)),
         dedupe: format!("carry_on:{}:{}", item.id, at.timestamp_micros()),
         text: format!(
-            "Not finished: the person asked this, and it is still open on your work list with \
-             nothing it waits on. Carry it on to its end now: do it, or hand it to a session, and \
+            "{why} Carry it on to its end now: do it, or hand it to a session, and \
              mark it done with crew.work once it is; if it waits on something, update it to \
              waiting with what it waits on, and a watch or a due time. If you told the person the \
              whole answer with crew.tell_person already, mark it done with crew.work and tell them \

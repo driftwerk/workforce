@@ -775,6 +775,94 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
     .await;
 }
 
+/// DW-1308: a word about a session whose work ended tells its outcome
+/// only once it reached the person: one held for the roundup tells none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::store::{NewNotice, Notice, NoticeKind, NoticeState};
+    use crate::boss::work::waits;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        let session = new_session(&s.d, dir.path(), "acme-web")
+            .await
+            .id
+            .to_string();
+        let now = s.store.now().await.unwrap();
+        let ask = crate::boss::work::blank(Uuid::new_v4(), s.c.id, now, now);
+        let ask = s.store.add_item(&ask).await.unwrap();
+        let waiting = waits::waiting_on(
+            &session,
+            now - chrono::Duration::seconds(1),
+            now + chrono::Duration::hours(2),
+        );
+        assert!(s.store.rewait(&ask, &waiting).await.unwrap());
+        let notice = NewNotice {
+            conversation: s.c.id,
+            kind: NoticeKind::TurnEnd,
+            source: "desk".into(),
+            about: Some(format!("session:{session}")),
+            dedupe: format!("turn_end:{session}"),
+            text: "acme-web finished its turn.".into(),
+            at: chrono::Utc::now(),
+            digest: None,
+        };
+        let given = [Notice {
+            seq: 1,
+            notice,
+            recorded_at: now,
+            state: NoticeState::Pending,
+            given_turn: None,
+            given_at: None,
+            gives: 1,
+            done_at: None,
+            note: None,
+            waited_at: None,
+            wait_claimed_at: None,
+            ended_well: None,
+            phone: None,
+        }];
+        let turn = BossTurn::new(s.c.latest_turn(), &given);
+        let released = waits::work_ended(s.store.as_ref(), &s.c, &given, turn.id())
+            .await
+            .unwrap();
+        assert_eq!(released.len(), 1, "{released:?}");
+        turn.work(|w| w.release(released));
+
+        let merged =
+            json!({ "text": "acme-web merged ticket 3.", "kind": "finished", "about": session });
+        let tell = s.overseer.tools.get("crew.tell_person").unwrap();
+        let telling =
+            workforce_agent::runner::CURRENT_SESSION_ID.scope(s.c.id.to_string(), async move {
+                tell.execute(merged).await
+            });
+        let told = crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), telling)
+            .await
+            .unwrap();
+        assert!(told.success, "{told:?}");
+        let told = told.output;
+        assert!(
+            told["unsent"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Held for the")),
+            "{told}"
+        );
+        let owed = s.store.item(ask.id).await.unwrap().unwrap();
+        assert!(
+            owed.work.iter().all(|w| w.ended.is_some() && !w.told),
+            "its outcome is still owed: {owed:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_held_for_the_roundup_is_posted_neither_in_desk_nor_in_slack_and_held_once() {
     with_stores(|pool, store| async move {

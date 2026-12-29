@@ -413,13 +413,12 @@ pub(crate) async fn closed_as_replied(
     Ok(())
 }
 
-/// Notes on `turn` the requests released for it that its reply to the
-/// person `told` answers ([`super::work::waits::work_ended`]).
+/// Notes on `turn` the requests its reply to the person `told` answers,
+/// when it says more than to hold on ([`super::work::waits::TurnWork`]).
 pub(crate) fn answered_released(turn: &BossTurn, told: Option<&Reply>) {
-    let replied = told
-        .filter(|reply| !crate::quick_reply::holds_off(&reply.text))
-        .map_or(&[][..], |reply| reply.answers.as_slice());
-    turn.answers_released(replied);
+    if let Some(reply) = told.filter(|reply| !crate::quick_reply::holds_off(&reply.text)) {
+        turn.work(|w| w.answered(&reply.answers));
+    }
 }
 
 /// Whether `call` left work going on past its turn: a card put to the

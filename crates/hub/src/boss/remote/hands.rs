@@ -334,6 +334,10 @@ impl Hands for RemoteHands {
         true
     }
 
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
     /// A group's conversation for a Desk elsewhere keeps no Watch or
     /// helpers of its own here: nothing to keep up after its turns.
     async fn keep_up(&self, _: &Conversation) {}

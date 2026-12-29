@@ -496,7 +496,8 @@ async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
         crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
             .await
             .unwrap();
-        let turn = crate::boss::newer_word::turn_id(main.id, b.store.begin_turn(main.id).await.unwrap());
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
         b.store.give(main.id, &[seq], &turn).await.unwrap();
         let t = b.overseer.tools.get("crew.send").unwrap();
         let sent = workforce_agent::runner::CURRENT_SESSION_ID

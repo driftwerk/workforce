@@ -1190,17 +1190,43 @@ where
     crate::boss::hands::within_boss_turn(Some(Arc::clone(turn)), then).await
 }
 
-/// The boss telling the person `text` about `about`, in the turn in scope.
+/// The boss telling the person `text` about `about`, in the turn in scope,
+/// once it reached them.
 async fn tells_about(store: &Arc<dyn BossStore>, c: &Conversation, text: &str, about: &str) {
-    let tell = waits::Tell {
-        text,
-        names: &[],
-        about: Some(about),
-        kind: None,
-        done: false,
-        place: None,
-    };
-    waits::told(store.as_ref(), c, &tell).await;
+    waits::told(
+        store.as_ref(),
+        c,
+        (text, None, false),
+        &[],
+        None,
+        Some(about),
+    )
+    .await;
+}
+
+/// The released requests `turn` heard the work of end, given `given` as
+/// `give`.
+async fn hears(
+    store: &dyn BossStore,
+    turn: &crate::boss::closing::BossTurn,
+    c: &Conversation,
+    given: &[Notice],
+    give: &str,
+) {
+    let released = waits::work_ended(store, c, given, give).await.unwrap();
+    turn.work(|w| w.release(released));
+}
+
+/// What `turn` settles of what it heard end ([`waits::settle`]): the
+/// requests to close as replied.
+async fn settled(store: &dyn BossStore, turn: &crate::boss::closing::BossTurn) -> Vec<Uuid> {
+    let released = turn.work(|w| w.take_released(|_| true));
+    waits::settle(store, &released)
+        .await
+        .unwrap()
+        .iter()
+        .map(|a| a.id)
+        .collect()
 }
 
 /// DW-1302 §7.2: answered stays answered. A request whose turn set a
@@ -1344,22 +1370,13 @@ pub(super) async fn a_request_whose_work_ended_closes_once_its_outcomes_are_told
 
     let partial = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await;
     let first = BossTurn::new("t:1".into(), &[]);
-    first.release_to(
-        waits::work_ended(store.as_ref(), &c, &partial, "t:1")
-            .await
-            .unwrap(),
-    );
-    let (kept, at) = (Arc::clone(&store), c.clone());
+    hears(store.as_ref(), &first, &c, &partial, "t:1").await;
+    let (kept, at, short) = (Arc::clone(&store), c.clone(), one[..8].to_string());
     in_turn(&first, async move {
-        tells_about(&kept, &at, "The first build finished green.", &one).await;
+        tells_about(&kept, &at, "The first build finished green.", &short).await;
     })
     .await;
-    assert!(
-        waits::settle(store.as_ref(), &first.take_released(|_| true))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(settled(store.as_ref(), &first).await.is_empty());
     let narrowed = store.item(both_told.id).await.unwrap().unwrap();
     assert!(
         waits::work_waited(&narrowed) && narrowed.due_at == both_told.due_at,
@@ -1374,14 +1391,17 @@ pub(super) async fn a_request_whose_work_ended_closes_once_its_outcomes_are_told
     ]
     .concat();
     let last = BossTurn::new("t:2".into(), &[]);
-    last.release_to(
-        waits::work_ended(store.as_ref(), &c, &ends, "t:2")
-            .await
-            .unwrap(),
-    );
-    let (kept, at) = (Arc::clone(&store), c.clone());
+    hears(store.as_ref(), &last, &c, &ends, "t:2").await;
+    let (kept, at, (two, four)) = (Arc::clone(&store), c.clone(), (two.clone(), four.clone()));
     in_turn(&last, async move {
-        tells_about(&kept, &at, "The second build failed on a flaky test.", &two).await;
+        let about = format!("session:{two}");
+        tells_about(
+            &kept,
+            &at,
+            "The second build failed on a flaky test.",
+            &about,
+        )
+        .await;
         tells_about(&kept, &at, "The docs are up.", &four).await;
     })
     .await;
@@ -1394,13 +1414,10 @@ pub(super) async fn a_request_whose_work_ended_closes_once_its_outcomes_are_told
         &[closed_by_tell.id],
     )
     .await;
-    let answered = waits::settle(store.as_ref(), &last.take_released(|_| true))
-        .await
-        .unwrap();
     assert_eq!(
-        answered.iter().map(|a| a.id).collect::<Vec<_>>(),
+        settled(store.as_ref(), &last).await,
         [both_told.id],
-        "each of its outcomes told: to be closed as replied"
+        "each of its outcomes told, named however a boss names them: to be closed as replied"
     );
     let owed = store.item(one_told.id).await.unwrap().unwrap();
     assert!(
@@ -1437,25 +1454,62 @@ pub(super) async fn a_request_whose_work_ended_closes_once_its_outcomes_are_told
     );
 }
 
+/// DW-1302 §7.2: a request answered as part of its work ended closes on
+/// that answer only once the rest of its work is told too: its last end
+/// heard untold, it is owed back.
+pub(super) async fn a_request_answered_at_a_partial_end_is_owed_its_last_outcome(
+    store: Arc<dyn BossStore>,
+) {
+    use crate::boss::closing::BossTurn;
+    let c = conversation(store.as_ref()).await;
+    let [one, two] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let ask = set_to_work_for(store.as_ref(), &c, "m1", &[one.as_str(), two.as_str()]).await;
+    let first = BossTurn::new("t:1".into(), &[]);
+    let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await;
+    hears(store.as_ref(), &first, &c, &end, "t:1").await;
+    first.work(|w| w.answered(&[ask.id]));
+    assert!(settled(store.as_ref(), &first).await.is_empty());
+
+    let last = BossTurn::new("t:2".into(), &[]);
+    let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &two).await;
+    hears(store.as_ref(), &last, &c, &end, "t:2").await;
+    assert!(
+        settled(store.as_ref(), &last).await.is_empty(),
+        "answered only as its first work ended: not closed"
+    );
+    let owed = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        owed.state.is_open() && owed.waits_on.is_none() && owed.carry_at.is_some(),
+        "owed back, still to be told how its last work came out: {owed:?}"
+    );
+}
+
 /// DW-1302 §7.2: the end a turn hears of a request's work, and what it
 /// told of it, count only once that turn is kept: in a follow-up it never
 /// took, or a turn never kept, the work is put back to going on as it
 /// was, and the end given again releases it again. An end heard in a
-/// follow-up it took settles it by what the turn told.
+/// follow-up it took settles it by what the turn told. An end given again
+/// once its work ended by it, still untold, as after a crash, releases it
+/// again; one made before the work was set going ends nothing.
 pub(super) async fn the_end_of_work_counts_only_in_a_turn_that_heard_it(store: Arc<dyn BossStore>) {
     use crate::boss::closing::BossTurn;
     let c = conversation(store.as_ref()).await;
     let session = Uuid::new_v4().to_string();
+    let stale = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let ask = set_to_work_for(store.as_ref(), &c, "m1", &[session.as_str()]).await;
+    assert!(
+        waits::work_ended(store.as_ref(), &c, &stale, "t:0")
+            .await
+            .unwrap()
+            .is_empty(),
+        "an end made before the work was set going is of other work"
+    );
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
 
     let turn = BossTurn::new("t:1".into(), &[]);
-    turn.release_to(
-        waits::work_ended(store.as_ref(), &c, &end, "t:1:1")
-            .await
-            .unwrap(),
-    );
-    let untaken = turn.take_released(|r| r.give == "t:1:1");
+    hears(store.as_ref(), &turn, &c, &end, "t:1:1").await;
+    let untaken = turn.work(|w| w.take_released(|r| r.give == "t:1:1"));
     assert_eq!(untaken.len(), 1);
     waits::unrelease(store.as_ref(), &untaken).await.unwrap();
     let again = store.item(ask.id).await.unwrap().unwrap();
@@ -1465,23 +1519,27 @@ pub(super) async fn the_end_of_work_counts_only_in_a_turn_that_heard_it(store: A
         "a follow-up never taken: going on as it was"
     );
 
-    turn.release_to(
-        waits::work_ended(store.as_ref(), &c, &end, "t:1:2")
-            .await
-            .unwrap(),
-    );
+    let released = waits::work_ended(store.as_ref(), &c, &end, "t:2")
+        .await
+        .unwrap();
+    assert_eq!(released.len(), 1, "the end given again ends it again");
+    let regiven: Vec<Notice> = end
+        .iter()
+        .map(|n| Notice {
+            gives: 2,
+            ..n.clone()
+        })
+        .collect();
+    hears(store.as_ref(), &turn, &c, &regiven, "t:1:2").await;
     let (kept, at, about) = (Arc::clone(&store), c.clone(), session.clone());
     in_turn(&turn, async move {
         tells_about(&kept, &at, "The nightly build finished green.", &about).await;
     })
     .await;
-    let answered = waits::settle(store.as_ref(), &turn.take_released(|_| true))
-        .await
-        .unwrap();
     assert_eq!(
-        answered.iter().map(|a| a.id).collect::<Vec<_>>(),
+        settled(store.as_ref(), &turn).await,
         [ask.id],
-        "heard in a follow-up taken: its outcome told, to be closed"
+        "its end given again, its turn lost before it settled: released again, its outcome told"
     );
 }
 
@@ -1509,11 +1567,7 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     ] {
         let end = ended(store.as_ref(), watch.id, NoticeKind::Failed, session).await;
         let turn = BossTurn::new(format!("w:{session}"), &[]);
-        turn.release_to(
-            waits::work_ended(store.as_ref(), &watch, &end, "w")
-                .await
-                .unwrap(),
-        );
+        hears(store.as_ref(), &turn, &watch, &end, "w").await;
         let (kept, at, about) = (Arc::clone(&store), watch.clone(), session.clone());
         in_turn(&turn, async move {
             tells_about(
@@ -1526,10 +1580,7 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
             waits::set_going(kept.as_ref(), &at, waits::Going::of(&sent_to, None, false)).await;
         })
         .await;
-        let answered = waits::settle(store.as_ref(), &turn.take_released(|_| true))
-            .await
-            .unwrap();
-        let ids: Vec<Uuid> = answered.iter().map(|a| a.id).collect();
+        let ids = settled(store.as_ref(), &turn).await;
         match session == &rerun {
             true => assert!(ids.is_empty(), "set going again: still owed"),
             false => assert_eq!(ids, [elsewhere.id], "another session's work: settled"),
@@ -1539,7 +1590,7 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     assert!(
         waits::work_waited(&waiting)
             && waiting.carry_at.is_none()
-            && waiting.work.iter().all(|w| !w.ended && !w.told),
+            && waiting.work.iter().all(|w| w.ended.is_none() && !w.told),
         "waiting on its rerun: {waiting:?}"
     );
 
@@ -1547,37 +1598,71 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     let both = set_to_work_for(store.as_ref(), &c, "m3", &[one.as_str(), two.as_str()]).await;
     let first = BossTurn::new("t:1".into(), &[]);
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await;
-    first.release_to(
-        waits::work_ended(store.as_ref(), &c, &end, "t:1")
-            .await
-            .unwrap(),
-    );
-    first.answers_released(&[both.id]);
-    assert!(
-        waits::settle(store.as_ref(), &first.take_released(|_| true))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    hears(store.as_ref(), &first, &c, &end, "t:1").await;
+    first.work(|w| w.answered(&[both.id]));
+    assert!(settled(store.as_ref(), &first).await.is_empty());
     let last = BossTurn::new("t:2".into(), &[]);
     let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &two).await;
-    last.release_to(
-        waits::work_ended(store.as_ref(), &c, &end, "t:2")
-            .await
-            .unwrap(),
-    );
+    hears(store.as_ref(), &last, &c, &end, "t:2").await;
     let (kept, at) = (Arc::clone(&store), c.clone());
     in_turn(&last, async move {
         tells_about(&kept, &at, "The docs build finished green.", &two).await;
     })
     .await;
-    let answered = waits::settle(store.as_ref(), &last.take_released(|_| true))
-        .await
-        .unwrap();
     assert_eq!(
-        answered.iter().map(|a| a.id).collect::<Vec<_>>(),
+        settled(store.as_ref(), &last).await,
         [both.id],
         "its first outcome answered by a reply, its last told: to be closed"
+    );
+}
+
+/// The re-review's shape: a turn given two requests hears the work of one
+/// end, sets another session going beside them both, and replies to
+/// neither. That work was never theirs; the outcome of the ended work is
+/// still owed, so the request comes back to the boss rather than closing.
+pub(super) async fn work_set_going_after_an_end_keeps_the_outcome_still_owed(
+    store: Arc<dyn BossStore>,
+) {
+    use crate::boss::closing::BossTurn;
+    let c = conversation(store.as_ref()).await;
+    let [x, y] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let ask = set_to_work_for(store.as_ref(), &c, "m1", &[x.as_str()]).await;
+    let beside = asked(store.as_ref(), &c, "m2", "and who owns the docs?").await;
+    let (c, id) = given_words(store.as_ref(), &c, &["m1", "m2"]).await;
+    let turn = BossTurn::new(id, &[]);
+    let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &x).await;
+    hears(store.as_ref(), &turn, &c, &end, "t").await;
+    let (kept, at, going) = (Arc::clone(&store), c.clone(), y.clone());
+    in_turn(&turn, async move {
+        waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None, false)).await;
+    })
+    .await;
+    let both = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        both.work
+            .iter()
+            .map(|w| (w.session.as_str(), w.ended.is_some()))
+            .collect::<Vec<_>>(),
+        [(x.as_str(), true), (y.as_str(), false)],
+        "the ended work's outcome is still owed: {both:?}"
+    );
+
+    let unserved = turn.work(|w| w.take_unserved());
+    assert_eq!(unserved.len(), 2, "replied to neither");
+    waits::unserved(store.as_ref(), &unserved).await.unwrap();
+    assert!(
+        settled(store.as_ref(), &turn).await.is_empty(),
+        "not closed"
+    );
+    let owed = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        owed.state.is_open() && owed.waits_on.is_none() && owed.carry_at.is_some(),
+        "owed back, still to be told what its work came to: {owed:?}"
+    );
+    let let_go = store.item(beside.id).await.unwrap().unwrap();
+    assert!(
+        let_go.waits_on.is_none() && let_go.carry_at.is_some(),
+        "never its work: back to be answered, {let_go:?}"
     );
 }
 
@@ -1587,27 +1672,78 @@ pub(super) async fn ends_of_a_requests_work_heard_at_once_both_count(store: Arc<
     let c = conversation(store.as_ref()).await;
     let [one, two] = [(); 2].map(|_| Uuid::new_v4().to_string());
     let ask = set_to_work_for(store.as_ref(), &c, "m1", &[one.as_str(), two.as_str()]).await;
+    let ends = [
+        ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &one).await,
+        ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &two).await,
+    ];
     let (first, second) = tokio::join!(
-        store.end_work(ask.id, &one, waits::WORK_WAIT),
-        store.end_work(ask.id, &two, waits::WORK_WAIT),
+        waits::work_ended(store.as_ref(), &c, &ends[0], "a"),
+        waits::work_ended(store.as_ref(), &c, &ends[1], "b"),
     );
-    let ended = [first.unwrap(), second.unwrap()];
-    assert!(
-        ended.iter().all(Option::is_some),
-        "both ends count: {ended:?}"
-    );
-    assert_eq!(
-        ended
-            .iter()
-            .flatten()
-            .filter(|a| !waits::work_waited(a))
-            .count(),
-        1,
-        "released once"
-    );
+    let released = [first.unwrap(), second.unwrap()].concat();
+    assert_eq!(released.len(), 2, "both ends count: {released:?}");
     let now = store.item(ask.id).await.unwrap().unwrap();
-    assert!(now.work.iter().all(|w| w.ended), "{now:?}");
+    assert!(now.work.iter().all(|w| w.ended.is_some()), "{now:?}");
     assert_eq!((now.waits_on, now.carry_at), (None, ask.due_at));
+    assert_eq!(
+        waits::settle(store.as_ref(), &released)
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "released once, its outcomes untold: owed back"
+    );
+
+    let [three, four] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let both = set_to_work_for(store.as_ref(), &c, "m2", &[three.as_str(), four.as_str()]).await;
+    let at_once = [
+        ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &three).await,
+        ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &four).await,
+    ]
+    .concat();
+    let released = waits::work_ended(store.as_ref(), &c, &at_once, "c")
+        .await
+        .unwrap();
+    assert_eq!(
+        released.iter().map(|r| r.ask).collect::<Vec<_>>(),
+        [both.id, both.id],
+        "two ends given at once each count"
+    );
+    assert!(!waits::work_waited(
+        &store.item(both.id).await.unwrap().unwrap()
+    ));
+}
+
+/// DW-1302 §7.2: work sent behind the turn its session is in waits past
+/// that turn's end, heard once or given again, and ends with the turn
+/// after it.
+pub(super) async fn work_sent_behind_a_sessions_turn_ends_with_the_turn_after(
+    store: Arc<dyn BossStore>,
+) {
+    let c = conversation(store.as_ref()).await;
+    let session = Uuid::new_v4().to_string();
+    let ask = asked(store.as_ref(), &c, "m1", "rerun the nightly build").await;
+    let (c, _) = given_words(store.as_ref(), &c, &["m1"]).await;
+    let going = waits::Going::of(&session, None, false).map(|g| g.behind(true));
+    waits::set_going(store.as_ref(), &c, going).await;
+    let current = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+    for give in ["t:1", "t:2"] {
+        assert!(
+            waits::work_ended(store.as_ref(), &c, &current, give)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the end of the turn it went in behind is not its"
+        );
+    }
+    assert!(waits::work_waited(
+        &store.item(ask.id).await.unwrap().unwrap()
+    ));
+    let its_own = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+    let released = waits::work_ended(store.as_ref(), &c, &its_own, "t:3")
+        .await
+        .unwrap();
+    assert_eq!(released.iter().map(|r| r.ask).collect::<Vec<_>>(), [ask.id]);
 }
 
 /// A request come back to the boss to carry on waits on the work its turn
@@ -1620,26 +1756,7 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
     use crate::boss::closing::BossTurn;
     let c = conversation(store.as_ref()).await;
     let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
-    let carry_on = store
-        .record(&NewNotice {
-            conversation: c.id,
-            kind: NoticeKind::CarryOn,
-            source: "hub".into(),
-            about: Some(format!("item:{}", ask.id)),
-            dedupe: format!("carry_on:{}:1", ask.id),
-            text: "Not finished.".into(),
-            at: Utc::now(),
-            digest: None,
-        })
-        .await
-        .unwrap();
-    let given: Vec<Notice> = store
-        .pending(c.id, 40)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|n| Some(n.seq) == carry_on)
-        .collect();
+    let given = carried_on(store.as_ref(), &c, &[ask.id]).await;
     let turn = BossTurn::new("t:1".into(), &given);
     let session = Uuid::new_v4().to_string();
     let (kept, at, going) = (Arc::clone(&store), c.clone(), session.clone());
@@ -1650,6 +1767,10 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
     assert!(
         waits::work_waited(&store.item(ask.id).await.unwrap().unwrap()),
         "come back to carry on: it waits on its work"
+    );
+    assert!(
+        turn.work(|w| w.take_unserved()).is_empty(),
+        "come back alone, it is that work's"
     );
 
     let helper = store
@@ -1663,13 +1784,9 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
         .unwrap();
     let end = ended(store.as_ref(), watch.id, NoticeKind::TurnEnd, &session).await;
     let heard = BossTurn::new("w:1".into(), &[]);
-    heard.release_to(
-        waits::work_ended(store.as_ref(), &watch, &end, "w:1")
-            .await
-            .unwrap(),
-    );
-    heard.answers_released(&[ask.id]);
-    let answered = waits::settle(store.as_ref(), &heard.take_released(|_| true))
+    hears(store.as_ref(), &heard, &watch, &end, "w:1").await;
+    heard.work(|w| w.answered(&[ask.id]));
+    let answered = waits::settle(store.as_ref(), &heard.work(|w| w.take_released(|_| true)))
         .await
         .unwrap();
     assert_eq!(
@@ -1708,9 +1825,38 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
     );
 }
 
-/// Of the person's requests a kept turn was given, only those it replied
-/// to keep waiting on the work it set going: one it never replied to was
-/// never that work's, and comes back to be answered.
+/// The `carry_on` notices of `asks`, come back to `c`'s boss, as given.
+async fn carried_on(store: &dyn BossStore, c: &Conversation, asks: &[Uuid]) -> Vec<Notice> {
+    let mut seqs = Vec::new();
+    for ask in asks {
+        let seq = store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::CarryOn,
+                source: "hub".into(),
+                about: Some(format!("item:{ask}")),
+                dedupe: format!("carry_on:{ask}:1"),
+                text: "Not finished.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap();
+        seqs.extend(seq);
+    }
+    store
+        .pending(c.id, 40)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| seqs.contains(&n.seq))
+        .collect()
+}
+
+/// Of the person's requests a kept turn was given, or come back to carry
+/// on, more than one, only those it told more than to hold on keep waiting
+/// on the work it set going: one it only held off, or never replied to,
+/// was never that work's, and comes back to be answered.
 pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     store: Arc<dyn BossStore>,
 ) {
@@ -1720,18 +1866,17 @@ pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     let beside = asked(store.as_ref(), &c, "m2", "and who owns the docs?").await;
     let (c, id) = given_words(store.as_ref(), &c, &["m1", "m2"]).await;
     let turn = BossTurn::new(id, &[]);
-    turn.began_at(store.now().await.unwrap());
     let (kept, at) = (Arc::clone(&store), c.clone());
-    let session = Uuid::new_v4().to_string();
+    let (session, replying) = (Uuid::new_v4().to_string(), replied.id);
     in_turn(&turn, async move {
         waits::set_going(kept.as_ref(), &at, waits::Going::of(&session, None, false)).await;
+        let held_off = ("On it: checking the failed CI run now.", None, false);
+        waits::told(kept.as_ref(), &at, held_off, &[], None, None).await;
+        let said = ("I asked the build session to rerun it.", None, false);
+        waits::told(kept.as_ref(), &at, said, &[replying], None, None).await;
     })
     .await;
-    store
-        .replied(&[replied.id], store.now().await.unwrap())
-        .await
-        .unwrap();
-    waits::unserved(store.as_ref(), turn.begun(), &turn.take_working())
+    waits::unserved(store.as_ref(), &turn.work(|w| w.take_unserved()))
         .await
         .unwrap();
     assert!(waits::work_waited(
@@ -1739,23 +1884,83 @@ pub(super) async fn work_set_going_beside_a_request_never_replied_to_is_let_go(
     ));
     let let_go = store.item(beside.id).await.unwrap().unwrap();
     assert!(
-        asks::closed_by_reply(&c, &let_go) && let_go.due_at.is_none(),
-        "never replied to: it waits on nothing, {let_go:?}"
+        asks::closed_by_reply(&c, &let_go) && let_go.due_at.is_none() && let_go.carry_at.is_some(),
+        "only held off: it waits on nothing, owed back, {let_go:?}"
+    );
+
+    let c = conversation(store.as_ref()).await;
+    let [sent_for, other] = [
+        asked(store.as_ref(), &c, "m3", "rerun the nightly build").await,
+        asked(store.as_ref(), &c, "m4", "and the docs build").await,
+    ];
+    let given = carried_on(store.as_ref(), &c, &[sent_for.id, other.id]).await;
+    let turn = BossTurn::new("t:carried".into(), &given);
+    let (kept, at) = (Arc::clone(&store), c.clone());
+    let (session, named) = (Uuid::new_v4().to_string(), sent_for.id);
+    in_turn(&turn, async move {
+        waits::set_going(kept.as_ref(), &at, waits::Going::of(&session, None, false)).await;
+        let said = (
+            "I asked the build session to rerun the nightly.",
+            None,
+            false,
+        );
+        waits::told(kept.as_ref(), &at, said, &[named], None, None).await;
+    })
+    .await;
+    waits::unserved(store.as_ref(), &turn.work(|w| w.take_unserved()))
+        .await
+        .unwrap();
+    assert!(
+        waits::work_waited(&store.item(sent_for.id).await.unwrap().unwrap()),
+        "the one of two come back that its tell named keeps its work"
+    );
+    assert!(
+        !waits::work_waited(&store.item(other.id).await.unwrap().unwrap()),
+        "the other was never tied to it"
     );
 }
 
-/// DW-1302 §7.2: a request whose work is never heard to end is released
-/// when it was due, with no due notice of its own, and comes back to the
-/// boss from then on as any, given up on its most times back.
+/// DW-1302 §7.2: a request whose work is never heard to end, due while a
+/// session of it is still at work, is due again later; once none is, it
+/// is released with no due notice of its own, comes back to the boss
+/// saying its work was never heard to end, and from then on as any, given
+/// up on its most times back.
 pub(super) async fn a_request_whose_work_never_ends_comes_back_when_due(store: Arc<dyn BossStore>) {
     let c = conversation(store.as_ref()).await;
     let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
     let due = Utc::now().trunc_subsecs(6) - Duration::seconds(1);
+    let session = Uuid::new_v4().to_string();
+    let waiting = waits::waiting_on(&session, due - Duration::hours(1), due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let asked_of = std::sync::Mutex::new(Vec::new());
+    let swept = tell_due(store.as_ref(), 100, &HashSet::new(), |sessions| {
+        asked_of.lock().unwrap().push(sessions);
+        async { Some(true) }
+    })
+    .await
+    .unwrap();
+    assert!(swept.failed.is_empty(), "{swept:?}");
+    assert_eq!(*asked_of.lock().unwrap(), [vec![session.clone()]]);
+    let still = store.item(ask.id).await.unwrap().unwrap();
+    assert!(
+        waits::work_waited(&still)
+            && still.due_at.unwrap() - Utc::now() > Duration::minutes(60)
+            && still.carry_at.is_none(),
+        "its session still at work: due again later, {still:?}"
+    );
+
+    let waiting = waits::waiting_on(&session, due - Duration::hours(1), due);
     assert!(store
-        .work_for(ask.id, &Uuid::new_v4().to_string(), waits::WORK_WAIT, due)
+        .rewait(
+            &still,
+            &crate::boss::store::WorkWait {
+                due_at: waiting.due_at,
+                ..still.work_wait()
+            }
+        )
         .await
         .unwrap());
-    let swept = tell_due(store.as_ref(), 100, &HashSet::new())
+    let swept = tell_due(store.as_ref(), 100, &HashSet::new(), |_| async { None })
         .await
         .unwrap();
     assert!(
@@ -1780,6 +1985,23 @@ pub(super) async fn a_request_whose_work_never_ends_comes_back_when_due(store: A
             .count()
     };
     assert_eq!(back().await, 1, "back to main now");
+    let carried: Vec<Notice> = store
+        .pending(c.id, 40)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.notice.kind == NoticeKind::CarryOn)
+        .collect();
+    assert!(
+        carried.iter().any(|n| n.notice.text.starts_with(
+            "Back from its work: the person asked this, and the work you set going for it wasn't heard to end"
+        )),
+        "{carried:?}"
+    );
+    assert!(
+        store.item(ask.id).await.unwrap().unwrap().work.is_empty(),
+        "back to carry on, the work it waited on is forgotten"
+    );
     for _ in 1..asks::CARRIES_MAX {
         store
             .carry(
@@ -1797,6 +2019,52 @@ pub(super) async fn a_request_whose_work_never_ends_comes_back_when_due(store: A
         [ask.id],
         "given up as ever, for the person to be told"
     );
+}
+
+/// A save of a request from a read before its work wait changed neither
+/// sets nor lets go of that wait; a wait on something else said in its
+/// place replaces it.
+pub(super) async fn a_save_leaves_a_requests_work_wait_as_it_stands(store: Arc<dyn BossStore>) {
+    let c = conversation(store.as_ref()).await;
+    let ask = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
+    let due = Utc::now().trunc_subsecs(6) + Duration::hours(2);
+    let session = Uuid::new_v4().to_string();
+    let waiting = waits::waiting_on(&session, Utc::now(), due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let saved = store
+        .save_item(&WorkItem {
+            detail: "the nightly one".into(),
+            ..ask.clone()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        waits::work_waited(&saved) && saved.due_at == Some(due),
+        "a stale save lets no wait go: {saved:?}"
+    );
+    let other = asked(store.as_ref(), &c, "m2", "and the docs?").await;
+    let read = WorkItem {
+        waits_on: saved.waits_on.clone(),
+        due_at: saved.due_at,
+        ..other.clone()
+    };
+    let saved_other = store.save_item(&read).await.unwrap().unwrap();
+    assert_eq!(
+        (saved_other.waits_on, saved_other.due_at),
+        (None, None),
+        "nor sets one"
+    );
+    let replaced = store
+        .save_item(&WorkItem {
+            waits_on: Some("the deploy".into()),
+            due_at: None,
+            ..saved
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.waits_on.as_deref(), Some("the deploy"));
 }
 
 /// The turn given to answer the person's words a turn heard and left
@@ -1907,7 +2175,7 @@ pub(super) async fn a_full_imported_list_never_blocks_an_ask(store: Arc<dyn Boss
 
 /// The due notices one sweep records, skipping nothing.
 async fn told_due(store: &Arc<dyn BossStore>) -> Vec<(Uuid, i64)> {
-    tell_due(store.as_ref(), 10, &HashSet::new())
+    tell_due(store.as_ref(), 10, &HashSet::new(), |_| async { None })
         .await
         .unwrap()
         .told
@@ -2301,12 +2569,16 @@ mod memory {
         an_ask_closes_only_once_a_reply_reached_the_person,
         a_request_set_to_work_comes_back_only_once_its_work_ends_unanswered,
         a_request_whose_work_ended_closes_once_its_outcomes_are_told,
+        a_request_answered_at_a_partial_end_is_owed_its_last_outcome,
         the_end_of_work_counts_only_in_a_turn_that_heard_it,
         a_request_whose_work_is_set_going_again_waits_on_it_again,
+        work_set_going_after_an_end_keeps_the_outcome_still_owed,
         ends_of_a_requests_work_heard_at_once_both_count,
+        work_sent_behind_a_sessions_turn_ends_with_the_turn_after,
         work_set_going_for_a_request_come_back_or_helped_holds_it,
         work_set_going_beside_a_request_never_replied_to_is_let_go,
         a_request_whose_work_never_ends_comes_back_when_due,
+        a_save_leaves_a_requests_work_wait_as_it_stands,
         a_full_imported_list_never_blocks_an_ask
     );
 }
@@ -2376,12 +2648,16 @@ mod postgres {
             a_request_set_to_work_comes_back_only_once_its_work_ends_unanswered(Arc::clone(&store))
                 .await;
             a_request_whose_work_ended_closes_once_its_outcomes_are_told(Arc::clone(&store)).await;
+            a_request_answered_at_a_partial_end_is_owed_its_last_outcome(Arc::clone(&store)).await;
             the_end_of_work_counts_only_in_a_turn_that_heard_it(Arc::clone(&store)).await;
             a_request_whose_work_is_set_going_again_waits_on_it_again(Arc::clone(&store)).await;
+            work_set_going_after_an_end_keeps_the_outcome_still_owed(Arc::clone(&store)).await;
             ends_of_a_requests_work_heard_at_once_both_count(Arc::clone(&store)).await;
+            work_sent_behind_a_sessions_turn_ends_with_the_turn_after(Arc::clone(&store)).await;
             work_set_going_for_a_request_come_back_or_helped_holds_it(Arc::clone(&store)).await;
             work_set_going_beside_a_request_never_replied_to_is_let_go(Arc::clone(&store)).await;
             a_request_whose_work_never_ends_comes_back_when_due(Arc::clone(&store)).await;
+            a_save_leaves_a_requests_work_wait_as_it_stands(Arc::clone(&store)).await;
             a_full_imported_list_never_blocks_an_ask(store).await;
             reached.store(true, Ordering::SeqCst);
         })

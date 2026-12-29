@@ -423,6 +423,10 @@ impl Hands for Fake {
         true
     }
 
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
     async fn keep_up(&self, _: &Conversation) {}
 
     async fn stop_turns(&self, children: &[Conversation]) {
@@ -1381,10 +1385,9 @@ async fn at_work_for(store: &dyn BossStore, c: &Conversation) -> (Uuid, String, 
         .unwrap();
     let session = Uuid::new_v4().to_string();
     let due = now + chrono::Duration::hours(2);
-    assert!(store
-        .work_for(ask.id, &session, work::waits::WORK_WAIT, due)
-        .await
-        .unwrap());
+    let since = now - chrono::Duration::seconds(1);
+    let waiting = work::waits::waiting_on(&session, since, due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
     (ask.id, session, due)
 }
 
@@ -1413,7 +1416,7 @@ async fn going_on(store: &dyn BossStore, id: Uuid, due: DateTime<Utc>) -> bool {
     work::waits::work_waited(&ask)
         && ask.due_at == Some(due)
         && ask.carry_at.is_none()
-        && ask.work.iter().all(|w| !w.ended)
+        && ask.work.iter().all(|w| w.ended.is_none())
 }
 
 /// DW-1302 §7.2: the end of a request's work, heard by a turn that never

@@ -104,13 +104,8 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
-    /// The person's requests whose work it heard end ([`waits::work_ended`]),
-    /// those it left waiting on work it set going ([`waits::set_going`]),
-    /// and those come back to carry on it was given: shared with the turn
-    /// given to answer for it.
-    released: Arc<Mutex<Vec<waits::Released>>>,
-    working: Arc<Mutex<Vec<waits::Working>>>,
-    carried_on: Arc<Mutex<Vec<Uuid>>>,
+    /// What it heard and did of the work for the person's requests.
+    work: Arc<Mutex<waits::TurnWork>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -243,9 +238,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
-            released: Arc::default(),
-            working: Arc::default(),
-            carried_on: Arc::default(),
+            work: Arc::default(),
         }
     }
 
@@ -261,9 +254,7 @@ impl BossTurn {
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
-            released: Arc::clone(&unanswered.released),
-            working: Arc::clone(&unanswered.working),
-            carried_on: Arc::clone(&unanswered.carried_on),
+            work: Arc::clone(&unanswered.work),
             ..Self::bare(id)
         })
     }
@@ -639,7 +630,7 @@ impl BossTurn {
         if given.iter().any(super::inbox::beside) {
             self.beside.lock().push(follow_up.map(str::to_string));
         }
-        self.carried_on.lock().extend(
+        self.work.lock().carried(
             given
                 .iter()
                 .filter(|n| n.notice.kind == NoticeKind::CarryOn)
@@ -840,57 +831,9 @@ impl BossTurn {
         *self.begun.lock() = at;
     }
 
-    /// Notes `asks`, whose work it heard end.
-    pub(crate) fn release_to(&self, asks: Vec<waits::Released>) {
-        self.released.lock().extend(asks);
-    }
-
-    /// Notes those of the asks released for it that `answered` names as
-    /// answered by what it told the person.
-    pub(crate) fn answers_released(&self, answered: &[Uuid]) {
-        self.released
-            .lock()
-            .iter_mut()
-            .filter(|r| answered.contains(&r.ask))
-            .for_each(|r| r.answered = true);
-    }
-
-    /// The asks released for it ([`Self::release_to`]).
-    pub(crate) fn released_asks(&self) -> Vec<waits::Released> {
-        self.released.lock().clone()
-    }
-
-    /// Takes the asks released for it that `of` picks, to settle or put
-    /// back once.
-    pub(crate) fn take_released(
-        &self,
-        of: impl Fn(&waits::Released) -> bool,
-    ) -> Vec<waits::Released> {
-        let mut released = self.released.lock();
-        let (taken, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut *released).into_iter().partition(of);
-        *released = kept;
-        taken
-    }
-
-    /// Notes a request it left waiting on work it set going.
-    pub(crate) fn set_to_work(&self, working: waits::Working) {
-        self.working.lock().push(working);
-    }
-
-    /// Takes the requests it left waiting on work it set going.
-    pub(crate) fn take_working(&self) -> Vec<waits::Working> {
-        std::mem::take(&mut *self.working.lock())
-    }
-
-    /// When it began, as [`Self::began_at`] noted it.
-    pub(crate) fn begun(&self) -> DateTime<Utc> {
-        *self.begun.lock()
-    }
-
-    /// The person's requests come back to carry on that it was given.
-    pub(crate) fn carried_on(&self) -> Vec<Uuid> {
-        self.carried_on.lock().clone()
+    /// `f` of what it heard and did of the work for the person's requests.
+    pub(crate) fn work<T>(&self, f: impl FnOnce(&mut waits::TurnWork) -> T) -> T {
+        f(&mut self.work.lock())
     }
 
     /// Whether it replied to `ask`, or closed it: either since it began.

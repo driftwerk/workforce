@@ -76,3 +76,38 @@ fn a_queued_message_says_what_it_waits_on_and_never_to_send_it_again() {
         .unwrap_err()
         .starts_with("Not sent: acme-web"));
 }
+
+#[test]
+fn a_message_goes_in_behind_its_sessions_turn_only_once_that_turn_ends() {
+    let queued = |waits, urgent| behind(Delivery::Queued, waits, urgent);
+    assert!(
+        queued(Some(Wait::Working), false),
+        "mid-turn, it waits for the turn's end"
+    );
+    assert!(queued(None, false));
+    assert!(
+        queued(Some(Wait::Dialog), true),
+        "a dialog's turn ends first"
+    );
+    assert!(
+        queued(Some(Wait::Behind), false),
+        "behind an earlier message"
+    );
+    assert!(
+        !queued(Some(Wait::Working), true),
+        "urgent: in this turn, with its next step"
+    );
+    assert!(
+        !queued(Some(Wait::NextCall), false),
+        "read with its next call's result"
+    );
+    assert!(
+        !queued(Some(Wait::Stopped), false),
+        "it goes in when it runs again"
+    );
+    assert!(
+        !behind(Delivery::Delivered, Some(Wait::Working), false),
+        "it has it"
+    );
+    assert!(!behind(Delivery::Held, None, false));
+}

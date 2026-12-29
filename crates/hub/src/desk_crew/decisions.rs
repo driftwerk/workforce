@@ -165,7 +165,7 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
 }
 
 /// The session a decision about `action` is about.
-fn session_of(action: &Action, done: &Done) -> Option<Uuid> {
+pub(super) fn session_of(action: &Action, done: &Done) -> Option<Uuid> {
     match action {
         Action::TakeOn { session } | Action::Release { session, .. } => Some(*session),
         Action::StartSession { .. } => done.started,

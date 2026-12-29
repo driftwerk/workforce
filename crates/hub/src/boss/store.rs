@@ -743,18 +743,79 @@ pub struct WorkItem {
 }
 
 /// A session set to work for a work item, as the hub names it
-/// (`machine/id` for one on a machine): whether its work ended, and whether
-/// the person was told what it came to.
+/// (`machine/id` for one on a machine), since when; the key of the end its
+/// work ended by, and whether the person was told what it came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waited {
     pub session: String,
+    pub since: DateTime<Utc>,
     #[serde(default)]
-    pub ended: bool,
+    pub ended: Option<String>,
     #[serde(default)]
     pub told: bool,
+    /// Set going behind the turn the session was in, whose end is not its.
+    #[serde(default)]
+    pub behind: Option<Behind>,
+}
+
+/// The turn a session's work was set going behind ([`Waited::behind`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Behind {
+    /// Its end is still to come.
+    Turn,
+    /// It ended, by the end of this key.
+    Passed(String),
+}
+
+/// What of a work item its work for it changes ([`BossStore::rewait`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkWait {
+    pub waits_on: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub due_told_at: Option<DateTime<Utc>>,
+    pub carry_at: Option<DateTime<Utc>>,
+    pub work: Vec<Waited>,
+}
+
+/// Notes `matter`, an ask at Act fully, asked at `now` in `checked`,
+/// forgetting those asked longer than `within` ago: whether it was not
+/// asked within it ([`BossStore::check_ask`]).
+pub(crate) fn check_ask_in(
+    checked: &mut std::collections::HashMap<String, DateTime<Utc>>,
+    matter: &str,
+    within: Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    let within = chrono::TimeDelta::from_std(within).unwrap_or(chrono::TimeDelta::MAX);
+    checked.retain(|_, at| now - *at <= within);
+    checked.insert(matter.to_string(), now).is_none()
 }
 
 impl WorkItem {
+    /// What its work for it changes, as it is.
+    pub fn work_wait(&self) -> WorkWait {
+        WorkWait {
+            waits_on: self.waits_on.clone(),
+            due_at: self.due_at,
+            due_told_at: self.due_told_at,
+            carry_at: self.carry_at,
+            work: self.work.clone(),
+        }
+    }
+
+    /// As it is with `wait`.
+    pub fn with_wait(&self, wait: WorkWait) -> Self {
+        Self {
+            waits_on: wait.waits_on,
+            due_at: wait.due_at,
+            due_told_at: wait.due_told_at,
+            carry_at: wait.carry_at,
+            work: wait.work,
+            ..self.clone()
+        }
+    }
+
     /// The conversation of its family that acts on it.
     pub fn acting(&self) -> Uuid {
         self.held_by.unwrap_or(self.conversation)
@@ -1376,7 +1437,9 @@ pub trait BossStore: Send + Sync {
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another
-    /// conversation of its family took it meanwhile.
+    /// conversation of its family took it meanwhile. A save neither sets
+    /// nor lets go a wait on the work for it (its waits on and due time):
+    /// only a wait on something else said in their place replaces it.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// Names the item `id` of `conversation`'s list `name`, whoever acts on
     /// it, its title left as it is: the item as it is now, or `None` when
@@ -1406,51 +1469,10 @@ pub trait BossStore: Send + Sync {
     /// it is owed at another time than `was` (at none, for none); whether
     /// this call owed it, so one call of any replica's does.
     async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the open item the boss holds wait on `waits_on` while `session`
-    /// works for it, as one more of its work, its outcome still to come;
-    /// when it waited on nothing, on that alone, due at `due_at` should it
-    /// never end. Owed at no time meanwhile; let be when it waits on, or is
-    /// watched for, anything else. Whether it was so.
-    async fn work_for(
-        &self,
-        id: Uuid,
-        session: &str,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool>;
-    /// Has `session` of the open item waiting on `waits_on` end its work;
-    /// once all its work ended, it waits on nothing, due at no time, and is
-    /// owed back to the boss when it was due. The item as it is then, when
-    /// this call ended it, so of replicas hearing it at once one does.
-    async fn end_work(&self, id: Uuid, session: &str, waits_on: &str) -> Result<Option<WorkItem>>;
-    /// Has the work of `sessions` of the open item not ended after all, so
-    /// it waits on `waits_on` again, due at `due_at` when that was let go
-    /// and it is owed back at it still; whether it was so.
-    async fn unend_work(
-        &self,
-        id: Uuid,
-        sessions: &[String],
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool>;
-    /// Has the open item waiting on `waits_on` no longer wait on the work
-    /// of `sessions`, which was never for it: with none of its work left
-    /// going on, it waits on nothing and is due at no time. Whether it was
-    /// so.
-    async fn unwork(&self, id: Uuid, sessions: &[String], waits_on: &str) -> Result<bool>;
-    /// Notes that the person was told what the ended work of `sessions` of
-    /// the open item came to.
-    async fn tell_work(&self, id: Uuid, sessions: &[String]) -> Result<()>;
-    /// Has the open item waiting on `waits_on`, due at `due_at`, wait on
-    /// nothing, due at no time, and come back to the boss at `carry_at`;
-    /// whether it still was so, so one call of any replica's does.
-    async fn back_from_work(
-        &self,
-        id: Uuid,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-        carry_at: DateTime<Utc>,
-    ) -> Result<bool>;
+    /// Has the open item `was` wait as `to` says, unless it changed since
+    /// it was read as `was`, its state, holder or watch included; whether
+    /// it was so, so of replicas changing it at once one does.
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool>;
     /// Has the open item the boss holds, owed at `carry_at`, wait on the
     /// person for `waits_on`, come back no times yet and owed at no time:
     /// should it stall again, it comes back afresh. Whether it was still so.
@@ -1469,8 +1491,9 @@ pub trait BossStore: Send + Sync {
     /// be.
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
     /// Takes the item's carry owed at `carry_at` and, with `notice`, counts
-    /// it and records the notice, at once; the notice's `seq`, or `None`
-    /// when no notice was given or the carry was taken already.
+    /// it, records the notice and forgets the work it waited on, at once;
+    /// the notice's `seq`, or `None` when no notice was given or the carry
+    /// was taken already.
     async fn fire_carry(
         &self,
         id: Uuid,

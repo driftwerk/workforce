@@ -51,7 +51,6 @@ use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
 use crate::boss::deliver::{card_about, Subject};
-use crate::boss::store::BossStore as _;
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::questions::{self, Question};
@@ -2254,14 +2253,14 @@ impl CrewHub {
                 .ok(),
             None => None,
         };
-        match kept {
-            Some(first) => first,
-            None => self
-                .asks_checked
-                .check_ask(&key, CHECKED_FOR)
-                .await
-                .unwrap_or(true),
-        }
+        kept.unwrap_or_else(|| {
+            crate::boss::store::check_ask_in(
+                &mut self.asks_checked.lock(),
+                &key,
+                CHECKED_FOR,
+                Utc::now(),
+            )
+        })
     }
 
     /// The person's standing orders to `boss` that bear on `session`, as a

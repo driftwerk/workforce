@@ -20,7 +20,7 @@ use workforce_common::oversight::{Level, Runtime, Scope};
 use workforce_desk::crew::{By, RoundupNow, Turn};
 use workforce_desk::decision::{BossDecision, DecisionKind, How, Need};
 use workforce_desk::line::{Delivery, LineMessage, Wait};
-use workforce_desk::model::Origin;
+use workforce_desk::model::{Origin, SessionState};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
@@ -37,7 +37,7 @@ use crate::boss::roundup::Asked;
 use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation, PauseWhy, SetBy};
 use crate::boss::tools::allowed::{allowed, Acting, Allowed, Control, Recipient, Ticket};
-use crate::boss::work::waits::{self, Going};
+use crate::boss::work::waits::{self, Going, SETS_GOING};
 use crate::boss::{newer_word, person, slack};
 
 pub(crate) use route::{
@@ -114,6 +114,22 @@ pub(crate) enum Outcome {
         waits: Option<Wait>,
         urgent: bool,
     },
+}
+
+impl Outcome {
+    /// Whether it is a message that goes in only once the turn its session
+    /// is in ends ([`behind`]).
+    pub(crate) fn behind(&self) -> bool {
+        match self {
+            Self::Line {
+                message,
+                waits,
+                urgent,
+                ..
+            } => behind(message.delivery, *waits, *urgent),
+            Self::Done(_) => false,
+        }
+    }
 }
 
 impl CrewHub {
@@ -743,7 +759,9 @@ impl CrewHub {
                 .map(Outcome::Done)
                 .map_err(Refused::other),
             Doing::Here {
-                prepared, order, ..
+                tool,
+                prepared,
+                order,
             } => {
                 let by = self.by_at_level(self.conversing_by(b, prepared), &b.oversight);
                 let done = Box::pin(self.perform_conversing(&prepared.action, by, order)).await;
@@ -757,25 +775,27 @@ impl CrewHub {
                         tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
                     }
                 }
-                let done = done?;
-                if let Some(bosses) = self.bosses() {
-                    let going = match started {
-                        Some(s) => Going::of(&s.to_string(), None, true),
-                        None => set_to_work(&prepared.action)
-                            .and_then(|s| Going::of(&s.to_string(), None, false)),
-                    };
-                    waits::set_going(bosses.store.as_ref(), c, going).await;
-                }
-                Ok(match (&prepared.action, done.line) {
-                    (
-                        Action::Nudge {
-                            to: Target::Session(s),
-                            ..
-                        },
-                        Some(id),
-                    ) => self.line_outcome(*s, id, order.urgent).await,
-                    _ => Outcome::Done(json!(done.said)),
-                })
+                let done = match done {
+                    Ok(done) => done,
+                    Err(refused) => {
+                        let going = started.and_then(|s| Going::of(&s.to_string(), None, true));
+                        self.set_going(c, going).await;
+                        return Err(refused);
+                    }
+                };
+                let outcome = self
+                    .sent_line(&prepared.action, done.line, order.urgent)
+                    .await
+                    .unwrap_or_else(|| Outcome::Done(json!(done.said)));
+                let going = match started {
+                    Some(s) => Going::of(&s.to_string(), None, true),
+                    None => super::decisions::session_of(&prepared.action, &Default::default())
+                        .filter(|_| SETS_GOING.contains(tool))
+                        .and_then(|s| Going::of(&s.to_string(), None, false))
+                        .map(|going| going.behind(outcome.behind())),
+                };
+                self.set_going(c, going).await;
+                Ok(outcome)
             }
             Doing::Machine {
                 tool,
@@ -804,10 +824,9 @@ impl CrewHub {
                         if *tool == super::closing::TOOL {
                             self.follow_machine_close(machine, agent, input, &answer.body);
                         }
-                        if let Some(bosses) = self.bosses() {
-                            let going = Going::by_call(tool, input, &answer.body, Some(machine.as_str()));
-                            waits::set_going(bosses.store.as_ref(), c, going).await;
-                        }
+                        let on = Some(machine.as_str());
+                        self.set_going(c, Going::by_call(tool, input, &answer.body, on))
+                            .await;
                         Ok(Outcome::Done(json!(said)))
                     }
                     super::served::ServedStatus::Refused => {
@@ -823,12 +842,46 @@ impl CrewHub {
                     ))),
                 }
             }
-            Doing::Tool { tool, input } => self
-                .tool_weighed(tool, b, input, Gate::Run, c)
-                .await
-                .map(Outcome::Done)
-                .map_err(Refused::other),
+            Doing::Tool { tool, input } => {
+                let done = self
+                    .tool_weighed(tool, b, input, Gate::Run, c)
+                    .await
+                    .map_err(Refused::other)?;
+                if *tool == super::assignments::CLOSE {
+                    let let_go = done["session_id"]
+                        .as_str()
+                        .and_then(|s| Going::of(s, done["machine"].as_str(), false));
+                    self.set_going(c, let_go).await;
+                }
+                Ok(Outcome::Done(done))
+            }
         }
+    }
+
+    /// Leaves the person's requests of `c` that `going` serves waiting on
+    /// its session's work ([`waits::set_going`]).
+    async fn set_going(&self, c: &Conversation, going: Option<Going>) {
+        if let Some(bosses) = self.bosses() {
+            waits::set_going(bosses.store.as_ref(), c, going).await;
+        }
+    }
+
+    /// Whether any of `sessions`, as the hub names them
+    /// ([`waits::session_key`]), is at work: working, or waiting on a
+    /// question of its own; none when one on a machine or another engine,
+    /// which this Desk can't see, might be.
+    pub(crate) fn at_work(&self, sessions: &[String]) -> Option<bool> {
+        let (here, elsewhere): (Vec<&String>, Vec<&String>) =
+            sessions.iter().partition(|s| !s.contains('/'));
+        let working = here
+            .iter()
+            .filter_map(|s| s.parse::<Uuid>().ok())
+            .any(|id| {
+                self.desk
+                    .view(id)
+                    .is_ok_and(|v| v.state.busy() || v.state == SessionState::Asking)
+            });
+        (working || elsewhere.is_empty()).then_some(working)
     }
 
     /// The crew tool `tool`'s own code, with `input`, for the boss `b` of
@@ -881,6 +934,26 @@ impl CrewHub {
                 urgent,
             },
             _ => Outcome::Done(json!(format!("told {session}"))),
+        }
+    }
+
+    /// The line message `line` that `action` sent a session, as its row
+    /// stands now ([`Self::line_outcome`]).
+    pub(crate) async fn sent_line(
+        &self,
+        action: &Action,
+        line: Option<Uuid>,
+        urgent: bool,
+    ) -> Option<Outcome> {
+        match (action, line) {
+            (
+                Action::Nudge {
+                    to: Target::Session(s),
+                    ..
+                },
+                Some(id),
+            ) => Some(self.line_outcome(*s, id, urgent).await),
+            _ => None,
         }
     }
 
@@ -1159,6 +1232,7 @@ impl CrewHub {
         if let Some(unsent) = delivered.unsent(tz) {
             return Ok(deliver::unsent_answer(unsent));
         }
+        waits::told(store, c, (text, kind, done), &named, place, about).await;
         let told = match thread {
             Some(_) => "Told the person, in their thread.",
             None => "Told the person.",
@@ -1211,6 +1285,7 @@ impl CrewHub {
             kind,
             done,
             answer,
+            about,
             ..
         } = told;
         const ENDED: &str =
@@ -1297,6 +1372,8 @@ impl CrewHub {
                 slack::said_with("Told the person, under their message.", slack)
             }
         };
+        let answered: Vec<Uuid> = answers.iter().map(|a| a.id).collect();
+        waits::told(store, &c, (text, kind, done), &answered, None, about).await;
         let said = match helpers::answered(bosses, &c, &answers, done, text).await {
             Ok(closed) if !closed.is_empty() => {
                 format!("{said} Closed as answered: ask {}.", closed.join(", "))
@@ -1701,21 +1778,6 @@ fn verdict(allowed: Allowed, rules: Option<&Gate>) -> Allowed {
     }
 }
 
-/// The session `action` sets to work, when it sends it a message or a
-/// question, resumes, restarts or takes it on.
-fn set_to_work(action: &Action) -> Option<Uuid> {
-    match action {
-        Action::Nudge {
-            to: Target::Session(s),
-            ..
-        }
-        | Action::Resume { session: s, .. }
-        | Action::Restart { session: s, .. }
-        | Action::TakeOn { session: s } => Some(*s),
-        _ => None,
-    }
-}
-
 /// What notices of the person's newer word about `action` are about.
 fn about(action: &Action) -> Vec<String> {
     let session = CrewHub::session_of(action).map(|s| format!("session:{s}"));
@@ -1728,6 +1790,18 @@ fn about(action: &Action) -> Vec<String> {
         _ => None,
     };
     session.into_iter().chain(ticket).chain(handed).collect()
+}
+
+/// Whether a line message gone as `delivery`, waiting on `waits`, goes in
+/// only once the turn its session is in now ends: queued behind it, or
+/// behind an earlier message, or a dialog, of that turn.
+pub(crate) fn behind(delivery: Delivery, waits: Option<Wait>, urgent: bool) -> bool {
+    delivery == Delivery::Queued
+        && match waits {
+            Some(Wait::Dialog | Wait::Behind) => true,
+            Some(Wait::Working) | None => !urgent,
+            _ => false,
+        }
 }
 
 /// A line message's delivery, in the words the boss reads (§5.2).

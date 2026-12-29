@@ -674,6 +674,10 @@ impl Hands for HubHands {
         }
     }
 
+    async fn at_work(&self, sessions: Vec<String>) -> Option<bool> {
+        self.crew.upgrade()?.at_work(&sessions)
+    }
+
     async fn keep_up(&self, c: &Conversation) {
         if let Some((_, service, _)) = self.boss(c) {
             self.kept_up(&service, c).await;

@@ -12,10 +12,11 @@ use super::{
     owned_by, BossStore, ChannelState, Charge, Child, Conversation, Digest, DigestState, Held,
     HeldKind, Holder, ItemState, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
-    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Waited, Watch, WorkItem,
-    CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
+    SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
+    WorkWait, CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -2067,7 +2068,14 @@ impl BossStore for MemoryBossStore {
         else {
             return Ok(None);
         };
+        let worked = [kept.waits_on.as_deref(), item.waits_on.as_deref()];
+        let (waits_on, due_at) = match worked {
+            [_, Some(WORK_WAIT)] | [Some(WORK_WAIT), None] => (kept.waits_on.clone(), kept.due_at),
+            _ => (item.waits_on.clone(), item.due_at),
+        };
         *kept = WorkItem {
+            waits_on,
+            due_at,
             due_told_at: kept.due_told_at,
             source: kept.source.clone(),
             carries: kept.carries,
@@ -2187,162 +2195,24 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
-    async fn work_for(
-        &self,
-        id: Uuid,
-        session: &str,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
         Ok(self
             .rows
             .lock()
             .items
-            .get_mut(&id)
+            .get_mut(&was.id)
             .filter(|i| {
                 i.state.is_open()
-                    && i.holder == Holder::Boss
-                    && i.watch.is_none()
-                    && match i.waits_on.as_deref() {
-                        None => i.due_at.is_none(),
-                        Some(w) => w == waits_on,
-                    }
+                    && i.state == was.state
+                    && i.holder == was.holder
+                    && i.watch == was.watch
+                    && i.work_wait() == was.work_wait()
             })
             .map(|i| {
-                let waiting = i.waits_on.is_some();
-                i.work.retain(|w| waiting && w.session != session);
-                i.work.push(Waited {
-                    session: session.to_string(),
-                    ended: false,
-                    told: false,
-                });
-                i.due_at = i.due_at.filter(|_| i.waits_on.is_some()).or(Some(due_at));
-                i.waits_on = Some(waits_on.to_string());
-                i.due_told_at = None;
-                i.carry_at = None;
-                i.updated_at = Utc::now();
-            })
-            .is_some())
-    }
-
-    async fn end_work(&self, id: Uuid, session: &str, waits_on: &str) -> Result<Option<WorkItem>> {
-        Ok(self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| {
-                i.state.is_open()
-                    && i.waits_on.as_deref() == Some(waits_on)
-                    && i.work.iter().any(|w| w.session == session && !w.ended)
-            })
-            .map(|i| {
-                i.work
-                    .iter_mut()
-                    .filter(|w| w.session == session)
-                    .for_each(|w| w.ended = true);
-                if i.work.iter().all(|w| w.ended) {
-                    i.carry_at = i.due_at;
-                    i.waits_on = None;
-                    i.due_at = None;
-                    i.due_told_at = None;
+                *i = WorkItem {
+                    updated_at: Utc::now(),
+                    ..i.with_wait(to.clone())
                 }
-                i.updated_at = Utc::now();
-                i.clone()
-            }))
-    }
-
-    async fn unend_work(
-        &self,
-        id: Uuid,
-        sessions: &[String],
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| {
-                i.state.is_open()
-                    && match i.waits_on.as_deref() {
-                        Some(w) => w == waits_on,
-                        None => i.due_at.is_none() && i.carry_at == Some(due_at),
-                    }
-            })
-            .map(|i| {
-                i.work
-                    .iter_mut()
-                    .filter(|w| sessions.contains(&w.session))
-                    .for_each(|w| w.ended = false);
-                if i.waits_on.is_none() {
-                    i.carry_at = None;
-                }
-                i.due_at = i.due_at.or(Some(due_at));
-                i.waits_on = Some(waits_on.to_string());
-                i.updated_at = Utc::now();
-            })
-            .is_some())
-    }
-
-    async fn unwork(&self, id: Uuid, sessions: &[String], waits_on: &str) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| i.state.is_open() && i.waits_on.as_deref() == Some(waits_on))
-            .map(|i| {
-                i.work.retain(|w| !sessions.contains(&w.session));
-                if i.work.iter().all(|w| w.ended) {
-                    i.waits_on = None;
-                    i.due_at = None;
-                    i.due_told_at = None;
-                }
-                i.updated_at = Utc::now();
-            })
-            .is_some())
-    }
-
-    async fn tell_work(&self, id: Uuid, sessions: &[String]) -> Result<()> {
-        if let Some(i) = self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| i.state.is_open())
-        {
-            i.work
-                .iter_mut()
-                .filter(|w| w.ended && sessions.contains(&w.session))
-                .for_each(|w| w.told = true);
-        }
-        Ok(())
-    }
-
-    async fn back_from_work(
-        &self,
-        id: Uuid,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-        carry_at: DateTime<Utc>,
-    ) -> Result<bool> {
-        Ok(self
-            .rows
-            .lock()
-            .items
-            .get_mut(&id)
-            .filter(|i| {
-                i.state.is_open()
-                    && i.waits_on.as_deref() == Some(waits_on)
-                    && i.due_at == Some(due_at)
-            })
-            .map(|i| {
-                i.waits_on = None;
-                i.due_at = None;
-                i.due_told_at = None;
-                i.carry_at = Some(carry_at);
             })
             .is_some())
     }
@@ -2426,6 +2296,7 @@ impl BossStore for MemoryBossStore {
         if let Some(item) = rows.items.get_mut(&id) {
             item.carry_at = None;
             item.carries += i32::from(notice.is_some());
+            item.work.retain(|_| notice.is_none());
         }
         Ok(seq)
     }
@@ -2542,14 +2413,13 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
-        let now = Utc::now();
-        let within = chrono::TimeDelta::from_std(within)?;
-        let was = self
-            .rows
-            .lock()
-            .asks_checked
-            .insert(matter.to_string(), now);
-        Ok(was.is_none_or(|at| now - at > within))
+        let mut rows = self.rows.lock();
+        Ok(super::check_ask_in(
+            &mut rows.asks_checked,
+            matter,
+            within,
+            Utc::now(),
+        ))
     }
 
     async fn hold(&self, held: &Held) -> Result<bool> {

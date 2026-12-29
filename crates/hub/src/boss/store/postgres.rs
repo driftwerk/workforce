@@ -17,10 +17,11 @@ use super::{
     HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
-    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, CLOSING_LINE, DIGEST_ATTEMPTS,
-    STOPPED_WAITS_ON,
+    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, WorkWait, CLOSING_LINE,
+    DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -2405,14 +2406,18 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let kept = "($13::text = $19 OR (waits_on = $19 AND $13::text IS NULL))";
         Ok(self
             .many(
-                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                &format!(
+                    "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
-                     updated_at = now() \
+                     waits_on = CASE WHEN {kept} THEN waits_on ELSE $13 END, \
+                     due_at = CASE WHEN {kept} THEN due_at ELSE $14 END, \
+                     evidence = $15, done_at = $16, name = $18, updated_at = now() \
                  WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
-                 RETURNING *",
+                 RETURNING *"
+                ),
                 &[
                     &item.id,
                     &item.conversation,
@@ -2432,6 +2437,7 @@ impl BossStore for PostgresBossStore {
                     &item.done_at,
                     &item.held_by,
                     &item.name,
+                    &WORK_WAIT,
                 ],
                 item_of,
             )
@@ -2540,130 +2546,35 @@ impl BossStore for PostgresBossStore {
         .map(|n| n > 0)
     }
 
-    async fn work_for(
-        &self,
-        id: Uuid,
-        session: &str,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
+        let was_work = serde_json::to_value(&was.work)?;
+        let to_work = serde_json::to_value(&to.work)?;
         self.changed(
             &format!(
-                "UPDATE work_items SET \
-                     work_sessions = (SELECT COALESCE(jsonb_agg(s), '[]'::jsonb) \
-                         FROM jsonb_array_elements(work_sessions) s \
-                         WHERE waits_on IS NOT NULL AND s->>'session' <> $2::text) \
-                         || jsonb_build_array(jsonb_build_object( \
-                             'session', $2::text, 'ended', false, 'told', false)), \
-                     due_at = CASE WHEN waits_on IS NULL THEN $4 ELSE due_at END, \
-                     waits_on = $3, due_told_at = NULL, carry_at = NULL, updated_at = now() \
-                 WHERE id = $1 AND holder = $5 AND watch IS NULL AND {OPEN_ITEM} \
-                     AND ((waits_on IS NULL AND due_at IS NULL) OR waits_on = $3)"
+                "UPDATE work_items SET waits_on = $8, due_at = $9, due_told_at = $10, \
+                     carry_at = $11, work_sessions = $12, updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND holder = $3 AND {OPEN_ITEM} \
+                     AND watch IS NOT DISTINCT FROM $4 \
+                     AND waits_on IS NOT DISTINCT FROM $5 AND due_at IS NOT DISTINCT FROM $6 \
+                     AND due_told_at IS NOT DISTINCT FROM $7 \
+                     AND carry_at IS NOT DISTINCT FROM $13 AND work_sessions = $14"
             ),
-            &[&id, &session, &waits_on, &due_at, &Holder::Boss.to_string()],
-        )
-        .await
-        .map(|n| n > 0)
-    }
-
-    async fn end_work(&self, id: Uuid, session: &str, waits_on: &str) -> Result<Option<WorkItem>> {
-        let ended = "(SELECT jsonb_agg(CASE WHEN s->>'session' = $2::text \
-                 THEN s || '{\"ended\": true}'::jsonb ELSE s END) \
-             FROM jsonb_array_elements(work_sessions) s)";
-        let all = format!("NOT ({ended} @> '[{{\"ended\": false}}]'::jsonb)");
-        self.first(
-            &format!(
-                "UPDATE work_items SET work_sessions = {ended}, \
-                     waits_on = CASE WHEN {all} THEN NULL ELSE waits_on END, \
-                     carry_at = CASE WHEN {all} THEN due_at ELSE carry_at END, \
-                     due_at = CASE WHEN {all} THEN NULL ELSE due_at END, \
-                     due_told_at = CASE WHEN {all} THEN NULL ELSE due_told_at END, \
-                     updated_at = now() \
-                 WHERE id = $1 AND waits_on = $3 AND {OPEN_ITEM} \
-                     AND work_sessions @> jsonb_build_array( \
-                         jsonb_build_object('session', $2::text, 'ended', false)) \
-                 RETURNING *"
-            ),
-            &[&id, &session, &waits_on],
-            item_of,
-        )
-        .await
-    }
-
-    async fn unend_work(
-        &self,
-        id: Uuid,
-        sessions: &[String],
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-    ) -> Result<bool> {
-        self.changed(
-            &format!(
-                "UPDATE work_items SET \
-                     work_sessions = (SELECT COALESCE(jsonb_agg( \
-                         CASE WHEN s->>'session' = ANY($2::text[]) \
-                         THEN s || '{{\"ended\": false}}'::jsonb ELSE s END), '[]'::jsonb) \
-                         FROM jsonb_array_elements(work_sessions) s), \
-                     carry_at = CASE WHEN waits_on IS NULL THEN NULL ELSE carry_at END, \
-                     due_at = COALESCE(due_at, $4), waits_on = $3, updated_at = now() \
-                 WHERE id = $1 AND {OPEN_ITEM} AND (waits_on = $3 \
-                     OR (waits_on IS NULL AND due_at IS NULL AND carry_at = $4))"
-            ),
-            &[&id, &sessions, &waits_on, &due_at],
-        )
-        .await
-        .map(|n| n > 0)
-    }
-
-    async fn unwork(&self, id: Uuid, sessions: &[String], waits_on: &str) -> Result<bool> {
-        let left = "(SELECT COALESCE(jsonb_agg(s), '[]'::jsonb) \
-             FROM jsonb_array_elements(work_sessions) s \
-             WHERE NOT (s->>'session' = ANY($2::text[])))";
-        let going = format!("({left} @> '[{{\"ended\": false}}]'::jsonb)");
-        self.changed(
-            &format!(
-                "UPDATE work_items SET work_sessions = {left}, \
-                     waits_on = CASE WHEN {going} THEN waits_on END, \
-                     due_at = CASE WHEN {going} THEN due_at END, \
-                     due_told_at = CASE WHEN {going} THEN due_told_at END, \
-                     updated_at = now() \
-                 WHERE id = $1 AND waits_on = $3 AND {OPEN_ITEM}"
-            ),
-            &[&id, &sessions, &waits_on],
-        )
-        .await
-        .map(|n| n > 0)
-    }
-
-    async fn tell_work(&self, id: Uuid, sessions: &[String]) -> Result<()> {
-        self.changed(
-            &format!(
-                "UPDATE work_items SET work_sessions = (SELECT COALESCE(jsonb_agg( \
-                     CASE WHEN s->>'session' = ANY($2::text[]) AND (s->>'ended')::boolean \
-                     THEN s || '{{\"told\": true}}'::jsonb ELSE s END), '[]'::jsonb) \
-                     FROM jsonb_array_elements(work_sessions) s) \
-                 WHERE id = $1 AND {OPEN_ITEM}"
-            ),
-            &[&id, &sessions],
-        )
-        .await
-        .map(drop)
-    }
-
-    async fn back_from_work(
-        &self,
-        id: Uuid,
-        waits_on: &str,
-        due_at: DateTime<Utc>,
-        carry_at: DateTime<Utc>,
-    ) -> Result<bool> {
-        self.changed(
-            &format!(
-                "UPDATE work_items SET waits_on = NULL, due_at = NULL, due_told_at = NULL, \
-                     carry_at = $4, updated_at = now() \
-                 WHERE id = $1 AND waits_on = $2 AND due_at = $3 AND {OPEN_ITEM}"
-            ),
-            &[&id, &waits_on, &due_at, &carry_at],
+            &[
+                &was.id,
+                &was.state.as_str(),
+                &was.holder.to_string(),
+                &was.watch,
+                &was.waits_on,
+                &was.due_at,
+                &was.due_told_at,
+                &to.waits_on,
+                &to.due_at,
+                &to.due_told_at,
+                &to.carry_at,
+                &to_work,
+                &was.carry_at,
+                &was_work,
+            ],
         )
         .await
         .map(|n| n > 0)
@@ -2733,7 +2644,8 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(taken) = tx
             .query_opt(
-                "UPDATE work_items SET carry_at = NULL, carries = carries + $3 \
+                "UPDATE work_items SET carry_at = NULL, carries = carries + $3, \
+                     work_sessions = CASE WHEN $3 = 1 THEN '[]'::jsonb ELSE work_sessions END \
                  WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )
