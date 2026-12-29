@@ -771,27 +771,13 @@ impl CrewHub {
                         tracing::warn!(conversation = %c.id, session = %started, error = %format!("{e:#}"), "the session a boss started wasn't charged to its conversation");
                     }
                 }
-                let done = match done {
-                    Ok(done) => done,
-                    Err(refused) => {
-                        let going = started.and_then(|s| Going::of(&s.to_string(), None, true));
-                        self.set_going(c, going.map(|g| g.since(since))).await;
-                        return Err(refused);
-                    }
-                };
-                let outcome = self
+                let going = set_to_work(tool, &prepared.action, started, done.as_ref().ok());
+                self.set_going(c, going.map(|g| g.since(since))).await;
+                let done = done?;
+                Ok(self
                     .sent_line(&prepared.action, &done, order.urgent)
                     .await
-                    .unwrap_or_else(|| Outcome::Done(json!(done.said)));
-                let going = match started {
-                    Some(s) => Going::of(&s.to_string(), None, true),
-                    None => super::decisions::session_of(&prepared.action, &Default::default())
-                        .filter(|_| SETS_GOING.contains(tool))
-                        .and_then(|s| Going::of(&s.to_string(), None, false))
-                        .map(|going| going.behind(outcome.behind())),
-                };
-                self.set_going(c, going.map(|g| g.since(since))).await;
-                Ok(outcome)
+                    .unwrap_or_else(|| Outcome::Done(json!(done.said))))
             }
             Doing::Machine {
                 tool,
@@ -847,7 +833,7 @@ impl CrewHub {
                 if *tool == super::assignments::CLOSE {
                     let going = done["session_id"]
                         .as_str()
-                        .and_then(|s| Going::of(s, done["machine"].as_str(), false));
+                        .and_then(|s| Going::of(s, done["machine"].as_str()));
                     self.set_going(c, going).await;
                 }
                 Ok(Outcome::Done(done))
@@ -886,6 +872,29 @@ impl CrewHub {
                     .is_ok_and(|v| v.state.busy() || v.state == SessionState::Asking)
             });
         (working || elsewhere.is_empty()).then_some(working)
+    }
+
+    /// When each of `lines`, line messages to sessions here, went in: none
+    /// for one still to, or that can't be read.
+    pub(crate) async fn went_in(
+        &self,
+        lines: &[Uuid],
+    ) -> std::collections::BTreeMap<Uuid, chrono::DateTime<chrono::Utc>> {
+        let store = self.desk.store();
+        let read = futures::future::join_all(lines.iter().map(|&id| async move {
+            match store.line_message(id).await {
+                Ok(row) => row
+                    .filter(|m| m.delivery == Delivery::Delivered)
+                    .and_then(|m| m.delivered_at)
+                    .map(|at| (id, at)),
+                Err(e) => {
+                    tracing::warn!(line = %id, error = %format!("{e:#}"), "when a line message went in couldn't be read: an end its session is heard to have is not its work's");
+                    None
+                }
+            }
+        }))
+        .await;
+        read.into_iter().flatten().collect()
     }
 
     /// The crew tool `tool`'s own code, with `input`, for the boss `b` of
@@ -1243,9 +1252,27 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
             UNTOLD.to_string()
         })?;
-        waits::told(store, c, (text, kind, done), &named, place, about).await;
+        let boss_named = answer.is_none();
+        waits::told(
+            store,
+            c,
+            (text, kind, done),
+            (&named, boss_named),
+            place,
+            about,
+        )
+        .await;
         if let Some(unsent) = delivered.unsent(tz) {
-            return Ok(deliver::unsent_answer(unsent));
+            let said = crate::boss::work::asks::done_naming(
+                store,
+                c,
+                unsent,
+                done,
+                Some(&answered),
+                &named,
+            )
+            .await;
+            return Ok(deliver::unsent_answer(said));
         }
         let told = match thread {
             Some(_) => "Told the person, in their thread.",
@@ -1392,12 +1419,18 @@ impl CrewHub {
             }
         };
         let answered: Vec<Uuid> = answers.iter().map(|a| a.id).collect();
-        waits::told(store, &c, (text, kind, done), &answered, None, about).await;
-        let said = match sent {
-            Ok(said) => said,
-            Err(unsent) => return Ok(deliver::unsent_answer(unsent)),
-        };
-        let said = match helpers::answered(bosses, &c, &answers, done, text).await {
+        let boss_named = answer.is_none() && !named.is_empty();
+        waits::told(
+            store,
+            &c,
+            (text, kind, done),
+            (&answered, boss_named),
+            None,
+            about,
+        )
+        .await;
+        let closed = helpers::answered(bosses, &c, &answers, done, text).await;
+        let said = |said: String| match closed {
             Ok(closed) if !closed.is_empty() => {
                 format!("{said} Closed as answered: ask {}.", closed.join(", "))
             }
@@ -1407,7 +1440,10 @@ impl CrewHub {
                 format!("{said} What it answered wasn't kept: don't tell them again; close it with crew.work done.")
             }
         };
-        Ok(json!({ "told": said, (person::LANDED): person::DM }))
+        Ok(match sent {
+            Ok(sent) => json!({ "told": said(sent), (person::LANDED): person::DM }),
+            Err(unsent) => deliver::unsent_answer(said(unsent)),
+        })
     }
 
     /// Reacts with `emoji` on the person's message the boss `b`'s
@@ -1813,6 +1849,26 @@ fn about(action: &Action) -> Vec<String> {
         _ => None,
     };
     session.into_iter().chain(ticket).chain(handed).collect()
+}
+
+/// The session a boss's `action`, a call of crew tool `tool`, set to work:
+/// the one it `started`, though what followed failed; else, once it was
+/// `done`, the one it set going, by the line message it sent when it sent
+/// one.
+fn set_to_work(
+    tool: &str,
+    action: &Action,
+    started: Option<Uuid>,
+    done: Option<&Performed>,
+) -> Option<Going> {
+    match (started, done) {
+        (Some(s), _) => Going::of(&s.to_string(), None),
+        (None, Some(done)) => super::decisions::session_of(action, &Default::default())
+            .filter(|_| SETS_GOING.contains(&tool))
+            .and_then(|s| Going::of(&s.to_string(), None))
+            .map(|going| going.line(done.line)),
+        (None, None) => None,
+    }
 }
 
 /// Whether a line message gone as `delivery`, waiting on `waits`, to a

@@ -2314,6 +2314,7 @@ impl BossStore for MemoryBossStore {
         let Some(item) = rows.items.get(&id).filter(|i| i.carry_at == Some(carry_at)) else {
             return Ok(None);
         };
+        let notice = notice.filter(|_| item.state.is_open());
         if notice.is_some_and(|n| n.conversation != item.acting()) {
             return Err(eyre!("work item {id}'s notice is for another conversation"));
         }

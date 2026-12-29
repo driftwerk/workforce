@@ -2667,16 +2667,23 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(taken) = tx
             .query_opt(
-                "UPDATE work_items SET carry_at = NULL, carries = carries + $3, \
-                     work_sessions = CASE WHEN $3 = 1 THEN '[]'::jsonb ELSE work_sessions END, \
-                     work_rev = work_rev + $3 \
-                 WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
+                &format!(
+                    "UPDATE work_items SET carry_at = NULL, \
+                         carries = carries + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END, \
+                         work_sessions = CASE WHEN $3 = 1 AND {OPEN_ITEM} THEN '[]'::jsonb \
+                             ELSE work_sessions END, \
+                         work_rev = work_rev + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END \
+                     WHERE id = $1 AND carry_at = $2 \
+                     RETURNING COALESCE(held_by, conversation), {OPEN_ITEM}"
+                ),
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )
             .await?
         else {
             return Ok(None);
         };
+        let open: bool = taken.try_get(1)?;
+        let notice = notice.filter(|_| open);
         let seq = match notice {
             Some(notice) if taken.try_get::<_, Uuid>(0)? != notice.conversation => {
                 return Err(eyre!("work item {id}'s notice is for another conversation"))

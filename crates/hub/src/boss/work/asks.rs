@@ -439,6 +439,21 @@ pub async fn told_naming(
     if let Err(e) = replied(store, c, place).await {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
     }
+    done_naming(store, c, said, done, place, named).await
+}
+
+/// `said`, what a post of the boss's to the person of `c`, which reached
+/// them where it named `place` or is kept to, is answered with, and the
+/// asks it closed as answered ([`told`]) when it said it is `done` with
+/// them: those of `named` alone when it names any.
+pub async fn done_naming(
+    store: &dyn BossStore,
+    c: &Conversation,
+    said: String,
+    done: bool,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> String {
     if !done {
         return said;
     }
@@ -485,8 +500,17 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let runs_long = going
         .iter()
         .any(|w| at - w.since >= super::waits::WORK_RUNS_MAX);
+    let told: Vec<String> = item
+        .work
+        .iter()
+        .filter_map(|w| w.told.as_ref().map(|told| format!("{}: {told}", w.session)))
+        .collect();
     let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
         (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
+        (false, true, _) if !told.is_empty() => format!(
+            "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, by session, though not as the answer to this alone; if that answers it, close it with crew.work done and tell them nothing more:\n{}",
+            fenced(&told.join("\n"))
+        ),
         (false, true, _) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.".to_string(),
         (false, false, true) => format!(
             "Back from its work: the person asked this, and the work you set going for it has run for over {} hours without being heard to end: see where it stands, and tell them if it is still running.",

@@ -172,6 +172,9 @@ pub(crate) trait Hands: Send + Sync {
     /// working, or waiting on a question of its own; none when that can't
     /// be told of one not found at work.
     async fn at_work(&self, sessions: Vec<String>) -> Option<bool>;
+    /// When each of `lines`, line messages to sessions, went in: none for
+    /// one still to, or that can't be read here.
+    async fn went_in(&self, lines: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>>;
     /// Stops the turn of each of `children`, wherever it runs, and tells
     /// their person's Desks: children just retired
     /// ([`super::channels::retire`]), or the Watch of a main the person
@@ -1221,7 +1224,8 @@ impl Runner {
     /// person settles the requests it releases. Those not released come
     /// back when they were due.
     async fn release(&self, c: &Conversation, turn: &BossTurn, given: &[Notice], give: &str) {
-        match waits::work_ended(self.bosses.store.as_ref(), c, given, give).await {
+        let went_in = |lines: Vec<Uuid>| self.hands.went_in(lines);
+        match waits::work_ended(self.bosses.store.as_ref(), c, given, give, went_in).await {
             Ok(released) => turn.work(|w| w.release(released)),
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the requests waiting on work a turn heard end weren't released");
@@ -1230,22 +1234,23 @@ impl Runner {
     }
 
     /// Settles what `turn` of `c` heard end and set going, however it
-    /// ended: once it was `kept`, lets go of the work it never served
-    /// ([`waits::unserved`]), then settles what it heard end by what it told
-    /// the person ([`waits::settle`]); else first puts back to wait on
-    /// their work the requests it heard it end for ([`waits::unrelease`]).
+    /// ended: once it was `kept`, ties the work its words tied and lets go
+    /// of the work it never served ([`waits::turn_ended`]), then settles
+    /// what it heard end by what it told the person ([`waits::settle`]);
+    /// else first puts back to wait on their work the requests it heard it
+    /// end for ([`waits::unrelease`]), and only lets go.
     async fn left_over(&self, c: &Conversation, turn: &BossTurn, kept: bool) {
-        let (released, unserved) = turn.work(|w| (w.take_released(|_| true), w.take_unserved()));
-        if released.is_empty() && unserved.is_empty() {
+        let (released, ending) = turn.work(|w| (w.take_released(|_| true), w.take_ending()));
+        if released.is_empty() && ending.is_empty() {
             return;
         }
         let store = self.bosses.store.as_ref();
         let left = async {
             if !kept {
                 waits::unrelease(store, &released).await?;
-                return waits::unserved(store, &unserved).await;
+                return waits::turn_ended(store, &ending, kept).await;
             }
-            waits::unserved(store, &unserved).await?;
+            waits::turn_ended(store, &ending, kept).await?;
             let now = store.now().await?;
             for ask in waits::settle(store, &released).await? {
                 let id = ask.id;

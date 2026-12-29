@@ -342,7 +342,7 @@ impl Hands for Fake {
                 let id = c.id;
                 let going = async move {
                     let c = store.conversation(id).await.unwrap().unwrap();
-                    let going = work::waits::Going::of(&session, None, false);
+                    let going = work::waits::Going::of(&session, None);
                     work::waits::set_going(store.as_ref(), &c, going).await;
                 };
                 crate::boss::hands::within_boss_turn(Some(Arc::clone(turn)), going).await;
@@ -438,6 +438,10 @@ impl Hands for Fake {
 
     async fn at_work(&self, _: Vec<String>) -> Option<bool> {
         None
+    }
+
+    async fn went_in(&self, _: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>> {
+        BTreeMap::new()
     }
 
     async fn keep_up(&self, _: &Conversation) {}

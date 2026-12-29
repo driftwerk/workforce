@@ -122,3 +122,42 @@ fn a_message_goes_in_behind_its_sessions_turn_only_once_that_turn_ends() {
     );
     assert!(!behind(Delivery::Held, None, true, false));
 }
+
+/// DW-1308: a call that started a session sets that session to work for
+/// the requests it serves though what followed failed; one that failed
+/// without starting one sets none going, and a message sent sets its
+/// session going, read by its line message.
+#[test]
+fn a_session_started_is_set_to_work_though_what_followed_failed() {
+    let (s, started, line) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let nudge = Action::Nudge {
+        to: Target::Session(s),
+        message: "Rerun the tests.".into(),
+        reply_to: None,
+    };
+    let done = |line| Performed {
+        said: "told it".into(),
+        line,
+        steered: false,
+        started: None,
+    };
+    assert_eq!(
+        set_to_work("crew.assign_ticket", &nudge, Some(started), None),
+        Going::of(&started.to_string(), None),
+        "started, then failed"
+    );
+    assert_eq!(
+        set_to_work("crew.nudge", &nudge, None, None),
+        None,
+        "failed"
+    );
+    assert_eq!(
+        set_to_work("crew.nudge", &nudge, None, Some(&done(Some(line)))),
+        Going::of(&s.to_string(), None).map(|g| g.line(Some(line)))
+    );
+    assert_eq!(
+        set_to_work("crew.approve", &nudge, None, Some(&done(None))),
+        None,
+        "it sets nothing going"
+    );
+}

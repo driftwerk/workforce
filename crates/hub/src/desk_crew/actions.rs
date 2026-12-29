@@ -3806,7 +3806,7 @@ impl CrewHub {
 pub(crate) struct Performed {
     pub said: String,
     pub line: Option<Uuid>,
-    /// Its line message was taken into its session's running turn.
+    /// As [`super::decisions::Done::steered`].
     pub steered: bool,
     /// The session it started.
     pub started: Option<Uuid>,

@@ -3,7 +3,7 @@
 //! there are: [`HubHands`] for one on this hub's Desk, in its DM, and the
 //! [`Turns`] every conversation's turns share, wherever it is had.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -676,6 +676,13 @@ impl Hands for HubHands {
 
     async fn at_work(&self, sessions: Vec<String>) -> Option<bool> {
         self.crew.upgrade()?.at_work(&sessions)
+    }
+
+    async fn went_in(&self, lines: Vec<Uuid>) -> BTreeMap<Uuid, DateTime<Utc>> {
+        match self.crew.upgrade() {
+            Some(crew) => crew.went_in(&lines).await,
+            None => BTreeMap::new(),
+        }
     }
 
     async fn keep_up(&self, c: &Conversation) {

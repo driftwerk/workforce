@@ -19,7 +19,7 @@ use workforce_agent::runner::{RunResult, ToolInvocation};
 use super::closing::BossTurn;
 use super::person;
 use super::store::{BossStore, Conversation, WorkItem};
-use super::work::{self, asks, waits};
+use super::work::{self, asks};
 use crate::desk_crew::conversing::Telling;
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -413,11 +413,11 @@ pub(crate) async fn closed_as_replied(
     Ok(())
 }
 
-/// Notes on `turn` the requests its reply to the person `told` answers,
-/// when it tells what their work came to ([`waits::tells_outcome`]).
+/// Notes on `turn` what its reply to the person, `told`, said to the
+/// requests it replies to ([`work::waits::TurnWork::replied`]).
 pub(crate) fn answered_released(turn: &BossTurn, told: Option<&Reply>) {
-    if let Some(reply) = told.filter(|reply| waits::tells_outcome(&reply.text, None, false)) {
-        turn.work(|w| w.answered(&reply.answers));
+    if let Some(reply) = told {
+        turn.work(|w| w.replied(&reply.answers, &reply.text));
     }
 }
 

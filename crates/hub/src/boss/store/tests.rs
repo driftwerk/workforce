@@ -3734,8 +3734,10 @@ async fn rewaits(store: &dyn BossStore) {
             session: session.clone(),
             since: exact(Utc::now()),
             ended: None,
-            told: false,
+            told: None,
             behind: None,
+            tied: true,
+            line: Some(Uuid::new_v4()),
         }],
     };
     assert!(store.rewait(&ask, &waiting).await.unwrap());

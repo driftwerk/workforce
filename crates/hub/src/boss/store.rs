@@ -746,7 +746,7 @@ pub struct WorkItem {
 
 /// A session set to work for a work item, as the hub names it
 /// (`machine/id` for one on a machine), since when; the key of the end its
-/// work ended by, and whether the person was told what it came to.
+/// work ended by, and what the person was told it came to, as they were.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waited {
     pub session: String,
@@ -754,10 +754,18 @@ pub struct Waited {
     #[serde(default)]
     pub ended: Option<String>,
     #[serde(default)]
-    pub told: bool,
+    pub told: Option<String>,
     /// Set going behind the turn the session was in, whose end is not its.
     #[serde(default)]
     pub behind: Option<Behind>,
+    /// Whether its work is the item's alone, so that telling the person
+    /// what it came to answers the item.
+    #[serde(default)]
+    pub tied: bool,
+    /// The line message that set it to work, when the hub can read when it
+    /// went in: an end heard before then is of other work.
+    #[serde(default)]
+    pub line: Option<Uuid>,
 }
 
 /// The turn a session's work was set going behind ([`Waited::behind`]).
@@ -1497,10 +1505,10 @@ pub trait BossStore: Send + Sync {
     /// of conversations not paused: one closed since is owed only to be let
     /// be.
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
-    /// Takes the item's carry owed at `carry_at` and, with `notice`, counts
-    /// it, records the notice and forgets the work it waited on, at once;
-    /// the notice's `seq`, or `None` when no notice was given or the carry
-    /// was taken already.
+    /// Takes the item's carry owed at `carry_at` and, with `notice` while
+    /// it is open, counts it, records the notice and forgets the work it
+    /// waited on, at once; the notice's `seq`, or `None` when none was
+    /// recorded or the carry was taken already.
     async fn fire_carry(
         &self,
         id: Uuid,

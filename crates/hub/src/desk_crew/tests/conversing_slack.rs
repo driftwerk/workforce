@@ -832,7 +832,7 @@ async fn a_report_kept_for_the_roundup_tells_the_outcome_of_work_and_holding_wor
             phone: None,
         }];
         let turn = BossTurn::new(s.c.latest_turn(), &given);
-        let released = waits::work_ended(s.store.as_ref(), &s.c, &given, turn.id())
+        let released = waits::work_ended(s.store.as_ref(), &s.c, &given, turn.id(), waits::unlined)
             .await
             .unwrap();
         assert_eq!(released.len(), 1, "{released:?}");
@@ -848,7 +848,9 @@ async fn a_report_kept_for_the_roundup_tells_the_outcome_of_work_and_holding_wor
         let store = &s.store;
         let told = |ask: Uuid| async move {
             let item = store.item(ask).await.unwrap().unwrap();
-            item.work.iter().all(|w| w.ended.is_some() && w.told)
+            item.work
+                .iter()
+                .all(|w| w.ended.is_some() && w.told.is_some())
         };
         let holding = tell("On it: checking the failed CI run now.", "problem")
             .await
