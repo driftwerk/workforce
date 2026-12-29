@@ -1177,12 +1177,20 @@ impl CrewHub {
             .as_ref()
             .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n))
             || crate::boss::dm::answered_on_card(c, &words);
-        let named = match (heard, named.is_empty(), answer) {
-            (false, true, None) => deliver::asked_about(store, c, about)
+        let about_ask: Vec<Uuid> = match (named.is_empty(), answer) {
+            (true, None) => deliver::asked_about(store, c, about)
                 .await?
                 .into_iter()
                 .collect(),
-            _ => named,
+            _ => Vec::new(),
+        };
+        let words_of = match named.is_empty() {
+            true => about_ask,
+            false => named.clone(),
+        };
+        let named = match heard {
+            false => words_of.clone(),
+            true => named,
         };
         if done && named.is_empty() {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
@@ -1252,12 +1260,11 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a boss's post to the person failed");
             UNTOLD.to_string()
         })?;
-        let boss_named = answer.is_none();
         waits::told(
             store,
             c,
             (text, kind, done),
-            (&named, boss_named),
+            (&words_of, answer.is_none()),
             place,
             about,
         )
@@ -1429,7 +1436,10 @@ impl CrewHub {
             about,
         )
         .await;
-        let closed = helpers::answered(bosses, &c, &answers, done, text).await;
+        let closed = match sent.is_ok() || done {
+            true => helpers::answered(bosses, &c, &answers, done, text).await,
+            false => Ok(Vec::new()),
+        };
         let said = |said: String| match closed {
             Ok(closed) if !closed.is_empty() => {
                 format!("{said} Closed as answered: ask {}.", closed.join(", "))

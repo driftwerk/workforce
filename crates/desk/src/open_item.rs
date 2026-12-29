@@ -486,17 +486,24 @@ pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")
 }
 
-/// `text` without `line` where its first paragraph opens with it, up to a
-/// word's end: a card's line, shown whole, is not said again behind "more".
+/// `text` without `line` where the first of its paragraphs to open with
+/// it, up to a word's end, does: a card's line, shown whole, is not said
+/// again behind "more".
 fn without_line(text: &str, line: &str) -> String {
-    let text = text.trim();
-    let (first, rest) = text.split_once("\n\n").unwrap_or((text, ""));
-    let first = first
-        .strip_prefix(line)
-        .filter(|after| !after.starts_with(char::is_alphanumeric))
-        .map_or(first, str::trim_start);
-    [first, rest.trim()]
+    fn after<'a>(p: &'a str, line: &str) -> Option<&'a str> {
+        p.strip_prefix(line)
+            .filter(|after| !after.starts_with(char::is_alphanumeric))
+            .map(str::trim_start)
+    }
+    let paragraphs: Vec<&str> = text.trim().split("\n\n").map(str::trim).collect();
+    let at = paragraphs.iter().position(|p| after(p, line).is_some());
+    paragraphs
         .into_iter()
+        .enumerate()
+        .map(|(i, p)| match Some(i) == at {
+            true => after(p, line).unwrap_or(p),
+            false => p,
+        })
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -1009,6 +1016,13 @@ mod tests {
             "It waits on QA.\n\nShip the release? Again."
         );
         assert_eq!(without_line("Ship the release?", line), "");
+        assert_eq!(
+            without_line(
+                "web, in folder /w.\n\nShip the release? It waits on QA.",
+                line
+            ),
+            "web, in folder /w.\n\nIt waits on QA."
+        );
         let line = "Ship the release";
         assert_eq!(
             without_line("Ship the releases now.", line),

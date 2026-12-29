@@ -1182,7 +1182,11 @@ mod tests {
             Self {
                 now,
                 asks: (0..3)
-                    .map(|_| super::super::blank(Uuid::new_v4(), c, now, now))
+                    .map(|m| WorkItem {
+                        kind: crate::boss::store::ItemKind::Ask,
+                        source: Some(format!("asked:dm:m{m}")),
+                        ..super::super::blank(Uuid::new_v4(), c, now, now)
+                    })
                     .collect(),
                 closed: BTreeSet::new(),
                 sessions: (0..3).map(|_| Uuid::new_v4().to_string()).collect(),
@@ -1437,7 +1441,7 @@ mod tests {
                 &[Became::Closes],
             ),
             (
-                "F3: its work ends, it is set going again, that ends untold",
+                "F3: set going again, its second end told, not its first: it comes back",
                 &[
                     given(&[0]),
                     send(0),
@@ -1559,6 +1563,19 @@ mod tests {
                     },
                     send(0),
                     tell(&[0], true, fixed, None),
+                    TurnEnd,
+                ],
+                &[Became::Waits, Became::Back(None)],
+            ),
+            (
+                "rule 3: the other answered unnamed, the one given no words is let go",
+                &[
+                    Turn {
+                        given: &[0],
+                        carried: &[1],
+                    },
+                    send(0),
+                    Reply(fixed),
                     TurnEnd,
                 ],
                 &[Became::Waits, Became::Back(None)],

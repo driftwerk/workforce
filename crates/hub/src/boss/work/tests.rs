@@ -2545,6 +2545,51 @@ pub(super) async fn the_list_is_given_again_as_an_index(store: Arc<dyn BossStore
 }
 
 #[test]
+fn a_request_back_from_work_partly_told_says_whose_outcome_is_owed() {
+    let now = Utc::now().trunc_subsecs(6);
+    let waited = |session: &str, told: Option<&str>| crate::boss::store::Waited {
+        session: session.into(),
+        since: now,
+        ended: Some("e".into()),
+        told: told.map(Into::into),
+        behind: None,
+        tied: false,
+        line: None,
+    };
+    let ask = |work| WorkItem {
+        work,
+        ..blank(Uuid::new_v4(), Uuid::new_v4(), now, now)
+    };
+    let partly = asks::carry_notice(
+        &ask(vec![waited("s1", Some("green")), waited("s2", None)]),
+        now,
+    );
+    assert!(
+        partly
+            .text
+            .contains("weren't told what the work of s2 came to")
+            && partly.text.contains("s1: green")
+            && !partly.text.contains("tell them nothing more"),
+        "{}",
+        partly.text
+    );
+    let wholly = asks::carry_notice(
+        &ask(vec![
+            waited("s1", Some("green")),
+            waited("s2", Some("pass")),
+        ]),
+        now,
+    );
+    assert!(
+        wholly.text.contains("tell them nothing more")
+            && wholly.text.contains("s1: green")
+            && wholly.text.contains("s2: pass"),
+        "{}",
+        wholly.text
+    );
+}
+
+#[test]
 fn what_came_from_classic_and_went_untouched_is_archived_with_why() {
     let now = Utc::now().trunc_subsecs(6);
     let c = Uuid::new_v4();

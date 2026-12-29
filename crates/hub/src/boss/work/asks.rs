@@ -494,7 +494,7 @@ pub(super) fn carry_wait(carries: i32) -> chrono::Duration {
 
 /// The `carry_on` notice of `item`, owed at `at`: one per time it comes
 /// back, saying what became of the work it waited on, when it did.
-fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
+pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
     let going: Vec<_> = item.work.iter().filter(|w| w.ended.is_none()).collect();
     let runs_long = going
@@ -505,11 +505,18 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         .iter()
         .filter_map(|w| w.told.as_ref().map(|told| format!("{}: {told}", w.session)))
         .collect();
+    let owed: Vec<&str> = item
+        .work
+        .iter()
+        .filter(|w| w.ended.is_some() && w.told.is_none())
+        .map(|w| w.session.as_str())
+        .collect();
     let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
         (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
+        (false, true, _) if owed.is_empty() => "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, as below, though not as the answer to this alone: if that answers it, close it with crew.work done and tell them nothing more.".to_string(),
         (false, true, _) if !told.is_empty() => format!(
-            "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, by session, though not as the answer to this alone; if that answers it, close it with crew.work done and tell them nothing more:\n{}",
-            fenced(&told.join("\n"))
+            "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what the work of {} came to; what they were told of the rest is below.",
+            owed.join(", ")
         ),
         (false, true, _) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.".to_string(),
         (false, false, true) => format!(
@@ -532,13 +539,20 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
              nothing more. The words you end this turn with reach no one: tell them what you \
              found with crew.tell_person (done: true closes it). \
              Time {time} of \
-             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
+             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}{}",
             fenced(
                 &std::iter::once(line(item))
                     .chain((!item.detail.is_empty()).then(|| item.detail.clone()))
                     .collect::<Vec<_>>()
                     .join("\n")
-            )
+            ),
+            match told.is_empty() {
+                true => String::new(),
+                false => format!(
+                    "\nWhat the person was told of its work, by session:\n{}",
+                    fenced(&told.join("\n"))
+                ),
+            }
         ),
         at,
         digest: None,
