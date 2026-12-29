@@ -124,7 +124,7 @@ pub(super) struct Probed {
 }
 
 /// A call that checked or read a login, may have been charged, and taught
-/// nothing of its plan.
+/// nothing of its plan; or a move's check after one that failed any other way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Untaught {
     pub at: DateTime<Utc>,
@@ -212,13 +212,9 @@ impl Untaught {
             }
     }
 
-    /// Whether it left the login out of moves, and that is over at `now`.
-    fn held_back(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-        let ever = match self.served {
-            true => !self.stands(self.until),
-            false => self.for_move,
-        };
-        ever && (now >= self.until || self.answered_since(ok_at))
+    /// Whether its wait is over at `now`.
+    fn over(&self, ok_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        now >= self.until || self.answered_since(ok_at)
     }
 }
 
@@ -620,7 +616,7 @@ impl Desk {
             };
             if let Some(read) = read {
                 if matches!(read.said, Probe::Failed(_)) && by.is_move() {
-                    self.leave_unchecked(side, &read.name);
+                    self.leave_unchecked(side, &read.name, by);
                 }
                 return Ok(read);
             }
@@ -641,19 +637,28 @@ impl Desk {
         Ok(read)
     }
 
-    /// Login `side`, called `name`, didn't answer a move's check: it is left
-    /// out of moves for a while, longer each time when its call taught
-    /// nothing of its plan.
-    fn leave_unchecked(&self, side: Option<Uuid>, name: &str) {
+    /// Login `side`, called `name`, didn't answer a move's check, made for
+    /// what `by` says: it is left out of moves for a while. Where a call on it
+    /// taught nothing before, the timer doesn't read it, so this one waits and
+    /// counts as one that didn't answer, and Desk looks again once it is over.
+    fn leave_unchecked(&self, side: Option<Uuid>, name: &str, by: Probing) {
         let mut st = self.0.state.lock();
         let now = Utc::now();
         let ok_at = Self::standing_of(&st, Self::canonical(&st, side)).ok_at;
-        let hung: Vec<identities::Raw> = Self::untaught(&st, side)
-            .into_iter()
+        let untaught = Self::untaught(&st, side);
+        let hung: Vec<identities::Raw> = untaught
+            .iter()
             .filter(|(_, u)| !u.served && now < u.until && !u.answered_since(ok_at))
-            .map(|(raw, _)| raw)
+            .map(|(raw, _)| raw.clone())
             .collect();
-        if hung.is_empty() {
+        if hung.is_empty() && !untaught.is_empty() {
+            let raw = Self::raw_of(&st, side);
+            let before = untaught
+                .iter()
+                .find_map(|(on, untaught)| (*on == raw).then_some(*untaught));
+            let failed = Untaught::after(before, by, false, ok_at, now);
+            st.told_nothing.insert(raw, failed);
+        } else if hung.is_empty() {
             st.unchecked
                 .insert(side, (Instant::now(), name.to_string()));
         }
@@ -761,7 +766,7 @@ impl Desk {
             }
         }
         if !taught_nothing && by.is_move() && matches!(said, Probe::Failed(_)) {
-            self.leave_unchecked(side, &name);
+            self.leave_unchecked(side, &name, by);
         }
         Ok(Called {
             read: Read {
@@ -1324,9 +1329,10 @@ impl Desk {
         }
     }
 
-    /// Whether a login that a call which taught nothing left out of moves is
-    /// back among them at `now`: true once for each such call, so the needs
-    /// are looked at again though nothing else happens.
+    /// Whether the wait after a call that taught nothing, a move's check or a
+    /// read, is over at `now` and moves may go to its login: true once for
+    /// each such call, so the needs are looked at again though nothing else
+    /// happens (the timer reads no such login).
     pub(super) fn waits_over(st: &mut super::State, now: DateTime<Utc>) -> bool {
         let seen: &super::State = st;
         let over: Vec<identities::Raw> = seen
@@ -1339,7 +1345,7 @@ impl Desk {
                 let ok_at = Self::standing_of(seen, side).ok_at;
                 Self::untaught(seen, side)
                     .iter()
-                    .any(|(on, u)| on == *raw && !u.woken && u.held_back(ok_at, now))
+                    .any(|(on, u)| on == *raw && !u.woken && u.over(ok_at, now))
                     && !Self::unchecked_at(seen, side, now)
             })
             .cloned()

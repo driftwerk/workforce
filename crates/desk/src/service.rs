@@ -1070,7 +1070,8 @@ struct State {
     probing: HashMap<Option<Uuid>, Arc<tokio::sync::Mutex<Option<failover::Probed>>>>,
     /// The last call to check or read each login that may have been charged
     /// and taught nothing of its plan: it didn't answer (in time), or said
-    /// none of the plan's windows.
+    /// none of the plan's windows. A move's check since that failed any other
+    /// way too.
     told_nothing: HashMap<identities::Raw, failover::Untaught>,
     /// When each session's last turn began, as far as Desk heard since it
     /// started.
@@ -8371,7 +8372,11 @@ impl Desk {
             }),
             Hook::Woken => {
                 self.breaker_turn(id, false);
-                self.0.state.lock().turn_failures.remove(&id);
+                {
+                    let mut st = self.0.state.lock();
+                    st.turn_failures.remove(&id);
+                    st.turns_began.insert(id, Utc::now());
+                }
                 self.change(id, |r, l| {
                     r.state = SessionState::Working;
                     if let Some(l) = l {

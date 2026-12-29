@@ -655,16 +655,20 @@ impl Desk {
     /// A call of the hub's own on `account` was refused at `at` because its
     /// extra usage is spent, and is tried again at `again_at`: a window of
     /// its plan is full, the one last read so, until it resets, else one
-    /// with no reset said.
+    /// with no reset said. Where the plan was last read well below full, it
+    /// says nothing of the plan, and the account is only passed over.
     pub fn hub_credit_spent(
         &self,
         account: Uuid,
         again_at: chrono::DateTime<Utc>,
         at: chrono::DateTime<Utc>,
     ) {
-        let full = Self::standing_of(&self.0.state.lock(), Some(account))
-            .plan_window_full(Utc::now())
-            .and_then(|full| full.until);
+        let standing = Self::standing_of(&self.0.state.lock(), Some(account));
+        let full = standing.plan_window_full(Utc::now());
+        if full.is_none() && standing.plan_has_room(None) {
+            return self.hub_passes_over(account, again_at, at);
+        }
+        let full = full.and_then(|full| full.until);
         self.hub_stopped(account, full.ok_or(again_at), at);
     }
 

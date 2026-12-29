@@ -73,7 +73,7 @@ All of these rules are pure functions over what is already kept, so they are tes
 - **On Check anyway:** `POST /api/desk/accounts/check` reads one named login at its limit once, whether or not its reset is known, on the yes of the person who holds the hub, warned that it may be charged.
 - **Not read:**
   - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room;
-  - a Claude login whose last read didn't answer (in time), or served without saying the plan's windows: with extra usage on it may have been charged, so Desk doesn't repeat it by itself until a session on the login reports its plan, or it is signed in again. Check now does read it;
+  - a Claude login whose last read didn't answer (in time), or served without saying the plan's windows: with extra usage on it may have been charged, so the timer doesn't repeat it until a session on the login reports its plan, a later check says how it stands, or it is signed in again. Check now does read it;
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.
@@ -83,7 +83,8 @@ All of these rules are pure functions over what is already kept, so they are tes
   - A login that didn't answer is left out of those moves while it waits. A turn served there ends the wait and its count.
   - A login that served is moved to on that answer for `READ_EVERY` (15 minutes), as long as a reading stands. Then it is left out until its next check is due.
   - An answer that says the windows, a reading or a new sign-in ends the wait.
-  - When a wait ends, the loop has Desk look at the needs again, once, so sessions that all stopped don't stay so.
+  - A check that fails any other way (a printed error) leaves the login out for 10 minutes; after a call that taught nothing it waits and counts as one that didn't answer.
+  - When a wait ends, a read's too, the loop has Desk look at the needs again, once, which may lead to a check. It does so only while Desk is in front of the person, as with the timer's own reads: a wait that ends before then is kept until they are back, so sessions that all stopped can stay so until then or until something else has Desk look.
   - A move by hand still checks.
 - **One call at a time on each plan:** a move's check and a read of the same plan, on an account or on this computer's sign-in when it is known to be that account, wait for each other, and the one that waited goes by what the other found. When that call taught nothing of the plan, the plan's other sign-in isn't called either.
 - **One read at a time:** a single `usage_reads` lock is held over each round. Inside a round, every due login is read at once, at most eight per engine. If Check now arrives while the loop is mid-round, it waits for that round to finish and then reads only what is still stale.

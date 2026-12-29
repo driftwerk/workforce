@@ -4636,6 +4636,14 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
         assert_eq!(standing.hit_until, None);
         // A new session starts on the account.
         d.create(session(dir.path(), None), None).await.unwrap();
+        // A turn Claude Code starts by itself is one too.
+        let token = d.0.state.lock().live[&a].token.clone();
+        let woken = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "<task-notification>\n<status>completed</status>\n</task-notification>",
+        });
+        d.hook(a, &token, woken.to_string().as_bytes()).await;
+        assert!(d.0.state.lock().turns_began.contains_key(&a));
         // Extra usage spent until December: nothing of the plan's while it is
         // known to have room, well below full in an older reading or below it
         // in this turn's own.
@@ -7177,6 +7185,18 @@ async fn extra_usage_spent_holds_a_login_until_its_full_window_resets_else_as_a_
         for id in [known, unknown] {
             d.hub_credit_spent(id, now + chrono::Duration::minutes(15), chrono::Utc::now());
         }
+        // One last read well below full is only passed over.
+        let roomy = paste(&d, "Roomy", USAGE, false).await;
+        reports(&d, roomy, 20.0, 50.0);
+        d.hub_credit_spent(
+            roomy,
+            now + chrono::Duration::minutes(15),
+            chrono::Utc::now(),
+        );
+        let standing = work_standing(&d, roomy);
+        assert_eq!(standing.hit_at, None, "{standing:?}");
+        assert!(standing.at_limit(chrono::Utc::now()).is_some());
+        assert_eq!(standing.at_limit(now + hours(1)), None);
         d.check_anyway(Some(checked)).await.unwrap();
         for id in [known, checked] {
             let standing = work_standing(&d, id);
@@ -7482,6 +7502,7 @@ async fn desk_looks_again_once_when_a_wait_ends_with_every_session_stopped() {
         // It didn't answer Desk's check: nothing moves there while it waits.
         untaught_as(&d, next, |_| {});
         d.set_auto_switch(true).await.unwrap();
+        d.attended(true);
         d.look_after_waits(chrono::Utc::now()).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(probes_on(dir.path(), OTHER), 0);
@@ -7532,11 +7553,100 @@ async fn a_wait_that_ends_is_told_once_whatever_ended_it() {
         assert!(!over(1) && !over(20));
         assert!(over(41));
         assert!(!over(41), "once");
-        // A read alone holds no move back: nothing to look at again.
+        // A read holds no move back, but the timer doesn't repeat it, whether
+        // it said nothing or only none of the windows.
+        let mute = paste(&d, "Mute", MUTE, false).await;
+        d.0.state.lock().told_nothing.clear();
+        for (id, served) in [(next, true), (mute, false)] {
+            let read = d.read_claude(Some(id), super::failover::Probing::Usage);
+            read.await.unwrap();
+            let left = untaught(&d, id);
+            assert_eq!((left.served, left.for_move), (served, false));
+            assert!(!over(9));
+            assert!(over(11));
+            assert!(!over(11), "once");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_printed_error_after_a_call_that_taught_nothing_waits_longer_each_time_and_wakes_desk() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let broken = paste(&d, "Broken", BROKEN, true).await;
+        let over = |after: i64| {
+            let at = chrono::Utc::now() + chrono::Duration::minutes(after);
+            Desk::waits_over(&mut d.0.state.lock(), at)
+        };
+        // It didn't answer Desk's check, and Desk looked again since.
+        untaught_as(&d, broken, |u| (u.hung, u.woken) = (1, true));
+        for (calls, wait) in [(1, 20), (2, 40)] {
+            wait_is_over(&d, broken);
+            let check = d.verify_for_desk(Engine::Claude, Some(broken));
+            assert!(check.await.is_err());
+            assert_eq!(probes_on(dir.path(), BROKEN), calls);
+            assert!(!over(wait - 1), "{wait}");
+            assert!(over(wait + 1), "{wait}");
+            assert!(!over(wait + 1), "once");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_wait_that_ended_with_nobody_there_wakes_desk_once_somebody_is_back() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        // Looked at when kicked, not by the timer.
+        o.read_usage_every = Some(Duration::from_secs(3600));
+        let (d, _) = reading_desk(pool, o).await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        // Each is read once as it is signed in.
+        until(|| {
+            let st = d.0.state.lock();
+            let read = |id| {
+                let raw = super::identities::Raw::Account(id);
+                st.told_nothing.contains_key(&raw)
+            };
+            [work, next].into_iter().all(read).then_some(())
+        })
+        .await;
+        drop(d.0.usage_reads.lock().await);
+        let sessions = two_idle(&d, dir.path()).await;
+        known_as_full(&d, work);
         untaught_as(&d, next, |u| {
-            (u.at, u.served, u.woken, u.for_move) = (chrono::Utc::now(), false, false, false);
+            (u.at, u.served, u.for_move, u.woken) = (chrono::Utc::now(), false, true, false);
+            u.until = u.at + chrono::Duration::minutes(10);
         });
-        assert!(!over(600));
+        // What that set going is done before moves are on, so that nothing but
+        // the wait's end can have Desk look.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d.0.state.lock().auto_switch = true;
+        let calls = probes_on(dir.path(), OTHER);
+        // Its wait ends with nobody there: no check, however often it looks.
+        wait_is_over(&d, next);
+        d.0.usage_kick.notify_one();
+        d.look_after_waits(chrono::Utc::now()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(probes_on(dir.path(), OTHER), calls);
+        assert!(!untaught(&d, next).woken, "kept for when somebody is back");
+        assert!(sessions.iter().all(|id| login_of(&d, *id) == Some(work)));
+        // Back: the loop looks by itself, and its one check moves them both.
+        d.attended(true);
+        for id in sessions {
+            until(|| (login_of(&d, id) == Some(next)).then_some(())).await;
+        }
+        assert_eq!(probes_on(dir.path(), OTHER), calls + 1);
     })
     .await;
 }
