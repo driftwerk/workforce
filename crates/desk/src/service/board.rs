@@ -1543,6 +1543,34 @@ impl Desk {
             .ok_or_else(|| DeskError::Invalid(format!("There's no {prefix}-{n}.")))
     }
 
+    /// How many tickets `key` names among the boards whose group `sees`
+    /// takes: two links can each hold an issue, and a board of Desk's own
+    /// can start its keys as a synced one does. [`Self::ticket_by_key_in`]
+    /// gives one of them, whichever.
+    pub async fn tickets_with_key(
+        &self,
+        key: &str,
+        sees: impl Fn(Option<&str>) -> bool,
+    ) -> Result<usize, DeskError> {
+        let mut found = 0;
+        if let Some(key) = crate::board_sync::parse_issue_key(key) {
+            let synced = self.0.store.tickets_by_issue_key(&key).await;
+            for t in synced.map_err(internal)? {
+                found += usize::from(sees(self.board_of(t.board).await?.group.as_deref()));
+            }
+        }
+        let Some((prefix, n)) = board::parse_key(key) else {
+            return Ok(found);
+        };
+        let own = self.0.store.board_by_prefix(&prefix).await;
+        let Some(b) = own.map_err(internal)?.filter(|b| sees(b.group.as_deref())) else {
+            return Ok(found);
+        };
+        let t = self.0.store.ticket_by_number(b.id, n).await;
+        let own = t.map_err(internal)?.is_some_and(|t| t.external.is_none());
+        Ok(found + usize::from(own))
+    }
+
     /// The synced ticket whose issue's key is `key` (`acme-482` as typed).
     pub(super) async fn synced_by_key(
         &self,

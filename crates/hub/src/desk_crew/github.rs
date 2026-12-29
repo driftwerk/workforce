@@ -56,6 +56,25 @@ pub(crate) const PROMISES: Reader = Reader::background("promises", SHARED_FOR);
 pub(crate) const GOALS: Reader = Reader::background("goals", std::time::Duration::ZERO);
 pub(crate) const BOSS: Reader = Reader::foreground("boss");
 
+/// How long a read of GitHub the person waits on for their answer may take:
+/// one request alone may take two minutes, and a pull request is several.
+pub(super) const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `read` of GitHub says, given up on after [`READ_WITHIN`]: for a
+/// check the person waits on, before anything is written.
+pub(super) async fn in_time<T>(
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(READ_WITHIN, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "GitHub couldn't be read just now: it didn't answer within {} s",
+                READ_WITHIN.as_secs()
+            ))
+        })
+}
+
 /// `reader` for a watch or promise asked for at `asked`: never given an
 /// answer kept from before then, so what GitHub said before it began never
 /// ends it.

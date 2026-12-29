@@ -1416,7 +1416,9 @@ fn signed_in(keys: impl IntoIterator<Item = String>, caller: &FloorCaller) -> Ha
 }
 
 /// What `caller` is shown of their plans: their logins here, this Mac's
-/// sign-ins (`mac`, on their own hub), and each reading of theirs.
+/// sign-ins (`mac`, on their own hub), and each reading of theirs as it was
+/// kept: the app tells a window reset since and compares readings across
+/// hubs by what each said.
 fn usage_of(
     readings: Vec<Reading>,
     held: &HashSet<PlanKind>,
@@ -2254,12 +2256,19 @@ mod tests {
         let mac = Reading {
             account: Some("3f1c".into()),
             plan: Some("max".into()),
-            windows: vec![Window {
-                used_percent: 62.0,
-                resets_at: Some(at),
-                minutes: 300,
-            }],
-            observed_at: at,
+            windows: vec![
+                Window {
+                    used_percent: 62.0,
+                    resets_at: Some(at + Duration::hours(3)),
+                    minutes: 300,
+                },
+                Window {
+                    used_percent: 90.0,
+                    resets_at: Some(at - Duration::hours(1)),
+                    minutes: 10_080,
+                },
+            ],
+            observed_at: at - Duration::days(1),
             ..reading(LoginRef::Mac)
         };
         let hub = Reading {
@@ -2300,8 +2309,11 @@ mod tests {
                 ],
                 "readings": [{
                     "kind": "claude", "where": "mac", "account": "3f1c", "login": null, "plan": "max",
-                    "windows": [{"usedPercent": 62.0, "resetsAt": "2026-10-29T16:42:00Z", "minutes": 300}],
-                    "observedAt": "2026-10-29T16:42:00Z"
+                    "windows": [
+                        {"usedPercent": 62.0, "resetsAt": "2026-10-29T19:42:00Z", "minutes": 300},
+                        {"usedPercent": 90.0, "resetsAt": "2026-10-29T15:42:00Z", "minutes": 10_080}
+                    ],
+                    "observedAt": "2026-10-28T16:42:00Z"
                 }, {
                     // The hub's own login, by its key: one card a login.
                     "kind": "claude", "where": "hub", "account": null, "login": "a659", "plan": null,

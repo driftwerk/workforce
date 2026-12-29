@@ -3,8 +3,16 @@
 //! the person's computer does; one that may not waits for a turn of its own,
 //! which is what holds the agent to what that phone may have done. The
 //! messages waiting on a DM each get their turn in the order they came, and
-//! one sent again while it waits is the same message. Whether the phone
-//! still reaches the agent is looked at again as each turn is about to begin.
+//! one sent again while it waits is the same message.
+//!
+//! Whether the phone still reaches the agent is looked at again. For a
+//! message with a turn of its own: as that turn is about to begin, once more
+//! when it has the DM, and last just before the message is kept there. For
+//! one offered to the turn running: as it is offered, and each time that
+//! turn's run is about to take it in or, the run having ended without an
+//! answer, just before it is kept ([`super::phone_intake`]). A message that
+//! turn didn't have is looked at again here once the turn is over: it is
+//! said in a turn of its own, or its sender is told why not.
 //!
 //! What waits is kept in this process alone: its sender is told it isn't
 //! kept yet, and sends it again until it is.
@@ -13,11 +21,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use eyre::Result;
+use futures::FutureExt;
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::SessionStore;
-use workforce_desk::phone::{self, speaking};
+use workforce_desk::phone::{self, speaking, Allowed};
 
 use super::deliver::{theirs_mark, told_when_asked};
 use super::CrewHub;
@@ -26,6 +35,7 @@ use crate::hub_core::live_turns::TurnBusy;
 use crate::live_turns::Unfreed;
 use crate::serve::{chat_turn, AgentService};
 use crate::shutdown::Settling;
+use crate::turn_loop::kept_if::Look;
 
 /// The most messages one DM has waiting.
 const WAITING_MAX: usize = 20;
@@ -277,15 +287,39 @@ impl CrewHub {
     /// run things: whether that turn has it. An error, [`Unreached`], when
     /// the agent doesn't take the phone's messages now.
     async fn phone_steers(&self, message: &Message<'_>) -> Result<bool> {
-        let holds = crate::desk_phones::holds(&self.state);
-        let allowed = phone::allowed(&self.desk, message.phone, &holds)
-            .await
-            .map_err(Unreached::Refused)?;
-        Reach::new(&self.state, self, &allowed).talks_with(message.service.agent_id.as_str())?;
+        let allowed = self.phone_reaches(message.service, message.phone).await?;
         Ok(allowed.may_run
             && self
                 .offered(message.service, message.owner, message.mark, message.text)
                 .await)
+    }
+
+    /// What `phone` may do, read now, when the agent of `service` takes its
+    /// messages; else why not.
+    pub(crate) async fn phone_reaches(
+        &self,
+        service: &AgentService,
+        phone: Uuid,
+    ) -> Result<Allowed, Unreached> {
+        let holds = crate::desk_phones::holds(&self.state);
+        let allowed = phone::allowed(&self.desk, phone, &holds)
+            .await
+            .map_err(Unreached::Refused)?;
+        Reach::new(&self.state, self, &allowed).talks_with(service.agent_id.as_str())?;
+        Ok(allowed)
+    }
+
+    /// [`Self::phone_reaches`] as the look a turn's message is kept by.
+    pub(super) fn phone_look(&self, service: &Arc<AgentService>, phone: Uuid) -> Look {
+        let (crew, service) = (self.me(), Arc::clone(service));
+        Arc::new(move || {
+            let (crew, service) = (Arc::clone(&crew), Arc::clone(&service));
+            async move {
+                crew.phone_reaches(&service, phone).await?;
+                Ok(())
+            }
+            .boxed()
+        })
     }
 }
 

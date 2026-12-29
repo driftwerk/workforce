@@ -181,13 +181,31 @@ pub(super) fn caller_owner(
     }
 }
 
+/// How long a pull request's read waits on one connection to say whether it
+/// reaches the repository, before it asks the next ([`reaching`]): the
+/// person may be waiting on it, and one host may hang.
+const LOOKUP_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Resolve the GitHub client for a given input: an explicit `workspace`,
 /// else an `owner` that is a workspace's name, else for a repository the
-/// connection whose key reaches it ([`reaching`]), else the default.
+/// connection whose key reaches it ([`reaching`]), else the default. Each
+/// connection is waited on for its answer, so a write never goes out
+/// through another because its own is slow.
 pub(super) async fn resolve_client(
     instances: &LiveInstances<GithubClient>,
     default_workspace: &str,
     input: &serde_json::Value,
+) -> eyre::Result<Arc<GithubClient>> {
+    resolve_client_within(instances, default_workspace, input, None).await
+}
+
+/// [`resolve_client`], each connection asked whether it reaches the
+/// repository put off after `within`, when given: for a read alone.
+async fn resolve_client_within(
+    instances: &LiveInstances<GithubClient>,
+    default_workspace: &str,
+    input: &serde_json::Value,
+    within: Option<std::time::Duration>,
 ) -> eyre::Result<Arc<GithubClient>> {
     let (clients, default_workspace) = instances.for_caller_or(default_workspace);
     let (clients, default_workspace) = (&*clients, default_workspace.as_str());
@@ -217,7 +235,8 @@ pub(super) async fn resolve_client(
     let name = pick(requested).map_err(|d| eyre::eyre!("{}", d.message))?;
     let name = match (requested, owner, input["repo"].as_str()) {
         (None, Some(owner), Some(repo)) => {
-            reaching(clients, name, owner, repo, |n| pick(Some(n)).is_ok()).await
+            let may_use = |n: &str| pick(Some(n)).is_ok();
+            reaching(clients, name, owner, repo, within, may_use).await
         }
         _ => name,
     };
@@ -230,13 +249,16 @@ pub(super) async fn resolve_client(
 /// when its key does, else the first of the others the call may use (by
 /// name) whose key does, as GitHub last said of each key; `default` when
 /// none does, so GitHub's own answer says why. A key GitHub couldn't say
-/// of (a rate limit, the network) is passed over. With no other, nothing
-/// is asked.
+/// of (a rate limit, the network) is passed over. One that hasn't answered
+/// `within`, when given, is put off: asked again, for as long as it takes,
+/// only when no other reaches it, so a slow one is never taken for one that
+/// doesn't. With no other, nothing is asked.
 async fn reaching(
     clients: &std::collections::HashMap<String, Arc<GithubClient>>,
     default: String,
     owner: &str,
     repo: &str,
+    within: Option<std::time::Duration>,
     may_use: impl Fn(&str) -> bool,
 ) -> String {
     let mut others: Vec<&String> = clients
@@ -247,16 +269,36 @@ async fn reaching(
         return default;
     }
     others.sort();
+    let does = |name: &str, said: Result<bool>| {
+        said.unwrap_or_else(|e| {
+            debug!(connection = %name, error = %format!("{e:#}"), "GitHub couldn't say whether a connection reaches a repository");
+            false
+        })
+    };
+    let mut put_off = Vec::new();
     for name in std::iter::once(&default).chain(others) {
         let Some(client) = clients.get(name) else {
             continue;
         };
-        match client.reaches(owner, repo).await {
-            Ok(true) => return name.clone(),
-            Ok(false) => {}
-            Err(e) => {
-                debug!(connection = %name, error = %format!("{e:#}"), "GitHub couldn't say whether a connection reaches a repository")
-            }
+        let asked = client.reaches(owner, repo);
+        let said = match within {
+            None => asked.await,
+            Some(within) => match tokio::time::timeout(within, asked).await {
+                Ok(said) => said,
+                Err(_) => {
+                    debug!(connection = %name, "a connection was slow to say whether it reaches a repository: the next is asked");
+                    put_off.push((name, client));
+                    continue;
+                }
+            },
+        };
+        if does(name, said) {
+            return name.clone();
+        }
+    }
+    for (name, client) in put_off {
+        if does(name, client.reaches(owner, repo).await) {
+            return name.clone();
         }
     }
     default
@@ -1192,7 +1234,13 @@ impl Tool for GithubGetPullTool {
             Ok(o) => o,
             Err(e) => return Ok(ToolResult::failure(e, start.elapsed().as_millis() as u64)),
         };
-        let client = match resolve_client(&self.clients, &self.default_workspace, &input).await {
+        let resolved = resolve_client_within(
+            &self.clients,
+            &self.default_workspace,
+            &input,
+            Some(LOOKUP_WITHIN),
+        );
+        let client = match resolved.await {
             Ok(c) => c,
             Err(e) => {
                 return Ok(ToolResult::failure(
@@ -6531,6 +6579,107 @@ mod tests {
             .await;
         let out = two(&server, "unsaid-first", "unsaid-second")
             .execute(serde_json::json!({"owner": "acme", "repo": "app"}))
+            .await
+            .unwrap();
+        assert!(out.success, "{:?}", out.error);
+    }
+
+    /// `server` says to the key `token` that it reaches acme/app (`status`
+    /// 200) or doesn't, after `delay`.
+    async fn says_after(server: &MockServer, token: &str, status: u16, delay: std::time::Duration) {
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(serde_json::json!({"message": "Not Found"}))
+                    .set_delay(delay),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// `server` has acme/app#5 for the key `token` alone.
+    async fn has_pull(server: &MockServer, token: &str) {
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/5"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": 5, "title": "Faster builds", "state": "open"
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// acme/app#5, read with `first` as the default connection's key and
+    /// `second` as the other's.
+    async fn pull_read(server: &MockServer, first: &str, second: &str) -> ToolResult {
+        GithubGetPullTool::new(two(server, first, second).clients, default_ws(), None)
+            .execute(serde_json::json!({"owner": "acme", "repo": "app", "number": 5}))
+            .await
+            .unwrap()
+    }
+
+    /// A connection that never says whether it reaches the repository holds
+    /// a pull request's read up only a moment: the next is asked, within
+    /// the 10 s a read the person waits on is given.
+    #[tokio::test]
+    async fn a_pull_request_is_read_past_a_connection_that_never_answers() {
+        use std::time::Duration;
+        let server = MockServer::start().await;
+        says_after(&server, "hung-first", 200, Duration::from_secs(600)).await;
+        says_after(&server, "hung-second", 200, Duration::ZERO).await;
+        has_pull(&server, "hung-second").await;
+        let read = pull_read(&server, "hung-first", "hung-second");
+        let out = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("read though the first never answers");
+        assert!(out.success, "{:?}", out.error);
+        assert_eq!(out.output["number"], 5);
+    }
+
+    /// A slow connection is put off, never ruled out: when it alone reaches
+    /// the repository, the pull request is read with it, not said to be
+    /// missing by the default.
+    #[tokio::test]
+    async fn a_slow_connection_that_alone_reaches_the_repository_is_still_used() {
+        use std::time::Duration;
+        let server = MockServer::start().await;
+        says_after(&server, "slow-not-first", 404, Duration::ZERO).await;
+        let slow = LOOKUP_WITHIN + Duration::from_secs(1);
+        says_after(&server, "slow-second", 200, slow).await;
+        has_pull(&server, "slow-second").await;
+        let out = pull_read(&server, "slow-not-first", "slow-second").await;
+        assert!(out.success, "{:?}", out.error);
+        assert_eq!(out.output["number"], 5);
+    }
+
+    /// A write waits for its slow default, and never goes out through
+    /// another connection that answers sooner.
+    #[tokio::test]
+    async fn a_write_waits_for_its_slow_default_connection() {
+        use std::time::Duration;
+        let server = MockServer::start().await;
+        let slow = LOOKUP_WITHIN + Duration::from_secs(1);
+        says_after(&server, "write-first", 200, slow).await;
+        says_after(&server, "write-second", 200, Duration::ZERO).await;
+        for (token, times) in [("write-first", 1), ("write-second", 0)] {
+            Mock::given(method("POST"))
+                .and(path("/repos/acme/app/issues/5/comments"))
+                .and(header("authorization", format!("Bearer {token}").as_str()))
+                .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": 1
+                })))
+                .expect(times)
+                .mount(&server)
+                .await;
+        }
+        let clients = two(&server, "write-first", "write-second").clients;
+        let out = GithubIssueCommentTool::new(clients, default_ws(), None)
+            .execute(serde_json::json!({
+                "owner": "acme", "repo": "app", "number": 5, "body": "Done."
+            }))
             .await
             .unwrap();
         assert!(out.success, "{:?}", out.error);

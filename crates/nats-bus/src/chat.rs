@@ -193,7 +193,12 @@ pub enum ChatProgress {
         options: workforce_core::policy::PermissionPromptOptions,
     },
     /// An error occurred.
-    Error { message: String },
+    Error {
+        message: String,
+        /// The id of the person's message it is about, when it is about one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<String>,
+    },
     /// The model call was rate-limited; the turn retries after a wait. Sent
     /// for Desk turns only, as every variant below is.
     RateLimited { wait_secs: u64, attempt: u32 },
