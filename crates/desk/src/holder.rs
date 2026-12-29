@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -228,6 +228,8 @@ struct HolderState {
     token: String,
     ptys: Mutex<HashMap<Uuid, Entry>>,
     starting: Mutex<HashSet<Uuid>>,
+    /// Starts no more terminals.
+    stopping: AtomicBool,
 }
 
 impl HolderState {
@@ -236,6 +238,7 @@ impl HolderState {
             token: token.to_string(),
             ptys: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
+            stopping: AtomicBool::new(false),
         })
     }
 }
@@ -308,12 +311,7 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
             },
         }
     }
-    let ptys: Vec<_> = state
-        .ptys
-        .lock()
-        .drain()
-        .filter_map(|(_, e)| e.live().cloned())
-        .collect();
+    let ptys = stop_starting(&state).await;
     tracing::info!(
         count = ptys.len(),
         "PTY holder stopping; ending its terminals"
@@ -327,6 +325,27 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(pid_file);
     Ok(())
+}
+
+/// Starts no more terminals, and takes out every one still running once no
+/// start is under way: one that was gets in after the holder first looks.
+async fn stop_starting(state: &HolderState) -> Vec<Arc<Pty>> {
+    state.stopping.store(true, Ordering::SeqCst);
+    let mut ptys = Vec::new();
+    loop {
+        let idle = state.starting.lock().is_empty();
+        ptys.extend(
+            state
+                .ptys
+                .lock()
+                .drain()
+                .filter_map(|(_, e)| e.live().cloned()),
+        );
+        if idle {
+            return ptys;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// An exclusive lock on `<socket>.lock`; `None` when another process has it.
@@ -580,7 +599,11 @@ struct Starting<'a> {
 impl<'a> Starting<'a> {
     fn reserve(state: &'a HolderState, id: Uuid) -> Result<Self> {
         let ptys = state.ptys.lock();
-        if ptys.contains_key(&id) || !state.starting.lock().insert(id) {
+        let mut starting = state.starting.lock();
+        if state.stopping.load(Ordering::SeqCst) {
+            eyre::bail!("the PTY holder is stopping");
+        }
+        if ptys.contains_key(&id) || !starting.insert(id) {
             eyre::bail!("there is already a terminal {id}");
         }
         Ok(Self { state, id })
@@ -1110,6 +1133,64 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_start_of_one_id_is_refused() {
+        let state = HolderState::new(TOKEN);
+        let id = Uuid::new_v4();
+        let start = || spawn(&state, id, &sh("sleep 30"), 80, 24, 10, json!({}));
+        let (first, second) = (start(), start());
+        assert!(first.is_ok());
+        let error = second.unwrap_err().to_string();
+        assert!(error.contains("already a terminal"), "{error}");
+        pty_of(&state, id).unwrap().kill();
+    }
+
+    #[tokio::test]
+    async fn a_stopping_holder_ends_a_terminal_whose_start_was_under_way() {
+        let state = HolderState::new(TOKEN);
+        let id = Uuid::new_v4();
+        let under_way = Starting::reserve(&state, id).unwrap();
+        let stopping = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { stop_starting(&state).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!stopping.is_finished(), "it didn't wait for the start");
+        let refused = spawn(
+            &state,
+            Uuid::new_v4(),
+            &sh("sleep 30"),
+            80,
+            24,
+            10,
+            json!({}),
+        );
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("stopping"), "{error}");
+        let (pty, _exit) = Pty::spawn(&sh("sleep 30"), 80, 24, 10).unwrap();
+        let pty = Arc::new(pty);
+        state.ptys.lock().insert(
+            id,
+            Entry {
+                pid: pty.pid(),
+                meta: json!({}),
+                exit: watch::channel(None).1,
+                kept: Kept::Live {
+                    pty: Arc::clone(&pty),
+                    seen: false,
+                },
+            },
+        );
+        drop(under_way);
+        let taken = tokio::time::timeout(WITHIN, stopping)
+            .await
+            .unwrap()
+            .unwrap();
+        pty.kill();
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &pty));
+    }
+
+    #[tokio::test]
     async fn frames_round_trip_and_bad_ones_are_refused() {
         let frame = encode(&Msg::Output { id: Uuid::nil() }, b"\x1b[31mhi");
         let mut r = &frame[..];
@@ -1629,7 +1710,9 @@ pub(crate) mod tests {
         drop(pty);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let left = runs(job);
-        end(job);
+        if left {
+            end(job);
+        }
         cancel.cancel();
         assert!(left, "its job was ended");
     }

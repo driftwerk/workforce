@@ -995,7 +995,8 @@ impl Shell {
 }
 
 /// The master of a terminal's PTY and its writer's queue: closed, the writer
-/// with them, once its process is reaped, however long the [`Pty`] is kept.
+/// with them, soon after its process is reaped (once its output is in, or
+/// two seconds on), however long the [`Pty`] is kept.
 /// The reader keeps a descriptor of its own until the PTY's last other end
 /// closes, which a job its shell left can put off.
 struct Tty {
@@ -1286,10 +1287,11 @@ pub(crate) mod tests {
 
     /// What `f` comes to once it comes to something, asked every 20 ms for
     /// up to `within`.
-    pub(crate) async fn eventually<T, F: std::future::Future<Output = Option<T>>>(
-        within: Duration,
-        mut f: impl FnMut() -> F,
-    ) -> Option<T> {
+    pub(crate) async fn eventually<T, F, Fut>(within: Duration, mut f: F) -> Option<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<T>>,
+    {
         let until = Instant::now() + within;
         loop {
             if let Some(found) = f().await {
@@ -1346,7 +1348,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn end(pid: u32) {
-        // SAFETY: a process this test started and saw still running.
+        // SAFETY: a process this test started, still running or not yet
+        // reaped, so its number is still its own.
         unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGKILL) };
     }
 
@@ -1360,14 +1363,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn wait_for(pty: &Pty, needle: &str) -> String {
-        for _ in 0..100 {
+        eventually(WITHIN, || async {
             let text = pty.text();
-            if text.contains(needle) {
-                return text;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("terminal never showed {needle:?}");
+            text.contains(needle).then_some(text)
+        })
+        .await
+        .unwrap_or_else(|| panic!("terminal never showed {needle:?}"))
     }
 
     /// Output frames until `needle` shows up in them.
