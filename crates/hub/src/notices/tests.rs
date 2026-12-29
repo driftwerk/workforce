@@ -598,6 +598,41 @@ async fn a_merge_moves_a_persons_notifications_and_a_delete_forgets_them() {
     .await;
 }
 
+/// DW-1311: what works on all there is at once isn't held to the limit a
+/// boss's turn needs of the rest.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn pruning_merging_and_forgetting_outlast_the_statement_limit() {
+    let within = std::time::Duration::from_millis(500);
+    workforce_postgres::test_support::with_test_pool(
+        |config| postgres::PostgresNotices::build_pool_within(config, within),
+        |pool| async move {
+            let store = postgres::PostgresNotices::with_pool(pool.clone())
+                .await
+                .unwrap();
+            let sent = new("old", "sage", "a", Importance::Normal);
+            taken(store.admit(&sent, LIMITS).await.unwrap());
+            pool.get()
+                .await
+                .unwrap()
+                .batch_execute(
+                    "CREATE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+                     CREATE TRIGGER slow AFTER UPDATE OR DELETE ON notices.notices \
+                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow()",
+                )
+                .await
+                .unwrap();
+            assert_eq!(store.prune(Utc::now()).await.unwrap(), 0);
+            store.reassign("old", "new").await.unwrap();
+            assert_eq!(store.held("new").await.unwrap(), 1);
+            store.forget("new").await.unwrap();
+            assert_eq!(store.held("new").await.unwrap(), 0);
+        },
+    )
+    .await;
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn two_replicas_sending_one_key_at_once_notify_once_and_keep_the_limit() {

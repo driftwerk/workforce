@@ -2,6 +2,8 @@
 //! taken under a transaction lock on its person and agent, so its key and
 //! the hourly limit hold across every replica.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
@@ -33,6 +35,12 @@ impl MigrationRun for Migrations {
 }
 
 const SEARCH_PATH: &str = "SET search_path TO notices, public";
+
+/// How long one statement of the store's may take, a wait for a lock
+/// included: a boss's every turn reads its open promises, its conversation
+/// held meanwhile. What works on all there is at once has no limit
+/// ([`workforce_postgres::UNLIMITED`]).
+const STATEMENT_WITHIN: Duration = Duration::from_secs(30);
 
 const COLUMNS: &str = "id, owner, agent_id, kind, title, body, open, importance, held, state, \
      acted_at, acted_on, session_id, message_id, created_at, removed_at, item";
@@ -169,7 +177,16 @@ impl PostgresNotices {
     pub const SCHEMA: &'static str = "notices";
 
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
-        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+        Self::build_pool_within(config, STATEMENT_WITHIN)
+    }
+
+    /// [`Self::build_pool`], each statement held to `within`.
+    pub(crate) fn build_pool_within(
+        config: &PostgresConfig,
+        within: Duration,
+    ) -> Result<PostgresPool, PostgresError> {
+        let limit = workforce_postgres::statement_limit(within);
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH, &limit])
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
@@ -562,6 +579,7 @@ impl NoticeStore for PostgresNotices {
     async fn prune(&self, now: DateTime<Utc>) -> Result<u64> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         tx.execute("DELETE FROM notice_keys WHERE until <= $1", &[&now])
             .await?;
         let gone = tx
@@ -617,6 +635,7 @@ impl NoticeStore for PostgresNotices {
     async fn reassign(&self, from: &str, into: &str) -> Result<Vec<String>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         tx.execute(
             "UPDATE notices SET owner = $2 WHERE owner = $1",
             &[&from, &into],
@@ -664,6 +683,7 @@ impl NoticeStore for PostgresNotices {
     async fn forget(&self, owner: &str) -> Result<()> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         for table in ["notices", "notice_keys", "notice_prefs", "promises"] {
             tx.execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&owner])
                 .await?;

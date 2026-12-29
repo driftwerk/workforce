@@ -4310,6 +4310,63 @@ mod hangs {
         .await;
     }
 
+    /// A turn goes on without its open promises while they can't be read,
+    /// and has them again once they can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notices_store_hanging_leaves_a_turn_its_promises_as_they_were() {
+        use crate::notices::postgres::PostgresNotices;
+        use crate::notices::{promises::Condition, Limits, Made, NewPromise, NoticeStore};
+
+        with_test_database(|config| async move {
+            let pool = PostgresNotices::build_pool_within(&config, LIMIT).unwrap();
+            let notices = PostgresNotices::with_pool(pool).await.unwrap();
+            let other = PostgresPool::from_config(&config).unwrap();
+            let c = conversation(&MemoryBossStore::default()).await;
+            let made = notices
+                .make(
+                    &NewPromise {
+                        owner: c.key.person.clone(),
+                        agent_id: c.key.agent.clone(),
+                        title: "All merged".into(),
+                        body: "on main".into(),
+                        open: None,
+                        importance: workforce_core::desk::Importance::Normal,
+                        condition: Condition::Prs {
+                            repo: "acme/web".into(),
+                            numbers: vec![412],
+                        },
+                        target: None,
+                        at: Utc::now(),
+                        expires_at: Utc::now() + chrono::TimeDelta::hours(1),
+                    },
+                    1,
+                    Limits {
+                        per_hour: 1,
+                        important_per_hour: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(made, Made::New(_)));
+            let given = || {
+                let asked = promised(Some(&notices as &dyn NoticeStore), &c, chrono_tz::UTC);
+                tokio::time::timeout(FREED, asked)
+            };
+
+            let conn = other.get().await.unwrap();
+            let lock = "BEGIN; LOCK TABLE notices.promises IN ACCESS EXCLUSIVE MODE";
+            let hang = workforce_postgres::HeldTransaction::begin(conn, lock)
+                .await
+                .unwrap();
+            assert_eq!(given().await.expect("the turn goes on"), None);
+
+            hang.rollback().await.unwrap();
+            let again = given().await.unwrap().flatten().expect("it waits still");
+            assert!(again.contains("All merged"), "{again}");
+        })
+        .await;
+    }
+
     /// The store as the hub opens it.
     #[tokio::test]
     async fn the_boss_store_limits_its_statements() {
@@ -4410,6 +4467,18 @@ mod hangs {
             assert_eq!(there(), 1);
             say(false).await.unwrap();
             assert_eq!(there(), 1, "said once");
+        })
+        .await;
+    }
+
+    /// The notices store as the hub opens it.
+    #[tokio::test]
+    async fn the_notices_store_limits_its_statements() {
+        with_test_database(|config| async move {
+            let pool = crate::notices::postgres::PostgresNotices::build_pool(&config).unwrap();
+            let conn = pool.get().await.unwrap();
+            let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), "30s");
         })
         .await;
     }
