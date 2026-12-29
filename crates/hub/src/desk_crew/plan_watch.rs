@@ -54,10 +54,10 @@ use workforce_common::oversight::{Level, Oversight, Scope};
 use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::PartyKind;
-use workforce_desk::hold_store::Hold;
+use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::merging::{self, Merging, HOLD_STANDS};
 use workforce_desk::model::{Origin, SessionState};
-use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind};
+use workforce_desk::open_item::{ClosedBy, NewItem, OpenKind, OpenState};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::PlanState;
 use workforce_desk::{DeskError, PlanDetail, PlanTicketView};
@@ -1846,15 +1846,16 @@ impl CrewHub {
         }
     }
 
-    /// One look at every hold kept. One whose directive still stands is
-    /// kept, its session closed or gone too: it can be resumed, or brought
-    /// back. One whose directive was withdrawn is over: its session is told
-    /// ([`Self::hold_over_said`]), or after a few tries its boss, or the
-    /// person, is ([`Self::hold_untold`]); then its question is closed and
-    /// it is dropped, in that order: what fails is tried again by a later
-    /// look while the hold is kept. Nothing is said to a session that closed
-    /// or is gone, nor when the person had answered it: what that means is
-    /// its boss's to say.
+    /// One look at every hold kept. One whose directive still stands is kept,
+    /// its session closed or gone too: it can be resumed, or brought back, and
+    /// what nothing asks the person of any more is said
+    /// ([`Self::hold_unasked`]). One whose directive was withdrawn is over:
+    /// its session is told ([`Self::hold_over_said`]), or after a few tries
+    /// its boss, or the person, is ([`Self::hold_untold`]); then its question
+    /// is closed and it is dropped, in that order: what fails is tried again
+    /// by a later look while the hold is kept. Nothing is said to a session
+    /// that closed or is gone, nor when the person had answered it: what that
+    /// means is its boss's to say.
     pub(super) async fn sweep_holds(&self) {
         let store = self.desk.store();
         let holds = match store.holds().await {
@@ -1867,8 +1868,13 @@ impl CrewHub {
         for h in holds {
             // First: closed below, a question the person's answer ends the
             // hold with reads as answered.
-            if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
-                continue;
+            match store.hold_withdrawn(&h).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.hold_unasked(&h).await;
+                    continue;
+                }
+                Err(_) => continue,
             }
             let open = match self.desk.view(h.session) {
                 Ok(v) => v.state != SessionState::Closed,
@@ -1921,6 +1927,43 @@ impl CrewHub {
         }
     }
 
+    /// Says once a hub run that `h`, which only the person's answer ends,
+    /// stands with its question closed unanswered (its session was closed,
+    /// and is open again): nothing asks them any more. To its boss, or the
+    /// person, as [`Self::hold_untold`]; its question isn't opened again.
+    async fn hold_unasked(&self, h: &Hold) {
+        if h.until != Until::PersonAnswers || !self.is_open(h.session) {
+            return;
+        }
+        let store = self.desk.store();
+        match store.open_item(h.question).await {
+            Ok(q) if q.as_ref().is_none_or(|q| q.state == OpenState::Closed) => {}
+            _ => return,
+        }
+        // After it is known closed: answered, it is its boss's to say.
+        if !matches!(store.hold_answered(h).await, Ok(false)) {
+            return;
+        }
+        let key = format!("unasked:{}", h.question);
+        if !self.plan_watch.lock().done.insert(key.clone()) {
+            return;
+        }
+        let text = format!(
+            "{} is still on hold until the person answers, but the question it waits on closed with no answer, so nothing asks them now",
+            self.session_name(h.session)
+        );
+        let to_boss = format!(
+            "{text}: ask them again with crew.ask_person about that session, then send its hold again with crew.nudge (directive_id {}, until person_answers).",
+            h.directive_id
+        );
+        let to_person = format!(
+            "{text}. Have your boss ask you again, or withdraw the directive it is held for."
+        );
+        if !self.of_hold(h, &key, to_boss, &to_person).await {
+            self.plan_watch.lock().done.remove(&key);
+        }
+    }
+
     /// Tells `h`'s session, as the boss that runs it now, that `h` is over,
     /// its directive withdrawn, with what it may do with its pull request
     /// now ([`Self::wait_over`]). One no boss runs is the person's, and is
@@ -1955,29 +1998,36 @@ impl CrewHub {
         .await
     }
 
-    /// Leaves it to the boss that runs `h`'s session to tell it that `h` is
-    /// over, as Desk couldn't (`untold`); to the person when that boss runs
-    /// as one conversation, which is never woken, or isn't on here: then by
-    /// the one that is for its group, or the main boss when none is, so that
-    /// it is posted. Whether it was left to either.
+    /// Leaves it to the boss that runs `h`'s session, or to the person
+    /// ([`Self::of_hold`]), to tell it that `h` is over, as Desk couldn't
+    /// (`untold`). Whether it was left to either.
     pub(super) async fn hold_untold(&self, h: &Hold, untold: &str) -> bool {
-        let boss = self
-            .desk
-            .charge_of(h.session)
-            .filter(|c| c.live())
-            .map_or_else(|| h.boss.clone(), |c| c.boss);
         let name = self.session_name(h.session);
         let text = format!(
             "The hold on {name} is over, as the directive it was for was withdrawn, and Desk couldn't tell it ({untold})"
         );
         let key = format!("unheld:{}:{}", h.session, h.directive_id);
+        let to_boss = format!("{text}: tell it with crew.nudge.");
+        let to_person = format!("{text}. Tell {name} it may go on, within your rules on merging.");
+        self.of_hold(h, &key, to_boss, &to_person).await
+    }
+
+    /// Says what `h` needs done, known by `key`, to the boss that runs its
+    /// session; to the person when that boss runs as one conversation, which
+    /// is never woken, or isn't on here: then by the one that is for its
+    /// group, or the main boss when none is, so that it is posted. Whether it
+    /// was said to either.
+    async fn of_hold(&self, h: &Hold, key: &str, to_boss: String, to_person: &str) -> bool {
+        let boss = self
+            .desk
+            .charge_of(h.session)
+            .filter(|c| c.live())
+            .map_or_else(|| h.boss.clone(), |c| c.boss);
         let here = self.overseer_named(&boss).is_some();
         if here && self.runs_classic(&boss) {
-            let line = format!("{text}: tell it with crew.nudge.");
-            self.wake_about(&boss, h.session, key, line);
+            self.wake_about(&boss, h.session, key.to_string(), to_boss);
             return true;
         }
-        let text = format!("{text}. Tell {name} it may go on, within your rules on merging.");
         let by = match here {
             true => boss,
             false => self
@@ -1985,7 +2035,8 @@ impl CrewHub {
                 .or_else(|| self.overseer_for(&Scope::Ungrouped))
                 .map_or_else(|| h.boss.clone(), |(s, _)| s.agent_id.as_str().to_string()),
         };
-        self.persons_to_tell(&by, h.session, key, &text).await
+        self.persons_to_tell(&by, h.session, key.to_string(), to_person)
+            .await
     }
 
     /// Closes review session `r` of `pr` at `head`, its review done, as

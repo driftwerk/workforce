@@ -1674,7 +1674,8 @@ async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_ov
 
 /// VEL-88: a session held until the person answers is still held once it
 /// was closed and resumed: closing it answered nothing, though its question
-/// closed with it. It ends as any does, its directive withdrawn.
+/// closed with it. Its boss is told once that nothing asks them now. It ends
+/// as any does, its directive withdrawn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1682,7 +1683,7 @@ async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
-        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh.server).await;
         let web = implementing(&d, &overseer, &base).await;
         turn_ends(&d, &base, &web, "Opened #7.").await;
         let h = held_on(&d, web.id, "desk", Until::PersonAnswers).await;
@@ -1699,6 +1700,8 @@ async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume
         crew.sweep_holds().await;
         let kept = async || d.store().hold_of(web.id).await.unwrap();
         assert_eq!(kept().await.as_ref(), Some(&h), "closed");
+        let unasked = "closed with no answer, so nothing asks them now";
+        assert_eq!(asked_with(&llm, &[unasked]).await, 0, "it isn't open");
 
         eventually("it resumed", async || {
             d.resume(web.id, None, Some(By::you())).await.ok()
@@ -1707,6 +1710,12 @@ async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume
         crew.sweep_holds().await;
         assert_eq!(kept().await.as_ref(), Some(&h), "resumed");
         assert_eq!(d.merging(web.id, "desk").await, Merging::Held);
+        // Nothing asks the person any more: its boss is told, once.
+        boss_told(&llm, unasked).await;
+        past_its_tries(&crew).await;
+        assert_eq!(asked_with(&llm, &[unasked]).await, 1, "once");
+        let asked = d.store().open_item(h.question).await.unwrap().unwrap();
+        assert_eq!(asked.state, OpenState::Closed, "not opened again");
 
         withdrawn(&d, &h).await;
         hold_dropped(&d, &h).await;
