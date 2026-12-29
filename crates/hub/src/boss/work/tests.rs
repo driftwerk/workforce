@@ -1613,6 +1613,7 @@ pub(super) async fn a_request_answered_at_a_partial_end_is_owed_its_last_outcome
     hears(store.as_ref(), &first, &c, &end, "t:1").await;
     waits::reply_told(
         store.as_ref(),
+        &c,
         &first,
         &[ask.id],
         "The first build finished green.",
@@ -1758,6 +1759,7 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
     hears(store.as_ref(), &first, &c, &end, "t:1").await;
     waits::reply_told(
         store.as_ref(),
+        &c,
         &first,
         &[both.id],
         "The first build finished green.",
@@ -2063,6 +2065,7 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
     hears(store.as_ref(), &heard, &watch, &end, "w:1").await;
     waits::reply_told(
         store.as_ref(),
+        &watch,
         &heard,
         &[ask.id],
         "The nightly build is green.",
@@ -2135,59 +2138,73 @@ async fn carried_on(store: &dyn BossStore, c: &Conversation, asks: &[Uuid]) -> V
         .collect()
 }
 
-/// Main telling the person of a session's ended work, naming no request,
-/// is no reply on one of that work's a helper holds, or one of words said
-/// to another: neither is replied to nor closed, and each comes back for
-/// main to name.
+/// Main telling the person of a session's ended work, or replying to the
+/// request it came back with, naming none, is no reply on one of that
+/// work's a helper holds, or one of words said to another: neither is
+/// replied to nor closed, and each comes back for main to name.
 pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
     store: Arc<dyn BossStore>,
 ) {
     use crate::boss::closing::BossTurn;
     let c = conversation(store.as_ref()).await;
-    let held = asked(store.as_ref(), &c, "m1", "is the nightly build green?").await;
-    let words = NewNotice {
-        conversation: Uuid::new_v4(),
-        kind: NoticeKind::Person,
-        source: "desk".into(),
-        about: None,
-        dedupe: "dm:m2".into(),
-        text: "and the docs build?".into(),
-        at: Utc::now().trunc_subsecs(6),
-        digest: None,
-    };
-    let left = asks::asked(words.conversation, c.id, &words, Utc::now()).unwrap();
-    let left = store.add_item(&left).await.unwrap();
-    for (ask, give) in [(held.id, "t:1"), (left.id, "t:2")] {
+    let cases = [(true, false), (false, false), (true, true), (false, true)];
+    for (n, (held, replies)) in cases.into_iter().enumerate() {
+        let ask = match held {
+            true => asked(store.as_ref(), &c, &format!("m{n}"), "is the build green?").await,
+            false => {
+                let words = NewNotice {
+                    conversation: Uuid::new_v4(),
+                    kind: NoticeKind::Person,
+                    source: "desk".into(),
+                    about: None,
+                    dedupe: format!("dm:m{n}"),
+                    text: "and the docs build?".into(),
+                    at: Utc::now().trunc_subsecs(6),
+                    digest: None,
+                };
+                let left = asks::asked(words.conversation, c.id, &words, Utc::now()).unwrap();
+                store.add_item(&left).await.unwrap()
+            }
+        }
+        .id;
         let session = Uuid::new_v4().to_string();
         let given = carried_on(store.as_ref(), &c, &[ask]).await;
-        let turn = BossTurn::new(give.into(), &given);
+        let turn = BossTurn::new(format!("t:{n}"), &given);
         let (kept, at, going) = (Arc::clone(&store), c.clone(), session.clone());
         in_turn(&turn, async move {
             waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
         })
         .await;
         assert!(waits::work_waited(&store.item(ask).await.unwrap().unwrap()));
-        if ask == held.id {
+        if held {
             let helper = store
-                .ensure_helper(Uuid::new_v4(), &c, ask, "row-1")
+                .ensure_helper(Uuid::new_v4(), &c, ask, &format!("row-{n}"))
                 .await
                 .unwrap();
             assert!(store.hand(ask, helper.id).await.unwrap());
         }
 
         let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
-        let heard = BossTurn::new(format!("{give}:heard"), &[]);
-        hears(store.as_ref(), &heard, &c, &end, &format!("{give}:heard")).await;
-        let (kept, at, about) = (Arc::clone(&store), c.clone(), format!("session:{session}"));
-        in_turn(&heard, async move {
-            tells_about(&kept, &at, "The build finished green.", &about).await;
-        })
-        .await;
-        assert!(settled(store.as_ref(), &heard).await.is_empty());
+        let give = format!("t:{n}:heard");
+        let heard = BossTurn::new(give.clone(), &[]);
+        hears(store.as_ref(), &heard, &c, &end, &give).await;
+        let said = "The build finished green.";
+        match replies {
+            true => waits::reply_told(store.as_ref(), &c, &heard, &[ask], said).await,
+            false => {
+                let (kept, at, about) =
+                    (Arc::clone(&store), c.clone(), format!("session:{session}"));
+                in_turn(&heard, async move {
+                    tells_about(&kept, &at, said, &about).await;
+                })
+                .await;
+            }
+        }
+        assert!(settled(store.as_ref(), &heard).await.is_empty(), "case {n}");
         let back = store.item(ask).await.unwrap().unwrap();
         assert!(
             back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
-            "no reply on it: owed back to be named, {back:?}"
+            "no reply on it: owed back to be named, case {n}: {back:?}"
         );
     }
 }
@@ -4097,7 +4114,9 @@ mod table {
                     })
                     .await;
                 }
-                Reply(text) => waits::reply_told(store, &self.turn, &self.given, text).await,
+                Reply(text) => {
+                    waits::reply_told(store, &self.c, &self.turn, &self.given, text).await
+                }
                 End(s) => {
                     let end = self.ending(s).await;
                     let give = self.turn.id().to_string();

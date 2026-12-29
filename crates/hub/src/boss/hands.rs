@@ -1177,7 +1177,7 @@ async fn attempt(
                 still,
             ))
             .await;
-            super::reply::reply_told(store, turn, told.as_ref()).await;
+            super::reply::reply_told(store, c, turn, told.as_ref()).await;
             (
                 Ended::Kept {
                     took: result
