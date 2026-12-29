@@ -378,6 +378,92 @@ async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
     .await;
 }
 
+/// When an answer's phone is removed.
+#[derive(Debug, Clone, Copy)]
+enum Removed {
+    /// While the answer waits for its own turn.
+    Waiting,
+    /// Once the running turn was offered it.
+    Offered,
+    /// As its own turn is about to begin.
+    AtItsTurn,
+}
+
+/// What the person answers in Needs you from a phone removed before it is
+/// kept isn't given to the boss: its item is open again, not delivered, and
+/// the person is told in their DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_phone_doesnt_reach_the_boss_opens_its_item_again() {
+    use workforce_desk::open_item::{ClosedBy, OpenState};
+    for removed in [Removed::Waiting, Removed::Offered, Removed::AtItsTurn] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let on = "[oversight]\nenabled = true\n";
+            let d = desk(pool, dir.path()).await;
+            let stop = CancellationToken::new();
+            stop.cancel();
+            let (overseer, crew, d, _llm) =
+                overseeing_until(dir.path(), d, "ok", on, &[], FAST, stop).await;
+            let may_run = matches!(removed, Removed::Offered);
+            let (person, phone) = phone_of(&crew, &d, may_run).await;
+            let dm = overseer
+                .sessions
+                .get_or_create(DESK_CHANNEL, PERSON, "desk")
+                .unwrap()
+                .id;
+            let new = NewItem::ask("desk", OpenKind::Ask, None, "Merge the docs?");
+            let item = d.store().item_open(&new).await.unwrap().item().id;
+            let why = format!("{}Not yet", workforce_desk::goal::YOU_ANSWERED);
+            let closed = d.store().item_close(item, ClosedBy::Person, &why).await;
+            let closed = closed.unwrap().unwrap();
+            let delivers = || {
+                let (crew, overseer) = (Arc::clone(&crew), Arc::clone(&overseer));
+                let closed = closed.clone();
+                tokio::spawn(speaking(Some(phone), async move {
+                    crew.answer_delivered(&overseer, PERSON, &closed, "Not yet")
+                        .await;
+                }))
+            };
+            let removes = async || {
+                assert!(d.store().phone_remove(&person, phone).await.unwrap());
+            };
+            match removed {
+                Removed::Waiting | Removed::Offered => {
+                    let (turn, mut inbox) = hold_session(&overseer, &dm).await;
+                    let gives = delivers();
+                    if may_run {
+                        let given = tokio::time::timeout(Duration::from_secs(10), inbox.rx.recv());
+                        assert!(given.await.expect("offered").is_some());
+                    }
+                    removes().await;
+                    drop((turn, inbox));
+                    gives.await.unwrap();
+                }
+                Removed::AtItsTurn => {
+                    let begins = TurnsHeld::of(&crew).await;
+                    let gives = delivers();
+                    begins.one_waits().await;
+                    removes().await;
+                    begins.go_on();
+                    gives.await.unwrap();
+                }
+            }
+            let now = d.store().open_item(item).await.unwrap().unwrap();
+            let stands = (now.state, now.delivered_at.is_some());
+            assert_eq!(stands, (OpenState::Open, false), "{removed:?}");
+            let said = overseer.sessions.get(&dm).unwrap().unwrap().messages;
+            let given = |m: &SessionMessage| m.role == MessageRole::User;
+            assert!(!said.iter().any(given), "{removed:?}: {said:?}");
+            let told = "Your answer to “Merge the docs?” from your phone wasn't given";
+            eventually("the person told", async || {
+                (super::items::dm_posts(&overseer, told).len() == 1).then_some(())
+            })
+            .await;
+        })
+        .await;
+    }
+}
+
 /// The person's word lets a classic boss message its crew again; a phone's
 /// does only while that phone may run things.
 #[tokio::test(flavor = "multi_thread")]

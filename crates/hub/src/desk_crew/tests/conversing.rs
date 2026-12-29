@@ -177,16 +177,21 @@ impl Boss {
     }
 
     /// [`Self::notices`], and those pending for its Watch: what of Watch's
-    /// lane the family heard, wherever it waits.
+    /// lane the family heard, wherever it waits. One handed to Watch between
+    /// the two reads is in both, by the one `seq` it keeps: it counts once.
+    /// Main is read before its Watch is looked for, so one handed to a Watch
+    /// made meanwhile isn't missed.
     pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let mut heard = self.store.pending(self.conversation, 100).await.unwrap();
         let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
             .await
             .unwrap();
-        let mut heard = self.notices().await;
         if let Some(watch) = watch {
-            heard.extend(self.pending_in(watch.id).await);
+            let handed = self.store.pending(watch.id, 100).await.unwrap();
+            heard.retain(|n| handed.iter().all(|h| h.seq != n.seq));
+            heard.extend(handed);
         }
-        heard
+        heard.into_iter().map(|n| n.notice).collect()
     }
 
     pub(super) async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
