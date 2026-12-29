@@ -383,12 +383,13 @@ async fn deleting_a_ticket_waits_for_the_persons_yes() {
         let kept = d.store().suggestions(10).await.unwrap().remove(0);
         crew.accept(&kept).await.unwrap();
         assert!(d.ticket_by_key("VEL-1").await.is_err(), "deleted");
-        let page = d.activity(Filter::All, None, 50).await.unwrap();
-        let gone = page
-            .events
-            .iter()
-            .find(|e| e.kind == Kind::TicketDeleted)
-            .unwrap();
+        let gone = eventually("its delete in Activity", async || {
+            let page = d.activity(Filter::All, None, 50).await.unwrap();
+            page.events
+                .into_iter()
+                .find(|e| e.kind == Kind::TicketDeleted)
+        })
+        .await;
         assert_eq!(gone.actor.kind, PartyKind::You);
     })
     .await;

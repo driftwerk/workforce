@@ -66,8 +66,10 @@ pub(crate) struct Reply {
     /// said in, else their DM, or for a helper its own thread.
     pub place: Option<String>,
     /// The ask it finishes: the one ask it answers where it goes, when that
-    /// waits on nothing and the turn left no work going on; none when it
-    /// answers several there, so one answer never closes another.
+    /// waits on nothing, the turn left no work going on and it doesn't only
+    /// hold them off ([`crate::quick_reply::holds_off`]); none when it
+    /// answers several there, which the turn's end closes once each had a
+    /// reply ([`close_replied`]).
     pub finished: Option<Uuid>,
     /// The asks it answers, wherever they were said.
     pub answers: Vec<Uuid>,
@@ -91,6 +93,7 @@ pub(crate) struct Reply {
 /// before any of its calls.
 struct Owed {
     key: String,
+    id: Uuid,
     ask: Option<WorkItem>,
     opened_on: bool,
 }
@@ -105,13 +108,6 @@ impl Owed {
     /// The thread of the DM its words were said in, if any.
     fn thread(&self) -> Option<String> {
         person::thread_of(&self.key)
-    }
-
-    /// The id of its ask, in `c`.
-    fn id(&self, c: &Conversation) -> Uuid {
-        self.ask
-            .as_ref()
-            .map_or_else(|| asks::ask_id(c.id, &self.key), |a| a.id)
     }
 }
 
@@ -150,14 +146,14 @@ pub(crate) async fn reply(
         .filter(|notice| !notice.is_empty());
     let owed = owed(store, c, turn, result).await;
     let main = c.holds().is_none();
-    let heard: Vec<Uuid> = owed.iter().map(|o| o.id(c)).collect();
+    let heard: Vec<Uuid> = owed.iter().map(|o| o.id).collect();
     let posted = |last: &Owed, text: &str, answering: &[&Owed], finished| Reply {
         place: match main {
             true => Some(last.thread().unwrap_or_else(|| person::DM.to_string())),
             false => None,
         },
         id: reply_id(c, &heard, text),
-        answers: answering.iter().map(|o| o.id(c)).collect(),
+        answers: answering.iter().map(|o| o.id).collect(),
         heard: Uuid::new_v5(&c.id, heard_of(c, &heard).as_bytes()).to_string(),
         regiven: turn.given_again(),
         text: text.to_string(),
@@ -204,12 +200,7 @@ pub(crate) async fn reply(
         (None, None) => return None,
     };
     let thread = last.thread();
-    let calls = &result.tool_invocations;
-    let finishes = !result.hit_round_cap
-        && !turn.answers_for_another()
-        && !calls
-            .iter()
-            .any(|t| t.output.get(ROUTED).is_some() || goes_on(t));
+    let finishes = finishes(turn, result);
     let here: Vec<&&Owed> = answering
         .iter()
         .filter(|o| !main || o.thread() == thread)
@@ -218,7 +209,9 @@ pub(crate) async fn reply(
         [one] => one
             .ask
             .as_ref()
-            .filter(|ask| finishes && asks::closed_by_reply(c, ask))
+            .filter(|ask| {
+                finishes && asks::closed_by_reply(c, ask) && !crate::quick_reply::holds_off(text)
+            })
             .map(|ask| ask.id),
         _ => None,
     };
@@ -321,6 +314,85 @@ fn unanswered<'o>(owed: &'o [Owed], said: &[Said], closing: &str, main: bool) ->
         .collect()
 }
 
+/// Whether `turn`, which left `result`, left nothing of what it answers
+/// going on: it ran whole and within its rounds, answers for no turn that
+/// left the person's words unanswered, and no call of it waits on an
+/// approver or left work going on ([`goes_on`]).
+fn finishes(turn: &BossTurn, result: &RunResult) -> bool {
+    !result.budget_capped
+        && !result.refused
+        && !result.hit_round_cap
+        && !turn.answers_for_another()
+        && !result
+            .tool_invocations
+            .iter()
+            .any(|t| t.output.get(ROUTED).is_some() || goes_on(t))
+}
+
+/// Closes as replied ([`asks::REPLIED`]) the asks of the person's words
+/// the turn of `c` that left `result` heard, but those of `still` it left
+/// unanswered, when it left nothing going on ([`finishes`]): each `c`
+/// holds open with nothing it waits on that the turn answered, its closing
+/// words `told` as their reply ([`Reply::answers`]) or a tell of it
+/// reaching them that was no word of progress ([`Said::reached`]), on
+/// since they asked it, so it never comes back to be answered again, one
+/// reply to several of their words closing each. A word that only holds
+/// them off ([`crate::quick_reply::holds_off`]) answers none. Main is told
+/// of each a helper closed, as of one it said it finished.
+pub(crate) async fn close_replied(
+    bosses: &super::Bosses,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+    told: Option<&Reply>,
+    still: &[String],
+) {
+    if !finishes(turn, result) {
+        return;
+    }
+    let store = bosses.store.as_ref();
+    let closed = async {
+        let now = store.now().await?;
+        let owed = owed(store, c, turn, result).await;
+        let main = c.holds().is_none();
+        let items: Vec<WorkItem> = owed.iter().filter_map(|o| o.ask.clone()).collect();
+        let said = said_of(result);
+        let answers = |text: &str| !crate::quick_reply::holds_off(text);
+        let replied = told
+            .filter(|reply| answers(&reply.text))
+            .map_or(&[][..], |reply| reply.answers.as_slice());
+        let answered = |o: &Owed| {
+            replied.contains(&o.id)
+                || said
+                    .iter()
+                    .any(|s| answers(&s.text) && s.reached(o, &items, main))
+        };
+        let closing: Vec<WorkItem> = owed
+            .iter()
+            .filter(|o| !still.contains(&o.key) && answered(o))
+            .filter_map(|o| o.ask.clone())
+            .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask))
+            .collect();
+        for ask in closing {
+            let (id, name) = (ask.id, work::name_of(&ask));
+            if asks::close(store, ask, asks::REPLIED, now).await? && super::helpers::is_helper(c) {
+                super::channels::tell_main(
+                    bosses,
+                    c,
+                    super::channels::Event::Answered,
+                    &id.to_string(),
+                    &name,
+                )
+                .await?;
+            }
+        }
+        eyre::Ok(())
+    };
+    if let Err(e) = closed.await {
+        tracing::warn!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "the asks a boss turn replied to weren't closed: they come back to it");
+    }
+}
+
 /// Whether `call` left work going on past its turn: a card put to the
 /// person, a session started, resumed or restarted, a plan started, work
 /// passed to a session it runs or a question it answers once its turn
@@ -380,28 +452,23 @@ async fn owed(
     result: &RunResult,
 ) -> Vec<Owed> {
     let opened_on = turn.opened_on();
+    let helps = c.child.as_ref().and_then(|k| k.helps());
     turn.asks(store, c, result)
         .await
         .into_iter()
-        .filter(|(_, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
-        .map(|(key, ask)| Owed {
-            opened_on: opened_on.contains(&key)
-                || ask
-                    .as_ref()
-                    .is_some_and(|a| c.child.as_ref().and_then(|k| k.helps()) == Some(a.id)),
+        .map(|a| (a.key, a.id, a.ask.ok().flatten()))
+        .filter(|(_, _, ask)| ask.as_ref().is_none_or(|a| a.held_by == c.holds()))
+        .map(|(key, id, ask)| Owed {
+            opened_on: opened_on.contains(&key) || helps == Some(id),
             key,
+            id,
             ask,
         })
         .collect()
 }
 
-/// Delivers the reply of `turn` of `c`, which left `result`, to the person
-/// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
-/// closing the one it finished. The id it was told as, when it was. Tried
-/// [`TRIES`] times; past
-/// them the asks it answers are left unreplied, so the turn closes
-/// unanswered and the person is told, as the runner sees to for any turn
-/// that does.
+/// The id [`delivered`]'s reply was told as, when it was.
+#[cfg(test)]
 pub(crate) async fn deliver(
     teller: &Teller,
     store: &dyn BossStore,
@@ -409,11 +476,35 @@ pub(crate) async fn deliver(
     turn: &BossTurn,
     result: &RunResult,
 ) -> Option<String> {
+    delivered(teller, store, c, turn, result)
+        .await
+        .map(|reply| reply.id)
+}
+
+/// Delivers the reply of `turn` of `c`, which left `result`, to the person
+/// ([`reply`]) as `teller` tells them: kept as its reply on their asks,
+/// closing the one it finished. The reply, when it was told. One that
+/// only holds them off once they were acknowledged is not told
+/// ([`super::deliver::ACKNOWLEDGED`]), so it answers none of their asks.
+/// Tried [`TRIES`] times; past them the asks it answers are left
+/// unreplied, so the turn closes unanswered and the person is told, as the
+/// runner sees to for any turn that does.
+pub(crate) async fn delivered(
+    teller: &Teller,
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    result: &RunResult,
+) -> Option<Reply> {
     let reply = reply(store, c, turn, result).await?;
     let mut wait = RETRY;
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
-            Ok(()) => return Some(reply.id),
+            Ok(()) => return Some(reply),
+            Err(why) if why == super::deliver::ACKNOWLEDGED => {
+                tracing::info!(conversation = %c.id, turn = turn.id(), "a boss turn's reply only held the person off again: not posted");
+                return None;
+            }
             Err(why) if tried < TRIES => {
                 tracing::info!(conversation = %c.id, turn = turn.id(), %why, tried, "a boss turn's reply wasn't delivered yet: trying again");
                 tokio::time::sleep(wait).await;
@@ -509,6 +600,7 @@ async fn told(
                 done,
                 asks: &[],
                 answer: Some(reply.once()),
+                about: None,
             };
             crew.tell_person(&b, &c, telling).await?
         }
@@ -520,6 +612,7 @@ async fn told(
                 done,
                 named: reply.named(),
                 answer: Some(reply.once()),
+                about: None,
             };
             super::remote::tools::tell(&state, store, &c, telling).await?
         }
@@ -1103,11 +1196,12 @@ mod tests {
             ),
         ] {
             let (store, c, turn) = heard(&["dm:m1"]).await;
-            let left = closing("On it.", vec![tool_call(tool, input.clone(), true)]);
+            let answer = "The login test is fixed and the suite is green.";
+            let left = closing(answer, vec![tool_call(tool, input.clone(), true)]);
             let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-            assert_eq!(replied.text, "On it.");
+            assert_eq!(replied.text, answer);
             assert!(replied.finished.is_none(), "{tool}: {replied:?}");
-            let refused = closing("On it.", vec![tool_call(tool, input, false)]);
+            let refused = closing(answer, vec![tool_call(tool, input, false)]);
             let replied = reply(store.as_ref(), &c, &turn, &refused).await.unwrap();
             assert_eq!(
                 replied.finished,
@@ -1781,6 +1875,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_words_that_only_hold_the_person_off_finish_nothing() {
+        let (store, c, turn) = heard(&["dm:m1"]).await;
+        let holding = closing("Checking now, then I'll let you know.", Vec::new());
+        let held = reply(store.as_ref(), &c, &turn, &holding).await.unwrap();
+        assert_eq!(held.finished, None);
+        let answered = reply(store.as_ref(), &c, &turn, &closing(DIAGRAM, Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(answered.finished, Some(ask_of(&c, "dm:m1")));
+    }
+
+    #[tokio::test]
     async fn words_given_in_a_follow_up_it_never_took_are_not_heard() {
         let (store, c) = asked(&[said_in("dm:m2")]).await;
         let turn = BossTurn::new("t:1".into(), &[]);
@@ -1924,6 +2030,45 @@ mod tests {
         );
         let item = store.item(ask).await.unwrap().unwrap();
         assert!(item.state.is_open(), "a reply alone closes nothing");
+    }
+
+    /// DW-1302: the ask a helper's turn was briefed on that can't be read
+    /// is held as its own: the turn replied to it, never giving its words
+    /// again, and its reply is owed it, so it is never lost.
+    #[tokio::test]
+    async fn a_helper_s_ask_that_cant_be_read_is_owed_its_reply() {
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let store: Arc<dyn BossStore> = memory.clone();
+        let main = store
+            .ensure(Uuid::new_v4(), &crate::boss::BossKey::main("desk", "ann"))
+            .await
+            .unwrap();
+        asks::track(store.as_ref(), &main, &[said_in("dm:m1")])
+            .await
+            .unwrap();
+        let ask = ask_of(&main, "dm:m1");
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &main, ask, "row-1")
+            .await
+            .unwrap();
+        assert!(store.hand(ask, helper.id).await.unwrap());
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let brief = Notice {
+            notice: NewNotice {
+                kind: NoticeKind::Handed,
+                dedupe: format!("{}1", crate::boss::inbox::BRIEF),
+                ..said_in("unused").notice
+            },
+            ..said_in("unused")
+        };
+        let turn = BossTurn::new("t:1".into(), &[brief]);
+        let left = closing(DIAGRAM, Vec::new());
+        memory.fail_item_reads();
+        assert!(turn.replied(store.as_ref(), &helper, &left).await);
+        let replied = reply(store.as_ref(), &helper, &turn, &left)
+            .await
+            .expect("owed its reply");
+        assert_eq!(replied.answers, [ask]);
     }
 
     #[test]

@@ -140,6 +140,9 @@ pub struct NeedsItem {
     /// The session it is about, when one waits on it: what its Open shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Uuid>,
+    /// A form's questions, answered together by their keys.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// Hides the secrets in what the items of `said`, an answer about the list or
@@ -150,6 +153,15 @@ pub(crate) fn hide_in_items(said: &mut Value, redactor: Option<&dyn Redactor>) {
         for text in ["title", "what", "why", "holdingUp", "source", "result"] {
             if let Some(text) = item.get_mut(text) {
                 hide_in(text, redactor);
+            }
+        }
+        if let Some(questions) = item.get_mut("questions").and_then(Value::as_array_mut) {
+            for q in questions.iter_mut() {
+                for text in ["question", "answer"] {
+                    if let Some(text) = q.get_mut(text) {
+                        hide_in(text, redactor);
+                    }
+                }
             }
         }
     };
@@ -330,7 +342,7 @@ pub fn choices_of(item: &OpenItem, full: bool) -> Vec<Choice> {
 }
 
 fn revision_of(item: &OpenItem, choices: &[Choice]) -> String {
-    let read = serde_json::json!([
+    let mut read = serde_json::json!([
         item.kind.as_str(),
         item.headline(),
         item.text,
@@ -338,6 +350,10 @@ fn revision_of(item: &OpenItem, choices: &[Choice]) -> String {
         item.holding_up,
         choices,
     ]);
+    // A form's questions move it too; what asks none reads as it always did.
+    if let (Some(read), false) = (read.as_array_mut(), item.layout.questions.is_empty()) {
+        read.push(serde_json::json!(item.layout.questions));
+    }
     let mut digest = digest(&read);
     digest.truncate(16);
     digest
@@ -388,6 +404,7 @@ pub fn needs_item(item: &OpenItem, full: bool, now: DateTime<Utc>) -> Option<Nee
         talk,
         draft,
         session: item.session,
+        questions: item.form(),
     })
 }
 

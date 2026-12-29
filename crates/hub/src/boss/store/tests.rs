@@ -2875,9 +2875,10 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         );
     }
     let retired_rows = async || {
-        crate::boss::channels::retired_rows(store, &main.key.person, &main.key.agent)
+        let (children, _) = crate::boss::channels::family(store, &main.key.person, &main.key.agent)
             .await
-            .unwrap()
+            .unwrap();
+        crate::boss::channels::retired(&children)
             .into_keys()
             .collect::<HashSet<_>>()
     };
@@ -2886,12 +2887,10 @@ pub(super) async fn retirements(store: &dyn BossStore) {
         HashSet::from(["row-goal", "row-old"].map(String::from)),
         "the retired work channels' rows, never a plain thread's, the Watch's or a helper's"
     );
-    assert!(
-        crate::boss::channels::retired_rows(store, &main.key.person, "another-boss")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let (others, _) = crate::boss::channels::family(store, &main.key.person, "another-boss")
+        .await
+        .unwrap();
+    assert!(crate::boss::channels::retired(&others).is_empty());
     for i in [goal.id, task.id, extra.id, shipped.id, follow_up.id] {
         assert_eq!(
             store.item(i).await.unwrap().unwrap().held_by,
@@ -3817,6 +3816,130 @@ async fn helper_threads(store: &dyn BossStore) {
             .unwrap(),
         helper,
         "the helper on a thread is its helper for another ask there too"
+    );
+}
+
+async fn watch_lanes(store: &dyn BossStore) {
+    let main = conversation(store, &unique("the-person"), "main").await;
+    let watch = store
+        .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+        .await
+        .unwrap();
+    let helper = Uuid::new_v4();
+    store
+        .record(&notice(watch.id, NoticeKind::TurnEnd, "twice"))
+        .await
+        .unwrap();
+    let given = store
+        .record(&notice(main.id, NoticeKind::TurnEnd, "given"))
+        .await
+        .unwrap()
+        .unwrap();
+    store.give(main.id, &[given], "turn-1").await.unwrap();
+    let for_watch = [
+        notice(main.id, NoticeKind::TurnEnd, "ended"),
+        notice(main.id, NoticeKind::Due, "due"),
+        notice(main.id, NoticeKind::Plan, "plan"),
+        notice(
+            main.id,
+            NoticeKind::Channel,
+            &format!("channel:{helper}:tell_main:k"),
+        ),
+    ];
+    let for_main = [
+        notice(main.id, NoticeKind::Person, "dm:m1"),
+        notice(main.id, NoticeKind::Preference, "preference"),
+        notice(
+            main.id,
+            NoticeKind::Channel,
+            &format!("channel:{helper}:wrote:dm:m2"),
+        ),
+    ];
+    let settled = [
+        notice(main.id, NoticeKind::TurnEnd, "twice"),
+        NewNotice {
+            about: Some(crate::boss::channels::about(watch.id)),
+            ..notice(
+                main.id,
+                NoticeKind::Channel,
+                &format!("channel:{}:needs:a", watch.id),
+            )
+        },
+    ];
+    for n in for_watch.iter().chain(&for_main).chain(&settled) {
+        store.record(n).await.unwrap().unwrap();
+    }
+
+    assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 4);
+    let dedupes = |of: Uuid| async move {
+        store
+            .pending(of, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.notice.dedupe)
+            .collect::<HashSet<String>>()
+    };
+    assert_eq!(
+        dedupes(main.id).await,
+        for_main
+            .iter()
+            .map(|n| n.dedupe.clone())
+            .collect::<HashSet<String>>(),
+        "the person's lane stays"
+    );
+    assert_eq!(
+        dedupes(watch.id).await,
+        for_watch
+            .iter()
+            .map(|n| n.dedupe.clone())
+            .chain(["twice".to_string()])
+            .collect::<HashSet<String>>(),
+        "Watch's lane is Watch's, beside what it had"
+    );
+    for n in &settled {
+        let left = store.noticed(main.id, &n.dedupe).await.unwrap().unwrap();
+        assert_eq!(
+            left.state,
+            NoticeState::Done,
+            "{}: Watch has it, or said it itself",
+            n.dedupe
+        );
+    }
+    let kept = store.noticed(main.id, "given").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.state, kept.given_turn.as_deref()),
+        (NoticeState::Given, Some("turn-1")),
+        "what a turn has in hand stays with it"
+    );
+    let ended = store.noticed(watch.id, "ended").await.unwrap().unwrap();
+    assert_eq!(ended.notice.conversation, watch.id);
+    assert_eq!(
+        store.hand_to_watch(main.id, watch.id).await.unwrap(),
+        0,
+        "handed once"
+    );
+    assert_eq!(dedupes(watch.id).await.len(), for_watch.len() + 1);
+
+    let slot = roundup_notice(main.id, "noon");
+    let at = exact(store.now().await.unwrap());
+    assert!(store
+        .open_roundup(main.id, "noon", at, Some(&slot))
+        .await
+        .unwrap());
+    assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 1);
+    let id = store.roundup_at(main.id, "noon").await.unwrap().unwrap().id;
+    let claim = store.claim_roundup(id).await.unwrap().unwrap();
+    assert!(store.tell_roundup(id, claim, "row", &[]).await.unwrap());
+    assert_eq!(
+        store
+            .noticed(watch.id, &slot.dedupe)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        NoticeState::Done,
+        "a roundup the hub told is done in Watch too"
     );
 }
 
@@ -4752,6 +4875,7 @@ mod memory {
         work_added_for_an_ended_helper_is_mains,
         words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
+        watch_lanes,
         helper_children,
         helper_threads,
         unheld_items_forgotten,
@@ -5090,6 +5214,7 @@ mod postgres {
         work_added_for_an_ended_helper_is_mains,
         words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
+        watch_lanes,
         helper_children,
         helper_threads,
         unheld_items_forgotten,
@@ -5599,6 +5724,146 @@ mod postgres {
                     );
                 }
             }
+        })
+        .await;
+    }
+
+    /// A hand to Watch that fails on the unique dedupe is handed again,
+    /// once: the failure forced, the retry alone is what this shows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_to_watch_raced_by_watch_s_own_record_is_handed_again() {
+        on_postgres(|store, _, pool, _| async move {
+            let main = conversation(&*store, &unique("the-person"), "main").await;
+            let watch = store
+                .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+                .await
+                .unwrap();
+            store
+                .record(&notice(main.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            pool.get()
+                .await
+                .unwrap()
+                .batch_execute(
+                    "CREATE SEQUENCE boss.raced; \
+                     CREATE FUNCTION boss.raced() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                     BEGIN \
+                         IF nextval('boss.raced') = 1 THEN \
+                             INSERT INTO boss.inbox (conversation, kind, source, about, dedupe, text, at) \
+                             VALUES (NEW.conversation, NEW.kind, NEW.source, NEW.about, NEW.dedupe, NEW.text, NEW.at); \
+                         END IF; \
+                         RETURN NEW; \
+                     END $$; \
+                     CREATE TRIGGER raced BEFORE UPDATE ON boss.inbox FOR EACH ROW \
+                     WHEN (OLD.conversation <> NEW.conversation) EXECUTE FUNCTION boss.raced();",
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(store.hand_to_watch(main.id, watch.id).await.unwrap(), 1);
+            let raced: i64 = pool
+                .get()
+                .await
+                .unwrap()
+                .query_one("SELECT last_value FROM boss.raced", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(raced, 2, "raced once, then handed again");
+            assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+            let handed = store.pending(watch.id, 10).await.unwrap();
+            assert_eq!(handed.len(), 1, "{handed:?}");
+            assert_eq!(handed[0].notice.dedupe, "ended");
+        })
+        .await;
+    }
+
+    /// Watch's own record of a notice, committed while main's is being
+    /// handed to it, fails that hand on the unique dedupe: handed again, it
+    /// settles, main's done and Watch's the one it hears.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_to_watch_raced_by_a_committed_record_of_watch_s_settles() {
+        on_postgres(|store, _, pool, _| async move {
+            let main = conversation(&*store, &unique("the-person"), "main").await;
+            let watch = store
+                .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+                .await
+                .unwrap();
+            store
+                .record(&notice(main.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            // Its own connection, out of the pool: dropped, as when the test
+            // fails, it closes, and the lock the hand waits on goes with it.
+            let gate = deadpool_postgres::Object::take(pool.get().await.unwrap());
+            gate.batch_execute(
+                "CREATE SEQUENCE boss.raced; \
+                 CREATE FUNCTION boss.raced() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                     IF nextval('boss.raced') = 1 THEN \
+                         PERFORM pg_advisory_lock(4242); \
+                         PERFORM pg_advisory_unlock(4242); \
+                     END IF; \
+                     RETURN NEW; \
+                 END $$; \
+                 CREATE TRIGGER raced BEFORE UPDATE ON boss.inbox FOR EACH ROW \
+                 WHEN (OLD.conversation <> NEW.conversation) EXECUTE FUNCTION boss.raced(); \
+                 SELECT pg_advisory_lock(4242);",
+            )
+            .await
+            .unwrap();
+
+            let handing = tokio::spawn({
+                let store = Arc::clone(&store);
+                async move { store.hand_to_watch(main.id, watch.id).await }
+            });
+            let waiting = async {
+                loop {
+                    let waits: bool = gate
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                             WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted \
+                             AND database = (SELECT oid FROM pg_database \
+                                 WHERE datname = current_database()))",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if waits {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+                .await
+                .expect("the hand reached the row it moves");
+            store
+                .record(&notice(watch.id, NoticeKind::TurnEnd, "ended"))
+                .await
+                .unwrap();
+            gate.batch_execute("SELECT pg_advisory_unlock(4242)")
+                .await
+                .unwrap();
+
+            let handed = tokio::time::timeout(std::time::Duration::from_secs(30), handing)
+                .await
+                .expect("the hand ends once let go")
+                .unwrap()
+                .unwrap();
+            assert_eq!(handed, 0, "Watch had it");
+            let raced: bool = gate
+                .query_one("SELECT is_called FROM boss.raced", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert!(raced, "the hand reached the trigger");
+            assert!(store.pending(main.id, 10).await.unwrap().is_empty());
+            let heard = store.pending(watch.id, 10).await.unwrap();
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert_eq!(heard[0].notice.dedupe, "ended");
         })
         .await;
     }

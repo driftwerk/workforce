@@ -975,6 +975,13 @@ impl DeskMark {
         self.noticed || self.reacts_to.is_some()
     }
 
+    /// A row of a boss's main DM a child of its conversation hangs on: a
+    /// copy it shows, naming the child's conversation, which says only
+    /// what the thread on it is for.
+    pub fn is_anchor(&self) -> bool {
+        self.noticed && self.channel.is_some()
+    }
+
     /// A boss's working note: its own workings, said to no one, never its
     /// words to the person, a card or a question.
     pub fn is_working_note(&self) -> bool {
