@@ -84,7 +84,10 @@ fn a_message_goes_in_behind_its_sessions_turn_only_once_that_turn_ends() {
         queued(Some(Wait::Working), false),
         "mid-turn, it waits for the turn's end"
     );
-    assert!(queued(None, false));
+    assert!(
+        !queued(None, false),
+        "free to go in now: it starts the turn whose end is its own"
+    );
     assert!(
         queued(Some(Wait::Dialog), true),
         "a dialog's turn ends first"

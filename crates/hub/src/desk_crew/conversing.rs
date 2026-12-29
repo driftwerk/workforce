@@ -848,10 +848,10 @@ impl CrewHub {
                     .await
                     .map_err(Refused::other)?;
                 if *tool == super::assignments::CLOSE {
-                    let let_go = done["session_id"]
+                    let going = done["session_id"]
                         .as_str()
                         .and_then(|s| Going::of(s, done["machine"].as_str(), false));
-                    self.set_going(c, let_go).await;
+                    self.set_going(c, going).await;
                 }
                 Ok(Outcome::Done(done))
             }
@@ -1192,7 +1192,7 @@ impl CrewHub {
                 .await?
             }
         };
-        let text = passing.text.as_str();
+        let sent = passing.text.as_str();
         let word = Word {
             text: passing.text.clone(),
             thread: thread.clone(),
@@ -1209,7 +1209,7 @@ impl CrewHub {
             (false, true) => deliver::deliver_at_roundup(store, c, cadence, tz, &word).await,
             (false, false) => {
                 deliver::deliver(store, c, cadence, tz, &word, |stamp| async {
-                    let delivery = crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
+                    let delivery = crate::desk_surface::Delivery::told(sent, Some(c.latest_turn()))
                         .stamped(stamp)
                         .once(answer);
                     crate::desk_surface::deliver_as(
@@ -1247,7 +1247,7 @@ impl CrewHub {
             let said = Said {
                 event: Event::Told,
                 key: &key,
-                text,
+                text: sent,
                 saying: Saying::Report(kind),
                 card: None,
             };
@@ -1255,7 +1255,7 @@ impl CrewHub {
         }
         let said = match posted {
             true => "Told the person already.".to_string(),
-            false => slack::said_with(told, slack::post(self, c, slack::Post::Text(text)).await),
+            false => slack::said_with(told, slack::post(self, c, slack::Post::Text(sent)).await),
         };
         let said =
             crate::boss::work::asks::told_naming(store, c, said, done, Some(&answered), &named)
@@ -1799,7 +1799,7 @@ pub(crate) fn behind(delivery: Delivery, waits: Option<Wait>, urgent: bool) -> b
     delivery == Delivery::Queued
         && match waits {
             Some(Wait::Dialog | Wait::Behind) => true,
-            Some(Wait::Working) | None => !urgent,
+            Some(Wait::Working) => !urgent,
             _ => false,
         }
 }

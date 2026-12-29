@@ -529,7 +529,7 @@ pub(crate) async fn tell(
     let answers = heard || answer.is_some() || !named.is_empty();
     let passing = match posted {
         true => deliver::Passing {
-            text,
+            text: text.clone(),
             roundup: false,
         },
         false => {
@@ -568,7 +568,7 @@ pub(crate) async fn tell(
     if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
         return Ok(deliver::unsent_answer(unsent));
     }
-    waits::told(store, c, (&word.text, kind, done), named, None, about).await;
+    waits::told(store, c, (&text, kind, done), named, None, about).await;
     let said = crate::boss::work::asks::told_naming(
         store,
         c,

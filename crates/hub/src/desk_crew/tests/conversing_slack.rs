@@ -776,7 +776,9 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
 }
 
 /// DW-1308: a word about a session whose work ended tells its outcome
-/// only once it reached the person: one held for the roundup tells none.
+/// only once it reached the person, and only when it is more than holding
+/// them off: one held for the roundup tells none, nor one that only holds
+/// them off, though it goes under the session's name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
     use crate::boss::closing::BossTurn;
@@ -836,29 +838,46 @@ async fn a_report_held_for_the_roundup_tells_no_outcome_of_work() {
         assert_eq!(released.len(), 1, "{released:?}");
         turn.work(|w| w.release(released));
 
-        let merged =
-            json!({ "text": "acme-web merged ticket 3.", "kind": "finished", "about": session });
-        let tell = s.overseer.tools.get("crew.tell_person").unwrap();
-        let telling =
-            workforce_agent::runner::CURRENT_SESSION_ID.scope(s.c.id.to_string(), async move {
-                tell.execute(merged).await
-            });
-        let told = crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), telling)
+        let tell = |text: &str, kind: &str| {
+            let input = json!({ "text": text, "kind": kind, "about": session });
+            let tool = s.overseer.tools.get("crew.tell_person").unwrap();
+            let telling = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(s.c.id.to_string(), async move { tool.execute(input).await });
+            crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), telling)
+        };
+        let store = &s.store;
+        let told = |ask: Uuid| async move {
+            let item = store.item(ask).await.unwrap().unwrap();
+            item.work.iter().all(|w| w.ended.is_some() && w.told)
+        };
+        let held = tell("acme-web merged ticket 3.", "finished").await.unwrap();
+        assert!(
+            held.success
+                && held.output["unsent"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Held for the")),
+            "{held:?}"
+        );
+        assert!(!told(ask.id).await, "held: its outcome is still owed");
+        let holding = tell("On it: checking the failed CI run now.", "problem")
             .await
             .unwrap();
-        assert!(told.success, "{told:?}");
-        let told = told.output;
         assert!(
-            told["unsent"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("Held for the")),
-            "{told}"
+            holding.success && holding.output.get("unsent").is_none(),
+            "{holding:?}"
         );
-        let owed = s.store.item(ask.id).await.unwrap().unwrap();
         assert!(
-            owed.work.iter().all(|w| w.ended.is_some() && !w.told),
-            "its outcome is still owed: {owed:?}"
+            !told(ask.id).await,
+            "only holding them off, though said under the session's name"
         );
+        let failed = tell("CI is red on the docs lint.", "problem")
+            .await
+            .unwrap();
+        assert!(
+            failed.success && failed.output.get("unsent").is_none(),
+            "{failed:?}"
+        );
+        assert!(told(ask.id).await, "what its work came to reached them");
     })
     .await;
 }
