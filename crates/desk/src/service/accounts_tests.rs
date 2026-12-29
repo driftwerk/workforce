@@ -6306,10 +6306,15 @@ async fn this_computers_sign_in_at_its_limit_is_never_called_nor_said_not_to_ans
         let c = checked(&checks, OWN_SIGN_IN);
         assert!(c.said.contains("Desk didn't check it now"), "{}", c.said);
         assert_eq!(probes_on_own(dir.path()), 1);
-        // Named as `null`, it is read on the person's yes.
+        // Named as `null`, it is read on the person's yes; never when no
+        // login is named.
         let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
-        let agreed = serde_json::json!({ "account": null, "mayCost": true });
         let uri = "/api/desk/accounts/check";
+        let unnamed = serde_json::json!({ "mayCost": true });
+        let (code, said) = api(&person, "POST", uri, Some(unnamed)).await;
+        assert_eq!(code, 400, "{said}");
+        assert_eq!(probes_on_own(dir.path()), 1);
+        let agreed = serde_json::json!({ "account": null, "mayCost": true });
         let (code, said) = api(&person, "POST", uri, Some(agreed)).await;
         assert_eq!((code, &said["state"]), (200, &"full".into()), "{said}");
         assert_eq!(probes_on_own(dir.path()), 2);
@@ -6401,11 +6406,7 @@ async fn a_login_at_its_limit_is_read_again_only_on_the_persons_yes() {
         let unsaid = serde_json::json!({ "account": work });
         let (code, said) = api(&person, "POST", uri, Some(unsaid)).await;
         assert_eq!(code, 400, "{said}");
-        let unnamed = serde_json::json!({ "mayCost": true });
-        let (code, said) = api(&person, "POST", uri, Some(unnamed)).await;
-        assert_eq!(code, 400, "{said}");
         assert_eq!(probes_on(dir.path(), USAGE), 0);
-        assert_eq!(probes_on_own(dir.path()), 0, "nor this computer's sign-in");
 
         let (code, said) = api(&person, "POST", uri, Some(agreed.clone())).await;
         assert_eq!((code, &said["state"]), (200, &"room".into()), "{said}");
