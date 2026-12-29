@@ -121,7 +121,8 @@ pub enum ReadDue {
     Idle,
 }
 
-/// How many logins' plans are read at once.
+/// How many logins' plans are read at once: Desk's probe processes and
+/// the hub's ChatGPT reads alike.
 pub const READS_AT_ONCE: usize = 4;
 
 /// Why a login's plan is read at `now`, if it is, as `heard` says, its plan
