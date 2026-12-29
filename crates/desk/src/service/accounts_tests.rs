@@ -5557,7 +5557,7 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
 }
 
 #[tokio::test]
-async fn desk_reads_a_login_once_signed_in_and_leaves_it_alone_while_it_has_room() {
+async fn desk_reads_a_login_once_signed_in_and_not_again_until_its_cadence() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
@@ -5577,7 +5577,7 @@ async fn desk_reads_a_login_once_signed_in_and_leaves_it_alone_while_it_has_room
         assert_eq!(
             probes.lines().filter(|t| *t == USAGE).count(),
             1,
-            "read once, then left alone: {probes}"
+            "read once, then not again until its cadence: {probes}"
         );
     })
     .await;
