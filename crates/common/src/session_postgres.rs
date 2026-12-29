@@ -4421,8 +4421,12 @@ pub(crate) mod tests {
             assert!(!other.claim_store_owned(&stale.id, KEY).unwrap(), "settled");
 
             later.metadata = serde_json::json!({ "kept": true });
-            later.add_user_message("and an uncontended save", None);
+            later.add_user_message("and a save read before both", None);
             taker.save(&later).unwrap();
+            let mut fresh = taker.get(&stale.id).unwrap().unwrap();
+            fresh.metadata = serde_json::json!({ "kept": true });
+            fresh.add_user_message("and an uncontended save", None);
+            taker.save(&fresh).unwrap();
             let saved = one.get(&stale.id).unwrap().unwrap();
             assert_eq!(saved.metadata[KEY], written, "every save keeps it");
 

@@ -4533,9 +4533,9 @@ pub(crate) async fn process_admitted(
     crate::monitor::scope::keep_turn(&mut session, &result);
     extraction::note_personal_read(&service.sessions, &mut session, &result.tool_invocations);
     let answered = save_turn(&service.sessions, &mut session, archive_base..)?;
+    turn_journal.clear();
     #[cfg(feature = "postgres")]
     crate::desk_threads::summary::after_turn(service, &session);
-    turn_journal.clear();
     if let (Some(record), carry_on::Settled::CarriesOn) = (record, carried) {
         record.keep();
     }

@@ -709,11 +709,7 @@ pub fn router(state: Arc<GatewayState>) -> axum::Router {
 /// [`router`] for `phone`: its person's conversations, whatever a request
 /// carries.
 pub(crate) fn phone_router(state: Arc<GatewayState>, phone: Phone) -> axum::Router {
-    workforce_desk::conversations::router(Arc::new(HubConversations(
-        state,
-        Some(phone),
-        summary::installed(),
-    )))
+    workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone), None)))
 }
 
 /// Parents already found in a person's DM, by person, DM and message: a
@@ -1089,11 +1085,11 @@ pub(crate) struct HubConversations(
 
 impl HubConversations {
     pub(crate) fn new(state: Arc<GatewayState>) -> Self {
-        Self(state, None, summary::installed())
+        Self(state, None, None)
     }
 
     /// These conversations, their threads' summaries written by
-    /// `summarist`.
+    /// `summarist` rather than the hub's.
     #[cfg(test)]
     pub(crate) fn summarised_by(self, summarist: Arc<summary::Summarist>) -> Self {
         Self(self.0, self.1, Some(summarist))
@@ -1148,7 +1144,7 @@ impl HubConversations {
         let (mut listed, due) = crate::desk_threads::listed(&reading, &page, |session| {
             service.live_turns.running(session)
         })?;
-        if let Some(summarist) = &self.2 {
+        if let Some(summarist) = self.2.clone().or_else(summary::installed) {
             let due = match &family {
                 Ok(Some(family)) => Some(summary::chosen(due, |d| family.named(&d.parent))),
                 Ok(None) => Some(summary::chosen(due, |_| false)),

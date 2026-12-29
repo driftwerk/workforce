@@ -1198,21 +1198,6 @@ impl Call {
     };
 }
 
-/// Why a call on the floor's model was made nowhere: no signed-in plan
-/// could take it.
-#[derive(Debug)]
-pub(crate) struct NoPlan;
-
-impl std::fmt::Display for NoPlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "no signed-in plan could take the call: each is signed out, cooling down or at its limit",
-        )
-    }
-}
-
-impl std::error::Error for NoPlan {}
-
 /// [`answer_on`], `quiet` as [`written_on`] has it, for `call`: the text,
 /// the model that wrote it, and what paid for it (a plan when a
 /// subscription served it, else metered).
@@ -1316,7 +1301,11 @@ async fn answer_with(
                 billing,
             ));
         }
-        Err(failed.unwrap_or_else(|| eyre::Report::new(NoPlan)))
+        Err(failed.unwrap_or_else(|| {
+            eyre::eyre!(
+                "no signed-in plan could take the call: each is signed out, cooling down or at its limit"
+            )
+        }))
     })
     .await
 }

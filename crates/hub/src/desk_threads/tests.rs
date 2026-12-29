@@ -1292,14 +1292,14 @@ async fn a_summary_that_failed_is_never_tried_again() {
     assert_eq!(writer.asked(), 1);
 }
 
-/// A summary no plan could take a call for is given up, and the thread
-/// stays due, untried.
+/// A summary no answer came for, as when no plan could take the call or
+/// the call failed, is given up, and the thread stays due, untried.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_summary_no_plan_could_write_stays_due() {
+async fn a_summary_no_answer_came_for_stays_due() {
     let (store, _) = one_thread("plan the offsite");
     let speaker = scout();
     let r = reading(store.as_ref(), &speaker, None);
-    let writer = Writer::new(summary::Written::Unrouted);
+    let writer = Writer::new(summary::Written::Unanswered);
     let (_, due) = listed_due(&r);
     summarised(&store, &writer.summarist(), due.clone()).await;
     assert_eq!(listed_due(&r).1, due, "due again, as before");
@@ -1433,6 +1433,54 @@ fn a_rolled_over_thread_keeps_its_summary() {
     assert!(due.is_empty());
 }
 
+/// The end of a thread's first turn has its summary written, once; a
+/// rolled-over thread's, whose earlier sessions keep it, and a boss's are
+/// left to the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_first_turn_has_its_summary_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _llm) =
+        crate::desk_attachments::tests::agent(dir.path(), "scout", "ok", std::time::Duration::ZERO)
+            .await;
+    let store = &service.sessions;
+    let parents = dm_of(
+        store.as_ref(),
+        &[
+            "tidy the backlog".into(),
+            "and the board".into(),
+            "boss".into(),
+        ],
+    );
+    let session_on = |parent: &str| {
+        let id = thread_on(store.as_ref(), parent, vec![reply("on it", t0())]);
+        store.get(&id).unwrap().unwrap()
+    };
+    let writer = Writer::new(summary::Written::Text("Tidying the backlog".into()));
+    let summarist = writer.summarist();
+    let first = session_on(&parents[0]);
+    for _ in 0..2 {
+        summarist.after_turn(&service, &store.get(&first.id).unwrap().unwrap());
+        summarist.settled().await;
+    }
+    assert_eq!(
+        Kept::of(&store.get(&first.id).unwrap().unwrap()),
+        Some(Kept::Written("Tidying the backlog".into()))
+    );
+    let mut rolled = session_on(&parents[1]);
+    rolled.set_prev_session_id("an-earlier-session");
+    let mut boss = session_on(&parents[2]);
+    boss.metadata = serde_json::json!({ (workforce_common::session::BOSS_KEY): true });
+    for session in [&rolled, &boss] {
+        summarist.after_turn(&service, session);
+        summarist.settled().await;
+        assert_eq!(Kept::of(&store.get(&session.id).unwrap().unwrap()), None);
+    }
+    assert_eq!(
+        *writer.asked.lock(),
+        ["[The message the thread was started on]\ntidy the backlog"]
+    );
+}
+
 /// Of what sessions of one thread keep, the furthest on stands.
 #[test]
 fn a_threads_summary_is_the_furthest_on_its_sessions_keep() {
@@ -1485,7 +1533,7 @@ fn a_thread_named_by_its_work_keeps_its_name() {
     assert!(!of(item(9, None, ItemState::Doing, Holder::Boss)).named("row-1"));
 }
 
-/// The light model's line as a summary: one line out of its quotes, a few
+/// The model's line as a summary: one line out of its quotes, a few
 /// words with no ending punctuation, and none when nothing is left.
 #[test]
 fn a_summary_is_a_few_plain_words() {

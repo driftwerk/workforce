@@ -13,7 +13,7 @@ use workforce_desk::conversations::THREAD_NAME_CHARS;
 use workforce_desk::crew::clip;
 use workforce_desk::floor::Subject;
 
-use crate::floor::gists::{Call, HubModel, NoPlan};
+use crate::floor::gists::{Call, HubModel};
 use crate::serve::AgentService;
 
 /// The most threads a listing has summaries written for.
@@ -132,8 +132,8 @@ pub(crate) fn chosen(mut due: Vec<Due>, left_out: impl Fn(&Due) -> bool) -> Vec<
 pub(crate) enum Written {
     Text(String),
     Failed,
-    /// No plan could take the call, so none was made.
-    Unrouted,
+    /// No answer came, so it is tried again later.
+    Unanswered,
 }
 
 /// What writes a thread's summary for `agent`'s `owner`.
@@ -160,10 +160,9 @@ impl Writes for HubModel {
             .await
         {
             Ok((text, _)) => shortened(&text).map_or(Written::Failed, Written::Text),
-            Err(e) if e.downcast_ref::<NoPlan>().is_some() => Written::Unrouted,
             Err(e) => {
                 tracing::warn!(agent, error = %format!("{e:#}"), "a thread's summary couldn't be written");
-                Written::Failed
+                Written::Unanswered
             }
         }
     }
@@ -230,7 +229,7 @@ impl Summarist {
 
     /// The summary of `d`, written by whoever claims it: kept, or kept as
     /// failed when the model answered nothing usable, or given up for a
-    /// later try when no call could be made or it took too long.
+    /// later try when no answer came in time.
     async fn written(
         &self,
         store: &dyn SessionStore,
@@ -247,7 +246,7 @@ impl Summarist {
             {
                 Ok(Written::Text(text)) => Some(serde_json::json!({ "text": text })),
                 Ok(Written::Failed) => Some(serde_json::json!({ "text": null })),
-                Ok(Written::Unrouted) | Err(_) => None,
+                Ok(Written::Unanswered) | Err(_) => None,
             };
         store
             .settle_store_owned(&d.session, THREAD_SUMMARY_KEY, settled)
@@ -261,40 +260,48 @@ impl Summarist {
         self.tasks.wait().await;
         self.tasks.reopen();
     }
+
+    /// Has the summary of the thread `session` holds written once a turn
+    /// of it was saved, unless one was: a boss's, which its work may name,
+    /// and a rolled-over one's, whose earlier sessions keep it, are left to
+    /// the listing, which reads both.
+    pub(crate) fn after_turn(self: &Arc<Self>, service: &AgentService, session: &Session) {
+        let Some(parent) = workforce_core::desk::dm_thread_parent(&session.channel) else {
+            return;
+        };
+        let kept = Kept::of(session);
+        if session.is_boss_conversation()
+            || session.prev_session_id().is_some()
+            || !matches!(kept, None | Some(Kept::Claimed))
+        {
+            return;
+        }
+        let store = &service.sessions;
+        let text = store.find(DESK_CHANNEL, &session.owner).and_then(|dm| {
+            dm.map(|dm| super::parent_text(store.as_ref(), &dm.id, parent))
+                .transpose()
+                .map(Option::flatten)
+        });
+        match text {
+            Ok(text) => self.begin(
+                store,
+                service.agent_id.as_str(),
+                &session.owner,
+                text.and_then(|text| Due::of(&session.id, parent, &text, kept.as_ref()))
+                    .into_iter()
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(session = %session.id, error = %format!("{e:#}"), "a thread's parent couldn't be read for its summary");
+            }
+        }
+    }
 }
 
-/// Has the summary of the thread `session` holds written once a turn of it
-/// was saved, unless one was already: a boss's, which its work may name, is
-/// left to the listing, which reads that work.
+/// [`Summarist::after_turn`] on the hub's summarist, once installed.
 pub(crate) fn after_turn(service: &AgentService, session: &Session) {
-    let (Some(summarist), Some(parent)) = (
-        installed(),
-        workforce_core::desk::dm_thread_parent(&session.channel),
-    ) else {
-        return;
-    };
-    let kept = Kept::of(session);
-    if session.is_boss_conversation() || !matches!(kept, None | Some(Kept::Claimed)) {
-        return;
-    }
-    let store = &service.sessions;
-    let text = store.find(DESK_CHANNEL, &session.owner).and_then(|dm| {
-        dm.map(|dm| super::parent_text(store.as_ref(), &dm.id, parent))
-            .transpose()
-            .map(Option::flatten)
-    });
-    match text {
-        Ok(text) => summarist.begin(
-            store,
-            service.agent_id.as_str(),
-            &session.owner,
-            text.and_then(|text| Due::of(&session.id, parent, &text, kept.as_ref()))
-                .into_iter()
-                .collect(),
-        ),
-        Err(e) => {
-            tracing::warn!(session = %session.id, error = %format!("{e:#}"), "a thread's parent couldn't be read for its summary");
-        }
+    if let Some(summarist) = installed() {
+        summarist.after_turn(service, session);
     }
 }
 
