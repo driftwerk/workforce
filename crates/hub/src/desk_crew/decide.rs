@@ -603,10 +603,11 @@ impl CrewHub {
 
     /// Whether what `view` waits on, `p`, is Claude Code's own permission
     /// prompt, which Esc clears and its session can raise again: not a
-    /// question or a plan, nor its CLI's own dialog.
-    fn asks_permission(&self, view: &SessionView, p: &PendingApproval) -> bool {
+    /// question or a plan, nor its CLI's own dialog. By `view`, which `p` is
+    /// of, alone: what it waits on now may be another, or nothing.
+    pub(super) fn asks_permission(&self, view: &SessionView, p: &PendingApproval) -> bool {
         view.engine == workforce_desk::engine::Engine::Claude
-            && !self.desk.asks_in_dialog(view.id)
+            && !view.asks_in_dialog
             && !p.cli_dialog()
             && (p.tool != "Input" || p.detail.contains("permission"))
     }

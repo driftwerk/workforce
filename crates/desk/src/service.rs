@@ -455,6 +455,23 @@ impl Live {
         self.held.as_ref().filter(|h| h.pending == pending.id)
     }
 
+    /// Whether its pending wait is a question its dialog asks
+    /// ([`Desk::asks_in_dialog`]).
+    fn asks_in_dialog(&self) -> bool {
+        let Some(p) = self.pending.as_ref() else {
+            return false;
+        };
+        self.holder().is_some_and(|h| h.question)
+            || self
+                .open_question
+                .as_ref()
+                .is_some_and(|(q, _)| q.id == p.id)
+            || self
+                .codex_question
+                .as_ref()
+                .is_some_and(|(_, q)| q.id == p.id)
+    }
+
     /// Whether a hook from `inside` (a sub-agent, or the main thread) about
     /// the call `call`, which ended, leaves its pending wait be: a
     /// sub-agent's tools don't end what another thread waits on; an ask
@@ -2817,6 +2834,7 @@ impl Desk {
             live.and_then(|l| l.current_tool.clone()),
             live.and_then(|l| l.pending.clone()),
         );
+        view.asks_in_dialog = live.is_some_and(Live::asks_in_dialog);
         view.group = Self::group_ref(&state.layout, &groups::session_item(r.id));
         (view.account, view.switching_to) = Self::account_refs(state, r);
         view.background = live.and_then(|l| l.background.view());
