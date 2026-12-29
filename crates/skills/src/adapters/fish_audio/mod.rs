@@ -126,9 +126,9 @@ fn specs() -> Vec<Spec> {
                 json!({
                     "text": { "type": "string", "description": "What to say" },
                     "voice_id": { "type": "string", "description": "From fish_audio.voices; omit for Fish's own voice" },
-                    "format": { "type": "string", "enum": ["mp3", "wav"], "description": "Default mp3" },
-                    "speed": { "type": "number", "minimum": 0.5, "maximum": 2, "description": "1 is normal" },
-                    "temperature": { "type": "number", "minimum": 0, "maximum": 1, "description": "Higher is more varied" },
+                    "format": { "type": "string", "enum": ["mp3", "wav"], "default": "mp3" },
+                    "speed": { "type": "number", "default": 1, "minimum": 0.5, "maximum": 2, "description": "1 is normal" },
+                    "temperature": { "type": "number", "default": 0.7, "minimum": 0, "maximum": 1, "description": "Higher is more varied" },
                 }),
                 &["text"],
             ),

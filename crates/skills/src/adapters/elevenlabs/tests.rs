@@ -322,6 +322,62 @@ async fn a_request_with_an_unclear_answer_is_never_sent_again() {
     assert_eq!(paid(&f.server).await, 1);
 }
 
+/// Spelling out what ElevenLabs would use anyway is the same request; a
+/// value of one's own is another.
+#[tokio::test]
+async fn naming_a_usual_value_sends_nothing_more() {
+    let f = Fake::new().await;
+    let made = [
+        (
+            "elevenlabs.speech",
+            say("studio"),
+            vec![
+                ("output_format", json!("mp3_44100_128")),
+                ("output_format", json!("")),
+                ("speed", json!(1)),
+                ("speed", json!(1.0)),
+            ],
+            ("speed", json!(1.1)),
+        ),
+        (
+            "elevenlabs.sound_effect",
+            json!({ "text": "rain", "workspace": "studio", "model": "sfx_9" }),
+            vec![
+                ("output_format", json!("mp3_44100_128")),
+                ("loop", json!(false)),
+                ("prompt_influence", json!(0.3)),
+            ],
+            ("loop", json!(true)),
+        ),
+        (
+            "elevenlabs.music",
+            json!({ "prompt": "slow piano", "workspace": "studio" }),
+            vec![("force_instrumental", json!(false))],
+            ("force_instrumental", json!(true)),
+        ),
+    ];
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .mount(&f.server)
+        .await;
+    for (sent, (tool, asked, usual, (key, own))) in made.into_iter().enumerate() {
+        let first = error(&f.call("robin", tool, asked.clone()).await);
+        assert!(first.contains("may have been made"), "{tool}: {first}");
+        for (key, value) in usual {
+            let mut same = asked.clone();
+            same[key] = value;
+            let again = error(&f.call("robin", tool, same).await);
+            assert!(again.contains("wasn't sent again"), "{tool} {key}: {again}");
+        }
+        let mut other = asked;
+        other[key] = own;
+        let other = error(&f.call("robin", tool, other).await);
+        assert!(!other.contains("wasn't sent again"), "{tool}: {other}");
+        assert_eq!(paid(&f.server).await, 2 * (sent + 1), "{tool}");
+    }
+}
+
 /// Only one that may have been charged for without a file is held back.
 #[tokio::test]
 async fn a_request_that_ended_can_be_made_again() {

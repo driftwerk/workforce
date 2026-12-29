@@ -286,6 +286,8 @@ mod tests {
                 said.contains("sent at 20") && said.contains("UTC"),
                 "{said}"
             );
+            assert!(said.contains("asked for again after 20"), "{said}");
+            assert!(said.contains("usage page"), "{said}");
         }
     }
 
