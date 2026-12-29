@@ -26,18 +26,18 @@ hex = "0.4"
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 parking_lot = { workspace = true }
 libc = "0.2"
-nix = { version = "0.31", features = ["user"] }
+nix = { version = "0.32", features = ["user"] }
 portable-pty = "0.9"
 refinery = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }

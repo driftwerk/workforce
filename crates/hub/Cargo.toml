@@ -62,7 +62,7 @@ unicode-segmentation = "1.13"
 # The overseer reads what it says past look-alike and hidden letters.
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metrics = { workspace = true }
@@ -71,11 +71,11 @@ vellev-client = { workspace = true }
 vellev-core = { workspace = true }
 workforce-vellev = { workspace = true }
 libc = "0.2"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 reqwest = { workspace = true }
 # The engine's uplink to a boss hub (`desk_uplink`), on rustls with the
 # system's roots, as the hub's own clients.
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # Each request of a phone's is served in memory, over its link.
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["service", "tokio"], optional = true }
@@ -90,9 +90,9 @@ argon2 = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 hex = "0.4"
-hkdf = "0.12"
-hmac = "0.12"
-sha2 = "0.10"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
 subtle = "2.6"
 zeroize = "1"
 # Ed25519 for Desk boss links' engine keys; already in the tree through rustls.
