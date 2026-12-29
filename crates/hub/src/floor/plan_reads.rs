@@ -31,8 +31,6 @@ use crate::hub_core::plan_guard::has_room;
 const TICK: Duration = Duration::from_secs(60);
 /// How recent a reading Check now reports instead of reading again.
 const RECENT: TimeDelta = TimeDelta::minutes(1);
-/// How many logins are read at once.
-const AT_ONCE: usize = 8;
 
 /// Why a login wasn't read, in plain words, and how it stands for it.
 type Unread = (CheckState, &'static str);
@@ -143,10 +141,9 @@ fn unread(error: &UsageError) -> Unread {
 }
 
 /// What reading the login named `name` found, as Check now says it at
-/// `now`: a window whose reset passed [`usage::RESET_GRACE`] ago as begun
-/// again, as reads wait for the provider.
+/// `now`: a window past its reset as begun again, as Desk says its own.
 fn check(name: String, read: Result<Vec<Window>, Unread>, now: DateTime<Utc>) -> UsageCheck {
-    let read = read.map(|windows| usage::as_of(&windows, now - usage::RESET_GRACE));
+    let read = read.map(|windows| usage::as_of(&windows, now));
     let (state, said, until) = match &read {
         Err((state, why)) => (*state, format!("{name} couldn't be read: {why}"), None),
         Ok(windows) if has_room(windows) => (
@@ -268,7 +265,7 @@ impl PlanReads {
                 .collect()
         };
         futures::stream::iter(due)
-            .for_each_concurrent(AT_ONCE, |login| async move {
+            .for_each_concurrent(usage::READS_AT_ONCE, |login| async move {
                 let _ = self.read(&login, now).await;
             })
             .await;
@@ -300,7 +297,7 @@ impl PlanReads {
                 };
                 check(name_of(&login), read, now)
             })
-            .buffered(AT_ONCE)
+            .buffered(usage::READS_AT_ONCE)
             .collect()
             .await
     }
@@ -707,30 +704,26 @@ mod tests {
                 "ChatGPT plan · agents is full: 5-hour 100%, weekly 40%"
             )
         );
-        let on_the_reset = check(
-            "ChatGPT plan · agents".into(),
-            Ok(vec![window(100.0, 300, Some(reset))]),
-            reset,
-        );
-        assert_eq!(
-            on_the_reset.state,
-            CheckState::Full,
-            "a moment for the provider first"
-        );
         let reset_since = check(
             "ChatGPT plan · agents".into(),
             Ok(vec![
                 window(100.0, 300, Some(reset)),
                 window(40.0, 10_080, None),
             ]),
-            reset + usage::RESET_GRACE,
+            reset,
         );
         assert_eq!(
-            (reset_since.state, reset_since.said.as_str()),
+            (
+                reset_since.state,
+                reset_since.until,
+                reset_since.said.as_str()
+            ),
             (
                 CheckState::Room,
+                None,
                 "ChatGPT plan · agents has room: 5-hour 0%, weekly 40%"
-            )
+            ),
+            "on its reset, as Desk says its own: never full until a time gone"
         );
         assert_eq!(reset_since.windows[0].used_percent, 0.0);
     }
