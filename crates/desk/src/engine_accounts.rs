@@ -1408,7 +1408,7 @@ mod tests {
         );
         assert_eq!(
             full.read_due(None, now),
-            Some(usage::ReadDue::Limit),
+            Some(usage::ReadDue::Full),
             "full, a quarter of an hour on"
         );
         assert!(

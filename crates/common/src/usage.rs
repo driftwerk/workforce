@@ -92,7 +92,7 @@ pub const NEARLY_FULL: f64 = 80.0;
 
 /// When a login was last heard of: anything at all (a reading, a call on
 /// it that served), and a reading of its plan.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heard {
     pub any: Option<DateTime<Utc>>,
     pub read: Option<DateTime<Utc>>,
@@ -110,13 +110,19 @@ impl Heard {
 pub enum ReadDue {
     /// Nothing was ever heard of it, or its plan never read.
     Never,
-    /// A full or nearly full window, or a stop, with nothing heard for
-    /// [`READ_EVERY`]; or a reset of either passed [`RESET_GRACE`] ago with
-    /// nothing heard since.
+    /// A window at 100%, or a stop, holds it, with nothing heard for
+    /// [`READ_EVERY`]: a provider turns its read away.
+    Full,
+    /// A nearly full window with nothing heard for [`READ_EVERY`], or a
+    /// reset of a nearly full window or a stop passed [`RESET_GRACE`] ago
+    /// with nothing heard since.
     Limit,
     /// Its plan unread for [`IDLE_READ_EVERY`].
     Idle,
 }
+
+/// How many logins' plans are read at once.
+pub const READS_AT_ONCE: usize = 4;
 
 /// Why a login's plan is read at `now`, if it is, as `heard` says, its plan
 /// as last read `windows`, a stop on it lasting until `stopped`.
@@ -129,19 +135,21 @@ pub fn read_due(
     let (Some(any), Some(read)) = (heard.any, heard.read) else {
         return Some(ReadDue::Never);
     };
-    let nearly_full = || {
+    let at_least = |used: f64| {
         windows
             .iter()
-            .filter(|w| w.minutes <= SEVEN_DAY && w.used_percent >= NEARLY_FULL)
+            .filter(move |w| w.minutes <= SEVEN_DAY && w.used_percent >= used)
     };
-    let holds = nearly_full().any(|w| w.resets_at.is_none_or(|r| r > now))
-        || stopped.is_some_and(|s| s > now);
-    let reset_since = nearly_full()
+    let holds = |used: f64| at_least(used).any(|w| w.resets_at.is_none_or(|r| r > now));
+    let stops = stopped.is_some_and(|s| s > now);
+    let unheard = now - any >= READ_EVERY;
+    let reset_since = at_least(NEARLY_FULL)
         .filter_map(|w| w.resets_at)
         .chain(stopped)
         .any(|reset| reset > any && reset + RESET_GRACE <= now);
-    ((holds && now - any >= READ_EVERY) || reset_since)
-        .then_some(ReadDue::Limit)
+    ((holds(100.0) || stops) && unheard)
+        .then_some(ReadDue::Full)
+        .or_else(|| ((holds(NEARLY_FULL) && unheard) || reset_since).then_some(ReadDue::Limit))
         .or_else(|| (now - read >= IDLE_READ_EVERY).then_some(ReadDue::Idle))
 }
 
@@ -487,10 +495,11 @@ mod tests {
         let due = |at: Option<DateTime<Utc>>, windows: &[Window], stopped| {
             read_due(Heard::reading(at), windows, stopped, now)
         };
-        let (never, idle, limit) = (
+        let (never, idle, limit, full) = (
             Some(ReadDue::Never),
             Some(ReadDue::Idle),
             Some(ReadDue::Limit),
+            Some(ReadDue::Full),
         );
         let later = Some(now + mins(60));
         assert_eq!(due(None, &[], None), never, "nothing ever heard");
@@ -549,8 +558,13 @@ mod tests {
         );
         assert_eq!(
             due(stale, &[w(100.0, None)], None),
-            limit,
+            full,
             "full, no reset said"
+        );
+        assert_eq!(
+            due(stale, &[w(100.0, later), w(10.0, None)], None),
+            full,
+            "full in one window, room in another"
         );
         assert_eq!(
             due(Some(now - mins(5)), &[w(100.0, later)], None),
@@ -567,7 +581,7 @@ mod tests {
             None,
             "full, a call served on it lately"
         );
-        assert_eq!(due(stale, &[], later), limit, "stopped");
+        assert_eq!(due(stale, &[], later), full, "stopped");
         let heard = Some(now - mins(10));
         assert_eq!(
             due(heard, &[w(100.0, Some(now - mins(2)))], None),

@@ -1773,7 +1773,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let d = desk(pool, dir.path()).await;
             let hub = Arc::new(Hub::default());
-            let app = crew_router(d, Arc::new(Bearer), hub.clone());
+            let app = crew_router(d.clone(), Arc::new(Bearer), hub.clone());
             assert_eq!(
                 call(&app, "POST", "/api/desk/dm/desk/typing").await.0,
                 StatusCode::NO_CONTENT
@@ -1787,11 +1787,13 @@ mod tests {
                 call_json(&app, "/api/desk/presence", &on).await.0,
                 StatusCode::NO_CONTENT
             );
+            assert!(d.attended_at().is_some(), "Desk is in front of the person");
             let off = json!({ "attending": false, "dmOnScreen": " " });
             assert_eq!(
                 call_json(&app, "/api/desk/presence", &off).await.0,
                 StatusCode::NO_CONTENT
             );
+            assert_eq!(d.attended_at(), None, "and no longer");
             assert_eq!(
                 *hub.0.lock(),
                 vec![

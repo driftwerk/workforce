@@ -1040,7 +1040,9 @@ struct State {
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
-    /// (`/api/desk/presence`); none once it said it isn't.
+    /// (`/api/desk/presence`); none once it said it isn't. Only Desk's main
+    /// window says so (a detached grid's window doesn't, nor does a phone),
+    /// and the last to say wins.
     attended_at: Option<DateTime<Utc>>,
     /// This computer's Codex plan as Desk last read it.
     codex: crate::engine_accounts::Standing,
