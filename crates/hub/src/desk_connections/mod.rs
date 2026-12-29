@@ -187,6 +187,11 @@ pub trait Agents: Send + Sync {
     fn get(&self, id: &str) -> Option<Agent> {
         self.all().into_iter().find(|a| a.id == id)
     }
+    /// Whether every agent there is can be looked into: none is still
+    /// starting, failed to load or has no vault open.
+    fn complete(&self) -> bool {
+        self.all().iter().all(|a| a.vault.is_some())
+    }
     /// Loads `connector` again for `agent`, as `person`, so an adapter that
     /// copied its keys when it loaded (Email) uses what is kept now.
     async fn reload(&self, _agent: &str, _connector: &str, _person: &str) {}
@@ -2505,6 +2510,10 @@ struct Registry(Arc<GatewayState>);
 
 #[async_trait]
 impl Agents for Registry {
+    fn complete(&self) -> bool {
+        self.0.registry.unloaded().is_empty() && self.all().iter().all(|a| a.vault.is_some())
+    }
+
     async fn reload(&self, agent: &str, connector: &str, person: &str) {
         let Some(service) = self.0.registry.get(agent) else {
             return;

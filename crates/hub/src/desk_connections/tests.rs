@@ -4351,6 +4351,35 @@ mod setups {
         assert_eq!(slack["connections"][0]["app"], json!("ready"));
     }
 
+    /// The hub's app waits for an agent that isn't there yet: its own
+    /// workspace, signed in on that app, takes it once the agent is back.
+    #[tokio::test]
+    async fn the_hubs_slack_app_waits_for_every_agent() {
+        let (h, _s) = setups().await;
+        acme_on_the_hubs_app(&h);
+        for (sub, value) in [
+            ("user_token", "xoxp-acme"),
+            ("team", "Acme"),
+            ("client_id", ACME_APP.0),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/acme/{sub}"));
+            h.ben.set(&path, value).unwrap();
+        }
+        let bens = |vault: Option<Arc<Vault>>| {
+            let mut agents = h.crew.agents.lock().unwrap();
+            agents.iter_mut().find(|a| a.id == "ben").unwrap().vault = vault;
+        };
+        bens(None);
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.global, "default"), whole(ACME_APP));
+        assert_eq!(app_of(&h.ben, "acme"), (Some(ACME_APP.0.into()), None));
+        assert!(kept(&h).keys().any(|k| k.contains("oauth_client")));
+        bens(Some(Arc::clone(&h.ben)));
+        h.c.list(SARAH).await;
+        assert_eq!(app_of(&h.ben, "acme"), whole(ACME_APP));
+        assert!(!kept(&h).keys().any(|k| k.contains("oauth_client")));
+    }
+
     /// An app the hub kept that no connection signed in on is no new
     /// workspace's: whose it is isn't known.
     #[tokio::test]

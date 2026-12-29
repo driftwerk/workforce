@@ -75,8 +75,9 @@ impl Connections {
     /// Gives the one Slack app an earlier Desk kept for the whole hub to
     /// every connection signed in on it, whoever's it is, then removes it:
     /// each keeps working without being set up again, and no later workspace
-    /// ever takes it. One no connection signed in on stays where it is,
-    /// unused. Runs again harmlessly. `person` is who asked.
+    /// ever takes it. It stays while an agent isn't there to take it for its
+    /// own connections; one no connection signed in on stays, unused. Runs
+    /// again harmlessly. `person` is who asked.
     pub(super) fn adopt_hub_app(&self, person: &str) {
         let Some(global) = self.global.as_ref() else {
             return;
@@ -85,6 +86,8 @@ impl Connections {
             return;
         };
         let actor = || VaultActor::User(person);
+        // Asked first: an agent that arrives meanwhile is among `vaults`.
+        let complete = self.agents.complete();
         let vaults: Vec<Arc<Vault>> = std::iter::once(Arc::clone(global))
             .chain(self.agents.all().into_iter().filter_map(|a| a.vault))
             .collect();
@@ -116,7 +119,7 @@ impl Connections {
                 }
             }
         }
-        if adopted == 0 {
+        if adopted == 0 || !complete {
             return;
         }
         let gone = HUB_APP.map(|path| VaultOp::Delete { path });
