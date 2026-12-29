@@ -2186,6 +2186,7 @@ impl WorkflowRuntime {
         originating_agent_id: Option<String>,
         parent_instance_id: Option<String>,
     ) -> Result<String> {
+        held_to_a_talk()?;
         let owned = self
             .definitions
             .read()
@@ -2618,6 +2619,7 @@ impl WorkflowRuntime {
         String,
         tokio::sync::broadcast::Receiver<WorkflowStreamEvent>,
     )> {
+        held_to_a_talk()?;
         let owned = self
             .definitions
             .read()
@@ -7698,6 +7700,7 @@ impl WorkflowRuntime {
         originating_agent_id: Option<String>,
         by: &Steer,
     ) -> Result<Option<bool>> {
+        held_to_a_talk()?;
         let rejectable = |instance: &WorkflowInstance| match instance.status {
             InstanceStatus::Paused | InstanceStatus::Failed => Ok(()),
             ref status => Err(eyre!(
@@ -7993,6 +7996,7 @@ impl WorkflowRuntime {
     /// Retry the current step in a failed workflow.
     /// Sets status to Paused so that resume_workflow() can restart execution.
     pub fn retry_step(&self, instance_id: &str, by: &Steer) -> Result<String> {
+        held_to_a_talk()?;
         let (instance, intervention, step_id) = self.update_instance(instance_id, |instance| {
             decision::deciding(instance)?;
             if instance.status != InstanceStatus::Failed {
@@ -12895,6 +12899,145 @@ mod tests {
             .active_instance_ids("smoke")
             .unwrap()
             .contains(&queued));
+    }
+
+    /// Runs `turn` as a talk's.
+    async fn in_a_talk<T>(turn: impl std::future::Future<Output = T>) -> T {
+        workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(workforce_agent::talk::testing::new_channel("sam"), turn)
+            .await
+    }
+
+    /// Asserts that `call` was refused in the words a talk is.
+    async fn assert_held<T>(call: &str, made: Result<T>) {
+        let why = in_a_talk(async { workforce_agent::talk::lasting_refusal() }).await;
+        assert!(why.is_some());
+        assert_eq!(made.err().map(|e| e.to_string()).as_deref(), why, "{call}");
+    }
+
+    /// Every run `runtime` keeps, whole.
+    fn kept_runs(runtime: &WorkflowRuntime) -> Vec<serde_json::Value> {
+        let rows = runtime.list_instances(None, None).unwrap();
+        rows.iter()
+            .map(|row| serde_json::to_value(runtime.load_instance(&row.id).unwrap()).unwrap())
+            .collect()
+    }
+
+    /// A runtime whose `smoke` workflow ends before its first step, needing
+    /// no model.
+    async fn runtime_ending_at_once() -> Arc<WorkflowRuntime> {
+        let runtime = test_runtime().await;
+        runtime
+            .definitions
+            .write()
+            .await
+            .insert("smoke".into(), owned(requiring_def(1), None));
+        runtime
+    }
+
+    /// [`runtime_ending_at_once`], with a failed run of `smoke`.
+    async fn runtime_with_failed_run() -> (Arc<WorkflowRuntime>, String) {
+        let runtime = runtime_ending_at_once().await;
+        let mut run = WorkflowExecutor::start(&requiring_def(1), webhook_trigger(), None).unwrap();
+        WorkflowExecutor::fail(&mut run, "boom");
+        runtime.save_instance(&run).unwrap();
+        (runtime, run.id)
+    }
+
+    /// Whatever tool asks, a talk starts no run and moves none on: the run
+    /// would carry on after the talk.
+    #[tokio::test]
+    async fn a_talk_starts_and_moves_no_workflow() {
+        let (runtime, occupant) = runtime_with_occupant(1).await;
+        let before = kept_runs(&runtime);
+        let by = Steer::hub();
+
+        let started = in_a_talk(runtime.start_workflow_from_trigger(
+            "smoke",
+            webhook_trigger(),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await;
+        assert_held("start_workflow_from_trigger", started).await;
+        let resumed =
+            in_a_talk(runtime.resume_workflow(&occupant, None, None, None, None, &by)).await;
+        assert_held("resume_workflow", resumed).await;
+        let moved = in_a_talk(runtime.goto_step(&occupant, "run", &by)).await;
+        assert_held("goto_step", moved).await;
+        let skipped = in_a_talk(runtime.skip_step(&occupant, &by)).await;
+        assert_held("skip_step", skipped).await;
+
+        assert_eq!(kept_runs(&runtime), before);
+    }
+
+    #[tokio::test]
+    async fn a_talk_starts_no_workflow_by_hand() {
+        let runtime = runtime_ending_at_once().await;
+        let start =
+            || runtime.start_workflow("smoke", serde_json::json!({}), None, None, None, None);
+
+        assert_held("start_workflow", in_a_talk(start()).await).await;
+        assert!(kept_runs(&runtime).is_empty());
+
+        let id = start().await.unwrap();
+        assert_eq!(settled(&runtime, &id).await.workflow_id, "smoke");
+    }
+
+    #[tokio::test]
+    async fn a_talk_starts_no_streaming_workflow() {
+        let runtime = runtime_ending_at_once().await;
+        let start = || runtime.start_workflow_streaming("smoke", webhook_trigger(), None);
+
+        assert_held("start_workflow_streaming", in_a_talk(start()).await).await;
+        assert!(kept_runs(&runtime).is_empty());
+        assert!(runtime.live_streams.read().await.is_empty());
+
+        let (id, _events) = start().await.unwrap();
+        assert_eq!(settled(&runtime, &id).await.workflow_id, "smoke");
+    }
+
+    #[tokio::test]
+    async fn a_talk_retries_no_step() {
+        let (runtime, run) = runtime_with_failed_run().await;
+        let before = kept_runs(&runtime);
+        let by = Steer::hub();
+
+        let retried = in_a_talk(async { runtime.retry_step(&run, &by) }).await;
+        assert_held("retry_step", retried).await;
+        assert_eq!(kept_runs(&runtime), before);
+
+        assert_eq!(runtime.retry_step(&run, &by).unwrap(), "run");
+        assert_eq!(status_of(&runtime, &run), InstanceStatus::Paused);
+    }
+
+    /// Nothing of the rejection is written to the run either.
+    #[tokio::test]
+    async fn a_talk_rejects_no_step() {
+        let (runtime, run) = runtime_with_failed_run().await;
+        let before = kept_runs(&runtime);
+        let by = Steer::hub();
+        let reject = || {
+            runtime.reject_workflow_step(
+                &run,
+                Some("not yet"),
+                Some("add tests"),
+                None,
+                None,
+                None,
+                &by,
+            )
+        };
+
+        assert_held("reject_workflow_step", in_a_talk(reject()).await).await;
+        assert_eq!(kept_runs(&runtime), before, "nothing of it is written");
+
+        reject().await.unwrap();
+        let rejected = settled(&runtime, &run).await;
+        assert_eq!(rejected.variables["_rejection_reason"], "not yet");
+        assert_eq!(rejected.variables["_human_feedback"], "add tests");
     }
 
     /// Aborting the occupant frees its slot, so the queue drains without
