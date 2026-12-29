@@ -1033,15 +1033,16 @@ impl Desk {
         // Written before anything can resume it, and after its removal if
         // that is still to be, which then takes nothing of it.
         if let Err(e) = self.save_now(id).await {
-            {
+            let deleted = {
                 let mut st = self.0.state.lock();
                 st.records.remove(&id);
-                if removed {
+                removed.then(|| {
                     st.forgotten.insert(id);
-                }
-            }
-            if removed {
-                self.delete_record(id).await;
+                    self.send_delete(id)
+                })
+            };
+            if let Some(deleted) = deleted {
+                Self::removal_written(deleted).await;
             }
             return Err(e);
         }

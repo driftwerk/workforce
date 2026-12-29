@@ -20,7 +20,7 @@ use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed};
 use crate::crew::{By, Party};
 use crate::memory_store::Memory;
 use crate::model::{Engine, SessionPatch, SessionState};
-use crate::store::build_pool;
+use crate::store::{build_pool, told_later};
 
 /// Gives up for a moment's reason: what failed is worth trying again.
 const PASSING: &str = "40001";
@@ -858,8 +858,16 @@ impl BossNotices for OneUnread {
 
     async fn all_listening(&self) -> eyre::Result<Option<Box<dyn Listening>>> {
         let client = self.0.get().await?;
-        client.execute("SELECT read_conversation()", &[]).await?;
-        Ok(self.listening().await)
+        match client.execute("SELECT read_conversation()", &[]).await {
+            Err(e) => {
+                let e = eyre::Report::from(e);
+                match told_later(&e) {
+                    true => Err(e),
+                    false => Ok(self.listening().await),
+                }
+            }
+            Ok(_) => Ok(self.listening().await),
+        }
     }
 }
 
@@ -1004,11 +1012,18 @@ async fn a_failed_starts_delete_comes_before_the_next_start_under_its_id() {
         })
         .await;
         assert!(d.view(id).is_err());
+        // Asked on the test's own connection: the undoing holds two more.
+        eventually("its record deleted", async || {
+            let kept = client
+                .query_opt("SELECT 1 FROM sessions WHERE id = $1", &[&id])
+                .await
+                .unwrap();
+            kept.is_none().then_some(())
+        })
+        .await;
         std::fs::remove_dir(&hook).unwrap();
 
         let starting = tokio::spawn(start("written"));
-        // Time for all it writes, were nothing before it.
-        tokio::time::sleep(Duration::from_secs(1)).await;
         client
             .batch_execute("SELECT pg_advisory_unlock(190)")
             .await

@@ -148,18 +148,13 @@ impl DeskStore {
 
     /// Records the notices `change` makes, apart from the change itself:
     /// ones that can't be written are an error here, as nothing else is, and
-    /// so is a boss that can't be looked up now but may be later. One that
-    /// never can be is left out, so the others still hear.
+    /// so is a boss that can't be looked up now but may be later
+    /// ([`BossNotices::all_listening`]).
     pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
         let Some(bosses) = self.notices.get() else {
             return Ok(());
         };
-        let listening = match bosses.all_listening().await {
-            Ok(listening) => listening,
-            Err(e) if told_later(&e) => return Err(e),
-            Err(_) => bosses.listening().await,
-        };
-        let Some(listening) = listening else {
+        let Some(listening) = bosses.all_listening().await? else {
             return Ok(());
         };
         match listening.address(Noticed::Session(change)).await {

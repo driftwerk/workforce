@@ -169,7 +169,7 @@ impl Desk {
     /// Writes session `id`'s record as it is now, in its place among its
     /// other writes, and says how that went. One that failed may still have
     /// been written: the caller has it deleted
-    /// ([`Self::delete_record`]) once it let go of the session.
+    /// ([`Self::send_delete`]) once it let go of the session.
     pub(super) async fn save_now(&self, id: Uuid) -> Result<(), DeskError> {
         let (done, wrote) = oneshot::channel();
         {
@@ -206,16 +206,11 @@ impl Desk {
         matches!(tokio::time::timeout(NOW_WAIT, written).await, Ok(Ok(())))
     }
 
-    /// Deletes the record of a session that never ran, after what was sent
-    /// of it before.
-    pub(super) async fn delete_record(&self, id: Uuid) {
-        // Late or refused, it is still tried until it is written.
-        Self::removal_written(self.send_delete(id)).await;
-    }
-
-    /// Sends [`Self::delete_record`]'s delete: under the lock its record
-    /// leaves Desk under, nothing of a next start of `id` goes before it.
-    /// What it returns hears once it is written.
+    /// Sends the delete of the record of a session that never ran, or isn't
+    /// back after all: under the lock the record leaves Desk under, so
+    /// nothing of a next start of `id` goes before it. What it returns hears
+    /// once it is written ([`Self::removal_written`]); late or refused, it
+    /// is still tried until it is.
     pub(super) fn send_delete(&self, id: Uuid) -> oneshot::Receiver<()> {
         let (done, written) = oneshot::channel();
         self.persist(Persist::Delete(id, Some(done)));

@@ -67,8 +67,10 @@ pub trait BossNotices: Send + Sync {
     /// does, and Desk then writes as it always has.
     async fn listening(&self) -> Option<Box<dyn Listening>>;
 
-    /// [`Self::listening`], or why a boss that may hear of it couldn't be
-    /// looked up: for what can be told again later, so no boss is missed.
+    /// [`Self::listening`], for what can be told again later: an error when
+    /// a boss can't be looked up now but may be then
+    /// ([`crate::store::told_later`]). One that never can be is left out, so
+    /// the others still hear.
     async fn all_listening(&self) -> Result<Option<Box<dyn Listening>>> {
         Ok(self.listening().await)
     }
