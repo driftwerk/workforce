@@ -137,16 +137,17 @@ impl DeskStore {
     }
 
     /// Whether the person's answer ends `h`, and its question is closed now:
-    /// by them, or by its boss for them. One closed as its session ended, or
-    /// went on by itself, was answered by nobody, and `h` stands.
+    /// by them, or by its boss for them. One closed any other way (its
+    /// session ended or went on by itself, it lapsed), or that isn't there,
+    /// was answered by nobody, and `h` stands.
     pub async fn hold_answered(&self, h: &Hold) -> Result<bool> {
         if h.until != Until::PersonAnswers {
             return Ok(false);
         }
-        Ok(self
-            .open_item(h.question)
-            .await?
-            .is_none_or(|i| i.state == OpenState::Closed && i.closed_by != Some(ClosedBy::Session)))
+        Ok(self.open_item(h.question).await?.is_some_and(|i| {
+            i.state == OpenState::Closed
+                && matches!(i.closed_by, Some(ClosedBy::Person | ClosedBy::Boss))
+        }))
     }
 
     /// The hold kept on `session` that its answered question ended, its
@@ -217,7 +218,7 @@ mod tests {
     use workforce_postgres::test_support::with_test_pool;
 
     use super::*;
-    use crate::open_item::{NewItem, OpenKind};
+    use crate::open_item::{NewItem, OpenKind, SETTLED_WHY};
     use crate::preference::{PrefState, MAIN};
     use crate::rooms::YOU;
 
@@ -338,6 +339,47 @@ mod tests {
                 assert_eq!(standing, stands.then(|| h.clone()), "{by:?}");
                 let answered = store.hold_closed(s).await.unwrap();
                 assert_eq!(answered, (!stands).then_some(h), "{by:?}");
+            }
+        })
+        .await;
+    }
+
+    /// VEL-88: only the person's answer, or their boss's for them, ends a
+    /// hold until they answer: settled in the session itself it is theirs
+    /// too. A question that lapsed, or isn't there, was answered by nobody.
+    #[tokio::test]
+    async fn a_question_nobody_answered_ends_no_hold_and_one_settled_in_its_session_does() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let s = Uuid::new_v4();
+            let directive = store
+                .directive_own(YOU, MAIN, "Releases need my OK")
+                .await
+                .unwrap()
+                .unwrap();
+            let h = Hold {
+                owner: YOU.into(),
+                directive_id: directive.id,
+                ..held(s, Until::PersonAnswers)
+            };
+            store.hold_put(&h).await.unwrap();
+            assert_eq!(store.open_item(h.question).await.unwrap(), None);
+            assert_eq!(store.hold_standing(s).await.unwrap(), Some(h.clone()));
+            for (by, why, stands) in [
+                (ClosedBy::Lapsed, "Its plan ended.", true),
+                (ClosedBy::Superseded, "Asked again.", true),
+                (ClosedBy::Person, SETTLED_WHY, false),
+            ] {
+                let ask = NewItem::ask("sarah", OpenKind::Ask, Some(s), "Merge it now?");
+                let h = Hold {
+                    question: store.item_open(&ask).await.unwrap().item().id,
+                    ..h.clone()
+                };
+                store.hold_put(&h).await.unwrap();
+                let closed = store.item_close(h.question, by, why);
+                assert!(closed.await.unwrap().is_some());
+                let standing = store.hold_standing(s).await.unwrap();
+                assert_eq!(standing, stands.then_some(h), "{by:?}");
             }
         })
         .await;

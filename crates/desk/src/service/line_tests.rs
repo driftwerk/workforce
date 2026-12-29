@@ -4298,6 +4298,7 @@ async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes
 async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_rules_say() {
     use crate::hold_store::{Hold, Until};
     use crate::merging::Merging;
+    use crate::open_item::{ClosedBy, NewItem, OpenKind};
     use crate::preference::{PrefScope, PrefSource, PrefState, Preference, MAIN};
     use crate::rooms::YOU;
     with_test_pool(build_pool, |pool| async move {
@@ -4412,13 +4413,17 @@ async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_r
         // its boss, so it isn't told it may merge as if never held.
         let again = store.directive_own(YOU, MAIN, "Releases need my OK").await;
         let again = again.unwrap().unwrap();
+        let ask = NewItem::ask("sarah", OpenKind::Ask, Some(s.id), "Merge it now?");
+        let question = store.item_open(&ask).await.unwrap().item().id;
+        let answered = store.item_close(question, ClosedBy::Person, "You answered: Wait");
+        assert!(answered.await.unwrap().is_some());
         store
             .hold_put(&Hold {
                 session: s.id,
                 boss: "sarah".into(),
                 owner: YOU.into(),
                 directive_id: again.id,
-                question: Uuid::new_v4(),
+                question,
                 until: Until::PersonAnswers,
             })
             .await
