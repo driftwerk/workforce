@@ -28,7 +28,7 @@ use super::conversation::{
 };
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
-use super::round::{continued, drain, Round, RoundEnd, RoundInput};
+use super::round::{continued, drain, let_in, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
 use crate::cli_session::RotationPolicy;
@@ -724,6 +724,7 @@ impl AgentTurnRig {
         let mut tally = Tally::default();
         let mut pending = Vec::new();
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
+        let follow_ups = let_in(follow_ups).await;
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
         let owed_of = |transcript: &Transcript| afresh.as_ref().filter(|_| !transcript.resume);
@@ -832,6 +833,7 @@ impl AgentTurnRig {
             tally.add(&result);
             transcript.resume |= transcript.keeps();
             let (follow_ups, stop) = drain(inbox.as_mut(), &mut pending);
+            let follow_ups = let_in(follow_ups).await;
             if stopping || (follow_ups.is_empty() && !stop) {
                 break result;
             }
