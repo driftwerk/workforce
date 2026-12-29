@@ -888,6 +888,21 @@ impl Connections {
             .collect()
     }
 
+    /// What Slack calls connection `key`'s workspace; none for a service
+    /// with one app for every connection.
+    fn team_at(
+        &self,
+        c: &Connector,
+        level: &Level,
+        key: &str,
+        tier: VaultSource,
+        person: &str,
+    ) -> Option<String> {
+        app::of(c.id).filter(|app| app.per_connection())?;
+        let vault = self.vault_at(tier, level).ok()?;
+        vault.get(&key_at(tier, person, &c.at(key, "team")))
+    }
+
     /// What a connection is kept as at `tier`: its name and its site.
     fn named_at(
         &self,
@@ -2291,7 +2306,7 @@ impl Connections {
         match c.sign_in {
             SignIn::Github => self.start_github(person, c, level, key, name).await,
             SignIn::App => {
-                self.begin_app(person, c, level, key, name, None, false, app)
+                self.begin_app(person, c, level, key, name, app::Meant::Typed, false, app)
                     .await
             }
             SignIn::Fields => Err(Refusal::Invalid(format!(

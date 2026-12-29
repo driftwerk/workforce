@@ -1820,6 +1820,7 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
         ("user_token", "Your Slack token from signing in (xoxp-...)"),
         ("scopes", "What your Slack sign-in allows"),
         ("team", "The workspace's name"),
+        ("team_before", "The workspace's name before it was renamed"),
         ("team_id", "The workspace's team id"),
         ("user", "Your name in the workspace"),
         ("user_id", "Your user id in the workspace"),

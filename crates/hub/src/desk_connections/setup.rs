@@ -5,7 +5,9 @@
 //! for it in the conversation, which changes in place and says the one
 //! thing to do now ([`Now`]); the agent and the hub do the rest:
 //!
-//! 1. `connections.setup {service, name?, for?, write?}` starts a setup, the
+//! 1. `connections.setup {service, name?, instance?, new?, for?, write?}`
+//!    starts a setup, or for a Slack workspace whose name leaves open which
+//!    it is, asks (`instance` and `new` are the answers). It is the
 //!    person's one word for it below an unbound overseer: its key is kept,
 //!    and it is turned on for whom it is for, once it works. The hub makes
 //!    it, and from it alone come the vault tier, the agent, and its
@@ -69,6 +71,7 @@ use workforce_desk::connections::Level;
 use workforce_skills::adapters::browser::keys as browser_keys;
 pub use workforce_skills::adapters::browser::TabAt;
 
+use super::app::{Called, Meant, Naming};
 use super::catalog::{self, Connector};
 use super::check::Found;
 use super::{Conn, Connections, Refusal};
@@ -923,12 +926,12 @@ struct Setup {
     conversation: Option<String>,
     service: &'static str,
     name: String,
-    /// The name it was asked for by, whole, where that says which
-    /// workspace it is; never shown.
+    /// The name it was asked for by, whole, where each workspace has an
+    /// app of its own: `name` is that in plain characters.
     asked: Option<String>,
-    /// What Slack calls the workspace, where it is connected already:
-    /// `name` may be the person's own for it.
-    team: Option<String>,
+    /// The connection it sets up again, as found when it started: its
+    /// sign-in is held to that workspace. None for a new one.
+    known: Option<Called>,
     key: String,
     level: Level,
     /// The agent it is to be turned on for.
@@ -971,6 +974,18 @@ struct Setup {
     until: Instant,
     /// The connection it made, once tested.
     connected: Option<Connected>,
+}
+
+/// Which Slack workspace an agent means, once it was asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Which {
+    /// It goes by the name alone.
+    #[default]
+    ByName,
+    /// The one connected as this instance (`acme`).
+    Instance(String),
+    /// One that isn't connected yet.
+    New,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1156,22 +1171,23 @@ impl Setup {
             },
             Way::App if !self.finishing => {
                 let steps = self.filled_steps();
+                let team = self.team();
                 let waiting = steps
                     .iter()
                     .enumerate()
                     .find(|(_, x)| x.state == StepState::Waiting);
                 match waiting {
                     Some((_, x)) if x.id == "approve" => Now {
-                        detail: Some(match (service, self.team.as_deref().or(self.named())) {
+                        detail: Some(match (service, team.as_deref().or(self.named())) {
                             ("Google", _) => "It's your own app, so Google may say it hasn't verified it: click Advanced, then Go to Desk. Desk carries on as soon as you allow it.".to_string(),
-                            ("Slack", Some(name)) if self.team.is_none() => format!("Slack's page should ask to let Desk into the workspace you're adding as {name}. Slack may show its own name for it. If it's another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
+                            ("Slack", Some(name)) if team.is_none() => format!("Slack's page should ask to let Desk into the workspace you're adding as {name}. Slack may show its own name for it. If it's another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
                             ("Slack", Some(name)) => format!("Slack's page should ask to let Desk into {name}. If it names another workspace, cancel. Otherwise click Allow: Desk carries on as soon as you do."),
                             (_, Some(name)) => format!("On {service}'s page, sign in as {name}, then approve. Desk carries on as soon as you do."),
                             _ => "Desk carries on as soon as you approve.".to_string(),
                         }),
                         url: self.approve_url.clone(),
                         action: Some("open_approve"),
-                        ..now(NowKind::Approve, match (service, self.team.as_deref().or(self.named())) {
+                        ..now(NowKind::Approve, match (service, team.as_deref().or(self.named())) {
                             ("Slack", Some(name)) => format!("Approve Desk on Slack for {name}"),
                             _ => format!("Approve Desk on {service}"),
                         })
@@ -1263,11 +1279,19 @@ impl Setup {
         (self.name != c.name).then_some(self.name.as_str())
     }
 
+    /// What Slack calls the workspace it sets up again, quoted: `name` may
+    /// be the person's own for it.
+    fn team(&self) -> Option<String> {
+        let team = self.known.as_ref()?.team.as_deref()?;
+        Some(super::app::quoted(team))
+    }
+
     /// Its steps, their words filled in: the account's email, this hub's
     /// address and the connection's name.
     fn filled_steps(&self) -> Vec<Step> {
         // A new one's name may be the person's own for it, not Slack's.
-        let workspace = match &self.team {
+        let team = self.team();
+        let workspace = match &team {
             Some(team) => format!("the {team} workspace"),
             None => format!("the workspace being added as {}", self.name),
         };
@@ -1285,10 +1309,7 @@ impl Setup {
             .replace("<workspace>", &workspace)
             .replace(
                 "<name>",
-                self.team
-                    .as_deref()
-                    .or(self.named())
-                    .unwrap_or("your business"),
+                team.as_deref().or(self.named()).unwrap_or("your business"),
             )
         };
         self.steps
@@ -1550,6 +1571,22 @@ impl Setups {
         whom: Option<&str>,
         write: bool,
     ) -> Result<SetupView, String> {
+        self.start_which(caller, service, name, whom, write, &Which::ByName)
+            .await
+    }
+
+    /// [`Self::start`], with `which` Slack workspace it is, where the agent
+    /// was asked: for one whose name leaves that open, that question is the
+    /// answer, and nothing is started or ended.
+    pub async fn start_which(
+        self: &Arc<Self>,
+        caller: &Caller,
+        service: &str,
+        name: Option<&str>,
+        whom: Option<&str>,
+        write: bool,
+        which: &Which,
+    ) -> Result<SetupView, String> {
         self.check_caller(caller)?;
         let c = catalog::find(service)
             .ok_or_else(|| format!("Desk has no connector {service}. It sets up: Jira, Linear, Datadog, Cloudflare, Metabase, Grafana, GitHub, Google, FreeAgent, Slack and Bank."))?;
@@ -1583,28 +1620,36 @@ impl Setups {
         };
         // Which workspace it is goes by the whole name; what is shown and
         // kept of it is plain.
+        let own = super::app::of(c.id).is_some_and(|app| app.per_connection());
         let asked = name
             .map(str::trim)
-            .filter(|n| !n.is_empty() && super::app::of(c.id).is_some_and(|a| a.per_connection()))
+            .filter(|n| own && !n.is_empty())
             .map(str::to_string);
-        let name = name.map(super::app::plain);
+        // Settled once, here: what follows goes by the connection found.
+        let known = match own {
+            true => {
+                self.connections
+                    .refresh_teams(c, &level, &caller.person)
+                    .await;
+                self.workspace(caller, c, &level, &for_agent, asked.as_deref(), which)?
+            }
+            false => None,
+        };
+        let name = match (&asked, &known) {
+            (None, Some(known)) => Some(super::app::plain(known.name())),
+            _ => name.map(super::app::plain),
+        };
         let name = Connections::name(c, name.as_deref())
             .map_err(refused)?
             .unwrap_or_else(|| c.name.to_string());
-        // Each Slack workspace has its own app and card, which name it.
-        // One whose name has no plain character is known only once connected.
-        let known = || {
-            let asked = asked.as_deref()?;
-            self.connections
-                .conn_called(c, &level, asked, &caller.person)
-                .filter(|_| !asked.eq_ignore_ascii_case(c.name))
-        };
-        if c.id == "slack" && name.eq_ignore_ascii_case(c.name) && known().is_none() {
-            return Err("Say which Slack workspace this is: call connections.setup again with `name`, the workspace's name as Slack shows it. Ask the person if you can't tell.".into());
-        }
         // The one under way here already, for the same connection: the
         // same card. Another of the service here is replaced by this one.
-        if let Some(view) = self.again(caller, c, &name, asked.as_deref(), &for_agent, write) {
+        let same = Same {
+            name: &name,
+            asked: asked.as_deref(),
+            known: known.as_ref(),
+        };
+        if let Some(view) = self.again(caller, c, &same, &for_agent, write) {
             return Ok(view);
         }
         // Room for it, before anything starts (GitHub's sign-in).
@@ -1648,15 +1693,11 @@ impl Setups {
             "github" => self.connections.services.gh.login().await,
             _ => None,
         };
-        // A connection with an app of its own, set up again by its name, is
+        // A connection with an app of its own, set up again, is
         // approved on that app; any other workspace needs one made in it.
-        let own_app = self.connections.app_called(
-            c,
-            &level,
-            asked.as_deref().unwrap_or(&name),
-            &caller.person,
-        );
-        let team = known().and_then(|conn| conn.team);
+        let own_app = known
+            .as_ref()
+            .and_then(|known| self.connections.own_keys(c, &known.conn, &caller.person));
         let app = match own_app {
             Some(_) => Some(super::app::AppState::Ready),
             None => self.connections.app_state(c),
@@ -1681,7 +1722,7 @@ impl Setups {
             service: c.id,
             name,
             asked,
-            team,
+            known,
             key,
             level,
             for_agent,
@@ -1750,14 +1791,144 @@ impl Setups {
         self.with(caller, &id, |s| Ok(s.view()))
     }
 
+    /// The connected workspace of `c` a setup for `for_agent`, at `level`,
+    /// is for: the one `which` says, or the one named `asked`. None for a new
+    /// one. In words, what the agent is to say first: where the name may be
+    /// several's, or only like one's, which it is.
+    fn workspace(
+        &self,
+        caller: &Caller,
+        c: &Connector,
+        level: &Level,
+        for_agent: &Option<String>,
+        asked: Option<&str>,
+        which: &Which,
+    ) -> Result<Option<Called>, String> {
+        use super::app::{letters, plain, quoted, same_name, same_shown};
+        if let Which::Instance(key) = which {
+            return self
+                .connections
+                .conn_keyed(c, level, key, &caller.person)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "No {} connection for whom this is has the instance {}: connections.list shows each one's.",
+                        c.name,
+                        quoted(key)
+                    )
+                });
+        }
+        let Some(asked) = asked.filter(|asked| !same_name(asked, c.name)) else {
+            return Err("Say which Slack workspace this is: call connections.setup again with `name`, the workspace's name as Slack shows it. Ask the person if you can't tell.".into());
+        };
+        let (likely, begun) = match (
+            self.connections.naming(c, level, asked, &caller.person),
+            which,
+        ) {
+            (Naming::One(known), Which::New) => {
+                return Err(format!(
+                    "{} is connected already. To set that one up again, call connections.setup without `new`. If the person means another workspace with the same name, give it a `name` of its own, with `new`: true.",
+                    known.described()
+                ))
+            }
+            (Naming::One(known), _) => return Ok(Some(known)),
+            (Naming::Perhaps(_), Which::New) => (Vec::new(), Vec::new()),
+            (Naming::Perhaps(likely), _) => {
+                // Asked for by the same name again: what it was settled as.
+                let under_way = self.under_way(caller, c, for_agent);
+                if let Some((_, known)) = under_way.iter().find(|(name, _)| same_shown(name, asked))
+                {
+                    return Ok(known.clone());
+                }
+                let begun: Vec<String> = under_way
+                    .iter()
+                    .filter(|(name, known)| known.is_none() && letters(name) == letters(asked))
+                    .filter(|_| !letters(asked).is_empty())
+                    .map(|(name, _)| quoted(name))
+                    .collect();
+                let likely: Vec<String> = likely.iter().map(Called::described).collect();
+                (likely, begun)
+            }
+        };
+        if !likely.is_empty() || !begun.is_empty() {
+            // Each one it may be, then how to say it is that.
+            let (mut may_be, mut answers) = (Vec::new(), Vec::new());
+            if !likely.is_empty() {
+                may_be.push(format!("connected already: {}", likely.join(", ")));
+                answers.push(
+                    "for one connected already, the same `name` and its `instance` as given here",
+                );
+            }
+            if !begun.is_empty() {
+                may_be.push(format!(
+                    "being set up in this conversation: {}",
+                    begun.join(", ")
+                ));
+                answers.push(
+                    "for one being set up, its `name` exactly as given here and nothing else",
+                );
+            }
+            answers.push("for a new one, the same `name` and `new`: true");
+            return Err(format!(
+                "Nothing was started: {} may be a new workspace, or one {}. Ask the person which, unless they've said. Then call connections.setup again with, {}.",
+                quoted(asked),
+                may_be.join("; or one "),
+                answers.join("; ")
+            ));
+        }
+        // What is shown and kept of a new one's name is its plain characters.
+        let shown = plain(asked);
+        let why = match (letters(&shown).is_empty(), same_name(&shown, c.name)) {
+            (true, _) => "a name with letters or numbers",
+            (_, true) => "a name other than the service's own",
+            _ => return Ok(None),
+        };
+        Err(format!(
+            "Desk needs {why} for {}: call connections.setup again with `name`, what the person would call this workspace. Ask them if you can't tell.",
+            quoted(asked)
+        ))
+    }
+
+    /// The setups of `c` for `for_agent` under way in `caller`'s
+    /// conversation: the whole name each was asked for by, and the
+    /// connection it sets up again.
+    fn under_way(
+        &self,
+        caller: &Caller,
+        c: &Connector,
+        for_agent: &Option<String>,
+    ) -> Vec<(String, Option<Called>)> {
+        let mut setups = self.setups.lock().expect("setups poisoned");
+        let now = Instant::now();
+        setups
+            .values_mut()
+            .filter(|s| {
+                s.person == caller.person
+                    && s.by == caller.agent
+                    && s.session == caller.session
+                    && s.service == c.id
+                    && s.for_agent == *for_agent
+                    && s.ended.is_none()
+                    && s.until > now
+            })
+            .filter_map(|s| {
+                s.sync(&self.connections);
+                let failed = s.steps.iter().any(|x| x.state == StepState::Failed);
+                match s.connected.is_some() || failed {
+                    true => None,
+                    false => Some((s.asked.clone()?, s.known.clone())),
+                }
+            })
+            .collect()
+    }
+
     /// The setup of `c` under way in `caller`'s conversation, when
     /// it is for the same connection; any other of it there is replaced.
     fn again(
         &self,
         caller: &Caller,
         c: &Connector,
-        name: &str,
-        asked: Option<&str>,
+        same_as: &Same<'_>,
         for_agent: &Option<String>,
         write: bool,
     ) -> Option<SetupView> {
@@ -1778,20 +1949,13 @@ impl Setups {
                 continue;
             }
             let failed = s.steps.iter().any(|x| x.state == StepState::Failed);
-            let named = match (asked, s.asked.as_deref()) {
-                (Some(asked), Some(before)) => {
-                    let conn = |name: &str| {
-                        self.connections
-                            .conn_called(c, &s.level, name, &caller.person)
-                            .map(|x| x.conn)
-                    };
-                    match (conn(asked), conn(before)) {
-                        // New: the same name, or the plain one its card shows.
-                        (None, None) => asked == before || asked == s.name,
-                        (now, then) => now == then,
-                    }
-                }
-                _ => s.name == name,
+            let named = match (same_as.known, &s.known) {
+                (Some(now), Some(then)) => now.same(then),
+                (None, None) => match (same_as.asked, s.asked.as_deref()) {
+                    (Some(asked), Some(before)) => super::app::same_shown(asked, before),
+                    _ => s.name == same_as.name,
+                },
+                _ => false,
             };
             let alike = named && &s.for_agent == for_agent && s.write == write;
             // One Desk is checking and turning on is left to finish.
@@ -1957,27 +2121,31 @@ impl Setups {
                 Ok(())
             })?;
         }
-        let (level, key, name, asked) = self.with(caller, id, |s| {
-            Ok((
-                s.level.clone(),
-                s.key.clone(),
-                s.named().map(str::to_string),
-                s.asked.clone(),
-            ))
+        // One found when it started is approved again as that connection,
+        // whatever it is called by now.
+        let (level, key, name, meant, again) = self.with(caller, id, |s| {
+            Ok(match (&s.known, &s.asked) {
+                (Some(known), _) => (
+                    known.conn.level.clone(),
+                    known.conn.key.clone(),
+                    None,
+                    Meant::Connected(known.identity.clone()),
+                    true,
+                ),
+                (None, asked) => (
+                    s.level.clone(),
+                    s.key.clone(),
+                    s.named().map(str::to_string),
+                    asked.clone().map_or(Meant::Typed, Meant::New),
+                    false,
+                ),
+            })
         })?;
         let c = catalog::find(service).expect("in the catalog");
+        let person = &caller.person;
         let started = self
             .connections
-            .begin_app(
-                &caller.person,
-                c,
-                level,
-                Some(key),
-                name,
-                asked,
-                false,
-                given,
-            )
+            .begin_app(person, c, level, Some(key), name, meant, again, given)
             .await
             .map_err(|r| fail(refused(r)))?;
         self.with(caller, id, |s| {
@@ -3348,6 +3516,26 @@ impl Setups {
         write: bool,
         default: bool,
     ) -> Result<String, String> {
+        let named = Named {
+            connection,
+            instance: None,
+        };
+        self.use_named(caller, setup, service, named, agent, write, default)
+            .await
+    }
+
+    /// [`Self::use_it`], for a connection by its name or its instance.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn use_named(
+        &self,
+        caller: &Caller,
+        setup: Option<&str>,
+        service: Option<&str>,
+        named: Named<'_>,
+        agent: Option<&str>,
+        write: bool,
+        default: bool,
+    ) -> Result<String, String> {
         self.check_caller(caller)?;
         let (c, conn, planned) = match setup {
             Some(id) => self.with(caller, id, |s| {
@@ -3367,7 +3555,6 @@ impl Setups {
                 let c = service.and_then(catalog::find).ok_or(
                     "Say which service (`service`) and connection (`connection`), or the setup.",
                 )?;
-                let named = connection.ok_or("Say which connection (`connection`).")?;
                 let conn = self.find(c, &caller.person, named)?;
                 (c, conn, None)
             }
@@ -3459,29 +3646,46 @@ impl Setups {
         ))
     }
 
-    /// The connection of `c` the person calls `named` (its name or key).
-    fn find(&self, c: &Connector, person: &str, named: &str) -> Result<String, String> {
-        let wanted = named.trim().to_lowercase();
-        let mut found = Vec::new();
+    /// The connection of `c` that `named` is: the one with that instance, or
+    /// that the person calls that (its name or key), or else Slack does.
+    fn find(&self, c: &Connector, person: &str, named: Named<'_>) -> Result<String, String> {
+        let said = named
+            .instance
+            .or(named.connection)
+            .ok_or("Say which connection (`connection`).")?;
+        let wanted = said.trim().to_lowercase();
+        let (mut found, mut teams) = (Vec::new(), Vec::new());
         for level in self.connections.levels() {
             for (key, tier) in self.connections.instances(c, &level, person) {
+                let id = Conn {
+                    level: level.clone(),
+                    key: key.clone(),
+                }
+                .id();
+                if key == wanted {
+                    found.push(id);
+                    continue;
+                }
+                if named.instance.is_some() {
+                    continue;
+                }
                 let (name, _) = self.connections.named_at(c, &level, &key, tier, person);
-                if key == wanted || name.is_some_and(|n| n.to_lowercase() == wanted) {
-                    found.push(
-                        Conn {
-                            level: level.clone(),
-                            key,
-                        }
-                        .id(),
-                    );
+                let team = self.connections.team_at(c, &level, &key, tier, person);
+                if name.is_some_and(|n| n.to_lowercase() == wanted) {
+                    found.push(id);
+                } else if team.is_some_and(|team| super::app::same_name(&team, said)) {
+                    teams.push(id);
                 }
             }
         }
+        if found.is_empty() {
+            found = teams;
+        }
         match found.len() {
             1 => Ok(found.remove(0)),
-            0 => Err(format!("There's no {} connection named {named}", c.name)),
+            0 => Err(format!("There's no {} connection named {said}", c.name)),
             _ => Err(format!(
-                "Several {} connections are named {named}: use the setup's id instead",
+                "Several {} connections are named {said}: say which with `instance`, as connections.list gives it",
                 c.name
             )),
         }
@@ -3537,16 +3741,16 @@ impl Setups {
         &self,
         caller: Option<&Caller>,
         service: Option<&str>,
-        connection: Option<&str>,
+        named: Named<'_>,
         agent: Option<&str>,
     ) -> (String, String) {
         let c = service.and_then(catalog::find);
-        let what = match (c, caller, connection) {
-            (Some(c), Some(caller), Some(named)) => match self.find(c, &caller.person, named) {
+        let what = match (c, caller) {
+            (Some(c), Some(caller)) => match self.find(c, &caller.person, named) {
                 Ok(id) => format!("{} · {}", c.name, id.rsplit('~').next().unwrap_or(UNKNOWN)),
                 Err(_) => format!("{} · {UNKNOWN}", c.name),
             },
-            (Some(c), _, _) => format!("{} · {UNKNOWN}", c.name),
+            (Some(c), None) => format!("{} · {UNKNOWN}", c.name),
             _ => UNKNOWN.to_string(),
         };
         let whom = match agent.map(str::trim).filter(|a| !a.is_empty()) {
@@ -3724,6 +3928,24 @@ impl Setups {
             })).collect::<Vec<_>>(),
         }))
     }
+}
+
+/// The connection a setup is for, to find the one under way for the same.
+struct Same<'a> {
+    name: &'a str,
+    /// The whole name it was asked for by, and the connection found, where
+    /// each workspace has an app of its own.
+    asked: Option<&'a str>,
+    known: Option<&'a Called>,
+}
+
+/// The connection `connections.use` turns on, as the agent said it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Named<'a> {
+    /// Its name.
+    pub connection: Option<&'a str>,
+    /// Its instance, as `connections.list` gives it.
+    pub instance: Option<&'a str>,
 }
 
 /// A setup, as the gate's question says it.
@@ -4154,6 +4376,17 @@ impl SetupTool {
     }
 }
 
+/// Which Slack workspace `connections.setup` was told it is.
+fn which(input: &Value) -> Result<Which, String> {
+    let new = input.get("new").and_then(Value::as_bool).unwrap_or(false);
+    match (text(input, "instance"), new) {
+        (Some(_), true) => Err("Give `instance` for a workspace that's connected or `new` for one that isn't, not both.".into()),
+        (Some(instance), false) => Ok(Which::Instance(instance)),
+        (None, true) => Ok(Which::New),
+        (None, false) => Ok(Which::ByName),
+    }
+}
+
 fn text(input: &Value, key: &str) -> Option<String> {
     input
         .get(key)
@@ -4174,11 +4407,11 @@ impl Tool for SetupTool {
             "connections.list" => "The person's connections to services (Jira, Linear, GitHub, Datadog, Cloudflare, Metabase, Grafana, Bank, Email, Google, Slack) you can use: each by the name the person gave it, its site and account, whether it is for all their agents or just you, whether you use it, take writes with it, and which is your default. Never a key.",
             "connections.step" => "Marks a step `current`, `waiting` or `done`. For Google, FreeAgent and Slack, mark each step of the person's app done as you finish it; otherwise rarely needed, as the card follows the setup by itself.",
             "connections.wait" => "Wait while a setup waits on the person (using a sign-in on this computer, approving GitHub's code, signing in to the service in your browser, approving Desk on Google's or FreeAgent's page, doing a step on the card): Desk sees when they have, and checks and turns the connection on itself. Returns what to do next, exactly. Call it again while it says it's still waiting; never message the person meanwhile, the card says what to do.",
-            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent, Slack (reading the person's messages as them, as they allow, one workspace a connection, each on a Slack app of its own made in that workspace, so `name` is the workspace's name and is required) or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account, FreeAgent business or Slack workspace is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google, FreeAgent and Slack you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email the person connects themselves.",
+            "connections.setup" => "Start setting up a connection to a service yourself: Jira, Linear, Datadog, Cloudflare (a read-only analytics token), Metabase, Grafana (a Viewer service account token), GitHub, Google (Calendar, Drive, Gmail), FreeAgent, Slack (reading the person's messages as them, as they allow, one workspace a connection, each on a Slack app of its own made in that workspace, so `name` is the workspace's name, whole and as Slack shows it, and is required; where Desk can't tell whether it is one connected already it asks which: answer with `instance` or `new`) or Bank (one bank the person linked in BankSync: keep `bank`, its name, before the key). `name` is what the person calls it (Acme, Work; for FreeAgent, the business, like Harbor). Each Google account, FreeAgent business or Slack workspace is its own connection: set up a second one with its own name. `for` is `me` (default), or, for the person's overseer only, `all` or another agent's name. `write` (default false) lets whom it is for make changes with it. Desk shows the person one card for it in this conversation, and turns it on itself once it works. For Google, FreeAgent and Slack you set up the person's own app in their Chrome first, where none is kept; the steps come back exactly. Calling it again for the same connection returns the same setup. Returns the setup's id and what to do next. Email the person connects themselves.",
             "connections.keep" => "Keep a field of a setup that isn't a secret: a Jira site (acme.atlassian.net), a Metabase address (its https origin), a Grafana address (its https origin, or one path segment below it), a Datadog site (us1, eu1, …), a Cloudflare account ID (optional, 32 hex), a bank's name as BankSync shows it (NatWest), an email. For Google, FreeAgent or Slack: `email` (the account the person signs in with), `redirect_uri_added` = yes once Desk's new address is on their FreeAgent app, or `stuck` = what you saw, when Chrome isn't connected, a page isn't as described or a click fails twice: the card then shows the person the step, exactly. A key is read off its page with browser.capture_key; one the person already has, sent by them with `cmd: secret <name> <key>` (mark the key step waiting with connections.step while they do), is kept by its [[secret:…]] marker as the value (field: the key's, like api_key): the hub resolves it, so it never passes through you, and checks it with the service as it would a key it read. Once a key is held nothing more is kept.",
             "connections.stop" => "Stop a setup that won't be finished: the person asked you to, or you are giving up on it. Its card goes and nothing it held is kept. One left as your work to carry on stops by itself when your turn ends; one waiting on the person (a sign-in, a code, the key they send) goes on.",
             "connections.test" => "Check the setup's keys with the service again, or finish GitHub's sign-in once the person approved its code. Only if it works are they kept, in the vault, for whom the setup is for. A failed check keeps nothing.",
-            "connections.use" => "Turn a connection on for an agent: the setup's (`setup`), or one by `service` and `connection` (its name). `agent` is you by default; another agent only for the person's overseer. `write` (default false) lets it make changes; `default` makes it the one used when a request doesn't say.",
+            "connections.use" => "Turn a connection on for an agent: the setup's (`setup`), or one by `service` and `connection` (its name) or `instance` (as connections.list gives it). `agent` is you by default; another agent only for the person's overseer. `write` (default false) lets it make changes; `default` makes it the one used when a request doesn't say.",
             _ => "",
         }
     }
@@ -4203,6 +4436,8 @@ impl Tool for SetupTool {
                 "properties": {
                     "service": { "type": "string", "enum": ["jira", "linear", "datadog", "cloudflare", "metabase", "grafana", "github", "google", "freeagent", "slack", "bank"] },
                     "name": { "type": "string" },
+                    "instance": { "type": "string", "description": "Slack only, when Desk asked which workspace it is: the connected one's instance" },
+                    "new": { "type": "boolean", "description": "Slack only, when Desk asked which workspace it is: true for one that isn't connected yet" },
                     "for": { "type": "string", "description": "me (default), all, or an agent's name" },
                     "write": { "type": "boolean", "description": "Whether whom it is for makes changes with it (default false)" }
                 },
@@ -4233,6 +4468,7 @@ impl Tool for SetupTool {
                     "setup": setup,
                     "service": { "type": "string" },
                     "connection": { "type": "string", "description": "The connection's name" },
+                    "instance": { "type": "string", "description": "Its instance from connections.list, in place of its name" },
                     "agent": { "type": "string", "description": "me (default), or an agent's name" },
                     "write": { "type": "boolean" },
                     "default": { "type": "boolean" }
@@ -4313,7 +4549,10 @@ impl Tool for SetupTool {
                         s.use_described(
                             self.caller(s).as_ref(),
                             text(input, "service").as_deref(),
-                            text(input, "connection").as_deref(),
+                            Named {
+                                connection: text(input, "connection").as_deref(),
+                                instance: text(input, "instance").as_deref(),
+                            },
                             text(input, "agent").as_deref(),
                         )
                     },
@@ -4386,19 +4625,23 @@ impl Tool for SetupTool {
             "connections.list" => setups.listing(&caller).await,
             "connections.setup" => match text(&input, "service") {
                 None => Err("Say which service (`service`).".into()),
-                Some(service) => setups
-                    .start(
-                        &caller,
-                        &service,
-                        text(&input, "name").as_deref(),
-                        text(&input, "for").as_deref(),
-                        input.get("write").and_then(Value::as_bool).unwrap_or(false),
-                    )
-                    .await
-                    .map(|view| {
-                        let next = setups.next(&view);
-                        json!({ "setup": view.id, "card": card_link(&view.id), "next": next })
-                    }),
+                Some(service) => match which(&input) {
+                    Err(e) => Err(e),
+                    Ok(which) => setups
+                        .start_which(
+                            &caller,
+                            &service,
+                            text(&input, "name").as_deref(),
+                            text(&input, "for").as_deref(),
+                            input.get("write").and_then(Value::as_bool).unwrap_or(false),
+                            &which,
+                        )
+                        .await
+                        .map(|view| {
+                            let next = setups.next(&view);
+                            json!({ "setup": view.id, "card": card_link(&view.id), "next": next })
+                        }),
+                },
             },
             "connections.wait" => match need() {
                 Err(e) => Err(e),
@@ -4488,11 +4731,14 @@ impl Tool for SetupTool {
                 }),
             },
             "connections.use" => setups
-                .use_it(
+                .use_named(
                     &caller,
                     setup.as_deref(),
                     text(&input, "service").as_deref(),
-                    text(&input, "connection").as_deref(),
+                    Named {
+                        connection: text(&input, "connection").as_deref(),
+                        instance: text(&input, "instance").as_deref(),
+                    },
                     text(&input, "agent").as_deref(),
                     input.get("write").and_then(Value::as_bool).unwrap_or(false),
                     input

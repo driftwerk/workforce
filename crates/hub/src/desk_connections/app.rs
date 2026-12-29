@@ -43,6 +43,13 @@ use crate::vault::{Vault, VaultOp};
 /// then the loaded ones: each all together.
 const VAULTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long Slack is waited for, for what it now calls the workspaces
+/// connected, before a setup goes by the names it knows.
+const TEAMS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What Slack called a connection's workspace before it was renamed there.
+const TEAM_BEFORE: &str = "team_before";
+
 /// Reads each of `loaded` again with `sync`, for `within` in all: those that
 /// failed, or weren't read by then. One that fails holds up none after it.
 pub(super) async fn read_again(
@@ -245,10 +252,24 @@ pub struct Pending {
     redirect: String,
     /// The app it started on: the one its code is exchanged with.
     creds: Creds,
-    /// The name of the connection it was asked for, whole: its flow's may
-    /// be in plain characters only.
+    /// Which workspace it is for, where each has an app of its own.
     #[serde(default)]
-    called: Option<String>,
+    meant: Meant,
+}
+
+/// Which workspace a sign-in is for, as settled before it started.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Meant {
+    /// What the person typed in Settings says, if anything.
+    #[default]
+    Typed,
+    /// The one of the connection being approved again, by the id that keeps
+    /// (none for one that kept none): never another, whatever its name.
+    Connected(Option<String>),
+    /// One an agent sets up that isn't connected where it can be used, by
+    /// the whole name it was asked for.
+    New(String),
 }
 
 /// What a sign-in's code was exchanged for: what is kept of its tokens,
@@ -259,15 +280,74 @@ struct Grant {
     account: Account,
 }
 
-/// The connection a name means.
+/// A connection of a workspace, as a name may mean it.
+#[derive(Debug, Clone)]
 pub(super) struct Called {
     pub conn: Conn,
-    /// Its name that fitted, as it is kept.
-    name: String,
+    /// What it is called in Desk.
+    label: Option<String>,
     /// What the service calls its workspace, whatever it is called in Desk.
     pub team: Option<String>,
+    /// What the service called it before.
+    before: Option<String>,
     /// Whose it is: its workspace's id.
-    identity: Option<String>,
+    pub identity: Option<String>,
+}
+
+impl Called {
+    fn fit(&self, name: &str) -> Option<Fit> {
+        fit(
+            name,
+            self.label.as_deref(),
+            self.team.as_deref(),
+            self.before.as_deref(),
+        )
+    }
+
+    /// Whether both are one workspace, which may be connected for all the
+    /// person's agents and for one.
+    pub fn same(&self, other: &Self) -> bool {
+        match (&self.identity, &other.identity) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => self.conn == other.conn,
+        }
+    }
+
+    /// What it is called in Desk, or else by the service.
+    pub fn name(&self) -> &str {
+        self.label
+            .as_deref()
+            .or(self.team.as_deref())
+            .unwrap_or(&self.conn.key)
+    }
+
+    /// It as an agent is asked about it: the service's name for it, the
+    /// person's own beside it, and its instance.
+    pub fn described(&self) -> String {
+        let own = own_label(
+            self.label.as_deref(),
+            self.team.as_deref(),
+            self.before.as_deref(),
+        );
+        let called = match (&self.team, own) {
+            (Some(_), Some(own)) => format!("called {} in Desk, ", quoted(own)),
+            _ => String::new(),
+        };
+        format!(
+            "{} ({called}instance {})",
+            quoted(self.team.as_deref().unwrap_or(self.name())),
+            quoted(&self.conn.key)
+        )
+    }
+}
+
+/// Which connected workspaces a name means.
+pub(super) enum Naming {
+    /// It is this one's name.
+    One(Called),
+    /// It is several's, or only like these ones': none, where it is like
+    /// no workspace's.
+    Perhaps(Vec<Called>),
 }
 
 /// Who signed in.
@@ -301,9 +381,28 @@ impl AppUser {
             .any(|n| same_name(&n, name))
     }
 
+    /// Whether it is the workspace a sign-in named `name` is for. An agent
+    /// that sets a new one up is held to the whole name: a label that is
+    /// only Slack's name in plain characters may be another's name.
+    fn is_meant(&self, meant: &Meant, name: Option<&str>) -> bool {
+        match meant {
+            Meant::New(asked) => fit(
+                asked,
+                self.kept(catalog::LABEL).as_deref(),
+                self.kept("team").as_deref(),
+                self.kept(TEAM_BEFORE).as_deref(),
+            )
+            .is_some_and(|fit| fit != Fit::Alike),
+            _ => name.is_some_and(|name| self.called(name)),
+        }
+    }
+
     fn name(&self) -> String {
-        self.kept(catalog::LABEL)
-            .or_else(|| self.kept("team"))
+        let (label, team) = (self.kept(catalog::LABEL), self.kept("team"));
+        own_label(label.as_deref(), team.as_deref(), None)
+            .map(str::to_string)
+            .or(team)
+            .or(label)
             .unwrap_or_else(|| {
                 let dir = self.dir.trim_end_matches('/');
                 dir.rsplit('/').next().unwrap_or(dir).to_string()
@@ -767,11 +866,14 @@ impl App {
     }
 
     /// The words for a new connection's app that opened a workspace
-    /// connected already as `name`.
-    fn connected_already(&self, account: &str, name: &str) -> String {
+    /// connected already as `name`, on it or on `other_app`.
+    fn connected_already(&self, account: &str, name: &str, other_app: bool) -> String {
+        let on = match other_app {
+            true => format!(" on another {} app", self.service().name),
+            false => String::new(),
+        };
         format!(
-            "That's {account}, which is connected already as '{name}' on another {} app. Make the app in the workspace you're adding, and sign in to that one.",
-            self.service().name
+            "That's {account}, which is connected already as '{name}'{on}. Make the app in the workspace you're adding, and sign in to that one."
         )
     }
 
@@ -781,6 +883,15 @@ impl App {
         format!(
             "That's the {} app '{other}' signs in on. Each workspace needs an app of its own, made in that workspace.",
             self.service().name
+        )
+    }
+
+    /// The words for an app given for connection `name` that signed in to
+    /// another workspace: an app opens the one it was made in.
+    fn made_elsewhere(&self, account: &str, name: &str, team: Option<&str>) -> String {
+        format!(
+            "That's {account}, but this connection is '{name}'. Make the app in the {} workspace, and sign in to that one.",
+            team.unwrap_or(name)
         )
     }
 
@@ -893,65 +1004,184 @@ impl Connections {
         })
     }
 
-    /// The connection of `c`, a service with an app a connection, that
-    /// `name` means, at every agent's level or `level`: the closest fit
-    /// ([`fit`]), and none where that is several workspaces'.
-    pub(super) fn conn_called(
-        &self,
-        c: &Connector,
-        level: &Level,
-        name: &str,
-        person: &str,
-    ) -> Option<Called> {
-        let app = of(c.id).filter(|app| app.per_connection())?;
+    /// The connections of `c`, a service with an app a connection, that one
+    /// at `level` is used beside: every agent's, and `level`'s own.
+    fn reached(&self, c: &Connector, level: &Level, person: &str) -> Vec<(VaultSource, Called)> {
+        let Some(app) = of(c.id).filter(|app| app.per_connection()) else {
+            return Vec::new();
+        };
         let mut levels = vec![Level::All];
         if *level != Level::All {
             levels.push(level.clone());
         }
-        let mut fits: Vec<(Fit, Called)> = Vec::new();
+        let mut reached = Vec::new();
         for level in levels {
             for (key, tier) in self.instances(c, &level, person) {
                 let Ok(vault) = self.vault_at(tier, &level) else {
                     continue;
                 };
                 let kept = |sub: &str| vault.get(&key_at(tier, person, &c.at(&key, sub)));
-                let (label, team) = (kept(catalog::LABEL), kept("team"));
-                if let Some((fit, name)) = fit(name, label.as_deref(), team.as_deref()) {
-                    let called = Called {
-                        name: name.to_string(),
-                        team: team.clone(),
-                        identity: kept(app.identity),
-                        conn: Conn {
-                            level: level.clone(),
-                            key,
-                        },
-                    };
-                    fits.push((fit, called));
-                }
+                let called = Called {
+                    label: kept(catalog::LABEL),
+                    team: kept("team"),
+                    before: kept(TEAM_BEFORE),
+                    identity: kept(app.identity),
+                    conn: Conn {
+                        level: level.clone(),
+                        key: key.clone(),
+                    },
+                };
+                reached.push((tier, called));
             }
         }
-        let closest = fits.iter().map(|(fit, _)| *fit).min()?;
-        fits.retain(|(fit, _)| *fit == closest);
-        // One workspace may be connected at both levels.
-        let whose = |x: &Called| x.identity.clone().unwrap_or_else(|| x.conn.id());
-        let first = whose(&fits[0].1);
-        fits.iter()
-            .all(|(_, x)| whose(x).eq_ignore_ascii_case(&first))
-            .then(|| fits.swap_remove(0).1)
+        reached
     }
 
-    /// The app the connection of `c` called `name` signs in on already, for
-    /// setting that same connection up again: never another's.
-    pub(super) fn app_called(
+    /// Which of the connections of `c` reached at `level` the name `name`
+    /// means: the closest fit ([`fit`]), each workspace once.
+    pub(super) fn naming(&self, c: &Connector, level: &Level, name: &str, person: &str) -> Naming {
+        let fits: Vec<(Fit, Called)> = self
+            .reached(c, level, person)
+            .into_iter()
+            .filter_map(|(_, called)| Some((called.fit(name)?, called)))
+            .collect();
+        let Some(closest) = fits.iter().map(|(fit, _)| *fit).min() else {
+            return Naming::Perhaps(Vec::new());
+        };
+        let mut found: Vec<Called> = Vec::new();
+        for (fit, called) in fits {
+            if fit == closest && !found.iter().any(|other| other.same(&called)) {
+                found.push(called);
+            }
+        }
+        match closest != Fit::Alike && found.len() == 1 {
+            true => Naming::One(found.remove(0)),
+            false => Naming::Perhaps(found),
+        }
+    }
+
+    /// The connection of `c` reached at `level` whose instance is `key`.
+    pub(super) fn conn_keyed(
         &self,
         c: &Connector,
         level: &Level,
-        name: &str,
+        key: &str,
         person: &str,
-    ) -> Option<AppKeys> {
-        of(c.id).filter(|app| app.per_connection())?;
-        let conn = self.conn_called(c, level, name, person)?.conn;
-        let Creds { id, secret, .. } = self.own_app(c, &conn, person)?;
+    ) -> Option<Called> {
+        self.reached(c, level, person)
+            .into_iter()
+            .map(|(_, called)| called)
+            .find(|called| called.conn.key.eq_ignore_ascii_case(key.trim()))
+    }
+
+    /// Takes in what Slack now calls each workspace reached at `level`, so
+    /// one renamed there is found by its new name, and its card shows that.
+    /// For one it doesn't say, in time or any more, that is the name its
+    /// last check that worked found.
+    pub(super) async fn refresh_teams(&self, c: &Connector, level: &Level, person: &str) {
+        let Some(app) = of(c.id) else { return };
+        let checks = self.statuses.all(person).await.unwrap_or_default();
+        let checks = &checks;
+        let each = self
+            .reached(c, level, person)
+            .into_iter()
+            .map(|(tier, called)| async move {
+                let conn = &called.conn;
+                let at = key_at(tier, person, &c.at(&conn.key, c.primary_sub));
+                let token = self.vault_at(tier, &conn.level).ok()?.get(&at)?;
+                let asked = app.account(&self.services, &token);
+                let (name, id) = match tokio::time::timeout(TEAMS_WITHIN, asked).await {
+                    Ok(Ok(account)) => (account.name, account.identity),
+                    _ => {
+                        let checked = checks.iter().find(|k| {
+                            k.connector == c.id && k.level == conn.level && k.instance == conn.key
+                        })?;
+                        // Where a later one was taken in since, it is the
+                        // earlier name.
+                        let name = checked.account.clone();
+                        (
+                            name.filter(|name| called.before.as_ref() != Some(name))?,
+                            called.identity.clone()?,
+                        )
+                    }
+                };
+                self.keep_team(c, conn, tier, person, &token, &name, &id)
+                    .await;
+                Some(())
+            });
+        futures::future::join_all(each).await;
+    }
+
+    /// Keeps that the service now calls connection `conn`'s workspace, whose
+    /// id is `id`, `name`, with what it was called before: only while the
+    /// connection still keeps `token` and is that workspace's.
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_team(
+        &self,
+        c: &Connector,
+        conn: &Conn,
+        tier: VaultSource,
+        person: &str,
+        token: &str,
+        name: &str,
+        id: &str,
+    ) {
+        let Some((vault, app)) = self.vault_at(tier, &conn.level).ok().zip(of(c.id)) else {
+            return;
+        };
+        let at = |sub: &str| key_at(tier, person, &c.at(&conn.key, sub));
+        // What it was called, where that is to change.
+        let renamed = || {
+            let its = vault.get(&at(c.primary_sub)).as_deref() == Some(token)
+                && vault
+                    .get(&at(app.identity))
+                    .is_some_and(|kept| kept.eq_ignore_ascii_case(id));
+            let team = vault.get(&at("team"));
+            (its && team.as_deref() != Some(name)).then_some(team)
+        };
+        if renamed().is_none() {
+            return;
+        }
+        // Again once no sign-in is being kept, over what another hub on the
+        // vault changed.
+        let _one = self.migrating.lock().await;
+        if let Err(e) = vault.sync() {
+            warn!(connector = c.id, error = %format!("{e:#}"), "a workspace's new name wasn't kept");
+            return;
+        }
+        let Some(before) = renamed() else { return };
+        let (team_at, before_at) = (at("team"), at(TEAM_BEFORE));
+        let mut ops = vec![VaultOp::Set {
+            path: &team_at,
+            value: name,
+        }];
+        if let Some(before) = &before {
+            ops.push(VaultOp::Set {
+                path: &before_at,
+                value: before,
+            });
+        }
+        let kept = vault
+            .apply(&ops, VaultActor::User(person))
+            .and_then(|_| vault.sync());
+        if let Err(e) = kept {
+            warn!(connector = c.id, error = %format!("{e:#}"), "a workspace's new name wasn't kept");
+            return;
+        }
+        // Another hub may have removed the connection since it was read: its
+        // name doesn't stay behind.
+        if vault.get(&at(c.primary_sub)).is_none() {
+            let gone = [&team_at, &before_at].map(|path| VaultOp::Delete { path });
+            if let Err(e) = vault.apply(&gone, VaultActor::User(person)) {
+                warn!(connector = c.id, error = %format!("{e:#}"), "a removed workspace's name stayed");
+            }
+        }
+    }
+
+    /// The app connection `conn` of `c` keeps as its own, for setting that
+    /// same connection up again.
+    pub(super) fn own_keys(&self, c: &Connector, conn: &Conn, person: &str) -> Option<AppKeys> {
+        let Creds { id, secret, .. } = self.own_app(c, conn, person)?;
         Some(AppKeys {
             client_id: Secret::new(id),
             client_secret: Secret::new(secret),
@@ -1157,8 +1387,8 @@ impl Connections {
     /// `key` (`None`: named after its account once signed in) at `level`.
     /// `again` signs connection `key` in again, keeping its name. `given`
     /// is the app of a connection that has its own; approving one again
-    /// needs none while it keeps it. `asked` is the name an agent gave it,
-    /// whole, where `name` is that in plain characters.
+    /// needs none while it keeps it. `meant` is which workspace it is for,
+    /// where each has an app of its own.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_app(
         &self,
@@ -1167,7 +1397,7 @@ impl Connections {
         level: Level,
         key: Option<String>,
         name: Option<String>,
-        asked: Option<String>,
+        meant: Meant,
         again: bool,
         given: Option<AppKeys>,
     ) -> Result<Started, Refusal> {
@@ -1175,19 +1405,14 @@ impl Connections {
             Refusal::Invalid(format!("{} doesn't sign in on an app of yours", c.name))
         })?;
         let redirect = app.redirect(&self.gateway, &self.services);
-        let called = asked.or_else(|| name.clone()).map(|name| {
-            match self.conn_called(c, &level, &name, person) {
-                Some(called) => called.name,
-                None => name,
-            }
-        });
         let creds = match app.per_connection() {
             true => {
                 let own = again.then_some(key.as_ref()).flatten().map(|key| Conn {
                     level: level.clone(),
                     key: key.clone(),
                 });
-                self.app_for(person, c, app, own.as_ref(), called.as_deref(), given)
+                let name = name.as_deref();
+                self.app_for(person, c, app, own.as_ref(), name, &meant, given)
                     .await?
             }
             false => match self.app_state(c) {
@@ -1213,7 +1438,7 @@ impl Connections {
             verifier: web.verifier,
             redirect,
             creds,
-            called,
+            meant,
         };
         if let Err(e) = self.pending.put(&web.state, &pending).await {
             self.settle(
@@ -1238,7 +1463,9 @@ impl Connections {
     /// The app a sign-in of a service with one a connection starts on: the
     /// one `given` for it, or, approving connection `own` again, the one it
     /// keeps. A given app another workspace signs in on is refused, for
-    /// `own` as for a new one (called `name`, if it has a name yet).
+    /// `own` as for a new one (called `name`, if it has a name yet): `own` is
+    /// told apart by its workspace's id, never by a name.
+    #[allow(clippy::too_many_arguments)]
     async fn app_for(
         &self,
         person: &str,
@@ -1246,8 +1473,15 @@ impl Connections {
         app: &App,
         own: Option<&Conn>,
         name: Option<&str>,
+        meant: &Meant,
         given: Option<AppKeys>,
     ) -> Result<Creds, Refusal> {
+        if own.is_some_and(|own| self.held_at(c, &own.level, &own.key, person).is_none()) {
+            return Err(Refusal::NotFound(format!(
+                "That {} connection isn't there any more",
+                c.name
+            )));
+        }
         let Some(given) = given else {
             return match own {
                 Some(conn) => self.own_app(c, conn, person).ok_or_else(|| {
@@ -1267,17 +1501,20 @@ impl Connections {
             given.client_secret.expose_secret(),
         )?;
         let beside = self.vaults_beside().await.map_err(Refusal::Unavailable)?;
-        let account = own.and_then(|own| {
-            let tier = self.held_at(c, &own.level, &own.key, person)?;
-            let vault = self.vault_at(tier, &own.level).ok()?;
-            vault.get(&key_at(tier, person, &c.at(&own.key, app.identity)))
-        });
+        let account = match meant {
+            Meant::Connected(Some(id)) => Some(id.clone()),
+            _ => own.and_then(|own| {
+                let tier = self.held_at(c, &own.level, &own.key, person)?;
+                let vault = self.vault_at(tier, &own.level).ok()?;
+                vault.get(&key_at(tier, person, &c.at(&own.key, app.identity)))
+            }),
+        };
         let other = self.app_of_another(c, &creds.id, person, &beside, |user| match own {
             Some(own) => {
                 user.conn.as_ref() == Some(own)
                     || (account.is_some() && user.kept(app.identity) == account)
             }
-            None => name.is_some_and(|name| user.called(name)),
+            None => user.is_meant(meant, name),
         });
         match other {
             Some(other) => Err(Refusal::Invalid(app.anothers_app(&other.name()))),
@@ -1312,7 +1549,8 @@ impl Connections {
             .ok_or_else(|| {
                 Refusal::NotFound(format!("That {} connection isn't there any more", c.name))
             })?;
-        self.begin_app(person, c, conn.level, Some(conn.key), None, None, true, app)
+        let (level, key) = (conn.level, Some(conn.key));
+        self.begin_app(person, c, level, key, None, Meant::Typed, true, app)
             .await
     }
 
@@ -1420,15 +1658,14 @@ impl Connections {
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
         }
-        let called = p.called.as_deref().or(f.name.as_deref());
         // The person named a workspace that is on this app, then picked
         // another on the service's page: said so, whatever that other is.
-        if let Some(name) = called.filter(|_| app.per_connection() && !f.again) {
+        if app.per_connection() && !f.again {
             let others = beside.as_deref().unwrap_or_default();
             let named: Vec<(AppUser, bool)> = self
                 .app_users(c, &p.creds.id, &f.person, others)
                 .into_iter()
-                .filter(|user| user.called(name))
+                .filter(|user| user.is_meant(&p.meant, f.name.as_deref()))
                 .filter_map(|user| {
                     let is = user
                         .kept(app.identity)?
@@ -1449,16 +1686,52 @@ impl Connections {
                     held.and_then(|tier| self.named_at(c, &f.level, &key, tier, &f.person).0)
                         .unwrap_or_else(|| key.clone())
                 };
+                let team = held.filter(|_| app.per_connection()).and_then(|tier| {
+                    let vault = self.vault_at(tier, &f.level).ok()?;
+                    vault.get(&key_at(tier, &f.person, &c.at(&key, "team")))
+                });
+                if app.per_connection() && held.is_none() {
+                    let said = format!(
+                        "That {} connection isn't there any more. Add the workspace again.",
+                        c.name
+                    );
+                    return self.sign_in_failed(&p.flow, said).await;
+                }
                 let is = held.and_then(|tier| {
                     self.is_account(c, app, &f.level, &key, tier, &f.person, &account)
                 });
+                let is = match (&p.meant, is) {
+                    // Another took its place since the setup found it.
+                    (Meant::Connected(Some(id)), _)
+                        if !id.eq_ignore_ascii_case(&account.identity) =>
+                    {
+                        Some(false)
+                    }
+                    // It kept no id: its workspace's name is all there is.
+                    (_, None)
+                        if team
+                            .as_deref()
+                            .is_some_and(|team| !same_name(team, &account.name)) =>
+                    {
+                        Some(false)
+                    }
+                    (_, is) => is,
+                };
                 match is {
                     Some(false) => {
-                        let team = held.and_then(|tier| {
-                            let vault = self.vault_at(tier, &f.level).ok()?;
-                            vault.get(&key_at(tier, &f.person, &c.at(&key, "team")))
-                        });
-                        let said = app.not_this(&account.name, &name(), team.as_deref());
+                        let conn = Conn {
+                            level: f.level.clone(),
+                            key: key.clone(),
+                        };
+                        // On the app it keeps, the person chose another on
+                        // Slack's page; one given for it was made elsewhere.
+                        let new_app = app.per_connection()
+                            && self.app_id(c, &conn, &f.person).as_deref()
+                                != Some(p.creds.id.as_str());
+                        let said = match new_app {
+                            true => app.made_elsewhere(&account.name, &name(), team.as_deref()),
+                            false => app.not_this(&account.name, &name(), team.as_deref()),
+                        };
                         return self.sign_in_failed(&p.flow, said).await;
                     }
                     // It kept no account: it takes this one only when no
@@ -1496,17 +1769,28 @@ impl Connections {
                         && self
                             .app_id(c, &conn, &f.person)
                             .is_some_and(|own| own != p.creds.id);
+                    let (new, called) = match &p.meant {
+                        Meant::New(asked) => (true, Some(asked.as_str())),
+                        _ => (false, f.name.as_deref()),
+                    };
                     let meant = called.is_some_and(|name| {
-                        match self.conn_called(c, &f.level, name, &f.person) {
-                            Some(named) => named
+                        match self.naming(c, &f.level, name, &f.person) {
+                            Naming::One(named) => named
                                 .identity
                                 .is_some_and(|id| id.eq_ignore_ascii_case(&account.identity)),
-                            None => same_name(name, &account.name),
+                            Naming::Perhaps(likely) => {
+                                likely.is_empty() && same_name(name, &account.name)
+                            }
                         }
                     });
-                    if other_app && !meant {
+                    // What an agent sets up as new is never one connected
+                    // already, whichever app opened it.
+                    if (other_app || new) && !meant {
                         return self
-                            .sign_in_failed(&p.flow, app.connected_already(&account.name, &kept))
+                            .sign_in_failed(
+                                &p.flow,
+                                app.connected_already(&account.name, &kept, other_app),
+                            )
                             .await;
                     }
                     (conn, true)
@@ -1589,6 +1873,11 @@ impl Connections {
             return self.sign_in_failed(&p.flow, said).await;
         }
         let at = |sub: &str| key_at(tier, &f.person, &c.at(&key, sub));
+        // Renamed there since it was last signed in: the earlier name still
+        // finds it.
+        let before = vault
+            .get(&at("team"))
+            .filter(|team| again && app.per_connection() && *team != account.name);
         let label = (!again).then(|| f.name.clone().unwrap_or_else(|| account.name.clone()));
         let values: Vec<(String, &str)> = tokens
             .iter()
@@ -1599,6 +1888,7 @@ impl Connections {
                 app.per_connection()
                     .then_some(("client_secret", p.creds.secret.as_str())),
             )
+            .chain(before.as_deref().map(|team| (TEAM_BEFORE, team)))
             .chain(label.as_deref().map(|l| (catalog::LABEL, l)))
             .map(|(sub, v)| (at(sub), v))
             .collect();
@@ -1702,6 +1992,9 @@ impl Connections {
         };
         match app.account(&self.services, &token).await {
             Ok(account) => {
+                let (name, id) = (&account.name, &account.identity);
+                self.keep_team(c, conn, tier, person, &token, name, id)
+                    .await;
                 let note = app.lacking(&account.name, &kept("scopes").unwrap_or_default());
                 (
                     Found::Works {
@@ -1804,9 +2097,14 @@ impl Connections {
     }
 }
 
+/// `name` with its words one space apart.
+fn spaced(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether two names the person reads are the same one.
-fn same_name(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+pub(super) fn same_name(a: &str, b: &str) -> bool {
+    spaced(a).to_lowercase() == spaced(b).to_lowercase()
 }
 
 /// `name` in plain characters only. One an agent chose reaches other
@@ -1816,41 +2114,86 @@ pub(super) fn plain(name: &str) -> String {
         .chars()
         .filter(|ch| ch.is_alphanumeric() || " .-_'&()@".contains(*ch))
         .collect();
-    plain.trim().to_string()
+    spaced(&plain)
+}
+
+/// A name a service gave, as it goes into an agent's instructions: quoted,
+/// on one line and not long, with nothing that ends the quote or hides.
+pub(super) fn quoted(name: &str) -> String {
+    const MOST: usize = 60;
+    let line: String = spaced(name)
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(*ch, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+                && !matches!(*ch, '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}')
+        })
+        .map(|ch| match ch {
+            '"' | '\u{201c}' | '\u{201d}' => '\'',
+            ch => ch,
+        })
+        .collect();
+    match line.chars().count() > MOST {
+        true => format!("\"{}…\"", line.chars().take(MOST).collect::<String>()),
+        false => format!("\"{line}\""),
+    }
+}
+
+/// Whether two names are one as an agent is shown them ([`quoted`]): it may
+/// give back the one it was shown.
+pub(super) fn same_shown(a: &str, b: &str) -> bool {
+    same_name(&quoted(a), &quoted(b))
+}
+
+/// `name`'s letters and numbers alone, for names that may be one another's.
+pub(super) fn letters(name: &str) -> String {
+    let letters: String = name.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    letters.to_lowercase()
 }
 
 /// How a name fits a workspace, the closest first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Fit {
-    /// It is the service's own name for it.
-    Service,
-    /// It is the name it was given in Desk.
-    Given,
-    /// Only [`plain`] makes them one.
-    Plain,
+    /// It is the service's name for it, or the person's own in Desk.
+    Exact,
+    /// It is what the service called it before.
+    Before,
+    /// Only its letters and numbers are the same: it may be another's.
+    Alike,
+}
+
+/// `label` where it is the person's own name for the workspace. One that is
+/// only the service's, or that in plain characters, says no more than it.
+fn own_label<'a>(
+    label: Option<&'a str>,
+    team: Option<&str>,
+    before: Option<&str>,
+) -> Option<&'a str> {
+    label.filter(|label| {
+        ![team, before]
+            .into_iter()
+            .flatten()
+            .any(|kept| same_name(label, kept) || same_name(label, &plain(kept)))
+    })
 }
 
 /// How `name` fits a connection labelled `label` of the workspace the
-/// service calls `team`, and which of the two it fits. A name that isn't
-/// plain itself says which workspace it is, so it never fits another's
-/// `team` for being alike.
-fn fit<'a>(name: &str, label: Option<&'a str>, team: Option<&'a str>) -> Option<(Fit, &'a str)> {
-    if let Some(team) = team.filter(|team| same_name(team, name)) {
-        return Some((Fit::Service, team));
+/// service calls `team`, and called `before`.
+fn fit(name: &str, label: Option<&str>, team: Option<&str>, before: Option<&str>) -> Option<Fit> {
+    let is = |kept: Option<&str>| kept.is_some_and(|kept| same_name(kept, name));
+    if is(team) || is(own_label(label, team, before)) {
+        return Some(Fit::Exact);
     }
-    // A label that is `team`, or that in plain characters, says no more.
-    let given = label.filter(|label| {
-        !team.is_some_and(|team| same_name(label, team) || same_name(label, &plain(team)))
-    });
-    if let Some(given) = given.filter(|given| same_name(given, name)) {
-        return Some((Fit::Given, given));
+    if is(before) {
+        return Some(Fit::Before);
     }
-    let bare = plain(name);
-    let alike = |kept: &&str| !bare.is_empty() && same_name(&plain(kept), &bare);
-    given
-        .filter(alike)
-        .or_else(|| team.filter(alike).filter(|_| same_name(&bare, name)))
-        .map(|kept| (Fit::Plain, kept))
+    let bare = letters(name);
+    let alike = |kept: &str| !bare.is_empty() && letters(kept) == bare;
+    [label, team, before]
+        .into_iter()
+        .flatten()
+        .any(alike)
+        .then_some(Fit::Alike)
 }
 
 /// Completes a sign-in Connections started, when `state` is one of its:
