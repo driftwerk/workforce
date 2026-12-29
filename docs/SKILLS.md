@@ -497,9 +497,11 @@ Make audio on your own accounts. The finished file is saved as an artifact and p
 
 **Accounts.** Each has a name, and a call picks one with `workspace`. Add them in **My Settings**, or on Desk in **Settings > Connections**; the key is checked with a call that costs nothing before it is kept. With several, `skills/<skill>/default_workspace` (shared tiers only) names the one a call that doesn't say uses.
 
-**Models.** The lists are read live and kept for an hour; `refresh` reads them again. Choose a default for each account in the same settings, or pass `model` on one call. With neither, nothing is made and the call answers with the models there are. ElevenLabs offers no list of its sound-effect and music models, so those are read from its published API description. Fish Audio bills a model id it doesn't know as another model, so only ids on its list are sent.
+**Models.** The lists are read live and kept for an hour; `refresh` reads them again. Choose a default for each account in the same settings, or pass `model` on one call. With neither, nothing is made and the call answers with the models there are. ElevenLabs offers no list of its sound-effect and music models, so those are read from its published API description. Fish Audio bills a model id it doesn't know as another model, so only ids on its list are sent, and the list is read again before each request.
 
-**Charges.** Everything these make is charged to the account. A request is sent once. If the provider's answer doesn't say whether it was made (a timeout, a server error), the tool says so and refuses the same request until it is repeated with `again: true`.
+A key kept under no name (`skills/<skill>/api_key`) is used only when there are no named accounts, as an account called `default`. Unlike other connectors, a person's own unnamed key never stands in for a shared named account, so the account a result names is the one charged.
+
+**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent; nothing the agent can pass gets past that. Other words or settings make a new request. One that ended, with a file or a refusal, can be made again. Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music asked for where the caller gives up in under 15 minutes, such as a Codex coding round.
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 

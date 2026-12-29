@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
 use workforce_agent::tools::RateLimitedError;
+use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::download::Downloader;
@@ -68,14 +69,15 @@ impl Service {
             .map(|(_, f)| *f)
     }
 
-    fn host(&self, region: Option<&str>) -> Result<&'static str> {
+    /// The region of that name, and where it is reached.
+    fn host(&self, region: Option<&str>) -> Result<(&'static str, &'static str)> {
         let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) else {
-            return Ok(self.hosts[0].1);
+            return Ok(self.hosts[0]);
         };
         self.hosts
             .iter()
             .find(|(word, _)| word.eq_ignore_ascii_case(region))
-            .map(|(_, host)| *host)
+            .copied()
             .ok_or_else(|| {
                 let words: Vec<&str> = self.hosts.iter().map(|(w, _)| *w).collect();
                 eyre!(
@@ -161,8 +163,8 @@ impl std::fmt::Display for Trouble {
             Trouble::Limited(_) => f.write_str("Nothing was made"),
             Trouble::Unclear(why) => write!(
                 f,
-                "{why}. It may have been made and charged for, and it was not sent again. Tell \
-                 the person; only if they say so, repeat the call with `again`: true"
+                "{why}. It may have been made and charged for, and the same request won't be sent \
+                 again. Tell the person, and ask them before making it in other words"
             ),
         }
     }
@@ -176,6 +178,10 @@ impl std::error::Error for Trouble {
         }
     }
 }
+
+/// What the one account is called that is a key kept under no name
+/// ([`InstancePaths::names`]).
+const UNNAMED: &str = "default";
 
 /// A connected account, by name. It holds no key: [`Account::access`] reads
 /// it as whoever is calling.
@@ -202,12 +208,27 @@ impl Account {
     }
 
     /// The caller's key for this account and the settings kept beside it.
+    ///
+    /// Other connectors let a person's own unnamed key stand in for a shared
+    /// account's. Here the account is what is charged, so a named one is
+    /// only ever its own key and settings, and the unnamed key only
+    /// [`UNNAMED`].
     pub fn access(&self) -> Result<Access> {
         let service = self.service;
         let paths = |field: &str| field_paths(service.id, "workspaces", &self.name, field);
         let store = self.store.as_ref();
-        let (own, flat) = paths("api_key");
-        let key = resolve_credential(store, &own, &flat).ok_or_else(|| {
+        let (own, _) = paths("api_key");
+        let unnamed = self.name == UNNAMED && store.get(&own).is_none();
+        let at = |field: &str| {
+            let (own, flat) = paths(field);
+            if unnamed {
+                flat
+            } else {
+                own
+            }
+        };
+        let kept = at("api_key");
+        let key = resolve_credential(store, &kept, &kept).ok_or_else(|| {
             eyre!(
                 "{} account '{}' has no key. Add it in Settings, or set {own}.",
                 service.name,
@@ -215,8 +236,8 @@ impl Account {
             )
         })?;
         let beside = |field: &str| {
-            let (own, flat) = paths(field);
-            companion_for(store, &key, &own, &flat)
+            let kept = at(field);
+            companion_for(store, &key, &kept, &kept)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
@@ -239,6 +260,7 @@ pub struct Access {
     pub account: String,
     pub net: Net,
     key: String,
+    region: &'static str,
     base: String,
     defaults: BTreeMap<&'static str, String>,
 }
@@ -255,15 +277,21 @@ impl Access {
         if key.is_empty() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(eyre!("That isn't a {} API key", service.name));
         }
-        let host = service.host(region)?;
+        let (region, host) = service.host(region)?;
         Ok(Self {
             service,
             account: String::new(),
             key: key.to_string(),
+            region,
             base: net.fake.clone().unwrap_or_else(|| host.to_string()),
             net,
             defaults: BTreeMap::new(),
         })
+    }
+
+    /// The word for where the account is reached.
+    pub fn region(&self) -> &'static str {
+        self.region
     }
 
     /// With the default models `kept` holds, by the setting's name.
@@ -322,24 +350,26 @@ impl Access {
                 ids(&listed, makes)
             ));
         };
-        let has = |l: &Listed| l.models.iter().any(|m| m.id == id && m.makes(makes));
-        let mut listed = self.models(false).await;
-        if listed.as_ref().is_ok_and(|l| !has(l)) {
-            // Released since the list was read, perhaps.
-            listed = self.models(true).await;
+        if !self.service.only_listed {
+            return Ok(id.to_string());
         }
-        match listed {
-            Ok(l) if has(&l) => Ok(id.to_string()),
-            _ if !self.service.only_listed => Ok(id.to_string()),
+        // Read now, and never from an earlier list: one retired since would
+        // be billed as another.
+        match self.models(true).await {
+            Ok(l) if l.stale.is_some() => Err(eyre!(
+                "{name}'s list of models couldn't be read just now to check '{id}', and it bills \
+                 an unknown one as another, so nothing was sent. Try again in a while."
+            )),
+            Ok(l) if l.models.iter().any(|m| m.id == id && m.makes(makes)) => Ok(id.to_string()),
             Ok(l) => Err(eyre!(
                 "{name} has no {makes} model '{id}' now, and would bill it as another one, so \
                  nothing was sent. Its models: {}",
                 ids(&l, makes)
             )),
-            Err(e) => Err(eyre!(
+            Err(e) => Err(e.wrap_err(format!(
                 "{name}'s list of models couldn't be read to check '{id}', and it bills an \
-                 unknown one as another, so nothing was sent: {e:#}"
-            )),
+                 unknown one as another, so nothing was sent"
+            ))),
         }
     }
 
@@ -371,13 +401,24 @@ impl Access {
         serde_json::from_slice(&bytes).map_err(|_| unread("its answer couldn't be read".into()))
     }
 
-    /// Sends a request that costs money, once.
+    /// Sends a request that costs money, once; and not at all when whoever
+    /// made the call would stop waiting before `patience` is up, as what is
+    /// made then may reach no one.
     pub async fn make(
         &self,
         request: RequestBuilder,
         patience: Duration,
     ) -> Result<Response, Trouble> {
         let name = self.service.name;
+        let left = ToolCall::current().and_then(|call| call.time_left());
+        if left.is_some_and(|left| left < patience) {
+            return Err(Trouble::Unreached(format!(
+                "{name} can take up to {} minutes over this, and this call would be given up on \
+                 before then, so nothing was sent or charged for. Ask for it in an ordinary \
+                 conversation with the agent.",
+                patience.as_secs() / 60
+            )));
+        }
         let response = request.timeout(patience).send().await.map_err(|e| {
             match e.is_connect() || e.is_builder() {
                 true => Trouble::Unreached(format!(
@@ -462,7 +503,7 @@ impl Access {
                 retry,
             )),
             408 | 500.. if paid => Trouble::Unclear(format!(
-                "{name} answered with an error ({}): {said}",
+                "{name} answered with an error ({})",
                 status.as_u16()
             )),
             // A redirect, which is never followed with a key.

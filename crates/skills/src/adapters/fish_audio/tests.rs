@@ -7,6 +7,7 @@ use workforce_agent::tools::ToolResult;
 
 use super::*;
 use crate::adapters::media::account::{Access, Net};
+use crate::adapters::media::ledger::{OnDisk, LEDGER};
 use crate::adapters::media::tools::{tool_names, MediaSkill};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
 
@@ -18,14 +19,17 @@ async fn provider(speech_ids: &[&str]) -> MockServer {
     server
 }
 
-async fn listing(server: &MockServer, ids: &[&str], times: Option<u64>) {
+fn listed(ids: &[&str]) -> ResponseTemplate {
     let speech = ids.iter().map(|id| {
         json!({ "id": format!("fish-audio/{id}"), "name": id, "architecture": { "output_modalities": ["speech"] } })
     });
     let heard = json!({ "id": "fish-audio/transcribe-9", "architecture": { "output_modalities": ["text"] } });
     let data: Vec<Value> = speech.chain([heard]).collect();
-    let answer = Mock::given(path("/compat/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })));
+    ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+}
+
+async fn listing(server: &MockServer, ids: &[&str], times: Option<u64>) {
+    let answer = Mock::given(path("/compat/v1/models")).respond_with(listed(ids));
     match times {
         Some(times) => answer.up_to_n_times(times).mount(server).await,
         None => answer.mount(server).await,
@@ -46,8 +50,13 @@ async fn call(skill: &MediaSkill, tool: &str, input: Value) -> ToolResult {
         .into_iter()
         .find(|t| t.name() == tool)
         .unwrap();
+    let paid = tempfile::tempdir().unwrap();
+    let ledger = std::sync::Arc::new(OnDisk::at(paid.path()));
     CURRENT_AGENT_ID
-        .scope(fresh_agent_id("fish"), tool.execute(input))
+        .scope(
+            fresh_agent_id("fish"),
+            LEDGER.scope(ledger, tool.execute(input)),
+        )
         .await
         .unwrap()
 }
@@ -104,6 +113,27 @@ async fn a_model_released_after_the_list_was_read_is_found() {
     let input = json!({ "text": "Hi", "model": "s10" });
     let made = call(&skill, "fish_audio.speech", input).await;
     assert!(made.success, "{:?}", made.error);
+}
+
+/// It would be billed as another one, so a list read earlier won't do.
+#[tokio::test]
+async fn a_model_retired_since_the_list_was_read_is_not_sent() {
+    for now in [ResponseTemplate::new(500), listed(&["s10"])] {
+        let server = MockServer::start().await;
+        listing(&server, &["s9"], Some(1)).await;
+        Mock::given(path("/compat/v1/models"))
+            .respond_with(now)
+            .mount(&server)
+            .await;
+        let skill = skill(&server);
+        let before = call(&skill, "fish_audio.models", json!({})).await;
+        assert_eq!(before.output["models"][0]["id"], "s9");
+        let refused = call(&skill, "fish_audio.speech", json!({ "text": "Hi" })).await;
+        let said = refused.error.unwrap_or_default();
+        assert!(said.contains("nothing was sent"), "{said}");
+        let sent = server.received_requests().await.unwrap();
+        assert!(sent.iter().all(|r| r.url.path() != "/v1/tts"));
+    }
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
 use super::media::tools::{finish, given, needed, object, text, Connector, Spec};
-use super::media::Kind;
+use super::media::{speech_fits, Kind};
 use super::utils::wrap_fields_in_place;
 use crate::definition::SkillDefinition;
 
@@ -107,17 +107,24 @@ async fn list(access: &Access) -> Result<Read> {
     {
         Ok(more) => {
             models.extend(more.models);
-            notes.extend(more.stale);
+            if more.stale.is_some() {
+                notes.push(
+                    "ElevenLabs' published API description couldn't be read just now, so its \
+                     sound-effect and music models are the ones read last."
+                        .to_string(),
+                );
+            }
             notes.push(
                 "ElevenLabs offers no list of its sound-effect and music models: these are read \
                  now from its published API description."
                     .to_string(),
             );
         }
-        Err(e) => notes.push(format!(
+        Err(_) => notes.push(
             "ElevenLabs offers no list of its sound-effect and music models, and its published \
-             API description couldn't be read ({e:#}); a model id can still be given."
-        )),
+             API description couldn't be read just now; a model id can still be given."
+                .to_string(),
+        ),
     }
     Ok(Read { models, notes })
 }
@@ -266,6 +273,18 @@ fn format<'a>(input: &'a Value, kinds: &[&str]) -> Result<Option<&'a str>> {
     Ok(Some(format))
 }
 
+/// How many bytes a second of `format` takes, from its name: `wav_48000` is
+/// samples a second, two bytes each, and `mp3_44100_192` ends in kilobits.
+fn bytes_a_second(format: Option<&str>) -> u64 {
+    let mut parts = format.unwrap_or("mp3_44100_128").split('_');
+    let kind = parts.next();
+    let last = parts.next_back().and_then(|n| n.parse::<u64>().ok());
+    match kind {
+        Some("wav") => last.unwrap_or(48_000) * 2,
+        _ => last.unwrap_or(320) * 125,
+    }
+}
+
 /// Sends what makes a file and keeps it, with what ElevenLabs says it cost.
 async fn make(
     access: &Access,
@@ -302,7 +321,9 @@ async fn speech(access: Access, input: Value) -> Result<Value> {
         bail!("voice_id is an id from elevenlabs.voices, not a name");
     }
     let path = format!("/v1/text-to-speech/{voice}");
-    format(&input, &["mp3_", "wav_"])?;
+    let format = format(&input, &["mp3_", "wav_"])?;
+    let speed = input["speed"].as_f64().unwrap_or(1.0);
+    speech_fits(&said, speed, bytes_a_second(format))?;
     let model = access.choose("speech", text(&input, "model")).await?;
     let mut body = given(&input, &["text", "language_code"]);
     body.insert("model_id".into(), json!(model));
