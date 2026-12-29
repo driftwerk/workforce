@@ -35,7 +35,10 @@
 //!   verdict is recorded and the review closed. It is advice alone: the
 //!   session whose work it is merges its pull request once its checks
 //!   pass, whatever the review says, and changes it asked for are given to
-//!   that session to make.
+//!   that session to make. A clean one it is told of too, once: the
+//!   person's rules may have it wait on that.
+//! - **A hold whose directive was withdrawn** is over, and its session told
+//!   so once, with what it may do now ([`CrewHub::sweep_holds`]).
 //! - **Nothing moved** for `stall_minutes` while a ticket is ready or in
 //!   Doing and none works: the person is told once, in plain words, what
 //!   is stuck and why. A plan whose goal the person agreed is its goal's
@@ -51,7 +54,8 @@ use workforce_common::oversight::{Level, Oversight};
 use workforce_desk::board::TicketState;
 use workforce_desk::charge::How;
 use workforce_desk::crew::PartyKind;
-use workforce_desk::merging::{Merging, HOLD_STANDS};
+use workforce_desk::hold_store::Hold;
+use workforce_desk::merging::{self, Merging, HOLD_STANDS};
 use workforce_desk::model::{Origin, SessionState};
 use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
@@ -347,6 +351,7 @@ impl CrewHub {
         for (service, o) in self.overseers() {
             self.sweep_reviews(&service, &o).await;
         }
+        self.sweep_holds().await;
         let mut unowned = Vec::new();
         for summary in plans {
             let p = summary.plan;
@@ -1420,6 +1425,18 @@ impl CrewHub {
                         )
                         .await
                     }
+                    if let (true, Some(work)) = (done.clean, l.for_session) {
+                        self.clean_told(
+                            service,
+                            o,
+                            r.id,
+                            plan.as_ref(),
+                            work,
+                            &done.pr,
+                            &done.head_sha,
+                        )
+                        .await
+                    }
                     // Kept once its plan is told: a restart between the
                     // two tells it again, never not at all.
                     if let Err(e) = self.desk.store().pr_review_recorded(r.id).await {
@@ -1568,6 +1585,147 @@ impl CrewHub {
                         short(head)
                     ),
                 );
+            }
+        }
+    }
+
+    /// Tells session `work`, as its boss at Act fully, that its review
+    /// session `review` of `pr` at `head` is clean: the person's rules may
+    /// have it wait on that, and nothing else says so. Once a review, a hub
+    /// restart between or not. Not one that closed, that `service`'s boss
+    /// doesn't run, or whose pull request is no longer open; when it can't
+    /// be told, the boss of its `plan` (and ticket's key) is.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn clean_told(
+        &self,
+        service: &Arc<AgentService>,
+        o: &Oversight,
+        review: Uuid,
+        plan: Option<&(Uuid, String)>,
+        work: Uuid,
+        pr: &PrRef,
+        head: &str,
+    ) {
+        let boss = service.agent_id.as_str();
+        if self.level_now(boss, o).0 != Level::Full
+            || !self.is_open(work)
+            || !self.runs(work, boss)
+            || !self
+                .plan_watch
+                .lock()
+                .done
+                .insert(format!("clean:{review}"))
+        {
+            return;
+        }
+        // What can't be read is said: once more is better than never.
+        let said = review::clean_said(pr, head);
+        let told = self.desk.store().line_told(None, Some(work), &said).await;
+        if told.unwrap_or(false) {
+            return;
+        }
+        if let Ok(n) = u64::try_from(pr.number) {
+            let seen = self.pull(service, &review::full_name(pr), n).await;
+            if seen.is_some_and(|p| !p.open) {
+                return;
+            }
+        }
+        let action = Action::Nudge {
+            to: Target::Session(work),
+            message: review::clean_message(pr, head, self.desk.merging(work, boss).await),
+            reply_to: None,
+        };
+        if let Err(e) = self
+            .as_boss(service, o, &action, "Its review is clean.")
+            .await
+        {
+            tracing::info!(session = %work, error = %e, "a session wasn't told its review is clean");
+            if let Some((id, key)) = plan {
+                self.wake_plan(
+                    *id,
+                    format!("{key}: {said}, and Desk couldn't tell its session ({e}): tell it with crew.nudge."),
+                );
+            }
+        }
+    }
+
+    /// One look at every hold kept: one whose directive was withdrawn is
+    /// over, and is dropped once its session is told
+    /// ([`Self::hold_over_said`]), so one that couldn't be told is by a
+    /// later look. Dropped with nothing said when its session closed, or
+    /// when the person had answered it: what that means is its boss's to
+    /// say.
+    pub(super) async fn sweep_holds(&self) {
+        let store = self.desk.store();
+        let holds = match store.holds().await {
+            Ok(holds) => holds,
+            Err(e) => {
+                tracing::info!(error = %format!("{e:#}"), "the holds kept couldn't be read");
+                return;
+            }
+        };
+        for h in holds {
+            if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
+                continue;
+            }
+            // One on another computer is its own Desk's to tell.
+            let Ok(v) = self.desk.view(h.session) else {
+                continue;
+            };
+            let once = format!("unheld:{}:{}:{}", h.session, h.question, h.directive_id);
+            let told = self.plan_watch.lock().done.contains(&once);
+            let over = told
+                || v.state == SessionState::Closed
+                || match store.hold_answered(&h).await {
+                    Ok(true) => true,
+                    Ok(false) => self.hold_over_said(&h).await,
+                    Err(_) => false,
+                };
+            if !over {
+                continue;
+            }
+            // Kept as told till it is dropped, should that fail.
+            self.plan_watch.lock().done.insert(once.clone());
+            match store.hold_over(&h).await {
+                Ok(_) => {
+                    self.plan_watch.lock().done.remove(&once);
+                }
+                Err(e) => {
+                    tracing::info!(session = %h.session, error = %format!("{e:#}"), "a hold that is over is dropped by a later look");
+                }
+            }
+        }
+    }
+
+    /// Tells `h`'s session, as the boss that runs it now, that `h` is over,
+    /// its directive withdrawn, with what it may do with its pull request
+    /// now: whether nothing is left to tell. Nobody's to tell when no boss
+    /// runs it, or when it is held on something else by now.
+    async fn hold_over_said(&self, h: &Hold) -> bool {
+        let Some(c) = self.desk.charge_of(h.session).filter(|c| c.live()) else {
+            return true;
+        };
+        let Some((service, o)) = self.overseer_named(&c.boss) else {
+            return false;
+        };
+        let merging = match self.level_now(&c.boss, &o).0 == Level::Full {
+            true => Some(self.desk.merging(h.session, &c.boss).await),
+            false => None,
+        };
+        if merging == Some(Merging::Held) {
+            return true;
+        }
+        let action = Action::Nudge {
+            to: Target::Session(h.session),
+            message: merging::hold_over(merging),
+            reply_to: None,
+        };
+        let why = "The directive it was held on no longer stands.";
+        match self.as_boss(&service, &o, &action, why).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::info!(session = %h.session, error = %e, "a session wasn't told its hold is over; a later look tries again");
+                false
             }
         }
     }

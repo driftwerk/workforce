@@ -5,7 +5,8 @@
 //!
 //! One answer ([`Desk::merging`](crate::Desk::merging)) for every
 //! automatic note that speaks of it: what the line says of the boss, CI gone
-//! green, and a review's changes. The stricter always wins: a hold, then
+//! green, a review's verdict, and a hold whose directive was withdrawn. The
+//! stricter always wins: a hold, then
 //! the person merging themselves, then any rule of theirs that speaks of
 //! merging or reviews. A rule is never quoted or weighed here: some were
 //! kept by a turn that had read outside content, and what one asks for is
@@ -108,6 +109,20 @@ impl Merging {
     }
 }
 
+/// What a session is told once the directive its hold was for no longer
+/// stands, with what `merging` lets it do now; none when its boss doesn't
+/// act fully, and merging isn't spoken of.
+pub fn hold_over(merging: Option<Merging>) -> String {
+    let next = merging.map_or_else(
+        || format!("Carry on with your ticket as it stands. {HOLD_STANDS}"),
+        Merging::said,
+    );
+    format!("{HOLD_OVER}: the person's directive it was for no longer stands. That ends this hold alone. {next}")
+}
+
+/// How [`hold_over`] opens.
+pub const HOLD_OVER: &str = "The hold Desk kept on you is over";
+
 /// Whether `rule`, one of the person's in words, speaks of merging or of
 /// reviews: it may ask for more than green checks before a merge. Read
 /// widely on purpose: one that asks for nothing more only has the session
@@ -196,6 +211,16 @@ mod tests {
                 assert!(!crate::line::holds(&note, "Sarah"), "{note}");
                 assert!(!crate::line::holds_for_person(&note), "{note}");
             }
+        }
+        for m in [
+            None,
+            Some(Merging::Own),
+            Some(Merging::Rules),
+            Some(Merging::Persons),
+        ] {
+            let note = hold_over(m);
+            assert!(!crate::line::holds(&note, "Desk"), "{note}");
+            assert!(!crate::line::holds_for_person(&note), "{note}");
         }
     }
 

@@ -3,7 +3,8 @@
 //! and never holds a merge unless the person's rules ask for one
 //! ([`workforce_desk::merging`]). The session whose work it is merges its own
 //! pull request once its checks pass; changes a review asks for are given
-//! to it to make.
+//! to it to make, and at Act fully it is told of a clean one, which it may
+//! wait on.
 //!
 //! - **Desk starts the review** of a plan ticket's pull request once it is
 //!   green at a head with none ([`step`], from the plan watch), in a
@@ -206,6 +207,22 @@ pub(crate) fn changes_message(
             || format!("Make them and push. {HOLD_STANDS}"),
             Merging::once_changed
         )
+    )
+}
+
+/// How a session is told that Desk's review of `pr` at `head` is clean:
+/// said once, as its line keeps it.
+pub(crate) fn clean_said(pr: &PrRef, head: &str) -> String {
+    format!("Desk's review of {} at {} is clean", named(pr), short(head))
+}
+
+/// What the session whose work `pr` is is told of its clean review at
+/// `head`, with what `merging` lets it do.
+pub(crate) fn clean_message(pr: &PrRef, head: &str, merging: Merging) -> String {
+    format!(
+        "{}: it asks for no changes. {}",
+        clean_said(pr, head),
+        merging.said()
     )
 }
 

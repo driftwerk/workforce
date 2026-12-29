@@ -12,6 +12,11 @@
 //!   the directive is withdrawn (`directive_withdrawn`; a withdrawn
 //!   directive ends every hold of its), or the boss records its condition
 //!   met (`crew.nudge` with `hold_met`), which closes its question too.
+//!   An answer that didn't reach the boss opens its question again, and the
+//!   hold stands again with it.
+//! - **Said to be over** by Desk to its session when its directive was
+//!   withdrawn, by the plan watch ([`CrewHub::sweep_holds`]); what the
+//!   person's answer means for it, and a condition met, its boss says.
 //! - **Kept** in Postgres (`boss_holds`), so a restart never drops one.
 
 use serde_json::Value;

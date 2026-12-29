@@ -415,7 +415,7 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
 }
 
 /// How many of the messages on `s`'s line say `words`.
-async fn told_times(d: &Desk, s: uuid::Uuid, words: &str) -> usize {
+pub(super) async fn told_times(d: &Desk, s: uuid::Uuid, words: &str) -> usize {
     d.line_thread(s, None, Some(30))
         .await
         .unwrap()
