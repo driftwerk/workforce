@@ -481,6 +481,28 @@ Per-user keys: each user saves their own key (and optionally their own From) fro
 
 See [`crates/skills/src/adapters/sendgrid/SKILL.md`](../crates/skills/src/adapters/sendgrid/SKILL.md) for the full tool catalogue and gotchas.
 
+#### ElevenLabs and Fish Audio
+
+Make audio on your own accounts. The finished file is saved as an artifact and posted to the chat, and `compose_video` can use it.
+
+| | ElevenLabs | Fish Audio |
+|---|---|---|
+| Skill name | `elevenlabs` | `fish_audio` |
+| Makes | `elevenlabs.speech`, `elevenlabs.sound_effect`, `elevenlabs.music` | `fish_audio.speech` |
+| Reads | `elevenlabs.workspaces`, `elevenlabs.models`, `elevenlabs.voices` | `fish_audio.workspaces`, `fish_audio.models`, `fish_audio.voices` |
+| Required credential | `skills/elevenlabs/workspaces/<name>/api_key` | `skills/fish_audio/workspaces/<name>/api_key` |
+| Default models | `speech_model`, `sound_effects_model`, `music_model` beside the key | `speech_model` beside the key |
+| Optional | `region`: `us`, `eu`, `in` or `sg`, for a data-residency account | |
+| Default policy | `allow` | `allow` |
+
+**Accounts.** Each has a name, and a call picks one with `workspace`. Add them in **My Settings**, or on Desk in **Settings > Connections**; the key is checked with a call that costs nothing before it is kept. With several, `skills/<skill>/default_workspace` (shared tiers only) names the one a call that doesn't say uses.
+
+**Models.** The lists are read live and kept for an hour; `refresh` reads them again. Choose a default for each account in the same settings, or pass `model` on one call. With neither, nothing is made and the call answers with the models there are. ElevenLabs offers no list of its sound-effect and music models, so those are read from its published API description. Fish Audio bills a model id it doesn't know as another model, so only ids on its list are sent.
+
+**Charges.** Everything these make is charged to the account. A request is sent once. If the provider's answer doesn't say whether it was made (a timeout, a server error), the tool says so and refuses the same request until it is repeated with `again: true`.
+
+The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
+
 ## External Skills
 
 External skills are directory-based packages containing a `SKILL.md` file. They can be installed from git repositories or local paths, and provide agent instructions and tool declarations.

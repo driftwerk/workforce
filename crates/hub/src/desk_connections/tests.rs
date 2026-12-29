@@ -5794,3 +5794,139 @@ async fn an_account_token_is_checked_at_its_account() {
         );
     }
 }
+
+/// A fake media provider whose list is `models`, and services that reach it.
+async fn media_provider(models: &[&str]) -> (wiremock::MockServer, Services) {
+    use wiremock::matchers::{header, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let data: Vec<Value> = models
+        .iter()
+        .map(|id| {
+            json!({
+                "id": format!("fish-audio/{id}"),
+                "architecture": { "output_modalities": ["speech"] },
+            })
+        })
+        .collect();
+    Mock::given(path("/compat/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })))
+        .mount(&server)
+        .await;
+    for key in [GOOD, GOOD2] {
+        Mock::given(path("/apikey/self"))
+            .and(header("authorization", format!("Bearer {key}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/apikey/self"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({ "message": "bad key" })))
+        .with_priority(9)
+        .mount(&server)
+        .await;
+    let mut services = services(Arc::new(Github::default())).await;
+    services.media = workforce_skills::adapters::media::account::Net::fake(&server.uri())
+        .map_err(|e| e.to_string());
+    (server, services)
+}
+
+/// `h`'s Connections, reaching media providers through `services`.
+fn with_services(h: &Hub, services: Services) -> Connections {
+    Connections::new(
+        Some(Arc::clone(&h.global)),
+        h.crew.clone(),
+        h.kept.clone(),
+        services,
+        None,
+        "127.0.0.1:1".into(),
+        h.sign_ins.clone(),
+    )
+}
+
+#[tokio::test]
+async fn each_media_account_keeps_its_own_key_and_default_model() {
+    let h = hub().await;
+    let (_server, services) = media_provider(&["s2", "s3"]).await;
+    let c = with_services(&h, services);
+    let add = |name: &'static str, key: &'static str| {
+        c.connect(SARAH, "fish_audio", Some(name), "all", None, linear(key))
+    };
+    let studio = add("Studio", GOOD).await.unwrap();
+    let games = add("Games", GOOD2).await.unwrap();
+    assert_ne!(studio.id, games.id);
+
+    let chosen = c
+        .choose_model(SARAH, "fish_audio", &games.id, "speech", Some("s3"))
+        .await
+        .unwrap();
+    assert_eq!(chosen.choices[0].chosen.as_deref(), Some("s3"));
+    let other = c
+        .models(SARAH, "fish_audio", &studio.id, false)
+        .await
+        .unwrap();
+    assert_eq!(other.choices[0].chosen, None);
+    assert_eq!(other.choices[0].models.len(), 2);
+
+    // A new key keeps the choice; a disconnect takes it.
+    c.reconnect(SARAH, "fish_audio", &games.id, linear(GOOD))
+        .await
+        .unwrap();
+    let kept = c
+        .models(SARAH, "fish_audio", &games.id, false)
+        .await
+        .unwrap();
+    assert_eq!(kept.choices[0].chosen.as_deref(), Some("s3"));
+    c.disconnect(SARAH, "fish_audio", &games.id).await.unwrap();
+    assert!(!keys(&h.global).iter().any(|k| k.ends_with("speech_model")));
+}
+
+#[tokio::test]
+async fn a_model_the_provider_does_not_list_is_not_kept() {
+    let h = hub().await;
+    let (_server, services) = media_provider(&["s2"]).await;
+    let c = with_services(&h, services);
+    let studio = c
+        .connect(
+            SARAH,
+            "fish_audio",
+            Some("Studio"),
+            "all",
+            None,
+            linear(GOOD),
+        )
+        .await
+        .unwrap();
+    for (makes, model) in [("speech", "s9"), ("speech", "a b"), ("films", "s2")] {
+        assert!(matches!(
+            c.choose_model(SARAH, "fish_audio", &studio.id, makes, Some(model))
+                .await,
+            Err(Refusal::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        c.models(SARAH, "linear", &studio.id, false).await,
+        Err(Refusal::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_media_key_the_provider_refuses_is_not_kept_or_shown() {
+    let h = hub().await;
+    let (_server, services) = media_provider(&["s2"]).await;
+    let c = with_services(&h, services);
+    let refused = c
+        .connect(
+            SARAH,
+            "fish_audio",
+            Some("Studio"),
+            "all",
+            None,
+            linear(BAD),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Refusal::TestFailed { .. }));
+    assert!(!format!("{refused:?}").contains(BAD));
+    assert!(keys(&h.global).is_empty());
+}

@@ -5,6 +5,7 @@
 //! in the conversation ([`stage`]).
 
 pub mod account;
+pub mod choice;
 pub mod download;
 pub mod models;
 pub mod stage;

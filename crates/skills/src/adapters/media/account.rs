@@ -264,6 +264,17 @@ impl Access {
         })
     }
 
+    /// With the default models `kept` holds, by the setting's name.
+    pub fn with_defaults(mut self, kept: impl Fn(&str) -> Option<String>) -> Self {
+        self.defaults = self
+            .service
+            .makes
+            .iter()
+            .filter_map(|(makes, field)| Some((*makes, kept(field)?)))
+            .collect();
+        self
+    }
+
     /// The model kept as this account's default for what `makes` names.
     pub fn default_model(&self, makes: &str) -> Option<&str> {
         self.defaults.get(makes).map(String::as_str)

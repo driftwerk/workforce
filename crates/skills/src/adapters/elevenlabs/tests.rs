@@ -377,3 +377,36 @@ fn every_tool_is_defined_and_sorted() {
     assert!(definition.validate().is_ok());
     assert_eq!(definition.tools.len(), tool_names(&CONNECTOR).len());
 }
+
+/// Both halves of the list: speech from the API, the rest from its
+/// published description.
+#[tokio::test]
+async fn a_refresh_shows_a_music_model_released_since() {
+    let fake = Fake::new().await;
+    let net = Net::fake(&fake.server.uri()).unwrap();
+    let access = || Access::given(&SERVICE, ONE, None, net.clone()).unwrap();
+    let music = |listed: crate::adapters::media::models::Listed| -> Vec<String> {
+        listed
+            .models
+            .into_iter()
+            .filter(|m| m.makes("music"))
+            .map(|m| m.id)
+            .collect()
+    };
+    let before = music(access().models(false).await.unwrap());
+    assert!(!before.contains(&"song_3".to_string()), "{before:?}");
+
+    Mock::given(path("/openapi.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "components": { "schemas": {
+                "SFXModelId": { "enum": ["sfx_9"] },
+                "MusicModelID": { "enum": ["song_2", "song_3"] },
+            }},
+        })))
+        .with_priority(1)
+        .mount(&fake.server)
+        .await;
+    assert_eq!(music(access().models(false).await.unwrap()), before);
+    let after = music(access().models(true).await.unwrap());
+    assert!(after.contains(&"song_3".to_string()), "{after:?}");
+}

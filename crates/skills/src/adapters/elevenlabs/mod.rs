@@ -99,12 +99,15 @@ async fn list(access: &Access) -> Result<Read> {
         }
         Err(e) => return Err(e.into()),
     };
+    // This list is read only when it is due or a refresh asks, so its other
+    // half is read again with it.
     match access
-        .published("api-description", false, described(access))
+        .published("api-description", true, described(access))
         .await
     {
         Ok(more) => {
             models.extend(more.models);
+            notes.extend(more.stale);
             notes.push(
                 "ElevenLabs offers no list of its sound-effect and music models: these are read \
                  now from its published API description."
