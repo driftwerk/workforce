@@ -120,7 +120,7 @@ pub(crate) fn listed(
         };
         t.summary = summary.as_ref().and_then(|s| s.text.clone());
         due.extend(
-            text.filter(|text| summary.is_none() && !carries_fence(text))
+            text.filter(|text| line.is_some() && summary.is_none() && !carries_fence(text))
                 .map(|text| Due {
                     session: session.clone(),
                     parent: t.parent.clone(),

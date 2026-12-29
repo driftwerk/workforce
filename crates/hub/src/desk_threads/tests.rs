@@ -1198,6 +1198,45 @@ async fn a_summary_is_written_once_and_kept_across_reads() {
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
+/// A thread listed again while an earlier listing's summaries are written
+/// is never tried again once one was: its summary is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_tried_since_its_thread_was_listed_is_kept() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["move the docs site".to_string()]);
+    thread_on(&store, &parents[0], vec![reply("moving", t0())]);
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let (_, stale) = listed_due(&r);
+    let (write, _) = writer(Some("Moving the docs site"));
+    summary::written(&store, &write, &stale[0]).await.unwrap();
+    let (failing, asked) = writer(None);
+    summary::written(&store, &failing, &stale[0]).await.unwrap();
+    assert!(asked.lock().unwrap().is_empty(), "never asked again");
+    assert_eq!(
+        listed_due(&r).0.threads[0].summary.as_deref(),
+        Some("Moving the docs site")
+    );
+}
+
+/// A thread on a parent with no words is due no summary.
+#[test]
+fn a_thread_on_a_parent_with_no_words_is_due_no_summary() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &[" \n ".to_string()]);
+    thread_on(&store, &parents[0], vec![reply("a file", t0())]);
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    assert_eq!(
+        (
+            got.threads[0].line.as_deref(),
+            got.threads[0].name.as_deref()
+        ),
+        (None, None)
+    );
+    assert!(due.is_empty());
+}
+
 /// A summary that couldn't be written leaves the thread named by its
 /// parent, and is never tried again.
 #[tokio::test(flavor = "multi_thread")]

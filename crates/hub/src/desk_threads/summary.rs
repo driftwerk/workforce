@@ -122,11 +122,15 @@ pub(crate) fn begin(store: Arc<dyn SessionStore>, write: Writer, due: Vec<Due>) 
     });
 }
 
-/// The summary of `d`, tried once between its thread's turns: marked tried
-/// before it is written, so no listing meanwhile asks for it again and a
-/// failure is never tried again, then kept once no turn runs there.
+/// The summary of `d`, tried once between its thread's turns, unless it was
+/// since `d` was listed: marked tried before it is written, so no listing
+/// meanwhile asks for it again and a failure is never tried again, then
+/// kept once no turn runs there.
 pub(crate) async fn written(store: &dyn SessionStore, write: &Writer, d: &Due) -> eyre::Result<()> {
-    if !between_turns(store, &d.session, Duration::ZERO).await? {
+    let untried = store
+        .get(&d.session)?
+        .is_some_and(|session| Summary::of(&session).is_none());
+    if !untried || !between_turns(store, &d.session, Duration::ZERO).await? {
         return Ok(());
     }
     kept(store, &d.session, &Summary { text: None })?;
