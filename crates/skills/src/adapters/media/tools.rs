@@ -372,7 +372,7 @@ impl Tool for MediaTool {
         Ok(match done {
             Ok(output) => ToolResult::success(output, took),
             Err(e) => {
-                tracing::warn!(tool = self.spec.name, error = %e, "media tool failed");
+                tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "media tool failed");
                 ToolResult::from_report(&e, took)
             }
         })

@@ -137,7 +137,8 @@ impl Mine<'_> {
             .map_err(|e| refuse(StatusCode::BAD_REQUEST, e))
     }
 
-    fn write(&self, ops: &[VaultOp<'_>]) -> Result<(), Refused> {
+    /// Whether each of `ops`' paths held a value before.
+    fn write(&self, ops: &[VaultOp<'_>]) -> Result<Vec<bool>, Refused> {
         self.vault
             .apply(ops, VaultActor::User(self.person))
             .map_err(|e| {
@@ -181,13 +182,13 @@ impl Mine<'_> {
             refuse(StatusCode::UNPROCESSABLE_ENTITY, why)
         })?;
 
-        self.write(&[VaultOp::Insert {
+        // Its region is written only once the name is ours: another request
+        // may have kept one of this name meanwhile.
+        let held = self.write(&[VaultOp::Insert {
             path: &key_at,
             value: key,
         }])?;
-        // Another request kept one of this name meanwhile. Its region is
-        // its own, so ours is written only once the name is.
-        if self.vault.get(&key_at).as_deref() != Some(key) {
+        if held.contains(&true) {
             return Err(taken());
         }
         if let Some(value) = region {
@@ -207,7 +208,7 @@ impl Mine<'_> {
         }
         let paths = self.vault.list(Some(&self.at(service, account, "")));
         let ops: Vec<VaultOp<'_>> = paths.iter().map(|path| VaultOp::Delete { path }).collect();
-        self.write(&ops)
+        self.write(&ops).map(drop)
     }
 
     async fn models(&self, id: &str, account: &str, refresh: bool) -> Result<Choices, Refused> {

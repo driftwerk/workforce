@@ -336,7 +336,7 @@ impl Access {
             )),
             Err(e) => Err(eyre!(
                 "{name}'s list of models couldn't be read to check '{id}', and it bills an \
-                 unknown one as another, so nothing was sent: {e}"
+                 unknown one as another, so nothing was sent: {e:#}"
             )),
         }
     }
