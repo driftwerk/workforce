@@ -464,9 +464,8 @@ impl PlanGuard {
     /// was taken after `noted` with room at `now` in every plan window, one
     /// whose reset passed [`usage::RESET_GRACE`] ago begun again, as reads
     /// wait for the provider: what ends a cooldown whose refusal was heard
-    /// at `noted`. A ChatGPT
-    /// workspace's members each have limits of their own, so only the
-    /// login's own readings say.
+    /// at `noted`. A ChatGPT workspace's members each have limits of their
+    /// own, so only the login's own readings say.
     pub fn room_since(&self, login: &Login, noted: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         let keys = match login.credential {
             Credential::ChatGpt(_) => vec![login_key(login)],
