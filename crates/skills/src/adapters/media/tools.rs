@@ -14,6 +14,7 @@ use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
+use super::jobs::{self, Planned};
 use super::ledger;
 use super::stage::{self, Media};
 use crate::adapters::utils::{
@@ -26,15 +27,33 @@ use crate::definition::{
 type Accounts = Arc<LiveInstances<Account>>;
 type Handler = fn(Access, Value) -> BoxFuture<'static, Result<Value>>;
 
+/// What a tool does, which says what it costs and how it is kept from being
+/// paid for twice.
+#[derive(Clone, Copy)]
+pub enum Does {
+    /// Reads, at no cost.
+    Reads(Handler),
+    /// Reads what the hub keeps, with no account needed.
+    ReadsHere(fn(Value) -> BoxFuture<'static, Result<Value>>),
+    /// Makes something the account is charged for, while the call waits.
+    Makes(Handler),
+    /// Plans a job the account is charged for, which goes on after the call.
+    Starts(fn(Access, Value) -> BoxFuture<'static, Result<Planned>>),
+}
+
+impl Does {
+    fn is_paid(self) -> bool {
+        matches!(self, Does::Makes(_) | Does::Starts(_))
+    }
+}
+
 /// One tool of a connector.
 pub struct Spec {
     pub name: &'static str,
     pub description: &'static str,
     /// Its own inputs: a JSON Schema object.
     pub schema: Value,
-    /// It makes something the account is charged for.
-    pub paid: bool,
-    pub run: Handler,
+    pub does: Does,
 }
 
 /// A connector: its provider and its tools beside `workspaces` and
@@ -111,10 +130,9 @@ fn specs(connector: &'static Connector) -> Vec<Spec> {
             json!({ "refresh": { "type": "boolean", "description": "Read the list again now" } }),
             &[],
         ),
-        paid: false,
-        run: |access, input| {
+        does: Does::Reads(|access, input| {
             Box::pin(async move { models_answer(&access, input["refresh"] == true).await })
-        },
+        }),
     };
     std::iter::once(models).chain((connector.specs)()).collect()
 }
@@ -294,10 +312,13 @@ fn print_of(tool: &str, account: &str, input: &Value) -> String {
 /// `spec`'s inputs with the ones every tool of its kind has.
 fn whole_schema(service: &Service, spec: &Spec) -> Value {
     let mut schema = spec.schema.clone();
-    let mut also = json!({
-        "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
-    });
-    if spec.paid {
+    let mut also = match spec.does {
+        Does::ReadsHere(_) => json!({}),
+        _ => json!({
+            "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
+        }),
+    };
+    if spec.does.is_paid() {
         also["model"] = json!({ "type": "string", "description": format!(
             "Model id for this call only, from {}.models. Omit for the account's default.",
             service.id
@@ -334,11 +355,26 @@ impl MediaTool {
     }
 
     async fn run(&self, input: Value) -> Result<Value> {
+        match self.spec.does {
+            Does::ReadsHere(run) => run(input).await,
+            Does::Reads(run) => run(self.account(&input)?.access()?, input).await,
+            Does::Makes(run) => self.make(run, input).await,
+            Does::Starts(plan) => {
+                let account = self.account(&input)?;
+                stage::ready()?;
+                let print = print_of(self.spec.name, &account.name, &input);
+                let (deliver, again) = (input["deliver"] != false, input["again"] == true);
+                let planned = plan(account.access()?, input.clone()).await?;
+                let stem = stem(&input, &planned.asked);
+                jobs::start(planned, self.spec.name, print, stem, deliver, again).await
+            }
+        }
+    }
+
+    /// Runs a call that is charged for while it waits, once.
+    async fn make(&self, run: Handler, input: Value) -> Result<Value> {
         let account = self.account(&input)?;
         let access = account.access()?;
-        if !self.spec.paid {
-            return (self.spec.run)(access, input).await;
-        }
         stage::ready()?;
         let print = print_of(self.spec.name, &account.name, &input);
         let ledger = ledger::ledger();
@@ -355,7 +391,7 @@ impl MediaTool {
                  it, pass `again`: true."
             );
         };
-        let done = (self.spec.run)(access, input).await;
+        let done = run(access, input).await;
         let unclear = done
             .as_ref()
             .is_err_and(|e| matches!(e.downcast_ref(), Some(Trouble::Unclear(_))));
@@ -383,7 +419,7 @@ impl Tool for MediaTool {
     }
 
     fn reach(&self, _input: &Value) -> Option<workforce_agent::tools::Reach> {
-        (!self.spec.paid).then_some(workforce_agent::tools::Reach::Reads)
+        (!self.spec.does.is_paid()).then_some(workforce_agent::tools::Reach::Reads)
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {

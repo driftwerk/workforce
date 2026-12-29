@@ -68,14 +68,15 @@ impl Service {
             .map(|(_, f)| *f)
     }
 
-    fn host(&self, region: Option<&str>) -> Result<&'static str> {
+    /// The region of that name, and where it is reached.
+    fn host(&self, region: Option<&str>) -> Result<(&'static str, &'static str)> {
         let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) else {
-            return Ok(self.hosts[0].1);
+            return Ok(self.hosts[0]);
         };
         self.hosts
             .iter()
             .find(|(word, _)| word.eq_ignore_ascii_case(region))
-            .map(|(_, host)| *host)
+            .copied()
             .ok_or_else(|| {
                 let words: Vec<&str> = self.hosts.iter().map(|(w, _)| *w).collect();
                 eyre!(
@@ -151,6 +152,18 @@ pub enum Trouble {
     Unreached(String),
     /// Whether it was made, and charged for, isn't known.
     Unclear(String),
+}
+
+impl Trouble {
+    /// What happened, in words for the person: with nothing an agent is to
+    /// do about it.
+    pub fn said(&self) -> String {
+        match self {
+            Trouble::Refused { message, .. } | Trouble::Unreached(message) => message.clone(),
+            Trouble::Limited(e) => e.to_string(),
+            Trouble::Unclear(why) => why.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for Trouble {
@@ -239,6 +252,7 @@ pub struct Access {
     pub account: String,
     pub net: Net,
     key: String,
+    region: &'static str,
     base: String,
     defaults: BTreeMap<&'static str, String>,
 }
@@ -255,15 +269,42 @@ impl Access {
         if key.is_empty() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(eyre!("That isn't a {} API key", service.name));
         }
-        let host = service.host(region)?;
+        let (region, host) = service.host(region)?;
         Ok(Self {
             service,
             account: String::new(),
             key: key.to_string(),
+            region,
             base: net.fake.clone().unwrap_or_else(|| host.to_string()),
             net,
             defaults: BTreeMap::new(),
         })
+    }
+
+    /// Reached in `region` instead of the account's own, for a job started
+    /// there before the account's setting changed.
+    pub fn in_region(mut self, region: &str) -> Result<Self> {
+        let (region, host) = self.service.host(Some(region))?;
+        self.region = region;
+        if self.net.fake.is_none() {
+            self.base = host.to_string();
+        }
+        Ok(self)
+    }
+
+    /// `text` without the key, should the provider quote it back.
+    pub fn hidden(&self, text: &str) -> String {
+        scrub(text, &[&self.key])
+    }
+
+    /// The word for where the account is reached.
+    pub fn region(&self) -> &'static str {
+        self.region
+    }
+
+    /// A digest of the key, which tells whether it changed and nothing else.
+    pub fn key_print(&self) -> String {
+        super::ledger::print_of(&[self.service.id, &self.key], &Value::Null)
     }
 
     /// With the default models `kept` holds, by the setting's name.
@@ -436,10 +477,7 @@ impl Access {
         let retry = retry_after_secs(response.headers());
         let text = body(response, 256 * 1024).await.unwrap_or_default();
         let (code, said) = said(&text);
-        let said: String = scrub(&said, &[&self.key])
-            .chars()
-            .take(MAX_ERROR_CHARS)
-            .collect();
+        let said: String = self.hidden(&said).chars().take(MAX_ERROR_CHARS).collect();
         let message = match status.as_u16() {
             // A key being connected has no account yet.
             401 if self.account.is_empty() => format!("{name} refused the key: {said}"),

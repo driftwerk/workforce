@@ -519,13 +519,13 @@ fn the_connectors_that_make_media_share_a_line_for_each_badge() {
     };
     assert_eq!(
         lines(&[]),
-        ["- **elevenlabs, fish_audio, seedream**: Make media [not configured]"]
+        ["- **elevenlabs, fish_audio, seedance, seedream**: Make media [not configured]"]
     );
     assert_eq!(
         lines(&["fish_audio"]),
         [
             "- **fish_audio**: Make media [ready]",
-            "- **elevenlabs, seedream**: Make media [not configured]",
+            "- **elevenlabs, seedance, seedream**: Make media [not configured]",
         ]
     );
 }

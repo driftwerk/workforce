@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::stage::Media;
-use super::media::tools::{finish_all, given, needed, object, text, Connector, Spec};
+use super::media::tools::{finish_all, given, needed, object, text, Connector, Does, Spec};
 use super::media::Kind;
 use super::model_ark::{self, Family};
 use crate::definition::SkillDefinition;
@@ -78,22 +78,13 @@ fn specs() -> Vec<Spec> {
             }),
             &["prompt"],
         ),
-        paid: true,
-        run: |a, i| image(a, i).boxed(),
+        does: Does::Makes(|a, i| image(a, i).boxed()),
     }]
 }
 
 async fn image(access: Access, input: Value) -> Result<Value> {
     let prompt = needed(&input, "prompt")?.to_string();
-    let ids: Vec<String> = match &input["images"] {
-        Value::Null => Vec::new(),
-        Value::Array(all) => all
-            .iter()
-            .map(|v| v.as_str().or(v["artifact_id"].as_str()).map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| eyre::eyre!("images is a list of artifact ids"))?,
-        _ => bail!("images is a list of artifact ids"),
-    };
+    let ids = model_ark::ids(&input["images"])?;
     if ids.len() > MAX_INPUTS {
         bail!("Seedream works from at most {MAX_INPUTS} images");
     }

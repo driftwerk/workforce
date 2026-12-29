@@ -1577,6 +1577,16 @@ After adding or changing credentials, call system.enable_skill('sendgrid') to re
             [("speech_model", "Default speech model (an id from fish_audio.models)")]
         ),
         media_skill!(
+            "seedance",
+            "Seedance",
+            "Make video from words and images with ByteDance's Seedance, on several accounts",
+            "https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey",
+            [
+                ("region", "Where the key was made: asia (the usual), eu or china"),
+                ("video_model", "Default video model (an id from seedance.models)"),
+            ]
+        ),
+        media_skill!(
             "seedream",
             "Seedream",
             "Make and edit images with ByteDance's Seedream, on several accounts",
@@ -2177,6 +2187,11 @@ const DEFAULT_SELECTORS: &[(&str, &str, &str)] = &[
     (
         "fish_audio",
         "skills/fish_audio/default_workspace",
+        "Default account name",
+    ),
+    (
+        "seedance",
+        "skills/seedance/default_workspace",
         "Default account name",
     ),
     (
@@ -5685,6 +5700,7 @@ mod tests {
             ("sendgrid", "workspaces"),
             ("elevenlabs", "workspaces"),
             ("fish_audio", "workspaces"),
+            ("seedance", "workspaces"),
             ("seedream", "workspaces"),
             ("hubspot", "portals"),
             ("notion", "workspaces"),
@@ -6481,6 +6497,7 @@ mod tests {
             ("sendgrid", "sendgrid."),
             ("elevenlabs", "elevenlabs."),
             ("fish_audio", "fish_audio."),
+            ("seedance", "seedance."),
             ("seedream", "seedream."),
             ("hubspot", "hubspot."),
             ("notion", "notion."),

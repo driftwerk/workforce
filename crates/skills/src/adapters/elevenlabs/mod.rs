@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
-use super::media::tools::{finish, given, needed, object, text, Connector, Spec};
+use super::media::tools::{finish, given, needed, object, text, Connector, Does, Spec};
 use super::media::Kind;
 use super::utils::wrap_fields_in_place;
 use crate::definition::SkillDefinition;
@@ -192,8 +192,7 @@ fn specs() -> Vec<Spec> {
                 }),
                 &[],
             ),
-            paid: false,
-            run: |a, i| voices(a, i).boxed(),
+            does: Does::Reads(|a, i| voices(a, i).boxed()),
         },
         Spec {
             name: "elevenlabs.speech",
@@ -212,8 +211,7 @@ fn specs() -> Vec<Spec> {
                 }),
                 &["text", "voice_id"],
             ),
-            paid: true,
-            run: |a, i| speech(a, i).boxed(),
+            does: Does::Makes(|a, i| speech(a, i).boxed()),
         },
         Spec {
             name: "elevenlabs.sound_effect",
@@ -229,8 +227,7 @@ fn specs() -> Vec<Spec> {
                 }),
                 &["text"],
             ),
-            paid: true,
-            run: |a, i| sound_effect(a, i).boxed(),
+            does: Does::Makes(|a, i| sound_effect(a, i).boxed()),
         },
         Spec {
             name: "elevenlabs.music",
@@ -246,8 +243,7 @@ fn specs() -> Vec<Spec> {
                 }),
                 &["prompt"],
             ),
-            paid: true,
-            run: |a, i| music(a, i).boxed(),
+            does: Does::Makes(|a, i| music(a, i).boxed()),
         },
     ]
 }

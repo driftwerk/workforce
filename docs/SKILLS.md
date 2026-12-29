@@ -503,6 +503,26 @@ Make audio on your own accounts. The finished file is saved as an artifact and p
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 
+#### Seedance
+
+Make video with ByteDance's Seedance, on your own accounts: from words, from the image it opens (and ends) on, or with images of what to show in it. Accounts, live model lists and defaults work as for ElevenLabs and Fish Audio above.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `seedance` |
+| Makes | `seedance.video`: starts a video and answers with its job |
+| Reads | `seedance.workspaces`, `seedance.models`, `seedance.status` |
+| Required credential | `skills/seedance/workspaces/<name>/api_key` |
+| Default model | `video_model` beside the key |
+| Optional | `region`: where the key was made, `asia` (the usual), `eu` or `china` |
+| Default policy | `allow` |
+
+A video takes minutes, so it is a job. It arrives in the conversation by itself, and goes on when the turn is stopped or the hub restarts. Jobs are kept in Postgres; a hub without it starts none. One made with `deliver: false` isn't shown: `seedance.status` gives its artifact id, for `compose_video` and the other video tools.
+
+A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day unless repeated with `again: true`. A finished video is brought in at up to 256 MB. One that can't be, or that can't be reached before ByteDance lets it go (a day after it is made), is reported as made and probably charged for.
+
+Seedance uses the same kind of key as Seedream below. Activate each model in the console first; the 2.x models also need a balance or plan there. Working from an existing video, which Seedance only takes by public address, isn't offered.
+
 #### Seedream
 
 Make and edit images with ByteDance's Seedream, on your own accounts. Accounts, live model lists, defaults and charges work as for ElevenLabs and Fish Audio above.
