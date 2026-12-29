@@ -3642,8 +3642,6 @@ fn first_of_each(entries: impl IntoIterator<Item = JournalEntry>) -> Vec<Journal
         .collect()
 }
 
-/// Apply a metadata patch in place, promoting a non-object value (a fresh
-/// session's metadata is `Null`) to an object first.
 /// Take, for `me`, the due pass numbered `passes` kept in `metadata`, as
 /// [`SessionStore::take_pass`] does in a store no other process shares: a
 /// taker other than this process is one before a restart.
@@ -3742,6 +3740,8 @@ pub(crate) fn store_owned(
     }
 }
 
+/// Apply a metadata patch in place, promoting a non-object value (a fresh
+/// session's metadata is `Null`) to an object first.
 pub(crate) fn apply_metadata_patch(
     metadata: &mut serde_json::Value,
     patch: serde_json::Map<String, serde_json::Value>,
@@ -4000,12 +4000,12 @@ pub trait SessionStore: Send + Sync {
     fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool>;
 
     /// Claim the store-owned `key` ([`STORE_OWNED`]) of `session_id` for
-    /// this instance, setting its `taker` to the instance: `true` for
-    /// exactly one claimer, while the key is unset, holds a claim of this
-    /// instance or of one no longer live, or holds no claim and a
-    /// `retry_after` (an RFC 3339 time) that has passed: the value claimed,
-    /// for exactly one claimer. Like [`Self::take_pass`], it never bumps the
-    /// revision, and no save writes over it.
+    /// this instance, setting its `taker` to the instance: the value
+    /// claimed, for exactly one claimer, while the key is unset, holds a
+    /// claim of this instance or of one no longer live, or holds no claim
+    /// and a `retry_after` (an RFC 3339 time) that has passed. Like
+    /// [`Self::take_pass`], it never bumps the revision, and no save writes
+    /// over it.
     fn claim_store_owned(
         &self,
         session_id: &str,

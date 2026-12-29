@@ -1357,7 +1357,7 @@ impl HubModel {
         self.answer_on(service, owner, system, user, call).await
     }
 
-    /// [`Self::answer_for`] on `agent`'s own account and the plans it may
+    /// [`Self::answer_billed`] on `agent`'s own account and the plans it may
     /// fall back to, never on the hub's host: none once `agent` is gone.
     pub(crate) async fn answer_as(
         &self,

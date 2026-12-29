@@ -1538,7 +1538,9 @@ pub(crate) fn desk_api(routes: Router) -> Router {
 mod tests {
 
     /// A hub with no Desk of its own still serves its Threads lists, so it
-    /// has their summaries written.
+    /// has their summaries written. The summarist is the process's, so this
+    /// holds as its own test only where each test runs in a process of its
+    /// own, as under nextest.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hub_without_a_desk_has_its_threads_summarised() {
         let dir = tempfile::tempdir().unwrap();
@@ -1552,7 +1554,7 @@ mod tests {
         let (state, _) = crate::desk_attachments::tests::gateway(&scout);
         let config = workforce_common::settings::WorkforceConfig::default();
         assert!(!config.desk.enabled);
-        super::mount(
+        let _app = super::mount(
             axum::Router::new(),
             &state,
             &config,
