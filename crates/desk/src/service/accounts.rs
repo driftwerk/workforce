@@ -1803,7 +1803,8 @@ impl Desk {
             if let Some(f) = st.turn_failures.get(&r.id) {
                 return stops(f);
             }
-            // A turn it ended here, with no failure said, ended well.
+            // A turn ended here and its CLI reported no failure (Claude Code
+            // does from 2.1.78): it didn't stop on its login.
             if st.live.get(&r.id).is_some_and(|l| l.ends > 0) {
                 return false;
             }

@@ -375,8 +375,10 @@ mod tests {
             ),
             // Before 2.1.312.
             ("You've hit your session limit · resets 9am", true),
-            // As its transcripts have it, 2.1.310 to 2.1.358.
+            // As its transcripts have it: 2.1.310 to 2.1.358, and one
+            // model's in 2.1.337 to 2.1.341.
             ("You’ve hit your weekly limit · resets Fri 9am", true),
+            ("You've hit your Fable limit · resets Fri 9am", true),
             ("You've hit your Opus limit · resets Nov 16, 9am", true),
             ("You've hit your limit", true),
             // Older wordings this rule already read.
