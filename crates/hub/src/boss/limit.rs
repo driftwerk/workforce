@@ -205,22 +205,25 @@ fn next_up(items: &[super::store::WorkItem]) -> Option<&str> {
 }
 
 /// What the person is told as the plan crosses their limit and the boss
-/// keeps coordinating.
+/// keeps coordinating: its watches counted when they could be read.
 fn crossed_words(
     held: &Held,
     running: usize,
-    watches: usize,
+    watches: Option<usize>,
     next: Option<&str>,
     now: DateTime<Utc>,
     tz: Tz,
 ) -> String {
     let next = next.map_or_else(String::new, |n| format!(" Next up: {n}."));
+    let sessions = count(running, "session", "sessions");
+    let running = match watches {
+        Some(watches) => format!("{sessions}, {}", count(watches, "watch", "watches")),
+        None => sessions,
+    };
     format!(
-        "{} (your limit is {}). I'm still coordinating what's running ({}, {}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
+        "{} (your limit is {}). I'm still coordinating what's running ({running}) but won't start new work.{next} Raise the limit or say \"go on\" to continue; the plan resets {}.",
         plan_now(held),
         points(held.threshold),
-        count(running, "session", "sessions"),
-        count(watches, "watch", "watches"),
         at_time(held.until, now, tz)
     )
 }
@@ -572,23 +575,59 @@ impl Limits {
                 .record_unless(&crossed, &crossings_of(held), &told)
                 .await?;
             if recorded.is_some() {
-                let watches = self.store.watches(main.id).await?.len();
-                let items = super::work::held(self.store.as_ref(), &main).await?;
+                let unread = |e: &eyre::Report| {
+                    tracing::warn!(conversation = %main.id, error = %format!("{e:#}"), "what the limit holds back couldn't be read: the person is told of it without");
+                };
+                let watches = self
+                    .store
+                    .watches(main.id)
+                    .await
+                    .inspect_err(unread)
+                    .ok()
+                    .map(|w| w.len());
+                let items = super::work::held(self.store.as_ref(), &main)
+                    .await
+                    .inspect_err(unread)
+                    .unwrap_or_default();
                 let text = crossed_words(held, r.running, watches, next_up(&items), now, tz);
                 let what = held.until.timestamp().to_string();
                 self.ask_go_on(&main, card_key(main.id, &what), text.clone())
                     .await;
-                self.say(&main, text, crossed.dedupe).await;
+                self.say(&main, text, crossed.dedupe.clone()).await;
+                self.watch_told(main.id, &crossed).await;
             }
         }
         if let Some(budget) = &r.budget {
             let crossed = budget_crossing(main.id, budget, now, tz);
             if self.store.record(&crossed).await?.is_some() {
-                self.say(&main, budget_words(budget, now, tz), crossed.dedupe)
+                self.say(&main, budget_words(budget, now, tz), crossed.dedupe.clone())
                     .await;
+                self.watch_told(main.id, &crossed).await;
             }
         }
         Ok(Round::Run(r.work))
+    }
+
+    /// Keeps `told`, of the person's limit and recorded for their family,
+    /// for `main`'s Watch too, which drives the sessions the limit holds
+    /// back (DW-1302 §3.2): once, however often told. After the person is
+    /// told, as what Watch misses of it is said rather than kept from them.
+    async fn watch_told(&self, main: Uuid, told: &NewNotice) {
+        let store = self.store.as_ref();
+        let kept = async {
+            if let Some(watch) = super::channels::watching(store, main).await? {
+                store
+                    .record(&NewNotice {
+                        conversation: watch.id,
+                        ..told.clone()
+                    })
+                    .await?;
+            }
+            eyre::Ok(())
+        };
+        if let Err(e) = kept.await {
+            tracing::warn!(conversation = %main, dedupe = %told.dedupe, error = %format!("{e:#}"), "Watch wasn't told of the person's limit, which they were told");
+        }
     }
 
     /// `c`'s main: itself, or the one it runs beside.
@@ -657,10 +696,10 @@ impl Limits {
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         let (now, tz) = (Utc::now(), self.hub.timezone());
         let until = r.held.as_ref().map(|h| h.until);
-        if let Some(until) = until {
-            self.store.go_on(id, Some(until)).await?;
-            self.store
-                .record(&notice(
+        let told = match until {
+            Some(until) => {
+                self.store.go_on(id, Some(until)).await?;
+                let said = notice(
                     id,
                     format!("limit-go-on:{}", until.timestamp()),
                     format!(
@@ -668,9 +707,12 @@ impl Limits {
                         at_time(until, now, tz)
                     ),
                     now,
-                ))
-                .await?;
-        }
+                );
+                self.store.record(&said).await?;
+                Some(said)
+            }
+            None => None,
+        };
         if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Runaway) {
             self.hub.release(&c, &r.work);
         }
@@ -689,6 +731,9 @@ impl Limits {
                 self.hub.release(&other, &r.work);
             }
             self.lift_by(&other, &going, LiftedBy::GoOn).await?;
+        }
+        if let Some(said) = &told {
+            self.watch_told(c.root(), said).await;
         }
         let going = until.map(|u| {
             format!(

@@ -129,14 +129,15 @@ pub(crate) fn target(c: &Conversation) -> DeskTarget {
 
 /// Tells `word`, the boss's own, to the person of `c` in its group's boss
 /// conversation, where their Desk shows it, and to their devices, as their
-/// update settings let it: told in its turn
-/// `turn`, when a turn told it.
+/// update settings let it, or at their roundup when `at_roundup`
+/// ([`super::deliver::deliver_at_roundup`]): told in its turn `turn`, when
+/// a turn told it.
 pub(crate) async fn told(
     state: &GatewayState,
     store: &dyn BossStore,
     service: &AgentService,
     c: &Conversation,
-    word: &Word,
+    (word, at_roundup): (&Word, bool),
     turn: Option<String>,
     once: Option<crate::desk_surface::Once<'_>>,
 ) -> Result<Delivered> {
@@ -153,23 +154,22 @@ pub(crate) async fn told(
         state.uplinks.oversight.of(service).updates.cadence,
     )
     .await;
-    super::deliver::deliver(
-        store,
-        c,
-        &cadence,
-        service.config.user_timezone(),
-        word,
-        |stamp| async move {
-            let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
-                .stamped(stamp)
-                .once(once);
-            let id = crate::desk_surface::post_id(once.map(|o| o.id));
-            crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
-                .await?;
-            Ok(())
-        },
-    )
-    .await
+    let tz = service.config.user_timezone();
+    match at_roundup {
+        true => super::deliver::deliver_at_roundup(store, c, &cadence, tz, word).await,
+        false => {
+            super::deliver::deliver(store, c, &cadence, tz, word, |stamp| async move {
+                let delivery = crate::desk_surface::Delivery::told(&word.text, turn)
+                    .stamped(stamp)
+                    .once(once);
+                let id = crate::desk_surface::post_id(once.map(|o| o.id));
+                crate::desk_surface::deliver_as(service, &c.key.person, &target(c), delivery, id)
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
+    }
 }
 
 /// [`told`], by no turn, once for the word's event however often it is
@@ -226,8 +226,9 @@ pub(crate) fn system(group: &str) -> String {
          and each engine decides every call you make under what the person lets you see and do \
          there: a refusal says why, and is theirs to change, never yours. Name a session as \
          <engine>/<id>, as crew.sessions names it. Your other tools ask the person first, call by \
-         call.\n\n{} {}",
+         call.\n\n{} {} {}",
         super::prompt::LOOP,
+        super::prompt::NOTICES,
         super::prompt::UPDATES
     )
 }

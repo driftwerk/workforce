@@ -522,14 +522,7 @@ impl Tool for SessionsOnly {
             );
             return Ok(ToolResult::failure(why, start.elapsed().as_millis() as u64));
         }
-        let reads = matches!(
-            self.inner.effect(&input),
-            Effect::None | Effect::Read { .. }
-        );
-        crate::boss::front::held(self.inner.name(), input, reads, |input| {
-            self.inner.execute(input)
-        })
-        .await
+        crate::boss::front::held(self.inner.name(), input, |input| self.inner.execute(input)).await
     }
 
     fn soft_deadline(&self) -> Option<std::time::Duration> {
