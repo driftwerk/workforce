@@ -3721,12 +3721,19 @@ fn settle_local(
 
 /// `incoming` metadata, a whole session's being saved, with the
 /// [`STORE_OWNED`] keys as `stored` holds them: none, for a session not
-/// stored yet (`Null`).
+/// stored yet (`Null`). Where they already are, it is `incoming` as it
+/// stands, `Null` included.
 pub(crate) fn store_owned(
     incoming: serde_json::Value,
     stored: &serde_json::Value,
 ) -> serde_json::Value {
-    owning(incoming, stored, STORE_OWNED)
+    match STORE_OWNED
+        .iter()
+        .any(|key| incoming.get(*key) != stored.get(*key))
+    {
+        true => owning(incoming, stored, STORE_OWNED),
+        false => incoming,
+    }
 }
 
 pub(crate) fn apply_metadata_patch(
@@ -8092,6 +8099,53 @@ mod tests {
         assert!(got.is_sealed());
         assert_eq!(ids(&got), [asked.as_str()]);
         assert_eq!(reopened.find("c", "o").unwrap().unwrap().id, successor.id);
+    }
+
+    /// A whole save keeps the metadata it was given as it is where no
+    /// store-owned key is to be kept, none or `Null` alike, as Postgres
+    /// does; one there is gets back the stored key alone.
+    #[test]
+    fn a_save_with_no_store_owned_key_to_keep_keeps_its_metadata_as_given() {
+        let kept = serde_json::json!({ "text": "A few words" });
+        let stored = serde_json::json!({ "a": 1, THREAD_SUMMARY_KEY: kept.clone() });
+        for metadata in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "b": 2 }),
+        ] {
+            assert_eq!(
+                store_owned(metadata.clone(), &serde_json::Value::Null),
+                metadata
+            );
+            assert_eq!(
+                store_owned(metadata.clone(), &serde_json::json!({ "a": 1 })),
+                metadata
+            );
+        }
+        assert_eq!(
+            store_owned(serde_json::json!({ "b": 2 }), &stored),
+            serde_json::json!({ "b": 2, THREAD_SUMMARY_KEY: kept })
+        );
+        assert_eq!(
+            store_owned(
+                serde_json::json!({ THREAD_SUMMARY_KEY: { "taker": "x" } }),
+                &serde_json::Value::Null
+            ),
+            serde_json::json!({})
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlSessionStore::new(dir.path()).unwrap();
+        let memory = InMemorySessionStore::new();
+        for store in [&file as &dyn SessionStore, &memory] {
+            let mut session = store.get_or_create("c", "o", "a").unwrap();
+            session.metadata = serde_json::Value::Null;
+            store.save(&session).unwrap();
+            store.save(&session).unwrap();
+            assert_eq!(
+                store.get(&session.id).unwrap().unwrap().metadata,
+                serde_json::Value::Null
+            );
+        }
     }
 
     /// A store-owned key is claimed until it is settled, settled only by its

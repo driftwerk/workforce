@@ -4081,6 +4081,25 @@ mod tests {
             .collect()
     }
 
+    /// The threads `llm` was asked to summarise, by what each was asked
+    /// from: requests of anything else it answers are none of them.
+    async fn summarising(llm: &wiremock::MockServer) -> Vec<String> {
+        let system = summary::SYSTEM.split('.').next().unwrap();
+        llm.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .filter(|body| body.contains(system))
+            .filter_map(|body| {
+                ["row 0", "row 1"]
+                    .into_iter()
+                    .find(|row| body.contains(row))
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
     /// A listing never waits on its threads' summaries: they are written
     /// after it, and shown on a read after that.
     #[tokio::test(flavor = "multi_thread")]
@@ -4127,8 +4146,9 @@ mod tests {
         let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
         assert_eq!(summaries(&conversations, &headers).await, [None, None]);
         summarist.settled().await;
-        let asked = llm.received_requests().await.unwrap().len();
-        assert_eq!(asked, 2, "one call a thread");
+        let mut asked = summarising(&llm).await;
+        asked.sort();
+        assert_eq!(asked, ["row 0", "row 1"], "one call a thread");
         for _ in 0..2 {
             assert_eq!(
                 summaries(&conversations, &headers).await,
@@ -4139,7 +4159,7 @@ mod tests {
             );
             summarist.settled().await;
         }
-        assert_eq!(llm.received_requests().await.unwrap().len(), asked);
+        assert_eq!(summarising(&llm).await.len(), asked.len());
     }
 
     /// A boss's thread named by its work's own name is never summarised;
