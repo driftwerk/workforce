@@ -1100,6 +1100,10 @@ impl HubConversations {
     /// the retired ones ([`left_retired`]). A boss's say what each waits on,
     /// read from its family as it stands in the store every replica shares;
     /// what can't be read leaves them listed as any DM's are, none left out.
+    /// A few of those with no summary tried yet, none at work nor named by
+    /// their work, have theirs written after
+    /// ([`summary`](crate::desk_threads::summary)), for a later read; none
+    /// while the family can't be read, which says what is named.
     pub(crate) async fn listed(
         &self,
         owner: &str,
@@ -1113,9 +1117,8 @@ impl HubConversations {
         );
         let family = crate::desk_threads::Family::of(&self.0, owner, agent)
             .await
-            .unwrap_or_else(|e| {
+            .inspect_err(|e| {
                 tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
-                None
             });
         let store = service.sessions.as_ref();
         let retired = retired_of(&self.0, store, owner, agent).await;
@@ -1130,10 +1133,26 @@ impl HubConversations {
             floor,
             retired,
         };
-        let mut listed = crate::desk_threads::listed(&reading, &page, |session| {
+        let (mut listed, due) = crate::desk_threads::listed(&reading, &page, |session| {
             service.live_turns.running(session)
         })?;
-        if let Some(family) = &family {
+        if let Ok(family) = &family {
+            let working = |parent: &str| {
+                listed
+                    .threads
+                    .iter()
+                    .any(|t| t.parent == parent && t.working)
+            };
+            let due = crate::desk_threads::summary::chosen(due, |d| {
+                working(&d.parent) || family.as_ref().is_some_and(|f| f.named(&d.parent))
+            });
+            crate::desk_threads::summary::begin(
+                Arc::clone(&service.sessions),
+                crate::desk_threads::summary::light(Arc::clone(&service), owner),
+                due,
+            );
+        }
+        if let Ok(Some(family)) = &family {
             if let Err(e) = family
                 .shown(&self.0, owner, agent, &mut listed.threads)
                 .await
@@ -1513,7 +1532,7 @@ mod tests {
             floor: None,
             retired: retired.clone(),
         };
-        crate::desk_threads::listed(&reading, &ThreadsPage::default(), running)
+        crate::desk_threads::listed(&reading, &ThreadsPage::default(), running).map(|(t, _)| t)
     }
 
     #[test]

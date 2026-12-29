@@ -76,7 +76,7 @@ fn reading<'a>(
 }
 
 fn listed_all(r: &Reading<'_>, page: &ThreadsPage) -> Threads {
-    listed(r, page, |_| false).unwrap()
+    listed(r, page, |_| false).unwrap().0
 }
 
 /// Every thread of a DM with 600, many with their last replies at the same
@@ -225,7 +225,9 @@ fn a_rolled_over_thread_is_listed_once_and_an_empty_one_never() {
     assert_eq!(got.threads[0].parent, parents[0]);
     assert_eq!(got.threads[0].last_at, t0() + Duration::seconds(1));
 
-    let answering = listed(&r, &ThreadsPage::default(), |s| s == empty).unwrap();
+    let answering = listed(&r, &ThreadsPage::default(), |s| s == empty)
+        .unwrap()
+        .0;
     assert_eq!(
         answering
             .threads
@@ -235,7 +237,9 @@ fn a_rolled_over_thread_is_listed_once_and_an_empty_one_never() {
         [parents[0].as_str()],
         "nothing said in it yet"
     );
-    let running = listed(&r, &ThreadsPage::default(), |s| s == successor.id).unwrap();
+    let running = listed(&r, &ThreadsPage::default(), |s| s == successor.id)
+        .unwrap()
+        .0;
     assert!(running.threads[0].working, "the agent answers in it now");
 }
 
@@ -324,7 +328,9 @@ fn only_threads_holding_a_conversation_are_listed() {
         ..reading(&store, &speaker, None)
     };
 
-    let got = listed(&r, &ThreadsPage::default(), |s| s == working).unwrap();
+    let got = listed(&r, &ThreadsPage::default(), |s| s == working)
+        .unwrap()
+        .0;
 
     assert_eq!(
         got.threads
@@ -474,7 +480,11 @@ fn pages(r: &Reading<'_>, limit: usize) -> Vec<Threads> {
             },
             None => None,
         };
-        pages.push(listed(r, &ThreadsPage { before, limit }, |_| false).unwrap());
+        pages.push(
+            listed(r, &ThreadsPage { before, limit }, |_| false)
+                .unwrap()
+                .0,
+        );
     }
     pages
 }
@@ -1121,4 +1131,298 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
         },
     )
     .await;
+}
+
+/// A summary writer that answers `answer` and counts what it was asked.
+fn writer(answer: Option<&str>) -> (summary::Writer, Arc<std::sync::Mutex<Vec<String>>>) {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (answer, kept) = (answer.map(str::to_string), Arc::clone(&asked));
+    let write: summary::Writer = Arc::new(move |text| {
+        kept.lock().unwrap().push(text);
+        let answer = answer.clone();
+        Box::pin(async move { answer })
+    });
+    (write, asked)
+}
+
+fn listed_due(r: &Reading<'_>) -> (Threads, Vec<Due>) {
+    listed(r, &ThreadsPage::default(), |_| false).unwrap()
+}
+
+/// A thread holds its parent's whole first line, its name that line
+/// clipped, and no summary until one is written; it is due one, asked from
+/// its parent's whole text.
+#[test]
+fn a_threads_line_is_its_parents_whole_first_line() {
+    let store = InMemorySessionStore::new();
+    let first =
+        "Could you look over the installer release notes and check every link in them works";
+    let parents = dm_of(&store, &[format!("\n  {first}  \nand the changelog too")]);
+    let session = thread_on(&store, &parents[0], vec![reply("on it", t0())]);
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    let t = &got.threads[0];
+    assert_eq!(t.line.as_deref(), Some(first));
+    assert_eq!(t.name, Some(clip(first, THREAD_NAME_CHARS)));
+    assert_eq!(t.summary, None);
+    assert_eq!(
+        due,
+        [Due {
+            session,
+            parent: parents[0].clone(),
+            asked: format!("{first}  \nand the changelog too"),
+        }]
+    );
+}
+
+/// A summary is written once, kept in its thread's session, and shown on
+/// every read after, which is due none again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_is_written_once_and_kept_across_reads() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["how do the installer docs look?".to_string()]);
+    thread_on(&store, &parents[0], vec![reply("fine", t0())]);
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let (write, asked) = writer(Some("\"Installer docs review.\"\nMore words"));
+    let (_, due) = listed_due(&r);
+    summary::written(&store, &write, &due[0]).await.unwrap();
+    for _ in 0..2 {
+        let (got, due) = listed_due(&r);
+        assert_eq!(
+            got.threads[0].summary.as_deref(),
+            Some("Installer docs review")
+        );
+        assert!(due.is_empty(), "written once");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+/// A summary that couldn't be written leaves the thread named by its
+/// parent, and is never tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_that_failed_is_never_tried_again() {
+    for answer in [None, Some("   "), Some("...")] {
+        let store = InMemorySessionStore::new();
+        let parents = dm_of(&store, &["what broke the build?".to_string()]);
+        thread_on(&store, &parents[0], vec![reply("a flaky test", t0())]);
+        let speaker = scout();
+        let r = reading(&store, &speaker, None);
+        let (write, asked) = writer(answer);
+        let (_, due) = listed_due(&r);
+        summary::written(&store, &write, &due[0]).await.unwrap();
+        for _ in 0..2 {
+            let (got, due) = listed_due(&r);
+            assert_eq!(got.threads[0].summary, None);
+            assert_eq!(
+                got.threads[0].name.as_deref(),
+                Some("what broke the build?")
+            );
+            assert!(due.is_empty(), "tried once: {answer:?}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+}
+
+/// A listing never waits on a summary: it is marked tried at once, so no
+/// read meanwhile asks for it again, and shown on a read after it is
+/// written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_never_waits_on_a_summary() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let parents = dm_of(store.as_ref(), &["plan the offsite".to_string()]);
+    thread_on(store.as_ref(), &parents[0], vec![reply("sure", t0())]);
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let go = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::clone(&go);
+    let write: summary::Writer = Arc::new(move |_| {
+        let held = Arc::clone(&held);
+        Box::pin(async move {
+            held.notified().await;
+            Some("Planning the offsite".to_string())
+        })
+    });
+    let (_, due) = listed_due(&r);
+    summary::begin(Arc::clone(&store), write, due);
+    let settled = |want: Option<&str>| {
+        let r = &r;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let (got, due) = listed_due(r);
+                    if due.is_empty() && got.threads[0].summary.as_deref() == want {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("settled");
+        }
+    };
+    settled(None).await;
+    go.notify_one();
+    settled(Some("Planning the offsite")).await;
+}
+
+/// No summary is begun while a turn runs in its thread, and one written
+/// while a turn began there waits for it to end, as the turn's own save
+/// would write over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_waits_for_a_turn_running_in_its_thread() {
+    let store = Arc::new(InMemorySessionStore::new());
+    let parents = dm_of(store.as_ref(), &["rotate the staging keys".to_string()]);
+    let session = thread_on(store.as_ref(), &parents[0], vec![reply("rotating", t0())]);
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let (_, due) = listed_due(&r);
+
+    let token = store
+        .begin_turn(&session, None, &Default::default())
+        .unwrap();
+    let (write, asked) = writer(Some("Rotating staging keys"));
+    summary::written(store.as_ref(), &write, &due[0])
+        .await
+        .unwrap();
+    assert!(asked.lock().unwrap().is_empty(), "none begun in a turn");
+    assert_eq!(listed_due(&r).1, due, "still due");
+    store.end_turn(&session, &token).unwrap();
+
+    let (turns, id) = (Arc::clone(&store), session.clone());
+    let write: summary::Writer = Arc::new(move |_| {
+        let token = turns.begin_turn(&id, None, &Default::default()).unwrap();
+        let (turns, id) = (Arc::clone(&turns), id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            turns.end_turn(&id, &token).unwrap();
+        });
+        Box::pin(async { Some("Rotating staging keys".to_string()) })
+    });
+    summary::written(store.as_ref(), &write, &due[0])
+        .await
+        .unwrap();
+    assert!(store.live_turns(&[session]).unwrap().is_empty());
+    assert_eq!(
+        listed_due(&r).0.threads[0].summary.as_deref(),
+        Some("Rotating staging keys")
+    );
+}
+
+/// A thread kept by several sessions, rolled over, shows the summary any
+/// of them holds, and is due none again.
+#[test]
+fn a_rolled_over_thread_keeps_its_summary() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["first".to_string()]);
+    let first = thread_on(&store, &parents[0], vec![reply("one", t0())]);
+    store
+        .merge_metadata(
+            &first,
+            serde_json::Map::from_iter([(
+                summary::KEY.to_string(),
+                serde_json::json!({ "text": "The first thing" }),
+            )]),
+            &[],
+        )
+        .unwrap();
+    let mut sealed = store.get(&first).unwrap().unwrap();
+    sealed.seal();
+    store.save(&sealed).unwrap();
+    let mut successor = store
+        .get_or_create(&dm_thread_channel(&parents[0]), ME, "scout")
+        .unwrap();
+    successor.set_prev_session_id(&first);
+    successor
+        .messages
+        .push(reply("two", t0() + Duration::seconds(1)));
+    store.save(&successor).unwrap();
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    assert_eq!(got.threads[0].summary.as_deref(), Some("The first thing"));
+    assert!(due.is_empty());
+    let tried = |text: Option<&str>| {
+        Some(summary::Summary {
+            text: text.map(str::to_string),
+        })
+    };
+    assert_eq!(
+        summary::Summary::either(tried(None), tried(Some("a"))),
+        tried(Some("a"))
+    );
+    assert_eq!(
+        summary::Summary::either(tried(Some("a")), tried(None)),
+        tried(Some("a"))
+    );
+    assert_eq!(summary::Summary::either(None, tried(None)), tried(None));
+    assert_eq!(summary::Summary::either(tried(None), None), tried(None));
+}
+
+/// A listing has summaries written for the first few of its threads due
+/// one, newest first, past those left out: at work, or named by their work.
+#[test]
+fn a_listing_has_a_few_summaries_written_past_those_left_out() {
+    let due = |n: usize| Due {
+        session: format!("s{n}"),
+        parent: format!("p{n}"),
+        asked: "ask".into(),
+    };
+    let chosen = summary::chosen((0..10).map(due).collect(), |d| d.parent == "p1");
+    assert_eq!(
+        chosen.iter().map(|d| d.parent.as_str()).collect::<Vec<_>>(),
+        ["p0", "p2", "p3"]
+    );
+    assert_eq!(summary::PER_READ, 3);
+}
+
+/// A helper's thread named by its work's own name keeps it, and no summary;
+/// one whose work has only a title is summarised.
+#[test]
+fn a_thread_named_by_its_work_keeps_its_name() {
+    let c = child(ChannelState::Open, None);
+    let titled = item(3, None, ItemState::Doing, Holder::Boss);
+    let named = WorkItem {
+        name: Some("installer-docs".into()),
+        ..titled.clone()
+    };
+    let of = |item: WorkItem| Family {
+        children: vec![c.clone()],
+        items: vec![item],
+    };
+    assert!(of(named).named("row-1"));
+    assert!(!of(titled).named("row-1"));
+    assert!(!of(item(9, None, ItemState::Doing, Holder::Boss)).named("row-1"));
+}
+
+/// The light model's line as a summary: one line out of its quotes, a few
+/// words with no ending punctuation, and none when nothing is left.
+#[test]
+fn a_summary_is_a_few_plain_words() {
+    for (written, summary) in [
+        ("Installer release notes", Some("Installer release notes")),
+        (
+            "\"Fixing the flaky build.\"",
+            Some("Fixing the flaky build"),
+        ),
+        ("**Q3 budget review**", Some("Q3 budget review")),
+        ("\n\n  Offsite plans!  \nand more", Some("Offsite plans")),
+        (
+            "one two three four five six seven eight nine ten",
+            Some("one two three four five six seven eight"),
+        ),
+        (
+            "Reviewing the extraordinarily comprehensive internationalisation work",
+            Some("Reviewing the extraordinarily comprehensive"),
+        ),
+        ("Fix the login (v2)", Some("Fix the login (v2)")),
+        ("   ", None),
+        ("...", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            summary::shortened(written).as_deref(),
+            summary,
+            "{written:?}"
+        );
+    }
 }

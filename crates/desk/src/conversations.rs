@@ -261,8 +261,9 @@ pub struct Deleted {
 
 /// One thread on a message of the DM: its parent's id, how many replies it
 /// holds, when the last came, who has replied, and whether the agent is
-/// answering in it now; its name, its latest reply, where it lives, what it
-/// waits on and what of it the person hasn't read.
+/// answering in it now; its name, a few words saying what it is about once
+/// they are written, its parent's whole first line, its latest reply, where
+/// it lives, what it waits on and what of it the person hasn't read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Thread {
     pub parent: String,
@@ -271,6 +272,8 @@ pub struct Thread {
     pub authors: Vec<Author>,
     pub working: bool,
     pub name: Option<String>,
+    pub summary: Option<String>,
+    pub line: Option<String>,
     pub snippet: Option<Snippet>,
     pub mark: Option<ThreadMark>,
     pub origin: ThreadOrigin,
@@ -300,6 +303,9 @@ pub const SNIPPET_CHARS: usize = 160;
 /// The most characters a thread's name holds when it is read from its
 /// parent or its work's title.
 pub const THREAD_NAME_CHARS: usize = 48;
+
+/// The most characters of its parent's first line a thread holds whole.
+pub const THREAD_LINE_CHARS: usize = 500;
 
 /// What a thread waits on, most pressing first: the person, a turn or a
 /// session at work, a stop, or nothing, its work done.
@@ -1184,6 +1190,8 @@ mod tests {
                     authors: vec![Author::User, Author::Agent],
                     working: true,
                     name: Some("Larkspur PRs".into()),
+                    summary: Some("Larkspur PR checks".into()),
+                    line: Some("How are the Larkspur PRs doing?".into()),
                     snippet: Some(Snippet {
                         who: Speaker::agent("scout", "Scout"),
                         text: "Both are green.".into(),
@@ -1493,7 +1501,8 @@ mod tests {
                 "threads": [{
                     "parent": "m1", "replies": 3, "last_at": "2026-10-28T09:00:00Z",
                     "authors": ["user", "agent"], "working": true,
-                    "name": "Larkspur PRs",
+                    "name": "Larkspur PRs", "summary": "Larkspur PR checks",
+                    "line": "How are the Larkspur PRs doing?",
                     "snippet": {
                         "who": {"kind": "agent", "id": "scout", "name": "Scout"},
                         "text": "Both are green.", "at": "2026-10-28T09:00:00Z",
@@ -1790,6 +1799,8 @@ mod tests {
             authors: vec![Author::Agent],
             working: false,
             name: None,
+            summary: None,
+            line: None,
             snippet: None,
             mark: None,
             origin: ThreadOrigin::Dm,

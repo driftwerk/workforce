@@ -488,14 +488,60 @@ pub(crate) fn waiting(words: &[Heard]) -> String {
 /// words, on its light model and their plan: why none, without a route or
 /// an answer.
 async fn answer(service: &AgentService, person: &str, asked: String) -> Result<String, Replied> {
+    lightly(service, person, &QUICK, asked)
+        .await
+        .map_err(|why| match why {
+            Unwritten::NoRoute => Replied::NoRoute,
+            Unwritten::NoAnswer => Replied::NoAnswer,
+        })
+        .map(|text| unwrapped(&text).to_string())
+        .and_then(|text| (!text.is_empty()).then_some(text).ok_or(Replied::NoAnswer))
+}
+
+/// What a quick reply asks of the light model.
+const QUICK: Light = Light {
+    system: SYSTEM,
+    tokens: REPLY_TOKENS,
+    task: "quick_reply",
+    description: "desk:quick_reply",
+    origin: Origin::Interactive,
+};
+
+/// A line asked of an agent's light model: how it is bid, at most how long,
+/// and what its cost is kept as.
+pub(crate) struct Light {
+    pub(crate) system: &'static str,
+    pub(crate) tokens: u32,
+    pub(crate) task: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) origin: Origin,
+}
+
+/// Why the light model wrote no line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unwritten {
+    /// Its person has no route for it.
+    NoRoute,
+    /// It gave no answer.
+    NoAnswer,
+}
+
+/// What `service`'s light model writes to `asked` as `light` bids, on
+/// `person`'s plan, trimmed: why nothing, without a route or an answer.
+pub(crate) async fn lightly(
+    service: &AgentService,
+    person: &str,
+    light: &Light,
+    asked: String,
+) -> Result<String, Unwritten> {
     let model = crate::turn_loop::cheap_model(service);
     let messages = [LlmMessage::user(asked)];
     let call = with_served_log(with_reasoning_suppressed(service.llm.create_message(
-        Some(SYSTEM),
+        Some(light.system),
         &messages,
         &[],
         Some(&model),
-        Some(REPLY_TOKENS),
+        Some(light.tokens),
         true,
     )));
     let principal = crate::desk_calls::principal(service, Some(person));
@@ -503,32 +549,33 @@ async fn answer(service: &AgentService, person: &str, asked: String) -> Result<S
         let (response, served) = service
             .in_background(&principal, Route::Model(Some(&model)), call)
             .await
-            .ok_or(Replied::NoRoute)?;
+            .ok_or(Unwritten::NoRoute)?;
         let response = response.map_err(|e| {
             tracing::warn!(
                 agent = %service.agent_id,
+                task = light.task,
                 error = %workforce_common::redact::redact_secrets(&format!("{e:#}")),
-                "a quick reply failed"
+                "a line of the light model's failed"
             );
-            Replied::NoAnswer
+            Unwritten::NoAnswer
         })?;
         service.cost_tracker.record(CostEntry {
-            task_type: Some("quick_reply"),
+            task_type: Some(light.task),
             identity_id: principal.billing(),
-            description: Some("desk:quick_reply"),
+            description: Some(light.description),
             served,
             ..CostEntry::new(
                 service.agent_id.as_str(),
                 &response.model,
                 TokenCounts::from(&response.usage),
-                Origin::Interactive,
+                light.origin,
             )
         });
         response
             .all_text()
-            .map(|text| unwrapped(text.trim()).to_string())
+            .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
-            .ok_or(Replied::NoAnswer)
+            .ok_or(Unwritten::NoAnswer)
     })
     .await
 }
@@ -593,7 +640,7 @@ const WRAPS: &[(&str, &str)] = &[
 
 /// `text` out of the quotes or emphasis the light model may wrap its line
 /// in.
-fn unwrapped(text: &str) -> &str {
+pub(crate) fn unwrapped(text: &str) -> &str {
     WRAPS
         .iter()
         .find_map(|(open, close)| text.strip_prefix(open)?.strip_suffix(close))
