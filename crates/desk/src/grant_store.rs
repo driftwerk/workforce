@@ -394,6 +394,10 @@ impl DeskStore {
     ) -> Result<Written> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        // A session's first restamp takes all that was written of it.
+        if projection.is_some() {
+            tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        }
         for g in put {
             upsert(&tx, g).await?;
         }

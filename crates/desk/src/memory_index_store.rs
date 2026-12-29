@@ -297,7 +297,9 @@ impl DeskStore {
     /// Queues every exchange of `group` (`None`: ungrouped) to be written
     /// to the index again: its collection was made afresh. How many.
     pub async fn index_requeue_group(&self, group: Option<&str>) -> Result<u64> {
-        let client = self.pool().get().await?;
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let sql = format!(
             "UPDATE memory_exchanges SET indexed_at = NULL WHERE id IN ( \
                SELECT id FROM memory_exchanges WHERE {} AND indexed_at IS NOT NULL \
@@ -310,10 +312,12 @@ impl DeskStore {
                AND valid_to IS NULL ORDER BY id FOR UPDATE)",
             group_is(group, 1)
         );
-        Ok(match group {
-            Some(g) => client.execute(&sql, &[&g]).await? + client.execute(&notes, &[&g]).await?,
-            None => client.execute(&sql, &[]).await? + client.execute(&notes, &[]).await?,
-        })
+        let queued = match group {
+            Some(g) => tx.execute(&sql, &[&g]).await? + tx.execute(&notes, &[&g]).await?,
+            None => tx.execute(&sql, &[]).await? + tx.execute(&notes, &[]).await?,
+        };
+        tx.commit().await?;
+        Ok(queued)
     }
 
     /// Notes another failed try of each of `ids`, written on its own: one
@@ -349,8 +353,21 @@ impl DeskStore {
 
     /// Gives every exchange set aside its tries again. How many.
     pub async fn index_retry_set_aside(&self) -> Result<u64> {
-        let client = self.pool().get().await?;
-        let notes = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        // Exchanges before notes, as a rebuild locks them.
+        let exchanges = tx
+            .execute(
+                &format!(
+                    "UPDATE memory_exchanges SET index_tries = 0 WHERE id IN ( \
+                       SELECT id FROM memory_exchanges WHERE indexed_at IS NULL AND {BELONGS} \
+                       AND index_tries >= $1 ORDER BY id FOR UPDATE)"
+                ),
+                &[&INDEX_TRIES],
+            )
+            .await?;
+        let notes = tx
             .execute(
                 "UPDATE memory_items SET index_tries = 0 WHERE id IN ( \
                    SELECT id FROM memory_items \
@@ -359,17 +376,8 @@ impl DeskStore {
                 &[&INDEX_TRIES],
             )
             .await?;
-        Ok(notes
-            + client
-                .execute(
-                    &format!(
-                        "UPDATE memory_exchanges SET index_tries = 0 WHERE id IN ( \
-                       SELECT id FROM memory_exchanges WHERE indexed_at IS NULL AND {BELONGS} \
-                       AND index_tries >= $1 ORDER BY id FOR UPDATE)"
-                    ),
-                    &[&INDEX_TRIES],
-                )
-                .await?)
+        tx.commit().await?;
+        Ok(exchanges + notes)
     }
 
     /// How many exchanges are set aside, failing on their own.
@@ -592,6 +600,7 @@ impl DeskStore {
     pub async fn rebuild_index(&self, collections: &[String]) -> Result<u64> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         // A deletion queued before is overtaken by the drop.
         tx.execute(
             "UPDATE memory_purges SET done_at = now() \
@@ -922,7 +931,8 @@ mod tests {
     use crate::ledger_store::Cursor;
     use crate::memory::record::{Asker, Exchange};
     use crate::memory_store::{RecordWrite, SESSION_CAP};
-    use crate::store::{build_pool, tests::record_fixture};
+    use crate::store::build_pool;
+    use crate::store::tests::{brief_pool, record_fixture, slowed, still_brief};
     use chrono::Utc;
     use workforce_postgres::test_support::with_test_pool;
 
@@ -961,6 +971,31 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// DW-1311: starting the index again, all of it or a group's, outlasts
+    /// the statement limit its pool sets, which holds again after.
+    #[tokio::test]
+    async fn starting_the_index_again_outlasts_the_statement_limit() {
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool.clone());
+            let s = record_fixture("acme-web");
+            store.put(&s).await.unwrap();
+            write(&store, s.id, &exchange("x-1", "done")).await;
+            let read = store.index_pending(50).await.unwrap();
+            let marked = [(read[0].row.id, read[0].version.clone())];
+            assert_eq!(store.index_written(&marked).await.unwrap(), 1);
+            slowed(&pool, "UPDATE", &["memory_exchanges", "memory_items"]).await;
+
+            let all = ["DeskWork_u".to_string()];
+            assert_eq!(store.rebuild_index(&all).await.unwrap(), 1);
+            assert_eq!(store.index_requeue_group(None).await.unwrap(), 0);
+            assert_eq!(store.index_requeue_group(Some("g-acme")).await.unwrap(), 0);
+            assert_eq!(store.index_retry_set_aside().await.unwrap(), 0);
+            still_brief(&pool).await;
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -364,6 +364,7 @@ impl DeskStore {
     pub async fn forget_memory(&self, session: Uuid) -> Result<bool> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let known = tx
             .query_opt(
                 "SELECT 1 FROM sessions WHERE id = $1 \
@@ -971,7 +972,8 @@ pub(crate) async fn forget_memory_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{build_pool, tests::record_fixture};
+    use crate::store::build_pool;
+    use crate::store::tests::{brief_pool, record_fixture, slowed, still_brief};
     use workforce_postgres::test_support::with_test_pool;
 
     fn exchange(key: &str, ask: &str, ended: Option<DateTime<Utc>>) -> Exchange {
@@ -1022,51 +1024,25 @@ mod tests {
         client.query_one(sql, &[&id]).await.unwrap().get(0)
     }
 
-    /// DW-1311: the sweep and forgetting sessions outlast the statement
-    /// limit their pool sets, which holds again after.
+    /// DW-1311: the sweep, and forgetting sessions or what is remembered of
+    /// one, outlast the statement limit their pool sets, which holds again
+    /// after.
     #[tokio::test]
     async fn sweeping_and_forgetting_outlast_the_statement_limit() {
-        with_test_pool(
-            |config| {
-                let mut config = config.clone();
-                config.pool_size = 2;
-                let limit =
-                    workforce_postgres::statement_limit(std::time::Duration::from_millis(500));
-                workforce_postgres::PostgresPool::from_config_with_session_init(
-                    &config,
-                    &["SET search_path TO desk, public", &limit],
-                )
-            },
-            |pool| async move {
-                DeskStore::migrate(&pool).await.unwrap();
-                let slow = "CREATE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS \
-                     $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
-                     CREATE TRIGGER slow AFTER DELETE ON desk.memory_exchanges \
-                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow(); \
-                     CREATE TRIGGER slow AFTER DELETE ON desk.sessions \
-                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow()";
-                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
-                let store = DeskStore::from_pool(pool.clone());
-                let s = record_fixture("acme-web");
-                store.put(&s).await.unwrap();
-                let old = Utc::now() - chrono::Duration::days(200);
-                write(
-                    &store,
-                    s.id,
-                    &[exchange("x-old", "long ago", Some(old))],
-                    None,
-                )
-                .await;
-                assert_eq!(store.sweep_memory(180).await.unwrap().gone, 1);
-                assert_eq!(store.forget_sessions(&[s.id], "ada").await.unwrap(), 1);
-
-                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
-                for c in [&c1, &c2] {
-                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
-                    assert_eq!(row.get::<_, &str>(0), "500ms");
-                }
-            },
-        )
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            slowed(&pool, "DELETE", &["memory_exchanges", "sessions"]).await;
+            let store = DeskStore::from_pool(pool.clone());
+            let s = record_fixture("acme-web");
+            store.put(&s).await.unwrap();
+            let old = Utc::now() - chrono::Duration::days(200);
+            let long_ago = [exchange("x-old", "long ago", Some(old))];
+            write(&store, s.id, &long_ago, None).await;
+            assert_eq!(store.sweep_memory(180).await.unwrap().gone, 1);
+            assert!(store.forget_memory(s.id).await.unwrap());
+            assert_eq!(store.forget_sessions(&[s.id], "ada").await.unwrap(), 1);
+            still_brief(&pool).await;
+        })
         .await;
     }
 

@@ -750,11 +750,15 @@ impl DeskStore {
     }
 
     pub async fn delete_room(&self, id: Uuid) -> Result<bool> {
-        let client = self.pool().get().await?;
-        Ok(client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        // Every message of it goes with it.
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let gone = tx
             .execute("DELETE FROM rooms WHERE id = $1", &[&id])
-            .await?
-            > 0)
+            .await?;
+        tx.commit().await?;
+        Ok(gone > 0)
     }
 
     /// Keeps `m`, unless a message with its source is kept already, which

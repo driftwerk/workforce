@@ -24,9 +24,12 @@ pub const SCHEMA: &str = "desk";
 
 /// How long one statement of the store's may take, a wait for a lock
 /// included: longer than anyone waits on one, yet never for ever, as a
-/// boss's conversation is held while its turn asks the store. Sweeping
-/// session memory and forgetting sessions, which take all there is at once,
-/// have no limit ([`workforce_postgres::UNLIMITED`]).
+/// boss's conversation is held while its turn asks the store. What takes
+/// all there is of something at once has no limit
+/// ([`workforce_postgres::UNLIMITED`]): sweeping, forgetting, restamping and
+/// re-indexing session memory, forgetting sessions, a person's merge or
+/// erasure and the prune of what was done on the computer, deleting a board
+/// or a room, and masking what was kept in plain text.
 const STATEMENT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
@@ -477,6 +480,49 @@ pub(crate) mod tests {
     use super::*;
     use chrono::{Duration, SubsecRound, Utc};
     use workforce_postgres::test_support::with_test_pool;
+
+    /// The store's pool, each statement held to half a second, of the two
+    /// connections [`still_brief`] looks at.
+    pub(crate) fn brief_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        let mut config = config.clone();
+        config.pool_size = 2;
+        let limit = workforce_postgres::statement_limit(std::time::Duration::from_millis(500));
+        PostgresPool::from_config_with_session_init(
+            &config,
+            &["SET search_path TO desk, public", &limit],
+        )
+    }
+
+    /// Has every `event` (`UPDATE` or `DELETE`) on `tables` take a second
+    /// from here on: longer than [`brief_pool`] lets it.
+    pub(crate) async fn slowed(pool: &PostgresPool, event: &str, tables: &[&str]) {
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE OR REPLACE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$",
+            )
+            .await
+            .unwrap();
+        for table in tables {
+            client
+                .batch_execute(&format!(
+                    "CREATE TRIGGER slow_{event} AFTER {event} ON desk.{table} \
+                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow()"
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Checks that both connections of a [`brief_pool`] have its limit.
+    pub(crate) async fn still_brief(pool: &PostgresPool) {
+        let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        for c in [&c1, &c2] {
+            let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), "500ms");
+        }
+    }
 
     pub(crate) fn record_fixture(name: &str) -> SessionRecord {
         // To the microsecond: Postgres keeps no finer, so a nanosecond
