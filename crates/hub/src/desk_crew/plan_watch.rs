@@ -92,6 +92,9 @@ pub(crate) struct Watch {
     /// Each review Desk couldn't record yet, by its session: how many
     /// times it tried, and when it tries again.
     unrecorded: HashMap<Uuid, (u32, std::time::Instant)>,
+    /// Each hold that is over whose session couldn't be told yet: how many
+    /// times it tried, and when it tries again.
+    unheld: HashMap<String, (u32, std::time::Instant)>,
     /// How many looks at the plans finished.
     #[cfg(test)]
     pub(super) looks: u64,
@@ -123,6 +126,10 @@ impl Watch {
 
 /// A line to a plan's boss, and what keeps it as said.
 type Line = (String, Vec<String>);
+
+/// The most doublings of a minute between tries to tell a session its hold
+/// is over: about an hour.
+const UNHELD_MOST: u32 = 6;
 
 /// The most a line that keeps being dropped waits to be said again, in
 /// minutes.
@@ -1652,9 +1659,9 @@ impl CrewHub {
     /// One look at every hold kept: one whose directive was withdrawn is
     /// over, and is dropped once its session is told
     /// ([`Self::hold_over_said`]), so one that couldn't be told is by a
-    /// later look. Dropped with nothing said when its session closed, or
-    /// when the person had answered it: what that means is its boss's to
-    /// say.
+    /// later look, twice as long after each try. Dropped with nothing said
+    /// when its session closed, or when the person had answered it: what
+    /// that means is its boss's to say.
     pub(super) async fn sweep_holds(&self) {
         let store = self.desk.store();
         let holds = match store.holds().await {
@@ -1673,7 +1680,17 @@ impl CrewHub {
                 continue;
             };
             let once = format!("unheld:{}:{}:{}", h.session, h.question, h.directive_id);
-            let told = self.plan_watch.lock().done.contains(&once);
+            let (told, waits) = {
+                let w = self.plan_watch.lock();
+                let next = w.unheld.get(&once).map(|(_, at)| *at);
+                (
+                    w.done.contains(&once),
+                    next.is_some_and(|at| at > std::time::Instant::now()),
+                )
+            };
+            if waits {
+                continue;
+            }
             let over = told
                 || v.state == SessionState::Closed
                 || match store.hold_answered(&h).await {
@@ -1681,11 +1698,20 @@ impl CrewHub {
                     Ok(false) => self.hold_over_said(&h).await,
                     Err(_) => false,
                 };
+            let now = std::time::Instant::now();
             if !over {
+                let mut w = self.plan_watch.lock();
+                let (tries, at) = w.unheld.entry(once).or_insert((0, now));
+                *at = now + self.timing.minute * 2u32.pow((*tries).min(UNHELD_MOST));
+                *tries += 1;
                 continue;
             }
             // Kept as told till it is dropped, should that fail.
-            self.plan_watch.lock().done.insert(once.clone());
+            {
+                let mut w = self.plan_watch.lock();
+                w.unheld.remove(&once);
+                w.done.insert(once.clone());
+            }
             match store.hold_over(&h).await {
                 Ok(_) => {
                     self.plan_watch.lock().done.remove(&once);
@@ -1700,7 +1726,8 @@ impl CrewHub {
     /// Tells `h`'s session, as the boss that runs it now, that `h` is over,
     /// its directive withdrawn, with what it may do with its pull request
     /// now: whether nothing is left to tell. Nobody's to tell when no boss
-    /// runs it, or when it is held on something else by now.
+    /// runs it. One that reads as held after all (its directive stands
+    /// again, or can't be read) isn't told, and keeps its hold.
     async fn hold_over_said(&self, h: &Hold) -> bool {
         let Some(c) = self.desk.charge_of(h.session).filter(|c| c.live()) else {
             return true;
@@ -1713,7 +1740,7 @@ impl CrewHub {
             false => None,
         };
         if merging == Some(Merging::Held) {
-            return true;
+            return false;
         }
         let action = Action::Nudge {
             to: Target::Session(h.session),

@@ -933,6 +933,9 @@ async fn a_green_pull_request_is_reviewed_by_desk_merged_by_its_session_and_the_
             pre["hookSpecificOutput"]["permissionDecision"], "deny",
             "{pre}"
         );
+        // Told of its clean review before it merges, so nothing wakes it
+        // once it has.
+        told_of(&d, first.id, "is clean").await;
 
         gh.merged.store(true, Ordering::SeqCst);
         crew.pull_seen(
