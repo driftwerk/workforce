@@ -1029,11 +1029,13 @@ fn start_on(tty: &Path, spec: &Spawn) -> std::io::Result<std::process::Child> {
         .stdin(tty.try_clone()?)
         .stdout(tty.try_clone()?)
         .stderr(tty);
+    // Looked up here, since a look allocates.
+    let highest = open_files::highest();
     // SAFETY: what portable-pty's own child does before its program, but
     // for how the rest is closed: marked to close as the program starts, so
-    // that std can still say why one didn't.
+    // that std can still say why one didn't, and by system calls alone.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             for signal in [
                 libc::SIGCHLD,
                 libc::SIGHUP,
@@ -1053,18 +1055,11 @@ fn start_on(tty: &Path, spec: &Spawn) -> std::io::Result<std::process::Child> {
             if libc::setsid() == -1 || libc::ioctl(0, take, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            for fd in std::fs::read_dir("/dev/fd").into_iter().flatten() {
-                let fd = fd
-                    .ok()
-                    .and_then(|fd| fd.file_name().to_str()?.parse::<libc::c_int>().ok());
-                if let Some(fd) = fd.filter(|fd| *fd > 2) {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-            }
+            open_files::close_on_exec(highest);
             Ok(())
         });
     }
-    // After the above, which may have to open one more than the original.
+    // After the above, which marks what is open below the raised limit.
     open_files::restore_in(&mut cmd);
     cmd.spawn()
 }
@@ -1467,6 +1462,74 @@ pub(crate) mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// The tests' allocator: the system's, but a child of the process
+    /// [`WATCHED`] that allocates or frees between its fork and its program
+    /// ends there, with [`ALLOCATED`].
+    struct Watching;
+
+    /// 0 watches none.
+    static WATCHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const ALLOCATED: u8 = 97;
+
+    #[global_allocator]
+    static ALLOCATOR: Watching = Watching;
+
+    impl Watching {
+        fn look() {
+            let watched = WATCHED.load(Ordering::Relaxed);
+            if watched != 0 && watched != std::process::id() {
+                // SAFETY: ends this child at once, running nothing more.
+                unsafe { libc::_exit(ALLOCATED.into()) };
+            }
+        }
+    }
+
+    // SAFETY: the system's allocator, asked as it is.
+    unsafe impl std::alloc::GlobalAlloc for Watching {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            Self::look();
+            std::alloc::System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            Self::look();
+            std::alloc::System.dealloc(at, layout);
+        }
+    }
+
+    /// A lock another thread held at the fork stays held in the child, and on
+    /// a Mac meeting the allocator's gets it killed, its start said to have
+    /// worked (DW-1335).
+    #[tokio::test]
+    async fn a_program_starts_with_nothing_allocated_after_the_fork() {
+        WATCHED.store(std::process::id(), Ordering::Relaxed);
+        let started = Pty::spawn(&sh("exit 3"), 80, 24, 10);
+        WATCHED.store(0, Ordering::Relaxed);
+        let (_pty, exit) = started.unwrap();
+        let code = tokio::time::timeout(WITHIN, exit).await.unwrap().unwrap();
+        assert_eq!(code, Some(3), "{ALLOCATED} is a child that allocated");
+    }
+
+    #[tokio::test]
+    async fn a_program_has_none_of_what_its_starter_left_open() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // Open to whatever this process runs, unless it is marked.
+        // SAFETY: a number of this test's own.
+        let left = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(left >= 100);
+        let look = format!("[ -e /dev/fd/{left} ]");
+        let plain = std::process::Command::new("/bin/sh")
+            .args(["-c", &look])
+            .status()
+            .unwrap();
+        assert!(plain.success(), "the look itself can't see it");
+        let (_pty, exit) = Pty::spawn(&sh(&look), 80, 24, 10).unwrap();
+        let code = tokio::time::timeout(WITHIN, exit).await.unwrap().unwrap();
+        unsafe { libc::close(left) };
+        assert_eq!(code, Some(1), "it has {left} open");
     }
 
     #[tokio::test]
