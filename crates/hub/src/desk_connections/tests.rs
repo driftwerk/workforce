@@ -143,6 +143,31 @@ struct Crew {
     /// The vaults of agents that aren't loaded, and which can't be read.
     unloaded: Mutex<Vec<Arc<Vault>>>,
     unread: Mutex<Option<String>>,
+    /// Where the next read of those vaults is held.
+    reading: Mutex<Option<Gate>>,
+}
+
+/// Holds the one that passes it until it is opened.
+pub(super) struct Gate {
+    reached: Arc<tokio::sync::Notify>,
+    open: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    /// The gate, what says one has come to it, and what lets it through.
+    fn new() -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (reached, open) = (Arc::default(), Arc::default());
+        let gate = Self {
+            reached: Arc::clone(&reached),
+            open: Arc::clone(&open),
+        };
+        (gate, reached, open)
+    }
+
+    pub(super) async fn pass(self) {
+        self.reached.notify_one();
+        self.open.notified().await;
+    }
 }
 
 #[async_trait]
@@ -151,6 +176,10 @@ impl Agents for Crew {
         self.agents.lock().unwrap().clone()
     }
     async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        let gate = self.reading.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         match self.unread.lock().unwrap().clone() {
             Some(said) => Err(said),
             None => Ok(self.unloaded.lock().unwrap().clone()),
@@ -4237,6 +4266,17 @@ mod setups {
         finishes(h, &started, code).await
     }
 
+    /// An unnamed workspace's sign-in on `app`, only started.
+    async fn starts(h: &Hub, app: SlackApp) -> Result<Started, String> {
+        let keys = app::AppKeys {
+            client_id: Secret::new(app.0.into()),
+            client_secret: Secret::new(app.1.into()),
+        };
+        h.c.start_on(SARAH, "slack", None, "all", None, Some(keys))
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+
     async fn finishes(h: &Hub, started: &Started, code: &str) -> Result<String, String> {
         let state = state_of(started.url.as_deref().unwrap());
         let pending = h.c.take_pending(&state).await.unwrap().unwrap();
@@ -4249,20 +4289,13 @@ mod setups {
     #[tokio::test]
     async fn an_unnamed_slack_workspace_never_takes_anothers_app() {
         let (h, _s) = setups().await;
-        let start = || async {
-            let keys = app::AppKeys {
-                client_id: Secret::new(OPEN_APP.0.into()),
-                client_secret: Secret::new(OPEN_APP.1.into()),
-            };
-            h.c.start_on(SARAH, "slack", None, "all", None, Some(keys))
-                .await
-        };
-        let (first, second) = (start().await.unwrap(), start().await.unwrap());
+        let first = starts(&h, OPEN_APP).await.unwrap();
+        let second = starts(&h, OPEN_APP).await.unwrap();
         finishes(&h, &first, "acme").await.unwrap();
         let before = kept(&h);
         let said = finishes(&h, &second, "harbor").await.unwrap_err();
         assert!(said.contains("app 'Acme' signs in on"), "{said}");
-        let said = format!("{:?}", start().await.map(|_| ()).unwrap_err());
+        let said = starts(&h, OPEN_APP).await.unwrap_err();
         assert!(said.contains("app 'Acme' signs in on"), "{said}");
         assert_eq!(kept(&h), before);
     }
@@ -4273,21 +4306,58 @@ mod setups {
     async fn setting_a_slack_workspace_up_again_never_adds_another_on_its_app() {
         let (h, s) = setups().await;
         adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap();
-        let before = kept(&h);
-        let again = s
-            .start(&caller("allan"), "slack", Some("Acme"), None, false)
+        let sets_up = |agent: &'static str| {
+            let (h, s) = (&h, &s);
+            async move {
+                let before = kept(h);
+                let again = s
+                    .start(&caller(agent), "slack", Some("Acme"), None, false)
+                    .await
+                    .unwrap();
+                let said = approves(h, &again, "harbor").await.unwrap_err();
+                assert!(said.contains("choose the Acme workspace"), "{said}");
+                assert_eq!(kept(h), before);
+            }
+        };
+        sets_up("allan").await;
+        // Harbor connected on its own app since: the same.
+        adds(&h, Some("Harbor"), HARBOR_APP, "harbor")
             .await
             .unwrap();
-        let said = approves(&h, &again, "harbor").await.unwrap_err();
-        assert!(said.contains("choose the Acme workspace"), "{said}");
-        assert_eq!(kept(&h), before);
+        sets_up("ben").await;
         // Approved again from its card, the same.
+        let before = kept(&h);
         let again =
             h.c.approve_again(SARAH, "slack", "all~~default")
                 .await
                 .unwrap();
         let said = finishes(&h, &again, "harbor").await.unwrap_err();
         assert!(said.contains("choose the Acme workspace"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Of two workspaces an earlier Desk put on one app, the one named is
+    /// the one the person is told to choose.
+    #[tokio::test]
+    async fn the_slack_workspace_named_is_the_one_to_choose() {
+        let (h, _s) = setups().await;
+        adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap();
+        for (sub, value) in [
+            ("client_id", OPEN_APP.0),
+            ("client_secret", OPEN_APP.1),
+            ("user_token", "xoxp-harbor"),
+            ("team", "Harbor"),
+            ("team_id", "T0HARBOR"),
+            ("label", "Harbor"),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/harbor/{sub}"));
+            h.global.set(&path, value).unwrap();
+        }
+        let before = kept(&h);
+        for code in ["acme", "lumen"] {
+            let said = adds(&h, Some("Harbor"), OPEN_APP, code).await.unwrap_err();
+            assert!(said.contains("choose the Harbor workspace"), "{said}");
+        }
         assert_eq!(kept(&h), before);
     }
 
@@ -4322,24 +4392,11 @@ mod setups {
         harbor_is_bens(&h, Some(OPEN_APP.0));
         unload_ben(&h);
         let before = kept(&h);
-        let said = adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap_err();
+        let said = starts(&h, OPEN_APP).await.unwrap_err();
         assert!(said.contains("app 'Harbor' signs in on"), "{said}");
 
         h.crew.unloaded.lock().unwrap().clear();
-        let started =
-            h.c.start_on(
-                SARAH,
-                "slack",
-                Some("Acme"),
-                "all",
-                None,
-                Some(app::AppKeys {
-                    client_id: Secret::new(OPEN_APP.0.into()),
-                    client_secret: Secret::new(OPEN_APP.1.into()),
-                }),
-            )
-            .await
-            .unwrap();
+        let started = starts(&h, OPEN_APP).await.unwrap();
         h.crew.unloaded.lock().unwrap().push(Arc::clone(&h.ben));
         let said = finishes(&h, &started, "acme").await.unwrap_err();
         assert!(said.contains("app 'Harbor' signs in on"), "{said}");
@@ -4370,11 +4427,13 @@ mod setups {
         let (h, _s) = setups().await;
         adds(&h, Some("Acme"), ACME_APP, "acme").await.unwrap();
         let before = kept(&h);
-        *h.crew.unread.lock().unwrap() = Some("Ben isn't running".into());
-        let said = adds(&h, Some("Harbor"), HARBOR_APP, "harbor")
-            .await
-            .unwrap_err();
-        assert!(said.contains("Ben isn't running"), "{said}");
+        let started = starts(&h, HARBOR_APP).await.unwrap();
+        *h.crew.unread.lock().unwrap() = Some("Ben can't be read".into());
+        let said = starts(&h, HARBOR_APP).await.unwrap_err();
+        assert!(said.contains("Ben can't be read"), "{said}");
+        let said = finishes(&h, &started, "harbor").await.unwrap_err();
+        assert!(said.contains("Ben can't be read"), "{said}");
+        assert_eq!(kept(&h), before);
         let again =
             h.c.approve_again(SARAH, "slack", "all~~default")
                 .await
@@ -4383,26 +4442,104 @@ mod setups {
         assert_eq!(kept(&h), before);
     }
 
+    /// Cancelled while the vaults of agents that aren't loaded are read: the
+    /// person was told nothing was saved, and nothing is. Nothing else waits
+    /// for that read.
+    #[tokio::test]
+    async fn a_slack_sign_in_cancelled_while_vaults_are_read_keeps_nothing() {
+        let (h, _s) = setups().await;
+        let before = kept(&h);
+        let started = starts(&h, HARBOR_APP).await.unwrap();
+        let (gate, reached, open) = Gate::new();
+        *h.crew.reading.lock().unwrap() = Some(gate);
+        let cancels = async {
+            reached.notified().await;
+            let free = h.c.migrating.try_lock().is_ok();
+            assert!(h.c.cancel_anywhere(SARAH, &started.flow).await);
+            open.notify_one();
+            free
+        };
+        let (said, free) = tokio::join!(finishes(&h, &started, "harbor"), cancels);
+        let said = said.unwrap_err();
+        assert!(said.contains("cancelled"), "{said}");
+        assert_eq!(kept(&h), before);
+        assert!(free, "Settings waited for the read");
+    }
+
+    /// The vaults of agents that aren't loaded are waited for only so long.
+    #[tokio::test]
+    async fn reading_the_vaults_of_agents_not_loaded_ends_in_time() {
+        let (h, _s) = setups().await;
+        let (gate, _reached, _open) = Gate::new();
+        *h.crew.reading.lock().unwrap() = Some(gate);
+        tokio::time::pause();
+        let read = tokio::time::timeout(Duration::from_secs(60), h.c.vaults_beside());
+        let said = read.await.expect("it ended").map(|_| ()).unwrap_err();
+        assert!(said.contains("in time"), "{said}");
+    }
+
+    /// An agent that stops while a sign-in finishes, and is neither loaded
+    /// nor listed as not loaded for a moment, still has its app.
+    #[tokio::test]
+    async fn a_slack_app_of_an_agent_that_stops_meanwhile_is_never_anothers() {
+        let (h, _s) = setups().await;
+        let started = starts(&h, OPEN_APP).await.unwrap();
+        harbor_is_bens(&h, Some(OPEN_APP.0));
+        let before = kept(&h);
+        let (gate, reached, open) = Gate::new();
+        *h.crew.reading.lock().unwrap() = Some(gate);
+        let stops = async {
+            reached.notified().await;
+            h.crew.agents.lock().unwrap().retain(|a| a.id != "ben");
+            open.notify_one();
+        };
+        let (said, ()) = tokio::join!(finishes(&h, &started, "acme"), stops);
+        let said = said.unwrap_err();
+        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// A loaded agent's workspace that says no app is on the hub's too,
+    /// where the hub's couldn't be copied to it.
+    #[tokio::test]
+    async fn the_hubs_slack_app_is_a_loaded_agents_that_says_none() {
+        let (h, _s) = setups().await;
+        harbor_is_bens(&h, None);
+        keep_hub_app(&h, OPEN_APP);
+        std::fs::write(h._dir.path().join("ben.frozen"), "{}").unwrap();
+        let said = starts(&h, OPEN_APP).await.unwrap_err();
+        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert_eq!(app_of(&h.ben, "harbor"), (None, None));
+    }
+
+    /// A loaded agent's vault that can't be read again holds up a new app
+    /// alone, saying whose it is; one that would be written holds up its own.
+    #[tokio::test]
+    async fn a_vault_that_cant_be_read_again_holds_up_a_new_slack_app_alone() {
+        let (h, _s) = setups().await;
+        adds(&h, Some("Acme"), ACME_APP, "acme").await.unwrap();
+        let before = kept(&h);
+        let again = || h.c.approve_again(SARAH, "slack", "all~~default");
+        let added = starts(&h, HARBOR_APP).await.unwrap();
+        std::fs::write(h._dir.path().join("allan"), "not a vault").unwrap();
+        let said = finishes(&h, &added, "harbor").await.unwrap_err();
+        assert!(said.contains("read Allan's connections"), "{said}");
+        finishes(&h, &again().await.unwrap(), "acme").await.unwrap();
+        assert_eq!(kept(&h), before);
+
+        let approved = again().await.unwrap();
+        std::fs::write(h._dir.path().join("global"), "not a vault").unwrap();
+        let said = finishes(&h, &approved, "acme").await.unwrap_err();
+        assert!(said.contains("read your connections"), "{said}");
+    }
+
     /// Two sign-ins finish at once on one app: the second waits for the
     /// first to be kept, then sees it, though another hub on these vaults
     /// kept it.
     #[tokio::test]
     async fn two_slack_sign_ins_finishing_at_once_never_keep_one_app_twice() {
         let (h, _s) = setups().await;
-        let started =
-            h.c.start_on(
-                SARAH,
-                "slack",
-                None,
-                "all",
-                None,
-                Some(app::AppKeys {
-                    client_id: Secret::new(OPEN_APP.0.into()),
-                    client_secret: Secret::new(OPEN_APP.1.into()),
-                }),
-            )
-            .await
-            .unwrap();
+        let started = starts(&h, OPEN_APP).await.unwrap();
         let first = h.c.migrating.lock().await;
         let mut second = std::pin::pin!(finishes(&h, &started, "harbor"));
         let waited = tokio::time::timeout(Duration::from_millis(500), second.as_mut()).await;
@@ -4428,6 +4565,31 @@ mod setups {
             "{:?}",
             kept(&h).keys()
         );
+    }
+
+    /// The first of two sign-ins on one app is checked and not kept yet when
+    /// the second comes: that one waits until it is, and is refused.
+    #[tokio::test]
+    async fn a_slack_sign_in_waits_until_the_one_before_it_is_kept() {
+        let (h, _s) = setups().await;
+        let acme = starts(&h, OPEN_APP).await.unwrap();
+        let harbor = starts(&h, OPEN_APP).await.unwrap();
+        let (gate, reached, open) = Gate::new();
+        *h.c.before_save.lock().unwrap() = Some(gate);
+        let second = async {
+            reached.notified().await;
+            let mut second = std::pin::pin!(finishes(&h, &harbor, "harbor"));
+            let waited = tokio::time::timeout(Duration::from_millis(500), second.as_mut()).await;
+            open.notify_one();
+            assert!(waited.is_err(), "it didn't wait: {waited:?}");
+            second.await
+        };
+        let (first, second) = tokio::join!(finishes(&h, &acme, "acme"), second);
+        first.unwrap();
+        let said = second.unwrap_err();
+        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
+        assert!(!kept(&h).values().any(|v| v == "T0HARBOR"));
     }
 
     /// The same workspace, connected for one agent and then another, is on
@@ -4687,10 +4849,75 @@ mod setups {
 
         std::fs::write(dir.path().join("ben/vault.enc"), "not a vault").unwrap();
         let said = agents.unloaded_vaults().await.map(|_| ()).unwrap_err();
-        assert!(said.contains("Agent ben isn't running"), "{said}");
+        assert!(
+            said.contains("read Agent ben's connections") && said.contains("or remove it"),
+            "{said}"
+        );
 
         state.registry.retain_unloaded(|_| false);
         assert!(agents.complete());
+    }
+
+    /// An agent that runs without its vault is read like one that isn't
+    /// loaded; one whose vault is switched off keeps nothing to read.
+    #[tokio::test]
+    async fn the_hub_reads_the_vault_of_an_agent_that_runs_without_it() {
+        use workforce_common::settings::{AgentConfig, AgentVaultConfig, WorkforceConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = WorkforceConfig::default();
+        config.hub.data_dir = dir.path().to_string_lossy().into_owned();
+        config.memory.db_path = dir.path().join("memory.db").to_string_lossy().into_owned();
+        config.llm.api_key = Some("test-key".into());
+        let state = crate::remote_mcp::testing::fixture(false).state;
+        let agents = Registry(Arc::clone(&state), config.clone());
+        // Runs without its vault, though the hub's config has them on.
+        config.vault.enabled = false;
+        let mut files = Vec::new();
+        for (id, enabled) in [("carl", None), ("dora", Some(false))] {
+            let mut config = config.clone();
+            config.agents = vec![AgentConfig {
+                id: id.into(),
+                name: Some(format!("Agent {id}")),
+                vault: Some(AgentVaultConfig {
+                    enabled,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            let service = crate::serve::AgentService::from_config(config, None)
+                .await
+                .unwrap();
+            assert!(service.vault.is_none());
+            std::fs::create_dir_all(&service.workspace).unwrap();
+            files.push(service.workspace.join("vault.enc"));
+            state.registry.insert(id, service);
+        }
+        assert!(!agents.complete());
+        assert!(agents.unloaded_vaults().await.unwrap().is_empty());
+        std::fs::write(&files[1], "not a vault").unwrap();
+        assert!(agents.unloaded_vaults().await.unwrap().is_empty());
+        let key = Vault::resolve_master_key(None, dir.path()).unwrap();
+        let theirs = Vault::open(&files[0], &key).unwrap();
+        theirs.set("k", "v").unwrap();
+        let vaults = agents.unloaded_vaults().await.unwrap();
+        assert_eq!(vaults.len(), 1);
+        assert_eq!(vaults[0].get("k").as_deref(), Some("v"));
+        std::fs::write(&files[0], "not a vault").unwrap();
+        let said = agents.unloaded_vaults().await.map(|_| ()).unwrap_err();
+        assert!(said.contains("connections, so it can't tell"), "{said}");
+    }
+
+    /// What every agent's vault needs isn't put on one agent.
+    #[test]
+    fn a_vault_not_read_says_whose_trouble_it_is() {
+        use crate::vault::Unread;
+        let why = || eyre::eyre!("down");
+        let own = unread_words("Ben", &Unread::Agent(why()));
+        assert!(own.contains("Get Ben running or remove it"), "{own}");
+        let moved = unread_words("Ben", &Unread::Unmigrated);
+        assert!(moved.contains("never imported"), "{moved}");
+        let shared = unread_words("Ben", &Unread::Shared(why()));
+        assert!(!shared.contains("Ben"), "{shared}");
     }
 
     /// Acme as an earlier Desk kept it: signed in to on the one Slack app

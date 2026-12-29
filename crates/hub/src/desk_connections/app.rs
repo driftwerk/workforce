@@ -34,8 +34,13 @@ use workforce_oauth_client::{
 
 use super::catalog::{self, Connector};
 use super::check::{Found, Services};
-use super::{key_at, scrub, Conn, Connections, FlowState, Refusal, Started, DEFAULT_INSTANCE};
+use super::{
+    key_at, scrub, Conn, Connections, FlowState, Refusal, Started, CANT_TELL, DEFAULT_INSTANCE,
+};
 use crate::vault::{Vault, VaultOp};
+
+/// How long the vaults of agents that aren't loaded are waited for.
+const UNLOADED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Which service an app signs in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +234,7 @@ struct Account {
 
 /// A connection that signs in on an app of its own, as its vault keeps it.
 struct AppUser {
-    /// None for one of an agent that isn't loaded.
+    /// None for one of an agent that isn't loaded, or no longer.
     conn: Option<Conn>,
     vault: Arc<Vault>,
     /// Where it is kept there: `users/sarah/skills/slack/workspaces/acme/`.
@@ -886,14 +891,14 @@ impl Connections {
     }
 
     /// `person`'s connections of `c` that sign in on app `client_id`, at any
-    /// level, those of agents that aren't loaded (`unloaded`, their vaults)
-    /// among them.
+    /// level, and those in the vaults `beside` the loaded ones. One an
+    /// earlier Desk signed in may say no app: it is on the hub's.
     fn app_users(
         &self,
         c: &Connector,
         client_id: &str,
         person: &str,
-        unloaded: &[Arc<Vault>],
+        beside: &[Arc<Vault>],
     ) -> Vec<AppUser> {
         let mut users = Vec::new();
         for level in self.levels() {
@@ -913,29 +918,31 @@ impl Connections {
                 });
             }
         }
-        users.retain(|user| user.kept("client_id").as_deref() == Some(client_id));
-        // One an earlier Desk signed in may say no app: it is on the hub's.
-        let hubs = self
-            .global
-            .as_ref()
-            .and_then(|global| global.get(super::slack::HUB_APP[0]));
+        let loaded = self.loaded_vaults();
         let theirs = format!("users/{person}/");
-        for vault in unloaded {
+        for vault in beside {
+            if loaded.iter().any(|(_, l)| Arc::ptr_eq(l, vault)) {
+                continue;
+            }
             for dir in super::slack::slack_connections(vault) {
                 if dir.starts_with("users/") && !dir.starts_with(&theirs) {
                     continue;
                 }
-                let user = AppUser {
+                users.push(AppUser {
                     conn: None,
                     vault: Arc::clone(vault),
                     dir,
-                };
-                let app = user.kept("client_id").or_else(|| hubs.clone());
-                if app.as_deref() == Some(client_id) {
-                    users.push(user);
-                }
+                });
             }
         }
+        let hubs = self
+            .global
+            .as_ref()
+            .and_then(|global| global.get(super::slack::HUB_APP[0]));
+        users.retain(|user| {
+            let app = user.kept("client_id").or_else(|| hubs.clone());
+            app.as_deref() == Some(client_id)
+        });
         users
     }
 
@@ -947,24 +954,65 @@ impl Connections {
         c: &Connector,
         client_id: &str,
         person: &str,
-        unloaded: &[Arc<Vault>],
+        beside: &[Arc<Vault>],
         is: impl Fn(&AppUser) -> bool,
     ) -> Option<AppUser> {
-        let users = self.app_users(c, client_id, person, unloaded);
-        match users.iter().any(is) {
-            true => None,
-            false => users.into_iter().next(),
-        }
+        let users = self.app_users(c, client_id, person, beside);
+        let meant = users.iter().any(is);
+        users.into_iter().next().filter(|_| !meant)
     }
 
-    /// Sees what other hubs on these vaults changed.
-    fn sync_vaults(&self) -> eyre::Result<()> {
-        let agents = self.agents.all().into_iter().filter_map(|a| a.vault);
+    /// The hub's own vault, then each loaded agent's, with whose
+    /// connections it keeps.
+    fn loaded_vaults(&self) -> Vec<(String, Arc<Vault>)> {
+        let agents = self.agents.all().into_iter().filter_map(|a| {
+            let whose = format!("{}'s connections", a.name);
+            a.vault.map(|vault| (whose, vault))
+        });
         self.global
             .iter()
-            .cloned()
+            .map(|global| ("your connections".to_string(), Arc::clone(global)))
             .chain(agents)
-            .try_for_each(|vault| vault.sync())
+            .collect()
+    }
+
+    /// The vaults to check an app against beside those loaded by then: each
+    /// loaded now, as its agent may stop meanwhile, and those of the agents
+    /// that aren't. In words, why they couldn't be read.
+    pub(super) async fn vaults_beside(&self) -> Result<Vec<Arc<Vault>>, String> {
+        let mut vaults: Vec<Arc<Vault>> =
+            self.loaded_vaults().into_iter().map(|(_, v)| v).collect();
+        let unloaded = tokio::time::timeout(UNLOADED_WITHIN, self.agents.unloaded_vaults())
+            .await
+            .map_err(|_| {
+                warn!("the vaults of the agents that aren't loaded weren't read in time");
+                format!("Desk couldn't read its agents' connections in time, {CANT_TELL}. Try again in a moment.")
+            })??;
+        vaults.extend(unloaded);
+        Ok(vaults)
+    }
+
+    /// Sees what other hubs on the loaded vaults changed: those that
+    /// couldn't be read again, with whose connections each keeps.
+    fn sync_vaults(&self) -> Vec<(String, Arc<Vault>)> {
+        self.loaded_vaults()
+            .into_iter()
+            .filter(|(whose, vault)| match vault.sync() {
+                Ok(()) => false,
+                Err(e) => {
+                    error!(%whose, error = %format!("{e:#}"), "a vault couldn't be read again before keeping a sign-in");
+                    true
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    async fn hold_before_save(&self) {
+        let gate = self.before_save.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
     }
 
     /// Keeps the person's own app for `id`, hub-wide where the adapter
@@ -1150,17 +1198,13 @@ impl Connections {
             given.client_id.expose_secret(),
             given.client_secret.expose_secret(),
         )?;
-        let unloaded = self
-            .agents
-            .unloaded_vaults()
-            .await
-            .map_err(Refusal::Unavailable)?;
+        let beside = self.vaults_beside().await.map_err(Refusal::Unavailable)?;
         let account = own.and_then(|own| {
             let tier = self.held_at(c, &own.level, &own.key, person)?;
             let vault = self.vault_at(tier, &own.level).ok()?;
             vault.get(&key_at(tier, person, &c.at(&own.key, app.identity)))
         });
-        let other = self.app_of_another(c, &creds.id, person, &unloaded, |user| match own {
+        let other = self.app_of_another(c, &creds.id, person, &beside, |user| match own {
             Some(own) => {
                 user.conn.as_ref() == Some(own)
                     || (account.is_some() && user.kept(app.identity) == account)
@@ -1288,22 +1332,48 @@ impl Connections {
             Ok(grant) => grant,
             Err(said) => return self.sign_in_failed(&p.flow, said).await,
         };
+        // Read before the lock, as it may take a while.
+        let beside = match app.per_connection() {
+            true => self.vaults_beside().await,
+            false => Ok(Vec::new()),
+        };
         // Until this one is kept, no other sign-in is checked: each sees the
         // app the one before it kept.
         let one = match app.per_connection() {
             true => Some(self.migrating.lock().await),
             false => None,
         };
+        let unsynced = match app.per_connection() {
+            true => self.sync_vaults(),
+            false => Vec::new(),
+        };
+        // Asked last: nothing is waited on from here until it is kept, so
+        // one cancelled never is.
         if self.waiting_flow(&p.flow).await.is_none() {
             return Err(gone());
         }
-        // And what another hub on these vaults kept.
-        if app.per_connection() {
-            if let Err(e) = self.sync_vaults() {
-                error!(connector = c.id, error = %format!("{e:#}"), "the vaults couldn't be read before keeping a sign-in");
-                return self
-                    .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
-                    .await;
+        // The person named a workspace that is on this app, then picked
+        // another on the service's page: said so, whatever that other is.
+        if let Some(name) = f
+            .name
+            .as_deref()
+            .filter(|_| app.per_connection() && !f.again)
+        {
+            let others = beside.as_deref().unwrap_or_default();
+            let named: Vec<(AppUser, bool)> = self
+                .app_users(c, &p.creds.id, &f.person, others)
+                .into_iter()
+                .filter(|user| user.called(name))
+                .filter_map(|user| {
+                    let is = user
+                        .kept(app.identity)?
+                        .eq_ignore_ascii_case(&account.identity);
+                    Some((user, is))
+                })
+                .collect();
+            if let Some((meant, _)) = named.first().filter(|_| !named.iter().any(|(_, is)| *is)) {
+                let said = app.not_this(&account.name, &meant.name());
+                return self.sign_in_failed(&p.flow, said).await;
             }
         }
         let (conn, again) = match (f.again, f.key.clone()) {
@@ -1400,30 +1470,30 @@ impl Connections {
         let its_own =
             again && self.app_id(c, &conn, &f.person).as_deref() == Some(p.creds.id.as_str());
         if app.per_connection() && !its_own {
-            let unloaded = match self.agents.unloaded_vaults().await {
-                Ok(unloaded) => unloaded,
-                Err(said) => return self.sign_in_failed(&p.flow, said).await,
+            let others = match (unsynced.first(), &beside) {
+                (Some((whose, _)), _) => {
+                    let said =
+                        format!("Desk couldn't read {whose}, {CANT_TELL}. Try again in a moment.");
+                    return self.sign_in_failed(&p.flow, said).await;
+                }
+                (None, Err(said)) => return self.sign_in_failed(&p.flow, said.clone()).await,
+                (None, Ok(others)) => others,
             };
-            let other =
-                self.app_of_another(c, &p.creds.id, &f.person, &unloaded, |user| {
-                    match user.kept(app.identity) {
-                        Some(kept) => kept.eq_ignore_ascii_case(&account.identity),
-                        None => {
-                            f.again
-                                && user.conn.as_ref().is_some_and(|own| {
-                                    own.level == f.level && Some(&own.key) == f.key.as_ref()
-                                })
-                        }
+            let other = self.app_of_another(c, &p.creds.id, &f.person, others, |user| {
+                match user.kept(app.identity) {
+                    Some(kept) => kept.eq_ignore_ascii_case(&account.identity),
+                    None => {
+                        f.again
+                            && user.conn.as_ref().is_some_and(|own| {
+                                own.level == f.level && Some(&own.key) == f.key.as_ref()
+                            })
                     }
-                });
+                }
+            });
             if let Some(other) = other {
-                // The person named that workspace, then picked another on
-                // the service's page.
-                let said = match f.name.as_deref().is_some_and(|name| other.called(name)) {
-                    true => app.not_this(&account.name, &other.name()),
-                    false => app.anothers_app(&other.name()),
-                };
-                return self.sign_in_failed(&p.flow, said).await;
+                return self
+                    .sign_in_failed(&p.flow, app.anothers_app(&other.name()))
+                    .await;
             }
         }
         let refreshed = again && !f.again;
@@ -1439,6 +1509,12 @@ impl Connections {
                 .sign_in_failed(&p.flow, "Desk couldn't keep the sign-in.".into())
                 .await;
         };
+        if let Some((whose, _)) = unsynced.iter().find(|(_, v)| Arc::ptr_eq(v, &vault)) {
+            let said = format!(
+                "Desk couldn't read {whose}, so it couldn't keep the sign-in. Try again in a moment."
+            );
+            return self.sign_in_failed(&p.flow, said).await;
+        }
         let at = |sub: &str| key_at(tier, &f.person, &c.at(&key, sub));
         let label = (!again).then(|| f.name.clone().unwrap_or_else(|| account.name.clone()));
         let values: Vec<(String, &str)> = tokens
@@ -1457,6 +1533,8 @@ impl Connections {
             .iter()
             .map(|(path, value)| VaultOp::Set { path, value })
             .collect();
+        #[cfg(test)]
+        self.hold_before_save().await;
         if let Err(e) = vault.apply(&ops, VaultActor::User(&f.person)) {
             error!(connector = c.id, error = %format!("{e:#}"), "keeping a sign-in failed");
             return self

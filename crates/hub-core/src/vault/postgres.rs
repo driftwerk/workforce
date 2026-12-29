@@ -496,6 +496,18 @@ impl PgStore {
         Ok(opened)
     }
 
+    /// [`Self::vault`], as the database has it now: one open already may be
+    /// a moment old.
+    pub async fn current_vault(self: &Arc<Self>, scope: &str) -> Result<Arc<Vault>> {
+        let vault = self.vault(scope).await?;
+        for cache in self.live_caches() {
+            if cache.scope == scope {
+                self.sync_scope(&cache).await?;
+            }
+        }
+        Ok(vault)
+    }
+
     fn live_vault(&self, scope: &str) -> Option<Arc<Vault>> {
         let mut vaults = self.vaults.lock();
         vaults.retain(|_, vault| vault.strong_count() > 0);

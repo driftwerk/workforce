@@ -192,8 +192,9 @@ pub trait Agents: Send + Sync {
     fn complete(&self) -> bool {
         self.all().iter().all(|a| a.vault.is_some())
     }
-    /// The vaults of the agents that aren't loaded, to read only: what they
-    /// keep as of now. In words, which one couldn't be read.
+    /// The vaults of the agents that aren't loaded, or run without theirs
+    /// open, to read only: what they keep as of now. In words, why one
+    /// couldn't be read.
     async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
         Ok(Vec::new())
     }
@@ -577,6 +578,9 @@ pub struct Connections {
     /// one twice, and while a sign-in on an app of its own is checked and
     /// kept, so two never keep one app for two workspaces.
     migrating: tokio::sync::Mutex<()>,
+    /// Where a test holds a sign-in that is checked but not kept yet.
+    #[cfg(test)]
+    before_save: Mutex<Option<tests::Gate>>,
 }
 
 fn per_user(tier: VaultSource) -> bool {
@@ -683,6 +687,8 @@ impl Connections {
             flows: Mutex::new(HashMap::new()),
             pending: SignInStates::new(sign_ins, "desk-connection", FLOW_TTL),
             migrating: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_save: Mutex::new(None),
         }
     }
 
@@ -2511,6 +2517,25 @@ pub fn installed() -> Option<Arc<Connections>> {
     INSTALLED.get().cloned()
 }
 
+/// Why Desk takes no new app while some connections can't be read.
+const CANT_TELL: &str = "so it can't tell whether this app is another workspace's";
+
+/// The words for agent `name`'s vault not being read, for `why`.
+fn unread_words(name: &str, why: &crate::vault::Unread) -> String {
+    use crate::vault::Unread;
+    match why {
+        Unread::Agent(_) => format!(
+            "Desk couldn't read {name}'s connections, {CANT_TELL}. Get {name} running or remove it, then try again."
+        ),
+        Unread::Unmigrated => format!(
+            "{name}'s vault was never imported into this hub's database. Desk can't read its connections, {CANT_TELL}. Import it or remove {name}, then try again."
+        ),
+        Unread::Shared(_) => format!(
+            "Desk couldn't read its agents' connections just now, {CANT_TELL}. Try again in a moment."
+        ),
+    }
+}
+
 /// The hub's agents, from its registry, and the config it started with:
 /// where each agent's vault is.
 struct Registry(
@@ -2525,19 +2550,32 @@ impl Agents for Registry {
     }
 
     async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        let unloaded = self.0.registry.unloaded().into_iter().map(|u| {
+            let name = u.config.name.unwrap_or_else(|| u.config.id.clone());
+            (u.config.id, name, u.config.vault, u.config.workspace)
+        });
+        // One that runs without its vault: off, or never imported.
+        let without = self
+            .0
+            .registry
+            .all_services()
+            .into_iter()
+            .filter(|s| s.vault.is_none())
+            .map(|s| {
+                let id = s.agent_id.as_str().to_string();
+                let vault = s.config.agent_by_id(&id).and_then(|a| a.vault.clone());
+                let workspace = s.workspace.to_string_lossy().into_owned();
+                (id, crate::desk_crew::name_of(&s), vault, Some(workspace))
+            });
+        let agents: Vec<_> = unloaded.chain(without).collect();
         let mut vaults = Vec::new();
-        for agent in self.0.registry.unloaded() {
-            let id = agent.config.id.clone();
-            let name = agent.config.name.clone().unwrap_or_else(|| id.clone());
-            let mut config = self.1.clone();
-            config.agents = vec![agent.config];
-            match crate::vault::open_readers(&config, Some(&id)).await {
-                Ok((vault, _)) => vaults.extend(vault),
-                Err(e) => {
-                    warn!(agent = %id, error = %format!("{e:#}"), "the vault of an agent that isn't loaded couldn't be read");
-                    return Err(format!(
-                        "{name} isn't running and Desk couldn't read its connections, so it can't tell whether this app is another workspace's. Get {name} running, then try again."
-                    ));
+        for (id, name, vault, workspace) in agents {
+            match crate::vault::read_agent(&self.1, &id, vault.as_ref(), workspace.as_deref()).await
+            {
+                Ok(vault) => vaults.extend(vault),
+                Err(why) => {
+                    warn!(agent = %id, error = ?why, "the vault of an agent that isn't open here couldn't be read");
+                    return Err(unread_words(&name, &why));
                 }
             }
         }
