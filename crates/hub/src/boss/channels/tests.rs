@@ -1255,6 +1255,55 @@ async fn an_ended_helper_passes_main_a_question_unless_it_was_looked_past() {
     );
 }
 
+/// Words the person wrote to a helper that ends before it heard them, or
+/// had ended when they came, reach main with the ask main answers by name.
+#[tokio::test]
+async fn words_written_to_an_ended_helper_reach_main_as_an_ask_it_names() {
+    let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
+    let sessions = InMemorySessionStore::new();
+    let main = main_of(&bosses, &sessions).await;
+    let store = bosses.store.as_ref();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, Uuid::new_v4(), "row-1")
+        .await
+        .unwrap();
+    let wrote = |dedupe: &str, text: &str| NewNotice {
+        conversation: helper.id,
+        kind: NoticeKind::Person,
+        source: "desk".into(),
+        about: None,
+        dedupe: dedupe.into(),
+        text: text.into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    let before = wrote("dm:m-1", "And the archive too.");
+    store.record(&before).await.unwrap().unwrap();
+    assert!(crate::boss::helpers::ended(&bosses, &helper).await.unwrap());
+    let ended = store.conversation(helper.id).await.unwrap().unwrap();
+    let after = wrote("dm:m-2", "And the backups.");
+    for _ in 0..2 {
+        wrote_to_main(&bosses, &ended, &after, &after.text)
+            .await
+            .unwrap();
+    }
+
+    let told = store.pending(main.id, 10).await.unwrap();
+    assert_eq!(told.len(), 2, "each once: {told:?}");
+    for (told, words) in told.iter().zip([&before, &after]) {
+        let ask = store
+            .item(asks::ask_id(helper.id, &words.dedupe))
+            .await
+            .unwrap()
+            .expect("an ask on main's list");
+        assert_eq!((ask.conversation, ask.held_by), (main.id, None));
+        assert_eq!((ask.state, &ask.title), (ItemState::Open, &words.text));
+        let said = &told.notice.text;
+        assert!(said.contains(&words.text), "{said}");
+        assert!(said.contains(&work::handle(ask.id)), "{said}");
+    }
+}
+
 async fn back_in_main(store: &dyn BossStore, main: Uuid) -> Vec<Notice> {
     store
         .pending(main, 50)
