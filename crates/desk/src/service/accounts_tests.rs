@@ -1952,6 +1952,75 @@ async fn a_session_elsewhere_whose_transcript_ends_on_a_429_that_isnt_the_plans_
     .await;
 }
 
+/// A session in another terminal, as Desk's scan reads it from the listing
+/// and its transcript file: its login is marked full by the error Claude Code
+/// marked there, and not by the same words in an answer.
+#[tokio::test]
+async fn a_session_elsewhere_fills_its_login_only_by_the_error_its_transcript_marks() {
+    use std::io::Write;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("home/.claude/projects/-w");
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = project.join("ext-limit.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut o = signed_out_options(dir.path(), Arc::new(MemoryKeys::default()));
+        std::fs::write(dir.path().join("signed-out"), "gmail").unwrap();
+        let home = dir.path().join("home");
+        o.env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let listed = |status: &str| {
+            let one = serde_json::json!([{
+                "pid": std::process::id(), "cwd": "/w", "kind": "interactive",
+                "sessionId": "ext-limit", "name": "elsewhere", "status": status,
+            }]);
+            crate::adopt::parse(one.to_string().as_bytes()).unwrap()
+        };
+        let writes = |line: String| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            file.write_all(line.as_bytes()).unwrap();
+        };
+        let standing = |d: &Desk| Desk::standing_of(&d.0.state.lock(), None);
+        d.reconcile_external(listed("busy")).await;
+        let id = d
+            .list()
+            .into_iter()
+            .find(|v| v.name == "elsewhere")
+            .unwrap()
+            .id;
+
+        // Its turn ends on an answer that quotes the notice.
+        let quoted = "You've hit your weekly limit · resets Fri 9am";
+        writes(answer_line(quoted));
+        d.reconcile_external(listed("idle")).await;
+        let v = d.view(id).unwrap();
+        assert_eq!((v.state, v.failure), (SessionState::Idle, None));
+        assert_eq!(v.last_reply.as_deref(), Some(quoted), "it was read");
+        assert_eq!(standing(&d).hit_at, None);
+
+        // Its next one ends on the error itself.
+        d.reconcile_external(listed("busy")).await;
+        // Written at another time than the last, as the scan tells it changed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writes(error_line(true));
+        d.reconcile_external(listed("idle")).await;
+        assert!(d
+            .view(id)
+            .unwrap()
+            .failure
+            .is_some_and(|f| f.limit().is_some()));
+        let full = standing(&d);
+        assert_eq!(full.hit_until, Some(resets_in_two_days()));
+        assert!(full.full(chrono::Utc::now()).is_some());
+    })
+    .await;
+}
+
 /// The hub's plan readings, as a test sees them: what each report was
 /// kept as, and a window parser that takes `[{used, resets}]`.
 #[derive(Default)]
