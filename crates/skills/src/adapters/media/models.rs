@@ -107,7 +107,7 @@ impl Catalogue {
             }
             Err(e) => match self.0.lock().get(&slot) {
                 Some(k) => Ok(Listed {
-                    stale: Some(format!("the list couldn't be read again: {e}")),
+                    stale: Some(format!("the list couldn't be read again: {e:#}")),
                     ..k.listed.clone()
                 }),
                 None => Err(e),
@@ -185,7 +185,8 @@ mod tests {
         let c = Catalogue::default();
         assert!(read(&c, "k", false, Err(eyre!("down"))).await.is_err());
         read(&c, "k", false, Ok("v1")).await.unwrap();
-        let old = read(&c, "k", true, Err(eyre!("down"))).await.unwrap();
+        let down = eyre!("down").wrap_err("nothing was read");
+        let old = read(&c, "k", true, Err(down)).await.unwrap();
         assert_eq!(old.models[0].id, "v1");
         assert!(old.stale.unwrap().contains("down"));
     }

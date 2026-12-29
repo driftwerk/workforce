@@ -116,7 +116,7 @@ async fn list(access: &Access) -> Result<Read> {
         }
         Err(e) => notes.push(format!(
             "ElevenLabs offers no list of its sound-effect and music models, and its published \
-             API description couldn't be read ({e}); a model id can still be given."
+             API description couldn't be read ({e:#}); a model id can still be given."
         )),
     }
     Ok(Read { models, notes })
