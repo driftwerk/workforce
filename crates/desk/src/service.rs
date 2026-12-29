@@ -122,6 +122,8 @@ pub use plans::{
     StartRefused, Started,
 };
 #[cfg(test)]
+mod end_asked_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 mod memory;
 mod memory_derive;
