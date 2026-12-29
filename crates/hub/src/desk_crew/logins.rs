@@ -7,18 +7,29 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use workforce_common::oversight::Scope;
 use workforce_desk::crew::Kind;
+use workforce_desk::engine::Engine;
+use workforce_desk::engine_accounts::{Full, Standing};
 use workforce_desk::model::DeskEvent;
 use workforce_desk::scope::Seen;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
 
 use super::CrewHub;
+
+/// The limit a login is said to be at: one Desk won't move a session to is
+/// never said to have room.
+fn limit_of(engine: Engine, standing: &Standing, now: DateTime<Utc>) -> Option<Full> {
+    match engine {
+        Engine::Claude => standing.held(now),
+        _ => standing.full_by(now),
+    }
+}
 
 impl CrewHub {
     /// `crew.logins`: every login of the person's, with the sessions on it
@@ -34,7 +45,7 @@ impl CrewHub {
             .into_iter()
             .map(|a| {
                 let standing = a.standing.clone().unwrap_or_default();
-                let full = standing.full_by(now);
+                let full = limit_of(a.engine, &standing, now);
                 let state = match (&a.refused, full) {
                     (Some(r), _) if r.recheck_at > now => format!(
                         "turned away by the provider: {} (tried again after {})",
@@ -124,5 +135,22 @@ pub(super) fn logins_loop(
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claude_login_desk_wont_move_to_is_never_said_to_have_room() {
+        let now = Utc::now();
+        let stopped = Standing {
+            hit_at: Some(now - chrono::Duration::hours(6)),
+            ..Default::default()
+        };
+        assert_eq!(stopped.full_by(now), None);
+        assert!(limit_of(Engine::Claude, &stopped, now).is_some());
+        assert_eq!(limit_of(Engine::Codex, &stopped, now), None);
     }
 }

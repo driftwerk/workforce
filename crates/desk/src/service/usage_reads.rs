@@ -3,12 +3,14 @@
 //! and lifts a stop or refusal from before when it serves. A login that may
 //! be at its limit ([`Standing::at_limit`]) is never read, Check now
 //! included: with extra usage on, the probe would be charged. It is said as
-//! last heard until its reset, or until a session on it reports room; when
-//! no reset was said, the person can have it read all the same, warned that
-//! it may be charged ([`Desk::check_anyway`]), and nothing else can. Desk
-//! can't know this of a login never read, signed in again, or used up
-//! elsewhere since it read with room: one such read may still be charged,
-//! and shows the limit that stops the next.
+//! last heard until its reset, or until a session on it reports room; the
+//! person can have it read all the same, warned that it may be charged
+//! ([`Desk::check_anyway`]), as after a provider reset it early, and nothing
+//! else can. Desk can't know this of a login never read, signed in again, or
+//! used up elsewhere since it read with room: such a read may still be
+//! charged. When its answer says the plan's windows, they show the limit,
+//! which stops the next; one that says none shows nothing, and is made again
+//! when next due.
 //!
 //! One never read is read whoever is there. A probe of a login with room is
 //! a one-word call, which may start its 5-hour window, so one nearly full
@@ -25,7 +27,7 @@ use futures::StreamExt;
 use uuid::Uuid;
 use workforce_common::usage::{self, PlanKind, ReadDue, READS_AT_ONCE};
 
-use super::failover::{when, Probing, Read};
+use super::failover::{last_heard, opening, when, Probing, Read};
 use super::{Desk, DeskError, State};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, Probe, Standing};
@@ -64,14 +66,6 @@ pub(super) struct Tried {
     pub failures: u32,
 }
 
-/// "Work", with its first letter as a sentence begins.
-fn opening(name: &str) -> String {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
-}
-
 /// How `name` stands as `standing` and `refused` say at `now`, the windows
 /// `windows` as they stand then.
 fn standing_check(
@@ -85,7 +79,7 @@ fn standing_check(
 ) -> UsageCheck {
     let named = opening(name);
     let windows: Vec<LimitWindow> = windows.into_iter().map(|w| w.as_of(now)).collect();
-    let full = standing.full_by(now).or_else(|| standing.at_limit(now));
+    let full = standing.held(now);
     let (state, said, until) = match (refused, full) {
         (Some(why), _) => (
             CheckState::Refused,
@@ -121,6 +115,15 @@ fn standing_check(
         windows,
         until,
         ask_anyway: None,
+    }
+}
+
+/// `check` of Claude login `account`, which the person can have read anyway
+/// when it is at its limit.
+fn asking_anyway(check: UsageCheck, account: Option<Uuid>) -> UsageCheck {
+    UsageCheck {
+        ask_anyway: (check.state == CheckState::Full).then_some(AskAnyway { account }),
+        ..check
     }
 }
 
@@ -194,7 +197,8 @@ impl Desk {
     /// Reads every login's plan now (of `kind` alone when given), as the
     /// person asked: one read in the last minute is said as it stands,
     /// the rest read a few at a time, those waiting after failed reads or
-    /// turned away too. An account whose sign-in can't be used is said so.
+    /// turned away too. One that may be at its limit isn't read, and is said
+    /// so ([`Self::unasked`]), as is an account whose sign-in can't be used.
     pub async fn check_usage(&self, kind: Option<PlanKind>) -> Vec<UsageCheck> {
         if self.0.plans.is_none() {
             return Vec::new();
@@ -233,17 +237,16 @@ impl Desk {
         fresh.into_iter().chain(read).chain(signed_out).collect()
     }
 
-    /// Reads Claude login `side` though it may be at its limit, as the person,
-    /// warned that it may use extra usage, asked: only while no reset is
-    /// known, when nothing else would end the wait. What it finds says when
-    /// it resets, or that it has room.
+    /// Reads Claude login `side` once though it may be at its limit, as the
+    /// person, warned that it may be charged as extra usage, asked. What it
+    /// finds says when it resets, or that it has room: its provider may have
+    /// reset it early, or its plan have grown.
     pub(crate) async fn check_anyway(&self, side: Option<Uuid>) -> Result<UsageCheck, DeskError> {
         let _round = self.0.usage_reads.lock().await;
         let of = ReadOf::Claude(side);
-        let (name, full) = {
+        let name = {
             let st = self.0.state.lock();
-            let name = self
-                .usage_logins(&st)
+            self.usage_logins(&st)
                 .into_iter()
                 .find_map(|(login, name)| (login == of).then_some(name))
                 .filter(|_| self.0.plans.is_some())
@@ -251,16 +254,8 @@ impl Desk {
                     DeskError::Invalid(
                         "Desk can't read that login's plan: it isn't signed in".into(),
                     )
-                })?;
-            (name, Self::standing_for(&st, of).at_limit(Utc::now()))
+                })?
         };
-        if let Some(until) = full.and_then(|f| f.until) {
-            return Err(DeskError::Conflict(format!(
-                "{} resets {}: Desk reads it again after that",
-                opening(&name),
-                when(until, self.timezone())
-            )));
-        }
         Ok(self.read_one(of, &name, Probing::Anyway).await)
     }
 
@@ -431,20 +426,13 @@ impl Desk {
             ReadOf::Claude(_) => Self::standing_for(&st, of),
             ReadOf::Codex => return None,
         };
-        let full = standing.at_limit(now)?;
+        standing.at_limit(now)?;
         let mut check = Self::as_stands(&st, of, name, now, tz);
-        check.said.push_str(
+        check.said.push_str(&format!(
             ". Desk didn't check it now, because at its limit a check could be charged as extra \
-             usage",
-        );
-        if let Some(read) = standing.read_at {
-            check
-                .said
-                .push_str(&format!(". Its plan was last read {}", when(read, tz)));
-        }
-        if let (None, ReadOf::Claude(account)) = (full.until, of) {
-            check.ask_anyway = Some(AskAnyway { account });
-        }
+             usage. {}",
+            last_heard(&standing, tz)
+        ));
         Some(check)
     }
 
@@ -475,7 +463,7 @@ impl Desk {
                     true => standing.windows.clone(),
                     false => windows,
                 };
-                standing_check(
+                let check = standing_check(
                     PlanKind::Claude,
                     &name,
                     &standing,
@@ -483,7 +471,8 @@ impl Desk {
                     windows,
                     Utc::now(),
                     tz,
-                )
+                );
+                asking_anyway(check, side)
             }
             Err(DeskError::Conflict(_)) => {
                 let gone = side.is_some_and(|id| {
@@ -523,7 +512,9 @@ impl Desk {
                     .and_then(|id| st.refused.get(&id))
                     .map(|r| r.reason.as_str());
                 let windows = standing.windows.clone();
-                standing_check(PlanKind::Claude, name, &standing, refused, windows, now, tz)
+                let check =
+                    standing_check(PlanKind::Claude, name, &standing, refused, windows, now, tz);
+                asking_anyway(check, side)
             }
             ReadOf::Codex => standing_check(
                 PlanKind::Chatgpt,

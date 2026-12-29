@@ -176,6 +176,62 @@ pub(crate) fn not_holder() -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(NotHolder)
 }
 
+/// The hub's own token: an administrator, and no person.
+struct HubTokenAlone;
+
+#[async_trait]
+impl Authorize for HubTokenAlone {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(None)
+    }
+
+    async fn authorize_holder(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+
+    fn is_hub_token(&self, _: &HeaderMap) -> bool {
+        true
+    }
+}
+
+pub(crate) fn hub_token_alone() -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(HubTokenAlone)
+}
+
+/// The Desk paired with the hub's holder: the holder, and no administrator.
+struct PairedDesk;
+
+#[async_trait]
+impl Authorize for PairedDesk {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Err(StatusCode::FORBIDDEN)
+    }
+
+    async fn authorize_holder(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(Some("holder".into()))
+    }
+}
+
+pub(crate) fn paired_desk() -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(PairedDesk)
+}
+
 /// Lets everyone in.
 pub(crate) fn allow_all() -> std::sync::Arc<dyn Authorize> {
     std::sync::Arc::new(Fixed(Ok(None)))

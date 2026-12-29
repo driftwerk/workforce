@@ -130,8 +130,8 @@ pub struct UsageCheck {
     pub said: String,
     pub windows: Vec<LimitWindow>,
     pub until: Option<chrono::DateTime<chrono::Utc>>,
-    /// Not read, as it stopped on a limit with no reset said: the person,
-    /// warned that it may use extra usage, can have it read all the same.
+    /// At its limit, so Desk doesn't read it: the person, warned that it may
+    /// be charged as extra usage, can have it read all the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_anyway: Option<AskAnyway>,
 }

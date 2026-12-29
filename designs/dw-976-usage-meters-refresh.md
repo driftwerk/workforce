@@ -47,7 +47,7 @@ The hub's ChatGPT logins have the same gap. Their readings come only from the re
   - The probe switches to `--output-format stream-json --verbose`. One call then gives both:
     - the windows, from the event;
     - the verdict (serves, full or refused), from the final `result` line.
-  - A full account refuses the call, so reading it costs nothing.
+  - A full account refuses the call only while extra usage is off. With it on, the call is served and charged, and nothing Desk has says for certain which it is. So a login that may be at its limit is never called without the person's yes (VEL-208).
   - The account endpoint (`/api/oauth/usage`) is not used, because the subscription token is used only through the CLI.
 - **ChatGPT, on this Mac: Codex's own `account/rateLimits/read`.**
   - Desk already sends it to a running session's app-server.
@@ -63,14 +63,16 @@ All of these rules are pure functions over what is already kept, so they are tes
 
 - **Due** (`common::usage::read_due`, shared by Desk and the hub): each read of a plan with room costs a real call, so only logins whose meters can be wrong are read. A login is due when:
   - nothing has ever been heard of it (or nothing since it was signed in again);
-  - it is full, nearly full (a plan window at `NEARLY_FULL`, 80%, the plan guard's threshold), or stopped, and nothing has been heard of it for `READ_EVERY` (15 minutes). A full account's probe is refused, so costs nothing; this is what catches a provider resetting early;
+  - it is full, nearly full (a plan window at `NEARLY_FULL`, 80%, the plan guard's threshold), or stopped, and nothing has been heard of it for `READ_EVERY` (15 minutes). A Claude login that may be at its limit is the exception: it is left alone until its reset, so a provider resetting it early shows when a session on it reports room, or when the person presses Check anyway;
   - a reset it was waiting on (a full or nearly full window's `resets_at`, or the reset a stop said) passed `RESET_GRACE` (one minute) ago with nothing heard since.
 
   "Heard" means its last reading (`read_at`), its last successful call (`ok_at`), or Desk's own last read that answered. A login with room is left alone: the app already shows a window as empty once its reset passes.
 - **Idle only:** a Claude login with a session working on it is never probed; its turns report the plan as they end.
 - **At sign-in:** an account is read once as soon as it is added or signed in again.
-- **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
+- **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored, except a Claude login that may be at its limit: it is said as last heard, that it wasn't checked and why, with `askAnyway`. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
+- **On Check anyway:** `POST /api/desk/accounts/check` reads one named login at its limit once, whether or not its reset is known, on the yes of the person who holds the hub, warned that it may be charged.
 - **Not read:**
+  - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room;
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.
@@ -91,7 +93,7 @@ All of these rules are pure functions over what is already kept, so they are tes
      - auto-switch (`accounts_moved`) runs, which asks "switch back?" for sessions that were moved off.
 
   This holds even when the reset time didn't move, which is how an early reset looks.
-- **Full.** The windows are filed. An account with no window at 100% is marked stopped as before. Nothing moves to it.
+- **Full.** The windows are filed. A served answer whose windows are at 100% counts as full for moves and reads too: extra usage paid for it. An account with no window at 100% is marked stopped as before. Nothing moves to it.
 - **Refused.** It is marked turned away until the re-check, as before.
 - **Failed.** It is not marked. The backoff grows, and the reason is reported in plain words. An unreadable sign-in says: "Desk couldn't read Work's sign-in just now".
 

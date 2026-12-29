@@ -951,7 +951,7 @@ impl Desk {
             }
             Err(e) => return Err(e),
         };
-        if by == Probing::Move || problem == accounts::SignInProblem::Gone {
+        if by.is_move() || problem == accounts::SignInProblem::Gone {
             self.sign_in_read(id, Some(problem));
         }
         Err(DeskError::Conflict(match problem {
@@ -1742,6 +1742,8 @@ impl Desk {
     /// [`Self::switch_account`]; to a login at its limit too once the person,
     /// warned that it may use extra usage, said yes: nothing is called to
     /// check it, and Desk leaves the session there until the limit resets.
+    /// From an app that can't warn them, a check that serves is enough
+    /// ([`MayCost::OlderApp`]).
     pub(crate) async fn switch_account_as(
         &self,
         id: Uuid,
@@ -2060,10 +2062,13 @@ impl Desk {
             if last.as_ref() == Some(&kept) {
                 return;
             }
-            *last = Some(kept.clone());
+            *last = Some(kept);
         }
-        let store = Arc::clone(&self.0.store);
+        let desk = self.clone();
         tokio::spawn(async move {
+            let _one = desk.0.standing_writes.lock().await;
+            // The newest, whichever change asked for this write.
+            let kept = desk.0.standing_kept.lock().clone();
             let value = match serde_json::to_value(&kept) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2071,7 +2076,7 @@ impl Desk {
                     return;
                 }
             };
-            if let Err(e) = store.put_state(STANDING, &value).await {
+            if let Err(e) = desk.0.store.put_state(STANDING, &value).await {
                 tracing::warn!(error = %format!("{e:#}"), "couldn't keep accounts' standing");
             }
         });
@@ -2127,7 +2132,7 @@ fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
                         && !st.sign_in_problems.contains_key(&a.id)
                         && !Desk::refused_now(st, a.id, now)
                         && !Desk::unchecked_now(st, Some(a.id))
-                        && Desk::full_now(st, Some(a.id)).is_none()
+                        && Desk::standing_of(st, Some(a.id)).held(now).is_none()
                 })
                 .map(|a| Some(a.id))
                 .collect();
@@ -2463,6 +2468,8 @@ impl Desk {
             s.read_at = Some(at);
             Self::wrote_read(&mut st, raw, by);
         }
+        // Kept here: a Desk with no accounts has no moves to keep it after.
+        self.keep_standing();
         let desk = self.clone();
         tokio::spawn(async move { desk.accounts_moved().await });
     }
@@ -2477,8 +2484,10 @@ impl Desk {
         // One at a time: two reports close together never move the same
         // sessions twice.
         let Ok(_one) = self.0.accounts_moving.try_lock() else {
-            // Another is acting on the needs; what changed is kept all the same.
+            // Another is acting on the needs; what changed is kept, and told,
+            // all the same.
             self.keep_standing();
+            self.announce_accounts();
             return;
         };
         let needs = self.account_needs_all();

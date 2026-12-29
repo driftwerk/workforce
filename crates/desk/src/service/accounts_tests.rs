@@ -40,7 +40,8 @@ const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
 /// (and by itself, unless the file `SIGNED_OUT_HERE` names is there: a
 /// computer it was never logged in on; one that says `garbled`, it says
 /// nothing readable; `key`, an API key), counts each look at its own sign-in in `own-reads`,
-/// runs `setup-token` as the real one shows it (its page shortened unless
+/// is served at the limit on extra usage by its own sign-in while a file
+/// `own-extra` is there, runs `setup-token` as the real one shows it (its page shortened unless
 /// asked for whole; with the code `slow` it stops for a while partway
 /// through the token, with `cut` it ends there), and otherwise keeps its
 /// environment and arguments where the test reads them.
@@ -66,6 +67,7 @@ fn claude(dir: &Path) -> PathBuf {
                *) echo '{{\"loggedIn\":false}}' ;;\n\
              esac ;;\n\
              '-p --model') t=$(cat <&3 2>/dev/null); echo \"$t\" >> '{d}/probes'\n\
+               [ -z \"$t\" ] && [ -e '{d}/own-extra' ] && t=extra\n\
                r=$(( $(date +%s) + 7200 )); w=$(( $(date +%s) + 259200 ))\n\
                case \"$t\" in\n\
                  *mute*) ;;\n\
@@ -5604,8 +5606,12 @@ async fn a_switch_never_calls_a_login_at_its_limit_to_check_it() {
         assert_eq!(probes_on(dir.path(), EXTRA), 0);
         assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
         assert!(
-            Desk::unchecked_now(&d.0.state.lock(), Some(extra)),
-            "Desk's own moves try the next login"
+            why.contains("Its plan was last read at "),
+            "when it was heard of: {why}"
+        );
+        assert!(
+            !Desk::unchecked_now(&d.0.state.lock(), Some(extra)),
+            "it was never asked, so nobody says it didn't answer"
         );
     })
     .await;
@@ -5645,14 +5651,17 @@ async fn the_person_warned_moves_a_session_to_a_login_at_its_limit_and_it_stays_
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| r.state = SessionState::Idle);
-        let person = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        // The app moves sessions with the hub's own token, and says the
+        // person's yes as the Desk paired with them.
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
         let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
         let uri = format!("/api/desk/sessions/{}/account", s.id);
-        let asked = serde_json::json!({ "account": extra });
-        let agreed = serde_json::json!({ "account": extra, "mayCost": true });
+        let asked = serde_json::json!({ "account": extra, "warnsOfCost": true });
+        let agreed = serde_json::json!({ "account": extra, "mayCost": true, "warnsOfCost": true });
 
         // Warned first: nothing moves until they say yes.
-        let (code, said) = api(&person, "POST", &uri, Some(asked)).await;
+        let (code, said) = api(&app, "POST", &uri, Some(asked)).await;
         assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
         assert!(
             said["error"]
@@ -5660,12 +5669,15 @@ async fn the_person_warned_moves_a_session_to_a_login_at_its_limit_and_it_stays_
                 .is_some_and(|w| w.contains("may use extra usage, which is charged")),
             "{said}"
         );
-        // Nobody else's yes counts.
-        let (code, said) = api(&other, "POST", &uri, Some(agreed.clone())).await;
-        assert_eq!(code, 403, "{said}");
+        // Nobody else's yes counts, the hub's own token included.
         let all = serde_json::json!({ "from": work, "to": extra, "mayCost": true });
-        let (code, said) = api(&other, "POST", "/api/desk/accounts/switch-all", Some(all)).await;
-        assert_eq!(code, 403, "{said}");
+        for (who, refused) in [(&other, 403), (&app, 401)] {
+            let (code, said) = api(who, "POST", &uri, Some(agreed.clone())).await;
+            assert_eq!(code, refused, "{said}");
+            let switch_all = "/api/desk/accounts/switch-all";
+            let (code, said) = api(who, "POST", switch_all, Some(all.clone())).await;
+            assert_eq!(code, refused, "{said}");
+        }
         assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
 
         let (code, said) = api(&person, "POST", &uri, Some(agreed)).await;
@@ -5794,8 +5806,385 @@ async fn a_move_whose_check_is_served_on_extra_usage_is_refused() {
     .await;
 }
 
+/// Two sessions, idle on the default login of `d`.
+async fn two_idle(d: &Desk, dir: &Path) -> [Uuid; 2] {
+    let mut ids = [Uuid::nil(); 2];
+    for id in &mut ids {
+        *id = d.create(session(dir, None), None).await.unwrap().id;
+        started(dir, *id, 0).await;
+        d.change(*id, |r, _| r.state = SessionState::Idle);
+    }
+    ids
+}
+
+/// The login session `id` is on.
+fn login_of(d: &Desk, id: Uuid) -> Option<Uuid> {
+    d.view(id).unwrap().account.map(|a| a.id)
+}
+
 #[tokio::test]
-async fn a_stop_with_no_reset_said_is_read_again_only_on_the_persons_yes() {
+async fn desks_own_move_whose_check_is_served_on_extra_usage_goes_to_the_next_login() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        assert!(d.auto_switch());
+        paste(&d, "Work", GOOD, true).await;
+        // Never read, so it is the first tried.
+        paste(&d, "Extra", EXTRA, false).await;
+        let spare = paste(&d, "Spare", OTHER, false).await;
+        let [a, b] = two_idle(&d, dir.path()).await;
+        stops_on_its_limit(&d, a);
+        for id in [a, b] {
+            let (env, _) = started(dir.path(), id, 1).await;
+            assert_eq!(env["TOKEN_ON_FD"], OTHER, "never on extra usage");
+            assert_eq!(login_of(&d, id), Some(spare));
+        }
+        assert_eq!(probes_on(dir.path(), EXTRA), 1, "checked the once");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_older_apps_move_by_hand_is_checked_once_and_desks_own_never_follow_it() {
+    use crate::crew::By;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let spare = paste(&d, "Spare", OTHER, false).await;
+        reports(&d, extra, 100.0, 50.0);
+        let moved = two_idle(&d, dir.path()).await;
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
+        let uri = "/api/desk/accounts/switch-all";
+        let older = serde_json::json!({ "from": work, "to": extra });
+        let warns = serde_json::json!({ "from": work, "to": extra, "warnsOfCost": true });
+        // One that can show the warning has it to show, and nobody else gets
+        // the older app's move by leaving that out.
+        for (who, body) in [(&app, &warns), (&other, &older), (&other, &warns)] {
+            let (code, said) = api(who, "POST", uri, Some(body.clone())).await;
+            assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+        }
+        assert_eq!(probes_on(dir.path(), EXTRA), 0);
+
+        let (code, said) = api(&app, "POST", uri, Some(older)).await;
+        assert_eq!(code, 200, "{said}");
+        for id in moved {
+            let (env, _) = started(dir.path(), id, 1).await;
+            assert_eq!(env["TOKEN_ON_FD"], EXTRA);
+        }
+        assert_eq!(probes_on(dir.path(), EXTRA), 1, "one check for them all");
+
+        // That check served moments ago, and still no move but the
+        // person's goes there: not a boss's, nor Desk's own.
+        let [a, b] = two_idle(&d, dir.path()).await;
+        for by in [By::manager("boss", "Boss", "it serves"), By::desk("a move")] {
+            let one = d.switch_account(a, Some(extra), Some(by)).await;
+            assert!(matches!(one, Err(DeskError::AtLimit(_))), "{one:?}");
+        }
+        d.set_auto_switch(true).await.unwrap();
+        stops_on_its_limit(&d, a);
+        for id in [a, b] {
+            let (env, _) = started(dir.path(), id, 1).await;
+            assert_eq!(env["TOKEN_ON_FD"], OTHER);
+            assert_eq!(login_of(&d, id), Some(spare));
+        }
+        assert_eq!(probes_on(dir.path(), EXTRA), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_older_app_moves_one_session_as_before_and_others_still_move_where_there_is_room() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let full = paste(&d, "Full", FULL_READ, false).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let spare = paste(&d, "Spare", OTHER, false).await;
+        reports(&d, full, 100.0, 50.0);
+        reports(&d, extra, 100.0, 50.0);
+        let [a, b] = two_idle(&d, dir.path()).await;
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
+        let uri = |id: Uuid| format!("/api/desk/sessions/{id}/account");
+        // Refused by its provider, extra usage being off: in the words an
+        // older app shows, with no code it doesn't know.
+        let to = serde_json::json!({ "account": full });
+        let (code, said) = api(&app, "POST", &uri(a), Some(to)).await;
+        assert_eq!(
+            (code, &said["error"]),
+            (
+                409,
+                &"Full is at its plan's limit too: nothing was moved to it".into()
+            )
+        );
+        assert!(said.get("code").is_none(), "{said}");
+        let to = serde_json::json!({ "account": extra });
+        let (code, said) = api(&app, "POST", &uri(a), Some(to)).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(started(dir.path(), a, 1).await.0["TOKEN_ON_FD"], EXTRA);
+        assert_eq!(probes_on(dir.path(), EXTRA), 1);
+        // Who isn't the person moves to a login with room as ever.
+        let to = serde_json::json!({ "account": spare });
+        let (code, said) = api(&other, "POST", &uri(b), Some(to)).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(started(dir.path(), b, 1).await.0["TOKEN_ON_FD"], OTHER);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_persons_yes_moves_every_session_and_calls_nothing() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        // Between hour 5 and day 7 of a stop that said no reset.
+        stopped_with_no_reset_said(&d, extra);
+        let ids = two_idle(&d, dir.path()).await;
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let agreed = serde_json::json!({ "from": work, "to": extra, "mayCost": true });
+        let uri = "/api/desk/accounts/switch-all";
+        let (code, said) = api(&person, "POST", uri, Some(agreed)).await;
+        assert_eq!(code, 200, "{said}");
+        for id in ids {
+            assert_eq!(started(dir.path(), id, 1).await.0["TOKEN_ON_FD"], EXTRA);
+            let st = d.0.state.lock();
+            assert!(Desk::kept_at_limit(&st, id, chrono::Utc::now()));
+        }
+        assert_eq!(probes_on(dir.path(), EXTRA), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_login_turned_away_is_never_said_to_be_replaced_by_one_at_its_limit() {
+    use crate::engine_accounts::AccountNeed;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let recheck = chrono::Utc::now() + chrono::Duration::hours(1);
+        d.hub_refused(work, "its organisation turned it off", recheck, true);
+        let using = |d: &Desk| {
+            d.account_needs().into_iter().find_map(|n| match n {
+                AccountNeed::Refused { using, .. } => Some(using.and_then(|u| u.id)),
+                _ => None,
+            })
+        };
+        assert_eq!(using(&d), Some(Some(extra)));
+        reports(&d, extra, 100.0, 50.0);
+        assert_eq!(using(&d), Some(None));
+    })
+    .await;
+}
+
+/// Keeps sign-ins as [`MemoryKeys`] does, and does `then` once, while the
+/// next one is being read.
+#[derive(Default)]
+struct SlowKeys {
+    keys: MemoryKeys,
+    then: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Keys for SlowKeys {
+    fn get(&self, account: Uuid) -> eyre::Result<Option<crate::engine_accounts::AccountToken>> {
+        let then = self.then.lock().take();
+        if let Some(then) = then {
+            then();
+        }
+        self.keys.get(account)
+    }
+    fn set(&self, account: Uuid, token: &crate::engine_accounts::AccountToken) -> eyre::Result<()> {
+        self.keys.set(account, token)
+    }
+    fn delete(&self, account: Uuid) -> eyre::Result<()> {
+        self.keys.delete(account)
+    }
+    fn has(&self, account: Uuid) -> eyre::Result<bool> {
+        self.keys.has(account)
+    }
+    fn name(&self) -> &'static str {
+        self.keys.name()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_heard_while_a_sign_in_is_read_ends_the_check() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(SlowKeys::default());
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = Some(keys.clone());
+        let (d, _) = reading_desk(pool, o).await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let heard = d.clone();
+        *keys.then.lock() = Some(Box::new(move || stopped_with_no_reset_said(&heard, extra)));
+        let moved = d.switch_account(a, Some(extra), None).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert!(keys.then.lock().is_none(), "its sign-in was being read");
+        assert_eq!(probes_on(dir.path(), EXTRA), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_served_that_says_no_windows_ends_no_limit() {
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        stopped_with_no_reset_said(&d, work);
+        let read = d.check_anyway(Some(work)).await.unwrap();
+        assert_eq!(read.state, CheckState::Full, "{read:?}");
+        assert!(read.ask_anyway.is_some(), "{read:?}");
+        assert_eq!(probes_on(dir.path(), GOOD), 1);
+        d.0.state.lock().usage_tries.clear();
+        let checks = d.check_usage(None).await;
+        assert_eq!(checked(&checks, "Work").state, CheckState::Full);
+        assert_eq!(probes_on(dir.path(), GOOD), 1, "extra usage may have paid");
+    })
+    .await;
+}
+
+/// A Desk keeping readings, on a computer whose Claude Code is signed in
+/// (kim@example.com) and served at its limit on extra usage, and that keeps
+/// accounts in `keys` when given.
+async fn own_on_extra_usage(
+    pool: workforce_postgres::PostgresPool,
+    dir: &Path,
+    keys: Option<Arc<dyn Keys>>,
+) -> Desk {
+    let mut o = signed_out_options(dir, Arc::new(MemoryKeys::default()));
+    o.account_keys = keys;
+    std::fs::write(dir.join("signed-out"), "gmail").unwrap();
+    std::fs::write(dir.join("own-extra"), "").unwrap();
+    let (d, _) = reading_desk(pool, o).await;
+    d.read_engine_now(Engine::Claude).await;
+    d
+}
+
+/// How many calls were made on the CLI's own sign-in to read or check it.
+fn probes_on_own(dir: &Path) -> usize {
+    probes_on(dir, "")
+}
+
+#[tokio::test]
+async fn this_computers_sign_in_at_its_limit_is_never_called_nor_said_not_to_answer() {
+    use crate::engine_accounts::OWN_SIGN_IN;
+    use crate::usage::CheckState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = own_on_extra_usage(pool, dir.path(), Some(Arc::new(MemoryKeys::default()))).await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        // Never read: its one read shows the limit.
+        let checks = d.check_usage(None).await;
+        assert_eq!(checked(&checks, OWN_SIGN_IN).state, CheckState::Full);
+        assert_eq!(probes_on_own(dir.path()), 1);
+        let DeskError::AtLimit(why) = d.switch_account(a, None, None).await.unwrap_err() else {
+            panic!("moved onto a sign-in at its limit");
+        };
+        assert!(
+            why.starts_with("This computer's sign-in is at its 5-hour limit until "),
+            "{why}"
+        );
+        assert_eq!(login_of(&d, a), Some(work));
+        assert!(!Desk::unchecked_now(&d.0.state.lock(), None));
+        d.0.state.lock().usage_tries.clear();
+        for s in d.0.state.lock().own_standing.values_mut() {
+            s.read_at = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+        }
+        let checks = d.check_usage(None).await;
+        let c = checked(&checks, OWN_SIGN_IN);
+        assert!(c.said.contains("Desk didn't check it now"), "{}", c.said);
+        assert_eq!(probes_on_own(dir.path()), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_limit_read_outlives_a_restart_on_a_desk_that_keeps_no_accounts() {
+    use super::accounts::{KeptStanding, STANDING};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = own_on_extra_usage(pool.clone(), dir.path(), None).await;
+        d.check_usage(None).await;
+        assert_eq!(probes_on_own(dir.path()), 1);
+        // Written by the read itself: nothing else here would.
+        let mut written = false;
+        for _ in 0..200 {
+            let kept = d.0.store.state(STANDING).await.unwrap();
+            written = kept.is_some_and(|e| {
+                serde_json::from_value::<KeptStanding>(e.value)
+                    .unwrap()
+                    .own
+                    .values()
+                    .any(|s| s.read_at.is_some())
+            });
+            if written {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(written, "the reading was kept");
+        drop(d);
+
+        let back = own_on_extra_usage(pool, dir.path(), None).await;
+        {
+            let mut st = back.0.state.lock();
+            for s in st.own_standing.values_mut() {
+                s.read_at = s.read_at.map(|t| t - chrono::Duration::hours(1));
+            }
+            assert!(Desk::standing_of(&st, None)
+                .at_limit(chrono::Utc::now())
+                .is_some());
+        }
+        back.check_usage(None).await;
+        assert_eq!(probes_on_own(dir.path()), 1, "never read again");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_login_at_its_limit_is_read_again_only_on_the_persons_yes() {
     use crate::usage::CheckState;
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -5816,12 +6205,22 @@ async fn a_stop_with_no_reset_said_is_read_again_only_on_the_persons_yes() {
         );
         assert_eq!(probes_on(dir.path(), USAGE), 0);
 
-        let person = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        assert!(
+            c.said.contains("It stopped on a limit at ")
+                && c.said.ends_with("Its plan was never read"),
+            "{}",
+            c.said
+        );
+
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
         let other = crate::api::sessions_router(d.clone(), crate::testing::not_holder());
         let uri = "/api/desk/accounts/check";
         let agreed = serde_json::json!({ "account": work, "mayCost": true });
-        let (code, said) = api(&other, "POST", uri, Some(agreed.clone())).await;
-        assert_eq!(code, 403, "{said}");
+        for (who, refused) in [(&other, 403), (&app, 401)] {
+            let (code, said) = api(who, "POST", uri, Some(agreed.clone())).await;
+            assert_eq!(code, refused, "{said}");
+        }
         let unsaid = serde_json::json!({ "account": work });
         let (code, said) = api(&person, "POST", uri, Some(unsaid)).await;
         assert_eq!(code, 400, "{said}");
@@ -5832,19 +6231,23 @@ async fn a_stop_with_no_reset_said_is_read_again_only_on_the_persons_yes() {
         assert_eq!(probes_on(dir.path(), USAGE), 1);
         assert_eq!(work_standing(&d, work).at_limit(chrono::Utc::now()), None);
 
-        // A reset that is known is waited for, whatever they say.
+        // So is one whose reset is known: its provider may have reset it
+        // early, or its plan have grown.
         reports(&d, work, 100.0, 40.0);
         let checks = d.check_usage(None).await;
-        assert!(checked(&checks, "Work").ask_anyway.is_none(), "{checks:?}");
-        let (code, said) = api(&person, "POST", uri, Some(agreed)).await;
-        assert_eq!(code, 409, "{said}");
+        assert!(checked(&checks, "Work").until.is_some(), "{checks:?}");
+        assert!(checked(&checks, "Work").ask_anyway.is_some(), "{checks:?}");
         assert_eq!(probes_on(dir.path(), USAGE), 1);
+        let (code, said) = api(&person, "POST", uri, Some(agreed)).await;
+        assert_eq!((code, &said["state"]), (200, &"room".into()), "{said}");
+        assert!(said.get("askAnyway").is_none(), "{said}");
+        assert_eq!(probes_on(dir.path(), USAGE), 2, "one read for each yes");
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_reading_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hubs_pool() {
+async fn a_read_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the_hubs_pool() {
     use crate::usage::CheckState;
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -5864,13 +6267,12 @@ async fn a_reading_with_room_ends_a_stop_whose_reset_never_moved_here_and_in_the
         );
         d.check_usage(None).await;
         assert_eq!(probes_on(dir.path(), USAGE), 0, "stopped: never called");
-        reports(&d, work, 12.0, 40.0);
-        let checks = d.check_usage(None).await;
-        let c = checked(&checks, "Work");
+        // Read as the person asked, which may be charged.
+        let c = d.check_anyway(Some(work)).await.unwrap();
         assert_eq!(
             (c.state, c.said.as_str()),
             (CheckState::Room, "Work has room: 5-hour 12%, weekly 40%"),
-            "{checks:?}"
+            "{c:?}"
         );
         let (_, full_until, cleared) = d.pool_accounts()[0];
         assert_eq!(full_until, None, "the hub's pool takes it again");
@@ -5994,9 +6396,9 @@ async fn desk_reads_a_login_once_signed_in_and_not_again_until_its_cadence() {
 }
 
 /// Work stopped on its weekly limit for `stopped_for`, its sessions moved to
-/// Personal: a reading of Work with room asks to switch back, once, told to
-/// every Desk.
-async fn a_reading_with_room_asks_to_switch_back(stopped_for: chrono::Duration) {
+/// Personal: a read of Work with room, as the person asked for, asks to switch
+/// back, once, told to every Desk.
+async fn a_read_with_room_asks_to_switch_back(stopped_for: chrono::Duration) {
     use crate::engine_accounts::AccountNeed;
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -6030,7 +6432,8 @@ async fn a_reading_with_room_asks_to_switch_back(stopped_for: chrono::Duration) 
         }
         assert!(d.account_needs().is_empty(), "{:?}", d.account_needs());
         let mut told = d.events();
-        reports(&d, work, 12.0, 40.0);
+        let read = d.check_anyway(Some(work)).await.unwrap();
+        assert_eq!(read.state, crate::usage::CheckState::Room, "{read:?}");
         let asked = |needs: &[AccountNeed]| {
             needs
                 .iter()
@@ -6057,13 +6460,13 @@ async fn a_reading_with_room_asks_to_switch_back(stopped_for: chrono::Duration) 
 }
 
 #[tokio::test]
-async fn a_reading_with_room_whose_reset_never_moved_asks_to_switch_back() {
-    a_reading_with_room_asks_to_switch_back(chrono::Duration::days(5)).await;
+async fn a_read_with_room_whose_reset_never_moved_asks_to_switch_back() {
+    a_read_with_room_asks_to_switch_back(chrono::Duration::days(5)).await;
 }
 
 #[tokio::test]
-async fn a_reading_with_its_window_begun_again_asks_to_switch_back() {
-    a_reading_with_room_asks_to_switch_back(chrono::Duration::days(2)).await;
+async fn a_read_with_its_window_begun_again_asks_to_switch_back() {
+    a_read_with_room_asks_to_switch_back(chrono::Duration::days(2)).await;
 }
 
 #[tokio::test]

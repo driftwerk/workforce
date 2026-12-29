@@ -767,6 +767,7 @@ impl Standing {
         if other.hit_at > self.hit_at {
             self.hit_at = other.hit_at;
             self.hit_until = other.hit_until;
+            self.hit_window = other.hit_window;
         }
         if other.read_at > self.read_at && !other.windows.is_empty() {
             self.read_at = other.read_at;
@@ -951,7 +952,7 @@ impl Standing {
                 resets_at: w
                     .resets_at
                     .or_else(|| self.read_at.map(|read| latest(read, w.minutes))),
-                ..w.clone()
+                ..*w
             })
             .collect();
         // Served, and read with room in every plan window, since the stop.
@@ -984,6 +985,13 @@ impl Standing {
             until: full.until.filter(said),
             ..full
         })
+    }
+
+    /// The limit that keeps sessions from being moved to the account `now`:
+    /// full ([`Self::full_by`]), or maybe still at its limit
+    /// ([`Self::at_limit`]), so that Desk never offers a move it refuses.
+    pub fn held(&self, now: DateTime<Utc>) -> Option<Full> {
+        self.full_by(now).or_else(|| self.at_limit(now))
     }
 }
 
@@ -1336,6 +1344,7 @@ pub fn needs(
         return Vec::new();
     }
     let full = |id: &Option<Uuid>| standing.get(id).and_then(|s| s.full(now));
+    let held = |id: &Option<Uuid>| standing.get(id).and_then(|s| s.held(now));
     let mut out = Vec::new();
     for from in &sides {
         let Some(resets_at) = full(from) else {
@@ -1347,7 +1356,7 @@ pub fn needs(
         }
         let room: Vec<Option<Uuid>> = sides
             .iter()
-            .filter(|to| *to != from && full(to).is_none() && takes(to))
+            .filter(|to| *to != from && held(to).is_none() && takes(to))
             .copied()
             .collect();
         match with_headroom(&room, used) {
@@ -1366,7 +1375,7 @@ pub fn needs(
                         engine,
                         resets: sides
                             .iter()
-                            .map(|s| (Side::of(accounts, *s), full(s).flatten()))
+                            .map(|s| (Side::of(accounts, *s), held(s).and_then(|f| f.until)))
                             .collect(),
                     });
                 }
@@ -1376,7 +1385,7 @@ pub fn needs(
     for m in moved_off.iter().filter(|m| m.engine == engine) {
         // Only once it has truly reset: never on another account's room.
         let reset = standing.get(&m.from).is_none_or(|s| s.reset_confirmed(now));
-        let back = reset && sides.contains(&m.from) && takes(&m.from);
+        let back = reset && held(&m.from).is_none() && sides.contains(&m.from) && takes(&m.from);
         let sessions = on.get(&m.to).cloned().unwrap_or_default();
         let id = format!("reset:{}:{}", side_key(m.from), side_key(m.to));
         if back && !sessions.is_empty() && !out.iter().any(|n| n.id() == id) {
@@ -1652,6 +1661,84 @@ mod tests {
         );
         assert_eq!(until.at_limit(now + mins(3_002)), None, "its reset passed");
         assert_eq!(Standing::default().at_limit(now), None, "nothing known");
+    }
+
+    #[test]
+    fn a_stop_learnt_with_another_standing_keeps_the_window_it_was_on() {
+        let now = Utc::now();
+        let stop = Standing {
+            hit_at: Some(now - chrono::Duration::hours(6)),
+            hit_window: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(stop.at_limit(now), None, "its five hours have gone by");
+        let merged = Standing::default().merged(&stop);
+        assert_eq!(merged.hit_window, Some(300));
+        assert_eq!(merged.at_limit(now), None);
+    }
+
+    #[test]
+    fn no_move_is_offered_to_a_login_that_may_be_at_its_limit() {
+        use std::collections::HashMap;
+        let now = Utc::now();
+        let account = |name: &str, is_default| Account {
+            id: Uuid::new_v4(),
+            engine: Engine::Claude,
+            name: name.into(),
+            is_default,
+            created_at: now,
+        };
+        let (work, spare) = (account("Work", true), account("Spare", false));
+        let usable: std::collections::HashSet<Uuid> = [work.id, spare.id].into();
+        let stopped = |ago: chrono::Duration, until: Option<DateTime<Utc>>| Standing {
+            hit_at: Some(now - ago),
+            hit_until: until,
+            ..Default::default()
+        };
+        let asked = |spare_stands: Standing, on: Option<Uuid>, moved_off: &[MovedOff]| {
+            let mut standing = HashMap::from([(Some(spare.id), spare_stands)]);
+            if on == Some(work.id) {
+                let soon = now + chrono::Duration::hours(1);
+                standing.insert(
+                    Some(work.id),
+                    stopped(chrono::Duration::hours(1), Some(soon)),
+                );
+            }
+            needs(
+                Engine::Claude,
+                &[work.clone(), spare.clone()],
+                &standing,
+                &HashMap::from([(on, vec![Uuid::new_v4()])]),
+                moved_off,
+                false,
+                true,
+                &usable,
+                &Default::default(),
+                now,
+            )
+        };
+        let hour = chrono::Duration::hours(1);
+        let reset_ago = |secs| stopped(hour, Some(now - chrono::Duration::seconds(secs)));
+        // Hour 6 of a stop that said no reset, and the minute after one said.
+        for held in [stopped(hour * 6, None), reset_ago(30)] {
+            assert_eq!(held.full_by(now), None);
+            let n = asked(held, Some(work.id), &[]);
+            assert!(matches!(&n[..], [AccountNeed::AllFull { .. }]), "{n:?}");
+        }
+        let n = asked(reset_ago(61), Some(work.id), &[]);
+        assert!(
+            matches!(&n[..], [AccountNeed::Limit { to, .. }] if to.id == Some(spare.id)),
+            "{n:?}"
+        );
+        // Nor back to one, until that minute has gone by.
+        let moved = [MovedOff {
+            engine: Engine::Claude,
+            from: Some(spare.id),
+            to: None,
+        }];
+        assert!(asked(reset_ago(30), None, &moved).is_empty());
+        let n = asked(reset_ago(61), None, &moved);
+        assert!(matches!(&n[..], [AccountNeed::Reset { .. }]), "{n:?}");
     }
 
     #[test]

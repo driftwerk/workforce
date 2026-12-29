@@ -1706,6 +1706,16 @@ mod tests {
         }));
         let desk = bearer(&token);
         assert_eq!(auth.authorize_desk(&desk).await, Ok(holder.id.to_string()));
+        // It is the holder's, and no administrator: what it alone may say yes
+        // to is never asked of an administrator first.
+        assert_eq!(
+            auth.authorize_holder(&desk, None).await,
+            Ok(Some(holder.id.to_string()))
+        );
+        assert_eq!(
+            auth.authorize(&desk, None).await,
+            Err(StatusCode::FORBIDDEN)
+        );
         let unknown = Err(StatusCode::SERVICE_UNAVAILABLE);
         by_id.store(1, Ordering::SeqCst);
         assert_eq!(auth.authorize_desk(&desk).await, unknown);

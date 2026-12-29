@@ -269,19 +269,30 @@ const ONLY_YOU_SIGN_IN: &str = "Only the person whose Desk this is signs its eng
 /// What may use extra usage is the hub holder's alone to say yes to.
 const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to extra usage.";
 
-/// The person's yes to extra usage, when the request says so: taken only
-/// from the hub's holder, never an agent, a session or the hub's own token.
+/// What a move by hand may cost, once whoever asks may ask it. The person's
+/// yes to extra usage (`said_yes`) is taken only from the hub's holder, by
+/// their own sign-in or the Desk paired with it. An app that says it can show
+/// the warning (`warns`) has it to show first. One that says neither is an
+/// older app, which moves sessions with the hub's own token: its move is
+/// made as it was before the warning, and no one else's is.
 async fn may_cost(
     s: &ApiState,
     h: &HeaderMap,
     q: &TokenQuery,
-    yes: bool,
+    said_yes: bool,
+    warns: bool,
 ) -> Result<MayCost, Response> {
-    if !yes {
-        return Ok(MayCost::No);
+    if said_yes {
+        holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await?;
+        return Ok(MayCost::PersonSaidYes);
     }
-    holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await?;
-    Ok(MayCost::PersonSaidYes)
+    guard(&*s.auth, h, q).await?;
+    let theirs = !warns
+        && (s.auth.is_hub_token(h) || holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await.is_ok());
+    Ok(match theirs {
+        true => MayCost::OlderApp,
+        false => MayCost::No,
+    })
 }
 
 macro_rules! holder_only {
@@ -788,6 +799,9 @@ struct SwitchAllBody {
     /// The person was warned that it may use extra usage, and said yes.
     #[serde(default)]
     may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
 }
 
 fn claude() -> crate::engine::Engine {
@@ -801,8 +815,7 @@ async fn switch_all(
     Query(q): Q,
     Json(b): Json<SwitchAllBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    let may = match may_cost(&s, &h, &q, b.may_cost).await {
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
         Ok(may) => may,
         Err(refused) => return refused,
     };
@@ -919,11 +932,14 @@ struct SwitchBody {
     /// The person was warned that it may use extra usage, and said yes.
     #[serde(default)]
     may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
 }
 
-/// Reads one Claude login that stopped on a limit with no reset said, once
-/// the person, warned that the read may use extra usage, says yes
-/// (`mayCost`): Check now's `askAnyway`.
+/// Reads one Claude login at its limit, once, when the person, warned that
+/// the read may be charged as extra usage, says yes (`mayCost`): Check now's
+/// `askAnyway`.
 async fn check_anyway(
     State(s): S,
     h: HeaderMap,
@@ -953,8 +969,7 @@ async fn switch_account(
     Path(id): Path<Uuid>,
     Json(b): Json<SwitchBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    let may = match may_cost(&s, &h, &q, b.may_cost).await {
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
         Ok(may) => may,
         Err(refused) => return refused,
     };

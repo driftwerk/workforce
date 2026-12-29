@@ -323,12 +323,16 @@ pub enum DeskError {
     Internal(#[from] eyre::Report),
 }
 
-/// Whether what is asked for may use extra usage, which is charged. Only the
-/// person's own yes, given once warned, makes it so: what Desk, an agent or
-/// a boss asks for never does.
+/// Whether what is asked for may use extra usage, which is charged. Only a
+/// move by hand makes it so: what Desk, an agent or a boss asks for never
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MayCost {
     No,
+    /// A move by hand from an app that can't show the warning: checked with
+    /// one call, as it was before the warning, whatever the login's limit.
+    OlderApp,
+    /// The person's own yes, given once warned.
     PersonSaidYes,
 }
 
@@ -1474,6 +1478,8 @@ struct Inner {
     usage_kick: tokio::sync::Notify,
     /// The accounts' standing as last written ([`accounts::STANDING`]).
     standing_kept: Mutex<Option<accounts::KeptStanding>>,
+    /// Held over each write of it, so an older one never lands last.
+    standing_writes: tokio::sync::Mutex<()>,
     /// The budgets and every subject's breaker.
     breakers: Mutex<breaker::BreakerRun>,
     /// Reads the local agents' spend for budgets: the hub's telemetry.
@@ -2348,6 +2354,7 @@ impl Desk {
             usage_reads: tokio::sync::Mutex::new(()),
             usage_kick: tokio::sync::Notify::new(),
             standing_kept: Mutex::new(Some(kept_standing.clone())),
+            standing_writes: tokio::sync::Mutex::new(()),
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
