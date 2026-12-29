@@ -637,6 +637,8 @@ async fn pruning_merging_and_forgetting_outlast_the_statement_limit() {
             let count = "SELECT count(*) FROM notices WHERE owner = 'new'";
             assert!(conn.query_one(count, &[]).await.is_err(), "slow enough");
             assert_eq!(store.held("new").await.unwrap(), 1);
+            let people = store.people().await.unwrap();
+            assert_eq!(people, [("new".to_string(), 1)]);
             conn.batch_execute(
                 "DROP VIEW notices.notices; ALTER TABLE notices.kept RENAME TO notices",
             )

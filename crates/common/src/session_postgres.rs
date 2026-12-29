@@ -1379,6 +1379,14 @@ impl SessionStore for PostgresSessionStore {
         self.owned(owner, None, limit)
     }
 
+    fn all_for_owner(&self, owner: &str, limit: usize) -> Result<Vec<Session>> {
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope_whole(&mut conn).await?;
+            self.owned_in(scoped, owner, None, limit).await
+        })
+    }
+
     fn list_for_owner_on(&self, owner: &str, channel: &str, limit: usize) -> Result<Vec<Session>> {
         self.owned(owner, Some(channel), limit)
     }
@@ -1518,7 +1526,7 @@ impl SessionStore for PostgresSessionStore {
     fn owners(&self) -> Result<std::collections::BTreeMap<String, usize>> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
-            let scoped = self.scope(&mut conn).await?;
+            let scoped = self.scope_whole(&mut conn).await?;
             let rows = scoped
                 .query(
                     "SELECT owner, COUNT(*) FROM sessions
@@ -2857,27 +2865,36 @@ impl PostgresSessionStore {
     /// `owner`'s sessions, newest-updated first, at most `limit`: those on
     /// `channel` or a channel under it alone, when it is named.
     fn owned(&self, owner: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Session>> {
-        let owner = owner.to_string();
-        let channel = channel.map(str::to_string);
-        let limit = limit as i64;
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
-            let rows = scoped
-                .query(
-                    &format!(
-                        "SELECT {SHELL_COLUMNS} FROM sessions
-                         WHERE agent_id = $1 AND owner = $2 AND tenant_id = $4
-                           AND ($5::text IS NULL OR channel = $5
-                                OR starts_with(channel, $5 || ':'))
-                         ORDER BY updated_at DESC LIMIT $3"
-                    ),
-                    &[&self.agent_id, &owner, &limit, &self.tenant_id(), &channel],
-                )
-                .await?;
-            scoped.finish().await?;
-            rows.iter().map(row_to_shell).collect()
+            self.owned_in(scoped, owner, channel, limit).await
         })
+    }
+
+    /// [`Self::owned`], read in `scoped`.
+    async fn owned_in(
+        &self,
+        scoped: Scoped<'_>,
+        owner: &str,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Session>> {
+        let limit = limit as i64;
+        let rows = scoped
+            .query(
+                &format!(
+                    "SELECT {SHELL_COLUMNS} FROM sessions
+                     WHERE agent_id = $1 AND owner = $2 AND tenant_id = $4
+                       AND ($5::text IS NULL OR channel = $5
+                            OR starts_with(channel, $5 || ':'))
+                     ORDER BY updated_at DESC LIMIT $3"
+                ),
+                &[&self.agent_id, &owner, &limit, &self.tenant_id(), &channel],
+            )
+            .await?;
+        scoped.finish().await?;
+        rows.iter().map(row_to_shell).collect()
     }
 
     /// `session` saved, keeping its metadata keys `owned`, waiting `within`
@@ -3634,6 +3651,48 @@ pub(crate) mod tests {
             assert_eq!(again, 0);
             assert!(PostgresSessionStore::forget_agent(&pool, "").await.is_err());
         })
+        .await;
+    }
+
+    /// DW-1311: finding whose sessions there are, and all of one person's to
+    /// merge or delete, outlasts a serving pool's statement limit, which any
+    /// other listing is still held to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finding_a_persons_sessions_outlasts_the_statement_limit() {
+        let limit = Duration::from_millis(500);
+        with_test_pool(
+            |config| {
+                let mut config = config.clone();
+                config.pool_size = 2;
+                PostgresSessionStore::build_pool_within(&config, limit)
+            },
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool.clone(), "desk")
+                    .await
+                    .unwrap();
+                let session = store.get_or_create("cli", "ada", "desk").unwrap();
+                let slow = "ALTER TABLE sessions.sessions RENAME TO kept; \
+                     CREATE VIEW sessions.sessions AS \
+                     WITH slow AS MATERIALIZED (SELECT pg_sleep(1)) \
+                     SELECT k.* FROM sessions.kept k, slow";
+                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
+
+                let cut = store
+                    .list_for_owner("ada", 10)
+                    .expect_err("a listing a turn makes is held to the limit");
+                assert!(workforce_postgres::passes(&cut), "{cut:#}");
+                let all = store.all_for_owner("ada", 10).unwrap();
+                assert_eq!(all.len(), 1);
+                assert_eq!(all[0].id, session.id);
+                assert_eq!(store.owners().unwrap().get("ada"), Some(&1));
+
+                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                for c in [&c1, &c2] {
+                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                    assert_eq!(row.get::<_, &str>(0), "500ms");
+                }
+            },
+        )
         .await;
     }
 

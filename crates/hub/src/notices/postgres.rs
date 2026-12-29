@@ -598,17 +598,18 @@ impl NoticeStore for PostgresNotices {
     }
 
     async fn people(&self) -> Result<Vec<(String, u64)>> {
-        self.pool
-            .get()
-            .await?
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let rows = tx
             .query(
                 "SELECT owner, count(*) FROM (SELECT owner FROM notices \
                    UNION ALL SELECT owner FROM notice_prefs \
                    UNION ALL SELECT owner FROM promises) held GROUP BY owner",
                 &[],
             )
-            .await?
-            .iter()
+            .await?;
+        rows.iter()
             .map(|row| {
                 let held: i64 = row.get(1);
                 Ok((row.get(0), u64::try_from(held).unwrap_or_default()))

@@ -204,7 +204,7 @@ export default function OrphansPage() {
               ))}
             </div>
           )}
-          {scan.data.orphans.length === 0 && (
+          {scan.data.complete && scan.data.orphans.length === 0 && (
             <p className="text-sm text-muted-foreground">Nothing is held for a missing identity.</p>
           )}
           {scan.data.orphans.map((orphan) => (

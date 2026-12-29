@@ -980,9 +980,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A plan write given up while it waits for another hub's leaves no
-    /// connection of the pool inside its transaction, where what the next
-    /// borrower wrote would be answered as done and never be committed.
     /// DW-1311: deleting a board with its tickets, or a room with its
     /// messages, outlasts the statement limit its pool sets, which holds
     /// again after.
@@ -1006,6 +1003,9 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// A plan write given up while it waits for another hub's leaves no
+    /// connection of the pool inside its transaction, where what the next
+    /// borrower wrote would be answered as done and never be committed.
     #[tokio::test]
     async fn plan_writes_given_up_while_they_wait_lose_no_later_write() {
         let config = std::sync::Arc::new(std::sync::OnceLock::new());

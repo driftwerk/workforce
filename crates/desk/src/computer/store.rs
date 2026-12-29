@@ -659,11 +659,13 @@ impl DeskStore {
         self.access_changed();
         let tx = client.transaction().await?;
         tx.batch_execute(workforce_postgres::UNLIMITED).await?;
-        let grants = tx
-            .execute("DELETE FROM access_grants WHERE person = $1", &[&person])
-            .await?;
+        // Activity first, as the prune: in the other order the two could each
+        // hold rows the other waits for.
         let activity = tx
             .execute("DELETE FROM access_activity WHERE person = $1", &[&person])
+            .await?;
+        let grants = tx
+            .execute("DELETE FROM access_grants WHERE person = $1", &[&person])
             .await?;
         let erased = tx.commit().await;
         // Whoever read the grants meanwhile read them as they were.
