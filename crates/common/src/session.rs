@@ -3667,7 +3667,7 @@ fn take_local_pass(metadata: &mut serde_json::Value, passes: u32, me: &str) -> b
 }
 
 /// Asserts `key` is one only the store writes ([`STORE_OWNED`]).
-pub(crate) fn store_owns(key: &str) {
+pub(crate) fn assert_store_owned(key: &str) {
     debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
 }
 
@@ -3675,7 +3675,7 @@ pub(crate) fn store_owns(key: &str) {
 /// [`SessionStore::claim_store_owned`] does in a store no other process
 /// shares: a taker other than this process is one before a restart.
 fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> Option<serde_json::Value> {
-    store_owns(key);
+    assert_store_owned(key);
     let held = metadata.get(key).filter(|held| held.is_object());
     let free = held.is_none_or(|held| {
         held.get("taker").is_some()
@@ -3685,16 +3685,17 @@ fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> Option<
                 .and_then(|at| at.parse::<DateTime<Utc>>().ok())
                 .is_some_and(|at| at <= Utc::now())
     });
-    free.then(|| {
+    let claim = free.then(|| {
         let mut claim = held.cloned().unwrap_or_else(|| serde_json::json!({}));
         claim["taker"] = serde_json::json!(me);
-        apply_metadata_patch(
-            metadata,
-            serde_json::Map::from_iter([(key.to_string(), claim.clone())]),
-            &[],
-        );
         claim
-    })
+    })?;
+    apply_metadata_patch(
+        metadata,
+        serde_json::Map::from_iter([(key.to_string(), claim.clone())]),
+        &[],
+    );
+    Some(claim)
 }
 
 /// Settle `me`'s claim on `key` of `metadata` as `value`, or give it up
@@ -3705,7 +3706,7 @@ fn settle_local(
     me: &str,
     value: Option<serde_json::Value>,
 ) -> bool {
-    store_owns(key);
+    assert_store_owned(key);
     let ours = metadata
         .get(key)
         .and_then(|held| held.get("taker"))

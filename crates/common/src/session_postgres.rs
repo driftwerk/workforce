@@ -55,10 +55,10 @@ use crate::postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 use crate::session::{
-    appended, compute_stats, context_usage_for, coordination_score, delete_live_message,
-    discarded_metadata_keys, format_excerpt_rows, is_searched, matches_every_term,
-    message_to_transcript_entry, owning, paginate_entries, rank_search_results, reassigned_channel,
-    replies_to, scrub_message, scrub_messages, search_terms, store_owned, store_owns,
+    appended, assert_store_owned, compute_stats, context_usage_for, coordination_score,
+    delete_live_message, discarded_metadata_keys, format_excerpt_rows, is_searched,
+    matches_every_term, message_to_transcript_entry, owning, paginate_entries, rank_search_results,
+    reassigned_channel, replies_to, scrub_message, scrub_messages, search_terms, store_owned,
     tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole,
     Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
     SessionContextUsage, SessionExport, SessionKind, SessionMessage, SessionSearchResult,
@@ -999,7 +999,7 @@ impl SessionStore for PostgresSessionStore {
     }
 
     fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<Option<serde_json::Value>> {
-        store_owns(key);
+        assert_store_owned(key);
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {
@@ -1047,7 +1047,7 @@ impl SessionStore for PostgresSessionStore {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<bool> {
-        store_owns(key);
+        assert_store_owned(key);
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {

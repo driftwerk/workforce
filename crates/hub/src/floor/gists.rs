@@ -1366,15 +1366,13 @@ impl HubModel {
         system: &str,
         user: &str,
         call: Call,
-    ) -> eyre::Result<(String, String)> {
+    ) -> eyre::Result<(String, String, workforce_desk::account::Billing)> {
         let service = self
             .state
             .registry
             .get(agent)
             .ok_or_else(|| eyre::eyre!("no agent {agent} to write with"))?;
-        self.answer_on(service, owner, system, user, call)
-            .await
-            .map(|(text, model, _)| (text, model))
+        self.answer_on(service, owner, system, user, call).await
     }
 
     async fn answer_on(

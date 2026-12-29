@@ -182,7 +182,7 @@ impl Due {
 /// `claimed` came to `written` at `now`, or `None` when this instance
 /// stopped first: after the last try with no answer, that it failed; while
 /// no plan could take a call, a wait that counts no try; stopped, the wait
-/// it had, passed, or no claim when it had none.
+/// it had with no taker, or no claim when it had none.
 fn settled(
     claimed: &serde_json::Value,
     written: Option<Written>,
@@ -192,10 +192,17 @@ fn settled(
         Kept::Pending { tries, .. } => tries,
         Kept::Written(_) | Kept::Failed => 0,
     };
-    let waiting = |wait: chrono::Duration, tries: u32| serde_json::json!({ "retry_after": (now + wait).to_rfc3339(), "tries": tries });
+    let waiting = |wait: chrono::Duration, tries: u32| -> serde_json::Value {
+        serde_json::json!({ "retry_after": (now + wait).to_rfc3339(), "tries": tries })
+    };
     match written {
-        None if tries == 0 => None,
-        None => Some(waiting(chrono::Duration::zero(), tries)),
+        None => (tries > 0).then(|| {
+            let mut kept = claimed.clone();
+            if let Some(kept) = kept.as_object_mut() {
+                kept.remove("taker");
+            }
+            kept
+        }),
         Some(Written::Text(text)) => Some(serde_json::json!({ "text": text })),
         Some(Written::Unplanned) => Some(waiting(NO_PLAN_WAIT, tries)),
         Some(Written::Unanswered) if tries + 1 < TRIES => {
@@ -238,8 +245,11 @@ impl Writes for HubModel {
             .answer_as(agent, Some(owner), SYSTEM, asked, Call::THREAD_SUMMARY)
             .await
         {
-            Ok((text, _)) => shortened(&text).map_or(Written::Failed, Written::Text),
-            Err(e) if e.downcast_ref::<NoPlan>().is_some() => Written::Unplanned,
+            Ok((text, ..)) => shortened(&text).map_or(Written::Failed, Written::Text),
+            Err(e) if e.downcast_ref::<NoPlan>().is_some() => {
+                tracing::debug!(agent, "no plan could take a thread's summary yet");
+                Written::Unplanned
+            }
             Err(e) => {
                 tracing::warn!(agent, error = %format!("{e:#}"), "a thread's summary had no answer");
                 Written::Unanswered
