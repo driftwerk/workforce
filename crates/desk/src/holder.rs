@@ -925,6 +925,10 @@ impl Io for HeldIo {
     fn kill(&self) {
         let _ = self.client.send(&Msg::Kill { id: self.id }, &[]);
     }
+
+    fn held_as(&self) -> Option<Uuid> {
+        Some(self.id)
+    }
 }
 
 impl Holder {

@@ -121,6 +121,7 @@ pub use plans::{
     Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
     StartRefused, Started,
 };
+mod end_asked;
 #[cfg(test)]
 mod end_asked_tests;
 #[cfg(test)]
@@ -993,6 +994,8 @@ struct State {
     /// Sessions signed in again inside (`/login`): on the CLI's own
     /// sign-in until they start afresh.
     relogged: HashSet<Uuid>,
+    /// Sessions asked to close or stop whose process hasn't ended yet.
+    end_asked: HashMap<Uuid, end_asked::EndAsked>,
     /// The CLI sign-ins the person said are none of their accounts.
     own_none: HashSet<String>,
     /// Whether the CLI's own sign-in was read yet: until it is, its
@@ -1364,6 +1367,9 @@ enum Persist {
     Given(Uuid, Box<Given>),
     /// A session was seen to have a prompt, by its digest.
     Heard(Uuid, Vec<u8>, DateTime<Utc>),
+    /// Every session asked to close or stop whose process hasn't ended
+    /// ([`end_asked`]); `done` hears whether it was written.
+    EndAsked(Value, Option<oneshot::Sender<bool>>),
     /// What a session asks the person now (nothing: it asks nothing).
     Asks(Uuid, Vec<asks::KeptAsk>),
     /// Told once everything sent before it is written: how a test reads
@@ -2191,7 +2197,12 @@ impl Desk {
             .into_iter()
             .map(|h| (h.engine, h.cli_session_id))
             .collect();
-        let (holder, held) = connect_holder(opts.holder.as_ref()).await;
+        let (holder, mut held) = connect_holder(opts.holder.as_ref()).await;
+        // What the last hub was asked to close or stop and hadn't seen end:
+        // neither lost nor taken back.
+        let mut end_asked: HashMap<Uuid, end_asked::EndAsked> =
+            serde_json::from_value(kept(end_asked::END_ASKED).await).unwrap_or_default();
+        let mut left_asked = end_asked::LeftAsked::sort(&mut end_asked, &mut held);
         let rooms = store
             .rooms()
             .await?
@@ -2201,7 +2212,9 @@ impl Desk {
         let mut records = HashMap::new();
         let mut recovered = Vec::new();
         for mut r in store.all().await? {
-            let lost = r.state.is_running()
+            let ending = end_asked.contains_key(&r.id) && left_asked.ends(&r);
+            let lost = !ending
+                && r.state.is_running()
                 && match r.origin {
                     Origin::Desk => match r.terminal_id {
                         // Runs in a terminal: lost with it.
@@ -2286,6 +2299,7 @@ impl Desk {
                 links: account_links,
                 own_none,
                 relogged,
+                end_asked,
                 prints,
                 standing,
                 own_standing,
@@ -2386,6 +2400,7 @@ impl Desk {
         let lost_now: HashSet<Uuid> = recovered.iter().map(|r| r.id).collect();
         desk.0.state.lock().lost_at_start = failed.iter().map(|(id, _)| *id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
+        desk.end_left_asked(left_asked);
         for (id, at) in failed {
             let _ = desk.0.persist.send(Persist::Attention(id, at));
         }
@@ -2597,6 +2612,12 @@ impl Desk {
     /// only once the holder, its parent, lists it again unreaped, so its
     /// number can't have been another's.
     pub(super) async fn end_held(&self, id: Uuid) -> Result<(), DeskError> {
+        self.end_held_in(id, None).await
+    }
+
+    /// [`Self::end_held`], of the process in the holder's terminal `only`
+    /// when it is given.
+    async fn end_held_in(&self, id: Uuid, only: Option<Uuid>) -> Result<(), DeskError> {
         let Some(holder) = self.holder().await else {
             return Ok(());
         };
@@ -2607,13 +2628,18 @@ impl Desk {
                     .into(),
             )
         };
-        let held = Self::held_running(&holder, id).await.map_err(unconfirmed)?;
+        let running = || async {
+            let mut held = Self::held_running(&holder, id).await?;
+            held.retain(|h| only.is_none_or(|only| h.id == only));
+            Ok::<_, eyre::Report>(held)
+        };
+        let held = running().await.map_err(unconfirmed)?;
         let leaders: Vec<(u32, crate::leader::Leader)> = held
             .iter()
             .filter_map(|h| h.pid)
             .filter_map(|pid| crate::leader::Leader::of(pid).map(|l| (pid, l)))
             .collect();
-        let listed = Self::held_running(&holder, id).await.map_err(unconfirmed)?;
+        let listed = running().await.map_err(unconfirmed)?;
         held.iter().for_each(|h| holder.kill(h.id));
         futures::future::join_all(
             leaders
@@ -2625,11 +2651,9 @@ impl Desk {
                 }),
         )
         .await;
-        let left = read_until(
-            2 * STOP_LOOKS,
-            || Self::held_running(&holder, id),
-            |left| left.as_ref().is_ok_and(Vec::is_empty),
-        )
+        let left = read_until(2 * STOP_LOOKS, running, |left| {
+            left.as_ref().is_ok_and(Vec::is_empty)
+        })
         .await
         .map_err(unconfirmed)?;
         held.iter()
@@ -4689,9 +4713,22 @@ impl Desk {
         self.view(id)
     }
 
+    /// Stops a running session: kept as asked before its process is told to
+    /// end, so it is stopped even when the hub restarts before it has.
     pub fn stop(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        let pty = {
-            let mut st = self.0.state.lock();
+        self.stop_as(id, by, true)
+    }
+
+    /// Stops `id` only to start it again: not kept, so a hub that restarts
+    /// in between brings it back.
+    fn stop_to_start_again(&self, id: Uuid) -> Result<SessionView, DeskError> {
+        self.stop_as(id, None, false)
+    }
+
+    fn stop_as(&self, id: Uuid, by: Option<By>, keep: bool) -> Result<SessionView, DeskError> {
+        let (pty, kept) = {
+            let mut guard = self.0.state.lock();
+            let st = &mut *guard;
             let live = st
                 .live
                 .get_mut(&id)
@@ -4707,10 +4744,16 @@ impl Desk {
             if by.is_some() {
                 st.acted.insert(id);
             }
-            pty
+            let kept = keep.then(|| self.ask_end(st, id, false, pty.held_as()));
+            (pty, kept)
         };
-        pty.kill();
-        self.stop_firmly(id, &pty);
+        match kept {
+            Some(kept) => self.end_once_kept(id, pty, kept),
+            None => {
+                pty.kill();
+                self.stop_firmly(id, &pty);
+            }
+        }
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(
@@ -5143,7 +5186,7 @@ impl Desk {
         let running = self.0.state.lock().live.contains_key(&id);
         if running {
             self.0.state.lock().acted.insert(id);
-            self.stop(id, None)?;
+            self.stop_to_start_again(id)?;
             for _ in 0..250 {
                 if !self.0.state.lock().live.contains_key(&id) {
                     break;
@@ -6854,6 +6897,7 @@ impl Desk {
             }
             None => spec,
         };
+        self.end_asked_over(r.id).await;
         let started = self.start_pty(&spec, meta).await;
         let (pty, exit) = match started {
             Ok(started) => started,
@@ -7592,6 +7636,7 @@ impl Desk {
                 }
                 self.claude_ended(id);
                 self.run_forgotten(id);
+                self.end_asked_done(id, |_| true);
             }
             return;
         };
@@ -7612,6 +7657,7 @@ impl Desk {
         self.claude_ended(id);
         let clean = live.ended || live.stopping;
         let closing = live.closing;
+        let terminal = live.pty.held_as();
         let exited = (!clean && !closing)
             .then(|| self.exited_of(id, code, &live))
             .flatten();
@@ -7631,6 +7677,8 @@ impl Desk {
                 r.state.after_loss()
             };
         });
+        // Only now: its end is saved before the request goes.
+        self.end_asked_done(id, |a| a.terminal == terminal);
     }
 
     /// Keeps how `id` ended on its own, `e`: once more, when it ended as it
@@ -10369,6 +10417,13 @@ async fn persist_loop(
                     let _ = done.send(result.is_ok());
                 }
                 result.map(drop)
+            }
+            Persist::EndAsked(asked, done) => {
+                let put = store.put_state(end_asked::END_ASKED, &asked).await;
+                if let Some(done) = done {
+                    let _ = done.send(put.is_ok());
+                }
+                put.map(drop)
             }
             Persist::Unhide(engine, cli) => store.unhide(engine, &cli).await,
             Persist::Event(e) => store.add_event(&e).await,

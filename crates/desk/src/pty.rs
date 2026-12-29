@@ -77,6 +77,10 @@ pub(crate) trait Io: Send + Sync {
     fn write(&self, input: &[u8]) -> Result<()>;
     fn resize(&self, cols: u16, rows: u16) -> Result<()>;
     fn kill(&self);
+    /// The holder's id for its terminal; none for the hub's own child.
+    fn held_as(&self) -> Option<uuid::Uuid> {
+        None
+    }
     /// Whether it still holds its side of the terminal.
     #[cfg(test)]
     fn holds_tty(&self) -> bool {
@@ -549,6 +553,11 @@ impl Pty {
 
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// The holder's id for this terminal; none for the hub's own child.
+    pub(crate) fn held_as(&self) -> Option<uuid::Uuid> {
+        self.io.held_as()
     }
 
     pub(crate) fn screen(&self) -> &Arc<Screen> {
