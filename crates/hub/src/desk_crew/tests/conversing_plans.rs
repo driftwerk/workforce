@@ -9,8 +9,10 @@
 //! boss told so once, until the person approves a change to it since.
 
 use workforce_desk::board::TicketState;
+use workforce_desk::open_item::OpenKind;
 use workforce_desk::plan::{Paused, PlanState};
 
+use super::super::hold::{Hold, Until};
 use super::conversing::{conversing, with_stores, Boss};
 use super::plans::{judged, person_says, proposed, started};
 use super::*;
@@ -716,6 +718,79 @@ async fn a_plan_from_before_its_conversation_is_said_left_once_and_runs_once_the
         let changed = update(Value::Array(now)).await.unwrap();
         assert_eq!(changed["applied"], true, "{changed}");
         assert!(runs().await, "and a later change of the boss's alone keeps it so");
+    })
+    .await;
+}
+
+/// VEL-88: what Desk couldn't tell a session itself, that its review is
+/// clean or its hold is over, isn't lost under a boss that runs as one
+/// conversation, which is never woken: its conversation has it when it is
+/// about a plan it runs, and it is the person's to tell otherwise.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_session_wasnt_told_reaches_its_conversation_boss_or_the_person() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let b = Boss::stopped(&base, pool, store, &conversing("act", ACTS)).await;
+        b.open_dm();
+        assert!(!b.crew.runs_classic("desk"));
+        // Held, no turn of the boss runner takes the notice before it is read.
+        b.store
+            .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
+            .await
+            .unwrap();
+        let s = new_session(&b.d, &base, "web").await;
+        let todos = async || {
+            let open = b.d.store().items_not_closed(Some("desk")).await.unwrap();
+            let todo = open.into_iter().filter(|i| i.kind == OpenKind::Todo);
+            todo.filter(|i| i.session == Some(s.id))
+                .map(|i| i.text)
+                .collect::<Vec<_>>()
+        };
+        let why = "it couldn't be sent";
+        let clean = async |plan: Option<uuid::Uuid>, said: &str| {
+            let review = uuid::Uuid::new_v4();
+            b.crew
+                .clean_untold("desk", plan, review, s.id, said, why)
+                .await;
+        };
+
+        let id = proposed(&b.d, &base, 2).await.summary.plan.id;
+        b.d.approve_plan(id, 1, &By::you()).await.unwrap();
+        b.d.pause_plan(id, Paused::Person, &By::you())
+            .await
+            .unwrap();
+        clean(Some(id), "Desk's review of acme/web#7 is clean").await;
+        eventually("its plan's conversation told", async || {
+            let told = plan_notices(&b, "acme/web#7 is clean, and Desk couldn't tell web").await;
+            (told.len() == 1).then_some(())
+        })
+        .await;
+        assert_eq!(todos().await, Vec::<String>::new());
+
+        clean(None, "Desk's review of acme/web#8 is clean").await;
+        let raised = todos().await;
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert!(raised[0].contains("acme/web#8 is clean"), "{raised:?}");
+        assert!(raised[0].contains("Tell web"), "{raised:?}");
+
+        let h = Hold {
+            session: s.id,
+            boss: "desk".into(),
+            owner: "you".into(),
+            directive_id: uuid::Uuid::new_v4(),
+            question: uuid::Uuid::new_v4(),
+            until: Until::DirectiveWithdrawn,
+        };
+        b.crew.hold_untold(&h, why).await;
+        let raised = todos().await;
+        assert_eq!(raised.len(), 2, "{raised:?}");
+        assert!(
+            raised
+                .iter()
+                .any(|t| t.contains("The hold on web is over") && t.contains("Tell web")),
+            "{raised:?}"
+        );
     })
     .await;
 }

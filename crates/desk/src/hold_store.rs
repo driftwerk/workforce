@@ -6,6 +6,7 @@ use eyre::{eyre, Result};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::open_item::{ClosedBy, OpenState};
 use crate::store::DeskStore;
 
 /// What ends a hold.
@@ -135,13 +136,17 @@ impl DeskStore {
         Ok(self.directive_of(&h.owner, h.directive_id).await?.is_none())
     }
 
-    /// Whether the person's answer ends `h`, and its question is closed now.
+    /// Whether the person's answer ends `h`, and its question is closed now:
+    /// by them, or by its boss for them. One closed as its session ended, or
+    /// went on by itself, was answered by nobody, and `h` stands.
     pub async fn hold_answered(&self, h: &Hold) -> Result<bool> {
         if h.until != Until::PersonAnswers {
             return Ok(false);
         }
-        let open = self.items_not_closed(Some(&h.boss)).await?;
-        Ok(!open.iter().any(|i| i.id == h.question))
+        Ok(self
+            .open_item(h.question)
+            .await?
+            .is_none_or(|i| i.state == OpenState::Closed && i.closed_by != Some(ClosedBy::Session)))
     }
 
     /// The hold kept on `session` that its answered question ended, its
@@ -212,7 +217,7 @@ mod tests {
     use workforce_postgres::test_support::with_test_pool;
 
     use super::*;
-    use crate::open_item::{ClosedBy, NewItem, OpenKind};
+    use crate::open_item::{NewItem, OpenKind};
     use crate::preference::{PrefState, MAIN};
     use crate::rooms::YOU;
 
@@ -301,6 +306,39 @@ mod tests {
                 .unwrap();
             drop(client);
             assert_eq!(store.holds().await.unwrap(), vec![h]);
+        })
+        .await;
+    }
+
+    /// VEL-88: a session closed closes its question, which is nobody's
+    /// answer: resumed, it is still held. One its boss closed for the
+    /// person is answered.
+    #[tokio::test]
+    async fn a_hold_stands_when_its_question_closed_only_as_its_session_ended() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let s = Uuid::new_v4();
+            let directive = store
+                .directive_own(YOU, MAIN, "Releases need my OK")
+                .await
+                .unwrap()
+                .unwrap();
+            for (by, stands) in [(ClosedBy::Session, true), (ClosedBy::Boss, false)] {
+                let ask = NewItem::ask("sarah", OpenKind::Ask, Some(s), "Merge it now?");
+                let h = Hold {
+                    owner: YOU.into(),
+                    directive_id: directive.id,
+                    question: store.item_open(&ask).await.unwrap().item().id,
+                    ..held(s, Until::PersonAnswers)
+                };
+                store.hold_put(&h).await.unwrap();
+                let closed = store.item_close(h.question, by, "web ended.");
+                assert!(closed.await.unwrap().is_some());
+                let standing = store.hold_standing(s).await.unwrap();
+                assert_eq!(standing, stands.then(|| h.clone()), "{by:?}");
+                let answered = store.hold_closed(s).await.unwrap();
+                assert_eq!(answered, (!stands).then_some(h), "{by:?}");
+            }
         })
         .await;
     }

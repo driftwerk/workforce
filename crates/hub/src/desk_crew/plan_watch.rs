@@ -1430,12 +1430,9 @@ impl CrewHub {
                             if !self.record_failed(r.id) {
                                 continue;
                             }
-                            let line = format!(
-                                "{}, and Desk couldn't tell {}, whose work it is ({why}): tell it with crew.nudge.",
-                                review::clean_said(pr, head),
-                                self.session_name(work)
-                            );
-                            self.wake_about(boss, work, format!("clean:{}", r.id), line);
+                            let plan = plan.as_ref().map(|(id, _)| *id);
+                            let said = review::clean_said(pr, head);
+                            self.clean_untold(boss, plan, r.id, work, &said, &why).await;
                         }
                         self.plan_watch.lock().unrecorded.remove(&r.id);
                     }
@@ -1679,12 +1676,73 @@ impl CrewHub {
             .await
     }
 
-    /// One look at every hold kept. One of a session that closed or is gone
-    /// is dropped. One whose directive was withdrawn is over: its session is
-    /// told ([`Self::hold_over_said`]), or after a few tries its boss, or
-    /// the person, is ([`Self::hold_untold`]); then it is dropped and its
-    /// question closed. Nothing is said when the person had answered it:
-    /// what that means is its boss's to say.
+    /// Leaves it to `boss` to tell session `work` that its review `review`
+    /// is clean, in `said`, as Desk couldn't (`why`). One that runs as one
+    /// conversation is never woken: it is told as `plan` moves on, when that
+    /// is one it runs; else it is the person's to tell.
+    pub(super) async fn clean_untold(
+        &self,
+        boss: &str,
+        plan: Option<Uuid>,
+        review: Uuid,
+        work: Uuid,
+        said: &str,
+        why: &str,
+    ) {
+        let name = self.session_name(work);
+        let key = format!("clean:{review}");
+        let text = format!("{said}, and Desk couldn't tell {name}, whose work it is ({why})");
+        let line = format!("{text}: tell it with crew.nudge.");
+        if self.runs_classic(boss) {
+            self.wake_about(boss, work, key, line);
+            return;
+        }
+        if let Some(id) = plan {
+            if self.plan_heard(id).await {
+                self.wake_plan(id, line);
+                return;
+            }
+        }
+        let text =
+            format!("{text}. Tell {name}: your rules may have it wait on that before it merges.");
+        self.persons_to_tell(boss, work, key, &text).await;
+    }
+
+    /// Whether what is said to plan `id`'s turn reaches its boss: it runs,
+    /// and the runner runs it ([`Self::runs_plan`]).
+    async fn plan_heard(&self, id: Uuid) -> bool {
+        let Ok(detail) = self.desk.plan(id).await else {
+            return false;
+        };
+        let p = detail.summary.plan;
+        p.state == PlanState::Running && self.runs_plan(&p).await
+    }
+
+    /// Asks the person, as `by`, to do `text` about `session`, raised as
+    /// `key`: in its DM, and among what needs them until it is done.
+    async fn persons_to_tell(&self, by: &str, session: Uuid, key: String, text: &str) {
+        let mut new = NewItem::ask(by, OpenKind::Todo, Some(session), text);
+        new.dedupe_key = key;
+        match self.desk.store().item_open(&new).await {
+            Ok(Opened::New(i)) => {
+                self.post_item(by, &i, super::items::needs_you(&i), Vec::new())
+                    .await;
+            }
+            Ok(Opened::Again(_)) => {}
+            Err(e) => {
+                tracing::warn!(%session, error = %format!("{e:#}"), "what a session wasn't told wasn't raised to the person")
+            }
+        }
+    }
+
+    /// One look at every hold kept. One whose directive still stands is
+    /// kept, its session closed or gone too: it can be resumed, or brought
+    /// back. One whose directive was withdrawn is over: its session is told
+    /// ([`Self::hold_over_said`]), or after a few tries its boss, or the
+    /// person, is ([`Self::hold_untold`]); then it is dropped and its
+    /// question closed. Nothing is said to a session that closed or is gone,
+    /// nor when the person had answered it: what that means is its boss's to
+    /// say.
     pub(super) async fn sweep_holds(&self) {
         let store = self.desk.store();
         let holds = match store.holds().await {
@@ -1695,15 +1753,15 @@ impl CrewHub {
             }
         };
         for h in holds {
+            if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
+                continue;
+            }
             let open = match self.desk.view(h.session) {
                 Ok(v) => v.state != SessionState::Closed,
                 Err(DeskError::NotFound) => false,
                 Err(_) => continue,
             };
             if open {
-                if !matches!(store.hold_withdrawn(&h).await, Ok(true)) {
-                    continue;
-                }
                 let Ok(answered) = store.hold_answered(&h).await else {
                     continue;
                 };
@@ -1724,10 +1782,7 @@ impl CrewHub {
             match store.hold_over(&h).await {
                 // Nothing left to ask: closed as a met condition's is.
                 Ok(true) => {
-                    let why = match open {
-                        true => "The directive it was asked for no longer stands.",
-                        false => "The session it was about is closed.",
-                    };
+                    let why = "The directive it was asked for no longer stands.";
                     if let Err(e) = store.item_close(h.question, ClosedBy::Boss, why).await {
                         tracing::warn!(session = %h.session, error = %format!("{e:#}"), "an ended hold's question wasn't closed");
                     }
@@ -1776,8 +1831,9 @@ impl CrewHub {
     }
 
     /// Leaves it to the boss that runs `h`'s session to tell it that `h` is
-    /// over, as Desk couldn't (`untold`); to the person when that boss isn't
-    /// on here, by the one that is for its group, so that it is posted.
+    /// over, as Desk couldn't (`untold`); to the person when that boss runs
+    /// as one conversation, which is never woken, or isn't on here: then by
+    /// the one that is for its group, so that it is posted.
     pub(super) async fn hold_untold(&self, h: &Hold, untold: &str) {
         let boss = self
             .desk
@@ -1789,27 +1845,20 @@ impl CrewHub {
             "The hold on {name} is over, as the directive it was for was withdrawn, and Desk couldn't tell it ({untold})"
         );
         let key = format!("unheld:{}:{}", h.session, h.directive_id);
-        if self.overseer_named(&boss).is_some() {
+        let here = self.overseer_named(&boss).is_some();
+        if here && self.runs_classic(&boss) {
             let line = format!("{text}: tell it with crew.nudge.");
             self.wake_about(&boss, h.session, key, line);
             return;
         }
         let text = format!("{text}. Tell {name} it may go on.");
-        let by = self
-            .overseer_of_session(h.session)
-            .map_or_else(|| h.boss.clone(), |(s, _)| s.agent_id.as_str().to_string());
-        let mut new = NewItem::ask(&by, OpenKind::Todo, Some(h.session), &text);
-        new.dedupe_key = key;
-        match self.desk.store().item_open(&new).await {
-            Ok(Opened::New(i)) => {
-                self.post_item(&by, &i, super::items::needs_you(&i), Vec::new())
-                    .await;
-            }
-            Ok(Opened::Again(_)) => {}
-            Err(e) => {
-                tracing::warn!(session = %h.session, error = %format!("{e:#}"), "raising an ended hold to the person failed")
-            }
-        }
+        let by = match here {
+            true => boss,
+            false => self
+                .overseer_of_session(h.session)
+                .map_or_else(|| h.boss.clone(), |(s, _)| s.agent_id.as_str().to_string()),
+        };
+        self.persons_to_tell(&by, h.session, key, &text).await;
     }
 
     /// Closes review session `r` of `pr` at `head`, its review done, as

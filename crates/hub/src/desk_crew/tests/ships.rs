@@ -1391,7 +1391,8 @@ async fn hold_dropped(d: &Desk, h: &Hold) {
 /// that its hold is over, with what it may do now, once they no longer
 /// drive it, and never by a hub started again; its question is closed. One
 /// the person had answered is dropped with nothing said, as what their
-/// answer means is its boss's to say; so is one of a session that is gone.
+/// answer means is its boss's to say; so is one of a session that is gone,
+/// once its directive is withdrawn too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_over() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1433,7 +1434,53 @@ async fn a_session_whose_holds_directive_is_withdrawn_is_told_once_that_it_is_ov
         assert_eq!(told_times(&d, first.id, &over).await, 0);
 
         let gone = held_on(&d, uuid::Uuid::new_v4(), "desk", Until::PersonAnswers).await;
+        crew.sweep_holds().await;
+        let kept = d.store().hold_of(gone.session).await.unwrap();
+        assert_eq!(kept.as_ref(), Some(&gone), "it can be brought back");
+        withdrawn(&d, &gone).await;
         hold_dropped(&d, &gone).await;
+    })
+    .await;
+}
+
+/// VEL-88: a session held until the person answers is still held once it
+/// was closed and resumed: closing it answered nothing, though its question
+/// closed with it. It ends as any does, its directive withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_the_person_hasnt_answered_survives_its_sessions_close_and_resume() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
+        let web = implementing(&d, &overseer, &base).await;
+        turn_ends(&d, &base, &web, "Opened #7.").await;
+        let h = held_on(&d, web.id, "desk", Until::PersonAnswers).await;
+        assert_eq!(d.merging(web.id, "desk").await, Merging::Held);
+
+        d.end(web.id, Some(By::you())).await.unwrap();
+        let asked = eventually("its question closed with it", async || {
+            let asked = d.store().open_item(h.question).await.unwrap().unwrap();
+            (asked.state == OpenState::Closed).then_some(asked)
+        })
+        .await;
+        assert_eq!(asked.closed_by, Some(ClosedBy::Session), "{asked:?}");
+        assert_eq!(d.view(web.id).unwrap().state, SessionState::Closed);
+        crew.sweep_holds().await;
+        let kept = async || d.store().hold_of(web.id).await.unwrap();
+        assert_eq!(kept().await.as_ref(), Some(&h), "closed");
+
+        eventually("it resumed", async || {
+            d.resume(web.id, None, Some(By::you())).await.ok()
+        })
+        .await;
+        crew.sweep_holds().await;
+        assert_eq!(kept().await.as_ref(), Some(&h), "resumed");
+        assert_eq!(d.merging(web.id, "desk").await, Merging::Held);
+
+        withdrawn(&d, &h).await;
+        hold_dropped(&d, &h).await;
     })
     .await;
 }
