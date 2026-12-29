@@ -231,7 +231,7 @@ impl TurnWork {
 
     /// Notes that it told the person `said`, words of `to`, if only to hold
     /// them on, which named those when `named`, and answers `answers` of
-    /// them, and tells what the ended work of the session it is `about`
+    /// them, which names those as the ones it was for, and tells what the ended work of the session it is `about`
     /// came to: the changes that makes to the requests released for it, each
     /// told what its ended work came to, those of `answers` answered by it.
     pub(crate) fn said(
@@ -245,10 +245,9 @@ impl TurnWork {
         if named {
             self.named.extend(to);
         }
+        self.named.extend(answers);
         self.answered.extend(answers);
-        let session = about.and_then(|about| {
-            named_session(about, self.released.iter().map(|r| r.session.as_str()))
-        });
+        let session = about.and_then(|about| self.released_in(about));
         self.released
             .iter_mut()
             .filter(|r| answers.contains(&r.ask) || session.as_ref() == Some(&r.session))
@@ -264,6 +263,19 @@ impl TurnWork {
                 (r.ask, told)
             })
             .collect()
+    }
+
+    /// The session of the work it heard end that `about`, what a word to
+    /// the person is about, names.
+    fn released_in(&self, about: &str) -> Option<String> {
+        named_session(about, self.released.iter().map(|r| r.session.as_str()))
+    }
+
+    /// Whether a word to the person for `asks`, `about` what it is about,
+    /// is about a session: one named to no request, about a session's id,
+    /// or one whose work it heard end.
+    fn of_session(&self, asks: &[Uuid], about: Option<&str>) -> bool {
+        asks.is_empty() && about.is_some_and(|a| names_session(a) || self.released_in(a).is_some())
     }
 
     /// Notes that its closing words, `said`, replied to `to`, as the one of
@@ -702,6 +714,9 @@ pub(crate) async fn turn_left(
     turn: &crate::boss::closing::BossTurn,
     kept: bool,
 ) -> Result<Vec<WorkItem>> {
+    if turn.work(|w| w.released.is_empty() && w.working.is_empty()) {
+        return Ok(Vec::new());
+    }
     let now = store.now().await?;
     let (released, ending) = turn.work(|w| (w.take_released(|_| true), w.take_ending(kept, now)));
     if !kept {
@@ -895,7 +910,7 @@ pub(crate) async fn told(
                 .collect(),
         };
         let named = named && !asks.is_empty();
-        let of_session = asks.is_empty() && about.is_some_and(names_session);
+        let of_session = turn.work(|w| w.of_session(asks, about));
         let answers = answering(outcome, named, of_session, &to);
         let about = about.filter(|_| outcome);
         let changes = turn.work(|w| w.said((&to, named), answers, text, about));
@@ -1126,6 +1141,36 @@ mod tests {
             None,
             "a start two share names neither"
         );
+    }
+
+    #[test]
+    fn a_word_is_about_a_session_by_its_whole_id_or_the_start_of_one_heard_end() {
+        let session = Uuid::new_v4().to_string();
+        let mut heard = TurnWork::default();
+        heard.release(vec![Released {
+            ask: Uuid::new_v4(),
+            session: session.clone(),
+            end: "end:1".into(),
+            give: "t:1".into(),
+            due_at: Utc::now(),
+            all: true,
+            answered: None,
+        }]);
+        let short = format!("session:{}", &session[..8]);
+        assert!(
+            heard.of_session(&[], Some(&short)),
+            "by the start of its id"
+        );
+        assert!(TurnWork::default().of_session(&[], Some(&session)));
+        assert!(
+            !TurnWork::default().of_session(&[], Some(&short)),
+            "the start of the id of no work heard end"
+        );
+        assert!(
+            !heard.of_session(&[Uuid::new_v4()], Some(&session)),
+            "named"
+        );
+        assert!(!heard.of_session(&[], Some("the nightly build")));
     }
 
     #[test]

@@ -4090,6 +4090,23 @@ mod table {
                 &[Became::Waits, Became::Back(None)],
             ),
             (
+                "rule 2: the one a reply answers is named: told of its work, it closes",
+                &[
+                    Turn {
+                        given: &[0],
+                        carried: &[1],
+                    },
+                    send(0),
+                    Reply(fixed),
+                    TurnEnd,
+                    NOTICES,
+                    End(0),
+                    about(0, green),
+                    TurnEnd,
+                ],
+                &[Became::Closes, Became::Back(None)],
+            ),
+            (
                 "M3: running past due while at work, it waits",
                 &[
                     given(&[0]),
