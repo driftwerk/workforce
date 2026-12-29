@@ -999,7 +999,7 @@ impl Shell {
 /// `tty`, with only the environment asked for (and `SHELL`, the account's
 /// when it isn't) and nothing of this process's open.
 ///
-/// As portable-pty's own `spawn_command` does, which can't be given what
+/// Much as portable-pty's own `spawn_command` does, which can't be given what
 /// [`open_files::restore_in`] needs: a program inherits the raised limit of
 /// the hub or holder that starts it unless it is given the original back.
 fn start_on(tty: &Path, spec: &Spawn) -> std::io::Result<std::process::Child> {
@@ -1497,6 +1497,16 @@ pub(crate) mod tests {
             Self::look();
             std::alloc::System.dealloc(at, layout);
         }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            Self::look();
+            std::alloc::System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, at: *mut u8, was: std::alloc::Layout, size: usize) -> *mut u8 {
+            Self::look();
+            std::alloc::System.realloc(at, was, size)
+        }
     }
 
     /// A lock another thread held at the fork stays held in the child, and on
@@ -1510,6 +1520,32 @@ pub(crate) mod tests {
         let (_pty, exit) = started.unwrap();
         let code = tokio::time::timeout(WITHIN, exit).await.unwrap().unwrap();
         assert_eq!(code, Some(3), "{ALLOCATED} is a child that allocated");
+    }
+
+    /// The last one's exec is what fails, which only the child can tell.
+    #[tokio::test]
+    async fn a_program_that_cant_start_is_told_as_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, first: &str, mode: u32| {
+            let at = dir.path().join(name);
+            std::fs::write(&at, first).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+            at
+        };
+        for program in [
+            PathBuf::from("/no/such/program"),
+            PathBuf::from("no-such-program"),
+            script("not-executable", "#!/bin/sh\n", 0o644),
+            script("no-interpreter", "#!/no/such/interpreter\n", 0o755),
+        ] {
+            let spec = Spawn {
+                program: program.clone(),
+                ..sh("")
+            };
+            let told = Pty::spawn(&spec, 80, 24, 10).err();
+            assert!(told.is_some(), "{} started", program.display());
+        }
     }
 
     #[tokio::test]

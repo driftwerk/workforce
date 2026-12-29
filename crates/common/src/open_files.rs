@@ -121,8 +121,9 @@ mod unix {
     /// to the soft limit, or to [`SERVER`] where that is lower so that a huge
     /// limit costs no more, and always up to `highest`. That leaves only what
     /// another thread opened above both between the look and the fork, which
-    /// keeps the mark it has: to close, for all that Rust opens. Call it
-    /// before the limit is lowered.
+    /// keeps the mark it has: to close, for all that Rust opens. With no
+    /// `highest`, so does all that is above the first two. Call it before the
+    /// limit is lowered.
     pub fn close_on_exec(highest: Option<libc::c_int>) {
         #[cfg(target_os = "linux")]
         if all_close_on_exec() {
@@ -219,8 +220,8 @@ mod tests {
         assert!(left >= 100);
         let highest = highest();
         assert!(highest >= Some(left), "{highest:?}");
-        // Whether a child that may have `limit` open, and marks or not, has it.
-        let reaches = |limit: libc::rlim_t, marks: bool| {
+        // Whether a child with `limit` has it, marking nothing or up to there.
+        let reaches = |limit: libc::rlim_t, marks: Option<Option<libc::c_int>>| {
             let mut look = std::process::Command::new("/bin/sh");
             look.args(["-c", &format!("[ -e /dev/fd/{left} ]")]);
             // SAFETY: system calls only, on the child's own limit and files.
@@ -230,7 +231,7 @@ mod tests {
                     libc::getrlimit(libc::RLIMIT_NOFILE, &mut own);
                     own.rlim_cur = limit;
                     libc::setrlimit(libc::RLIMIT_NOFILE, &own);
-                    if marks {
+                    if let Some(highest) = marks {
                         unix::each_close_on_exec(highest);
                     }
                     Ok(())
@@ -238,9 +239,11 @@ mod tests {
             }
             look.status().unwrap().success()
         };
-        assert!(reaches(50, false), "the look itself can't see it");
-        assert!(!reaches(200, true));
-        assert!(!reaches(50, true), "it is above the limit");
+        let limit = libc::rlim_t::try_from(left).unwrap() + 1;
+        assert!(reaches(limit, None), "the look itself can't see it");
+        assert!(!reaches(limit, Some(None)), "it is below the limit");
+        assert!(reaches(50, Some(None)), "the limit alone marked it");
+        assert!(!reaches(50, Some(highest)), "it is above the limit");
         // SAFETY: opened above.
         unsafe { libc::close(left) };
     }

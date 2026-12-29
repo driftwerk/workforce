@@ -1865,7 +1865,8 @@ pub(crate) mod tests {
                 .tempdir_in("/tmp")
                 .unwrap();
             let socket = dir.path().join("pty.sock");
-            let process = std::process::Command::new("/bin/sh")
+            let mut command = std::process::Command::new("/bin/sh");
+            command
                 .args(["-c", &format!("{ulimit} && exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
                 .args([
@@ -1875,9 +1876,17 @@ pub(crate) mod tests {
                 ])
                 .env(SERVE_AT, &socket)
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
+                .stdout(std::process::Stdio::null());
+            // Nor a terminal another test's thread is just opening.
+            let highest = open_files::highest();
+            // SAFETY: system calls only, on the child's own files.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+                    open_files::close_on_exec(highest);
+                    Ok(())
+                });
+            }
+            let process = command.spawn().unwrap();
             let own = Self {
                 process,
                 socket,
