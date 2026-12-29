@@ -14,7 +14,9 @@ use std::sync::Arc;
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DESK_CHANNEL};
-use workforce_common::session::{Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch};
+use workforce_common::session::{
+    MessageRole, Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch,
+};
 use workforce_desk::conversations::{
     PAGE_MAX, SNIPPET_CHARS, THREAD_LINE_CHARS, THREAD_NAME_CHARS,
 };
@@ -33,7 +35,7 @@ use crate::gateway::GatewayState;
 
 pub(crate) mod summary;
 
-use summary::{Due, Kept};
+use summary::{Due, Held};
 
 /// Whose threads a listing reads, and where: the person's, with the agent
 /// `speaker`, in its `store`, unread after `floor` on a hub that keeps read
@@ -49,13 +51,13 @@ pub(crate) struct Reading<'a> {
 }
 
 /// A thread's channel and its newest session: the one a turn runs in, when
-/// anything last changed in it, and its summary, if one was tried in any of
-/// its sessions.
+/// anything last changed in it, and its summary, if one was claimed in any
+/// of its sessions.
 struct Head {
     channel: String,
     session: String,
     updated_at: DateTime<Utc>,
-    summary: Option<Kept>,
+    summary: Option<Held>,
 }
 
 /// The page `page` of the threads on messages of the person's DM that hold
@@ -89,7 +91,7 @@ pub(crate) fn listed(
         })
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut kept: HashMap<String, (String, Option<Kept>)> = HashMap::new();
+    let mut kept: HashMap<String, (String, Option<Held>)> = HashMap::new();
     let mut listed = walk(heads, page, |head| {
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
@@ -107,28 +109,46 @@ pub(crate) fn listed(
         }
     })?;
     let mut due = Vec::new();
+    let now = Utc::now();
     for t in &mut listed.threads {
-        let text = parent_text(r.store, &dm.id, &t.parent).map_err(internal)?;
-        let line = text.as_deref().and_then(first_line);
-        t.name = line.map(|line| clip(line, THREAD_NAME_CHARS));
-        t.line = line.map(|line| clip(line, THREAD_LINE_CHARS));
-        let Some((session, summary)) = kept.get(&t.parent) else {
+        let shown = parent_of(r.store, &dm, &t.parent).map_err(internal)?;
+        let text = shown.as_ref().map(|p| p.text.as_str());
+        t.name = text.and_then(name_of);
+        t.line = text
+            .and_then(first_line)
+            .map(|line| clip(line, THREAD_LINE_CHARS));
+        let Some((session, held)) = kept.get(&t.parent) else {
             continue;
         };
-        t.summary = summary.as_ref().and_then(Kept::text).map(str::to_string);
+        t.summary = held
+            .as_ref()
+            .and_then(|h| h.kept.text())
+            .map(str::to_string);
         due.extend(
-            text.as_deref()
-                .and_then(|text| Due::of(session, &t.parent, text, summary.as_ref())),
+            shown
+                .as_ref()
+                .and_then(|shown| Due::of(session, &t.parent, shown, held.as_ref(), now)),
         );
     }
     Ok((listed, due))
 }
 
-/// The text of `parent`, a message of the DM whose head is `dm`, as the DM
-/// shows it.
-fn parent_text(store: &dyn SessionStore, dm: &str, parent: &str) -> eyre::Result<Option<String>> {
-    Ok(crate::desk_surface::message_in_chain(store, dm, parent)?
-        .map(|(_, entry)| crate::desk_surface::shown(&entry.content)))
+/// A thread's parent as the DM shows it, and whether the agent wrote it in
+/// a DM that read a person's private connector
+/// ([`Session::read_personal`]).
+pub(crate) struct Parent {
+    text: String,
+    private: bool,
+}
+
+/// The parent `parent`, a message of the DM `dm`.
+fn parent_of(store: &dyn SessionStore, dm: &Session, parent: &str) -> eyre::Result<Option<Parent>> {
+    Ok(
+        crate::desk_surface::message_in_chain(store, &dm.id, parent)?.map(|(_, entry)| Parent {
+            private: entry.role == MessageRole::Assistant && dm.read_personal(),
+            text: crate::desk_surface::shown(&entry.content),
+        }),
+    )
 }
 
 /// The first line of `text` with words on it.
@@ -136,13 +156,20 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-/// The name of the thread on `parent`, a message of the DM whose head is
-/// `dm`: its first line with words on it, as the DM shows it.
-fn parent_named(store: &dyn SessionStore, dm: &str, parent: &str) -> eyre::Result<Option<String>> {
-    Ok(parent_text(store, dm, parent)?
-        .as_deref()
-        .and_then(first_line)
-        .map(|line| clip(line, THREAD_NAME_CHARS)))
+/// The name of a thread on a parent saying `text`: its first line with
+/// words on it.
+fn name_of(text: &str) -> Option<String> {
+    first_line(text).map(|line| clip(line, THREAD_NAME_CHARS))
+}
+
+/// The name of the thread on `parent`, a message of the DM `dm`, as the DM
+/// shows it.
+fn parent_named(
+    store: &dyn SessionStore,
+    dm: &Session,
+    parent: &str,
+) -> eyre::Result<Option<String>> {
+    Ok(parent_of(store, dm, parent)?.and_then(|p| name_of(&p.text)))
 }
 
 /// The person's thread channels in `store`, the one changed latest first.
@@ -153,13 +180,13 @@ fn heads(store: &dyn SessionStore, owner: &str) -> eyre::Result<Vec<Head>> {
             channel: s.channel.clone(),
             session: s.id.clone(),
             updated_at: s.updated_at,
-            summary: Kept::of(&s),
+            summary: Held::of(&s),
         };
         heads
             .entry(s.channel.clone())
             .and_modify(|h| {
                 h.updated_at = h.updated_at.max(s.updated_at);
-                h.summary = Kept::either(h.summary.take(), Kept::of(&s));
+                h.summary = Held::either(h.summary.take(), Held::of(&s));
                 if !s.is_sealed() {
                     h.session = s.id.clone();
                 }
@@ -696,7 +723,7 @@ fn shown_thread(
     let name = match agent.family.as_ref().and_then(|f| f.work_name(&parent)) {
         Some(name) => Some(name),
         None => dm
-            .map(|dm| parent_named(store, &dm.id, &parent))
+            .map(|dm| parent_named(store, dm, &parent))
             .transpose()?
             .flatten(),
     };

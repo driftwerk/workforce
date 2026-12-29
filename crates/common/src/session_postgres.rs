@@ -63,7 +63,8 @@ use crate::session::{
     RedactionStats, Session, SessionAttachment, SessionContextType, SessionContextUsage,
     SessionExport, SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore,
     SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch,
-    ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
+    ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, STORE_OWNED,
+    THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -997,9 +998,8 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
-    /// One conditional statement, as [`Self::take_pass`]: a claim is
-    /// retaken once its taker's heartbeat is stale.
     fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<bool> {
+        debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {
@@ -1011,14 +1011,20 @@ impl SessionStore for PostgresSessionStore {
                         SET metadata = jsonb_set(
                                 CASE WHEN jsonb_typeof(metadata) = 'object'
                                      THEN metadata ELSE '{}'::jsonb END,
-                                ARRAY[$1::text], jsonb_build_object('taker', $2::text))
+                                ARRAY[$1::text],
+                                CASE WHEN jsonb_typeof(metadata->($1::text)) = 'object'
+                                     THEN metadata->($1::text) ELSE '{}'::jsonb END
+                                    || jsonb_build_object('taker', $2::text))
                       WHERE id = $3 AND agent_id = $4 AND tenant_id = $5
-                        AND (metadata->($1::text) IS NULL
-                             OR (metadata->($1::text)->>'taker' <> $2::text
+                        AND (jsonb_typeof(metadata->($1::text)) IS DISTINCT FROM 'object'
+                             OR metadata->($1::text)->>'taker' = $2::text
+                             OR (metadata->($1::text)->>'taker' IS NOT NULL
                                  AND NOT EXISTS (
                                      SELECT 1 FROM instance_heartbeats h
                                       WHERE h.instance_id = metadata->($1::text)->>'taker'
-                                        AND h.last_seen >= now() - make_interval(secs => $6::double precision))))",
+                                        AND h.last_seen >= now() - make_interval(secs => $6::double precision)))
+                             OR (metadata->($1::text)->>'taker' IS NULL
+                                 AND (metadata->($1::text)->>'retry_after')::timestamptz <= now()))",
                     &[
                         &key,
                         &self.instance_id,
@@ -1040,6 +1046,7 @@ impl SessionStore for PostgresSessionStore {
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<bool> {
+        debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
         let id = parse_uuid(session_id)?;
         let key = key.to_string();
         self.block_on(async move {
@@ -1051,6 +1058,7 @@ impl SessionStore for PostgresSessionStore {
                         SET metadata = CASE WHEN $3::jsonb IS NULL THEN metadata - $1::text
                                             ELSE jsonb_set(metadata, ARRAY[$1::text], $3::jsonb) END
                       WHERE id = $4 AND agent_id = $5 AND tenant_id = $6
+                        AND jsonb_typeof(metadata) = 'object'
                         AND metadata->($1::text)->>'taker' = $2::text",
                     &[
                         &key,
@@ -4360,9 +4368,11 @@ pub(crate) mod tests {
         .await;
     }
 
-    /// A thread's summary is claimed by one replica of two at once, settled
-    /// only by its taker, kept by every save of the session however stale,
-    /// sealing included, and claimed again once its taker dies.
+    /// A thread's summary is claimed by one replica of two at once, again by
+    /// its taker alone, settled only by it, claimed by neither while it
+    /// waits to be tried again and by one once it has waited, kept by every
+    /// save of the session however stale, sealing included, and claimed by
+    /// the other once its taker dies.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_store_owned_key_has_one_claimer_across_replicas_and_survives_saves() {
         use crate::session::THREAD_SUMMARY_KEY as KEY;
@@ -4397,12 +4407,46 @@ pub(crate) mod tests {
                 (&two, &one, "hub-2")
             };
             assert!(
-                !taker.claim_store_owned(&stale.id, KEY).unwrap(),
-                "nor twice"
+                taker.claim_store_owned(&stale.id, KEY).unwrap(),
+                "its own claim, retaken"
+            );
+            assert!(
+                !other.claim_store_owned(&stale.id, KEY).unwrap(),
+                "a live taker keeps it"
             );
             assert!(
                 !other.settle_store_owned(&stale.id, KEY, None).unwrap(),
                 "not its claim"
+            );
+            let after = |minutes: i64| {
+                (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339()
+            };
+            assert!(taker
+                .settle_store_owned(
+                    &stale.id,
+                    KEY,
+                    Some(serde_json::json!({ "retry_after": after(5), "tries": 1 }))
+                )
+                .unwrap());
+            for store in [&one, &two] {
+                assert!(!store.claim_store_owned(&stale.id, KEY).unwrap(), "waiting");
+            }
+            one.merge_metadata(
+                &stale.id,
+                serde_json::Map::from_iter([(
+                    KEY.to_string(),
+                    serde_json::json!({ "retry_after": after(-1), "tries": 1 }),
+                )]),
+                &[],
+            )
+            .unwrap();
+            assert!(taker.claim_store_owned(&stale.id, KEY).unwrap(), "waited");
+            assert!(!other.claim_store_owned(&stale.id, KEY).unwrap());
+            let claimed = &one.get(&stale.id).unwrap().unwrap().metadata[KEY];
+            assert_eq!(
+                (claimed["tries"].clone(), claimed["taker"].clone()),
+                (serde_json::json!(1), serde_json::json!(taker_id)),
+                "a claim keeps its tries"
             );
 
             let mut later = taker.get(&stale.id).unwrap().unwrap();

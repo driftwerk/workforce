@@ -1253,16 +1253,15 @@ pub async fn mount(
                 floor_sources.clone(),
             )),
     ));
-    if let Some(floor) = crate::floor::installed() {
-        floor.gists.serve(Arc::new(crate::floor::gists::HubModel {
-            state: Arc::clone(state),
-            fallback: config.floor.fallback_providers,
-        }));
-    }
-    crate::desk_threads::summary::install(Arc::new(crate::floor::gists::HubModel {
+    let model = Arc::new(crate::floor::gists::HubModel {
         state: Arc::clone(state),
         fallback: config.floor.fallback_providers,
-    }));
+    });
+    if let Some(floor) = crate::floor::installed() {
+        floor
+            .gists
+            .serve(Arc::clone(&model) as Arc<dyn crate::floor::gists::Model>);
+    }
     if !config.desk.enabled {
         // A boss hub's bosses of Desk groups elsewhere, each group's
         // conversation read through its person's paired Desk.
@@ -1282,6 +1281,7 @@ pub async fn mount(
     let cancel_sync = cancel.clone();
     let cancel_phones = cancel.clone();
     let cancel_voices = cancel.clone();
+    let cancel_summaries = cancel.clone();
     let floor = workforce_desk::Floor {
         pricer: Some(Arc::new(crate::desk_ledger::HubPricer::new(Arc::clone(
             &state.registry,
@@ -1312,6 +1312,7 @@ pub async fn mount(
     if DESK.set(desk.clone()).is_err() {
         eyre::bail!("desk sessions started twice");
     }
+    crate::desk_threads::summary::install(model, cancel_summaries);
     // A session a boss oversees has its turn-end gist written from its
     // account, by the same rule the account writer keeps.
     if let Some(floor) = crate::floor::installed() {

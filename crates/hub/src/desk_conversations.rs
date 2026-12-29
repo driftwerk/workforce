@@ -1088,8 +1088,6 @@ impl HubConversations {
         Self(state, None, None)
     }
 
-    /// These conversations, their threads' summaries written by
-    /// `summarist` rather than the hub's.
     #[cfg(test)]
     pub(crate) fn summarised_by(self, summarist: Arc<summary::Summarist>) -> Self {
         Self(self.0, self.1, Some(summarist))
@@ -4119,12 +4117,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listing_has_its_threads_summarised_once_on_the_agents_model() {
         let (state, headers, _rows, llm, _dir) = summarised_dm("Release notes review.").await;
-        let summarist = Arc::new(summary::Summarist::new(Arc::new(
-            crate::floor::gists::HubModel {
+        let summarist = Arc::new(summary::Summarist::new(
+            Arc::new(crate::floor::gists::HubModel {
                 state: Arc::clone(&state),
                 fallback: false,
-            },
-        )));
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        ));
         let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
         assert_eq!(summaries(&conversations, &headers).await, [None, None]);
         summarist.settled().await;
