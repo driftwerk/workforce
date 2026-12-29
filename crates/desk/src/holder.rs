@@ -596,7 +596,7 @@ async fn forward(
                     // Kept while what it left running is being ended, so a
                     // stopping holder waits for that too.
                     while !pty.reaped() {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     state.ptys.lock().remove(&id);
                 }

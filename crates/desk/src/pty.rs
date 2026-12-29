@@ -855,9 +855,10 @@ impl Drop for Viewer {
 /// never cuts those short; shorter than the 10 s Desk's helper waits for a
 /// stopping holder.
 const HANG_UP_FOR: Duration = Duration::from_secs(7);
-/// How long after that what was killed is waited on.
+/// How long what was killed is waited on, from the first time it was.
 const KILLED_FOR: Duration = Duration::from_secs(1);
-/// Within this, a terminal told to hang up has ended ([`Pty::reaped`]).
+/// Within this, a terminal told to hang up has ended ([`Pty::reaped`]): both
+/// waits, and half a second for its thread to be late by.
 pub(crate) const ENDED_WITHIN: Duration = Duration::from_millis(8500);
 
 /// The process a terminal was started with, which leads its session: told
@@ -904,6 +905,9 @@ impl Shell {
             tracing::warn!(pid = self.pid, error = %e, "a closed terminal can't be seen out; killing its shell");
             // SAFETY: as above.
             unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            for pid in crate::leader::session_of(self.pid) {
+                crate::leader::kill_in_session(pid, self.pid);
+            }
             state.ended = true;
         }
     }
@@ -917,6 +921,7 @@ impl Shell {
             while !state.left && !self.changed.wait_until(&mut state, deadline).timed_out() {}
             state.left
         };
+        let mut killed: Option<Instant> = None;
         loop {
             // Not reaped before `ended`: the number is still its own here.
             let others = crate::leader::session_of(self.pid);
@@ -924,7 +929,8 @@ impl Shell {
                 break;
             }
             let now = Instant::now();
-            if now >= deadline + KILLED_FOR {
+            // Never before a first kill, however late this thread runs.
+            if killed.is_some_and(|at| now >= at + KILLED_FOR) {
                 tracing::warn!(
                     pid = self.pid,
                     left,
@@ -934,6 +940,7 @@ impl Shell {
                 break;
             }
             if now >= deadline {
+                killed.get_or_insert(now);
                 if !left {
                     // SAFETY: a signal to the child, not reaped yet.
                     unsafe { libc::kill(self.pid, libc::SIGKILL) };
