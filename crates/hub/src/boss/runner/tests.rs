@@ -1466,6 +1466,11 @@ pub(super) async fn the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_
                 .is_some_and(|at| at - Utc::now() < chrono::Duration::minutes(2)),
         "told nothing of it: owed back, still to be answered, {owed:?}"
     );
+    // Closed, so that no sweep of a later test of the same store carries it on.
+    assert!(store
+        .close_item(&owed, "answered", Utc::now())
+        .await
+        .unwrap());
 }
 
 /// DW-1302 §7.2: the end of a request's work heard by a turn that ran and
