@@ -10,8 +10,7 @@
 //! starts an agent, a shell or another server calls [`restore_in`] on the
 //! command. A child nobody does that for runs with the raised limit, which
 //! is why [`SERVER`] is a modest number: some programs do work for every
-//! descriptor they might have. The shells of Desk's terminals are such
-//! children: portable-pty starts them, with no hook to restore the limit in.
+//! descriptor they might have.
 
 /// The soft limit a long-running server (a hub, Desk's PTY holder) asks for:
 /// many times what a busy one holds, and no more than any macOS or Linux
@@ -25,13 +24,28 @@ pub struct Raised {
     pub to: u64,
 }
 
+/// What this process has open now, of what it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Used {
+    pub open: u64,
+    /// Its soft limit.
+    pub limit: u64,
+}
+
+impl Used {
+    /// Whether four fifths of the limit or more is open.
+    pub fn nearly_all(self) -> bool {
+        self.open >= self.limit - self.limit / 5
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::sync::OnceLock;
 
-    use super::Raised;
+    use super::{Raised, Used};
 
     /// The limit this process started with, once it has been raised.
     static ORIGINAL: OnceLock<libc::rlimit> = OnceLock::new();
@@ -76,6 +90,17 @@ mod unix {
         })
     }
 
+    /// What this process has open now. Fails, as any opening does, once it is
+    /// at its limit.
+    pub fn used() -> io::Result<Used> {
+        // Itself among them while it is read.
+        let open = std::fs::read_dir("/dev/fd")?.count().saturating_sub(1);
+        Ok(Used {
+            open: open as u64,
+            limit: current()?.rlim_cur,
+        })
+    }
+
     /// Has `command`'s child start with the limit this process started
     /// with. Does nothing in a process that never raised its own. Call it
     /// after any other `pre_exec`, so that those run under the raised limit.
@@ -96,7 +121,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{raise, restore_in};
+pub use unix::{raise, restore_in, used};
 
 /// Nothing to raise: Windows has no such limit.
 #[cfg(not(unix))]
@@ -107,3 +132,29 @@ pub fn raise(_target: u64) -> std::io::Result<Raised> {
 /// Nothing to give back: see [`raise`].
 #[cfg(not(unix))]
 pub fn restore_in(_command: &mut std::process::Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_fifths_of_the_limit_is_nearly_all_of_it() {
+        let used = |open| Used { open, limit: 256 };
+        assert!(!used(204).nearly_all());
+        assert!(used(205).nearly_all());
+        assert!(used(256).nearly_all());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_open_is_counted() {
+        let before = used().unwrap();
+        let held: Vec<_> = (0..50)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let with = used().unwrap();
+        assert!(with.open >= 50, "{with:?}, {before:?} before");
+        assert!(with.limit > 50);
+        drop(held);
+    }
+}

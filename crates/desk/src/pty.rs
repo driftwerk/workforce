@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use parking_lot::{Condvar, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
+use workforce_common::open_files;
 
 use crate::vt::Term;
 
@@ -994,6 +995,80 @@ impl Shell {
     }
 }
 
+/// Starts `spec` as the leader of a session of its own on the terminal
+/// `tty`, with only the environment asked for (and `SHELL`, the account's
+/// when it isn't) and nothing of this process's open.
+///
+/// As portable-pty's own `spawn_command` does, which can't be given what
+/// [`open_files::restore_in`] needs: a program inherits the raised limit of
+/// the hub or holder that starts it unless it is given the original back.
+fn start_on(tty: &Path, spec: &Spawn) -> std::io::Result<std::process::Child> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(tty)?;
+    let mut asked = CommandBuilder::new(&spec.program);
+    asked.env_clear();
+    for (k, v) in &spec.env {
+        asked.env(k, v);
+    }
+    let home = || spec.env.get("HOME").map_or("/".into(), PathBuf::from);
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(match spec.cwd.is_dir() {
+            true => spec.cwd.clone(),
+            false => home(),
+        })
+        .env_clear()
+        .env("SHELL", asked.get_shell())
+        .envs(&spec.env)
+        .stdin(tty.try_clone()?)
+        .stdout(tty.try_clone()?)
+        .stderr(tty);
+    // SAFETY: what portable-pty's own child does before its program, but
+    // for how the rest is closed: marked to close as the program starts, so
+    // that std can still say why one didn't.
+    unsafe {
+        cmd.pre_exec(|| {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            // Its type differs from one system to the next.
+            #[allow(clippy::unnecessary_cast)]
+            let take = libc::TIOCSCTTY as _;
+            if libc::setsid() == -1 || libc::ioctl(0, take, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in std::fs::read_dir("/dev/fd").into_iter().flatten() {
+                let fd = fd
+                    .ok()
+                    .and_then(|fd| fd.file_name().to_str()?.parse::<libc::c_int>().ok());
+                if let Some(fd) = fd.filter(|fd| *fd > 2) {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+    // After the above, which may have to open one more than the original.
+    open_files::restore_in(&mut cmd);
+    cmd.spawn()
+}
+
 /// The master of a terminal's PTY and its writer's queue: closed, the writer
 /// with them, soon after its process is reaped (once its output is in, or
 /// two seconds on), however long the [`Pty`] is kept.
@@ -1014,8 +1089,6 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    /// Its shell inherits this process's open files limit, raised or not:
-    /// portable-pty has no hook to give it back (`open_files::restore_in`).
     pub(crate) fn spawn(
         spec: &Spawn,
         cols: u16,
@@ -1028,19 +1101,16 @@ impl Local {
         let pair = native_pty_system()
             .openpty(size(cols, rows))
             .map_err(failed("opening a pseudo-terminal"))?;
-        let mut cmd = CommandBuilder::new(&spec.program);
-        cmd.args(&spec.args);
-        cmd.cwd(&spec.cwd);
-        cmd.env_clear();
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(failed(&format!("starting {}", spec.program.display())))?;
+        let tty = pair
+            .master
+            .tty_name()
+            .ok_or_else(|| eyre::eyre!("a pseudo-terminal has no name"))?;
+        let mut child = start_on(&tty, spec)
+            .with_context(|| format!("starting {}", spec.program.display()))
+            .map_err(|e| eyre::eyre!("{e:#}"))?;
+        // Only once the child has it: a Mac's terminal ends with its last user.
         drop(pair.slave);
-        let pid = child.process_id();
+        let pid = Some(child.id());
         let shell = Arc::new(Shell {
             pid: pid
                 .and_then(|p| libc::pid_t::try_from(p).ok())
@@ -1105,7 +1175,8 @@ impl Local {
                     let code = child
                         .wait()
                         .ok()
-                        .map(|s: portable_pty::ExitStatus| s.exit_code());
+                        // 1 when a signal ended it.
+                        .map(|s| s.code().and_then(|c| u32::try_from(c).ok()).unwrap_or(1));
                     *ended.reaped.lock() = Some(Instant::now());
                     code
                 };
@@ -1246,9 +1317,10 @@ pub fn shown_end(text: &str, lines: usize) -> String {
     plain[from..].to_string()
 }
 
-/// portable-pty reports `anyhow` errors; carry their text into eyre.
+/// portable-pty reports `anyhow` errors; carry their text into eyre, with
+/// what is under it: one of a handle it couldn't copy says why only there.
 fn failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> eyre::Report + '_ {
-    move |e| eyre::eyre!("{what}: {e}")
+    move |e| eyre::eyre!("{what}: {e:#}")
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
