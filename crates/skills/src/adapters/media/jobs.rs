@@ -25,6 +25,7 @@ use workforce_common::channels::desk::DeskTarget;
 
 use super::account::{Access, Trouble};
 use super::download::Unfetched;
+use super::ledger::REMEMBERED;
 use super::stage::{self, Media};
 use super::Kind;
 
@@ -290,11 +291,16 @@ async fn run(
             let _ = tell.send(Err(eyre!(
                 "This same request was sent at {}, as job {id}, and is still being made or may \
                  have been made and charged for, so it wasn't sent again, and nothing you can \
-                 pass will send it. {}.status says where it stands. Tell the person and ask what \
-                 they want. Making it in other words is a new request, charged for again: do \
-                 that only if they say so.",
+                 pass will send it. {}.status says where it stands. Unless it is still being \
+                 made then, it can be asked for again after {}. Tell the person, and that the \
+                 usage page of the account '{}' shows whether it was charged for: they should \
+                 look there first. Making it in other words is a new request, charged for \
+                 again: do that only if they say so.",
                 sent.format("%Y-%m-%d %H:%M UTC"),
                 job.service,
+                // A minute on, as the seconds aren't said.
+                (sent + REMEMBERED + Duration::from_secs(60)).format("%Y-%m-%d %H:%M UTC"),
+                job.account,
             )));
             return;
         }

@@ -346,6 +346,8 @@ async fn an_unclear_answer_is_kept_as_unknown_and_never_sent_again_by_itself() {
             let again = error(&f.call("seedance.video", input).await);
             assert!(again.contains("wasn't sent again"), "{again}");
             assert!(again.contains(&Uuid::nil().to_string()), "{again}");
+            assert!(again.contains("asked for again after 20"), "{again}");
+            assert!(again.contains("usage page"), "{again}");
         }
     }
 }
