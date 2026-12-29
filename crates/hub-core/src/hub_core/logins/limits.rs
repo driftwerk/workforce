@@ -310,13 +310,13 @@ const USAGE_LIMIT_OPENINGS: &[&str] = &[
 ];
 
 /// Those of [`USAGE_LIMIT_OPENINGS`] that say nothing of the plan's own
-/// limit: nothing runs there, and nothing is charged, until an administrator
-/// changes it. A model that needs credits isn't one: a session on that model
-/// moved there after credits were added would be charged.
+/// limit: an administrator's setting, or one model that needs credits while
+/// the plan has room for the others.
 const OFF_PLAN_OPENINGS: &[&str] = &[
     "your seat type doesn't include",
     "your usage allocation has been disabled",
     "your group's usage limit is set to $0",
+    "fable 5 requires usage credits",
     "this service is disabled for your org",
 ];
 
@@ -710,8 +710,7 @@ mod tests {
             ("Your usage allocation has been disabled", Some(OFF_PLAN)),
             ("Your group's usage limit is set to $0", Some(OFF_PLAN)),
             ("This service is disabled for your org", Some(OFF_PLAN)),
-            // It may be charged once credits are added: held as the plan's.
-            ("Fable 5 requires usage credits", None),
+            ("Fable 5 requires usage credits", Some(OFF_PLAN)),
             ("Your org is out of usage", None),
             ("You've hit your weekly limit", None),
         ] {

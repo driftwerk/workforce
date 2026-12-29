@@ -2004,7 +2004,7 @@ mod tests {
                 "Fable 5 requires usage credits",
                 None,
                 Vec::new(),
-                CoolsTo::Unsaid,
+                CoolsTo::Passing,
             ),
             (credit, None, Vec::new(), CoolsTo::Credit),
             // Spent while a plan window is full, or while each has room.
