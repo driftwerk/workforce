@@ -238,7 +238,8 @@ impl CrewHub {
 
     /// This computer's latest reading of the Claude plan it is signed in
     /// to, a window past its reset as begun again, and what Desk's sessions
-    /// on that account spent in each window it reports. None where the account can't be matched to a reading.
+    /// on that account spent in each window it reports. None where the
+    /// account can't be matched to a reading.
     async fn claude_windows(
         &self,
         now: DateTime<Utc>,

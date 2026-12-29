@@ -5094,18 +5094,18 @@ async fn a_switch_never_goes_to_a_login_the_provider_turns_away() {
         )
         .await;
         let apple = paste(&d, "Alex Apple", GOOD, true).await;
-        let star = paste(&d, "Alex Spare", REFUSED, false).await;
+        let spare = paste(&d, "Alex Spare", REFUSED, false).await;
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| r.state = SessionState::Idle);
-        let DeskError::Conflict(why) = d.switch_account(s.id, Some(star), None).await.unwrap_err()
+        let DeskError::Conflict(why) = d.switch_account(s.id, Some(spare), None).await.unwrap_err()
         else {
             panic!("moved onto a login that refuses");
         };
         assert!(why.contains("turned away"), "{why}");
         assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(apple));
         assert!(
-            d.0.state.lock().refused.contains_key(&star),
+            d.0.state.lock().refused.contains_key(&spare),
             "marked turned away"
         );
     })
@@ -5123,7 +5123,7 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         .await;
         assert!(d.auto_switch(), "on unless the person turns it off");
         let apple = paste(&d, "Alex Apple", GOOD, true).await;
-        let star = paste(&d, "Alex Spare", REFUSED, false).await;
+        let spare = paste(&d, "Alex Spare", REFUSED, false).await;
         let gmail = paste(&d, "Alex Gmail", OTHER, false).await;
         let (_, mut rx) = d.subscribe();
         let a = d.create(session(dir.path(), None), None).await.unwrap().id;
@@ -5149,7 +5149,7 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         for s in [a, b] {
             assert_eq!(d.view(s).unwrap().account.map(|x| x.id), Some(gmail));
         }
-        assert!(d.0.state.lock().refused.contains_key(&star));
+        assert!(d.0.state.lock().refused.contains_key(&spare));
         // Desk's move, said once, naming both logins and the sessions.
         let mut said = Vec::new();
         until(|| {
@@ -5293,7 +5293,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
         o.env.insert("IGNORE_HUP".into(), "1".into());
         let d = desk(pool, o).await;
         paste(&d, "Alex Gmail", GOOD, true).await;
-        let star = paste(&d, "Alex Spare", OTHER, false).await;
+        let spare = paste(&d, "Alex Spare", OTHER, false).await;
         let limit = "You’ve hit your weekly limit · resets 4pm (Europe/London)";
         for (state, reply, named_there) in [
             (SessionState::Stopped, Some(limit), false),
@@ -5313,7 +5313,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
                 r.state = state;
                 r.last_reply = reply.map(Into::into);
                 if named_there {
-                    r.account = Some(star);
+                    r.account = Some(spare);
                 }
             });
             drop(d.0.state.lock().live.remove(&s.id));
@@ -5321,7 +5321,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
 
             d.switch_account(
                 s.id,
-                Some(star),
+                Some(spare),
                 Some(crate::crew::By::desk("the boss moved it")),
             )
             .await
@@ -5343,7 +5343,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
             );
             assert!(!d.held_untaken(s.id).await);
             let v = d.view(s.id).unwrap();
-            assert_eq!((v.account.map(|a| a.id), v.live), (Some(star), true));
+            assert_eq!((v.account.map(|a| a.id), v.live), (Some(spare), true));
         }
         holder_cancel.cancel();
     })
@@ -5362,14 +5362,14 @@ async fn a_switch_that_cant_start_it_again_keeps_it_on_its_own_login() {
         )
         .await;
         let gmail = paste(&d, "Alex Gmail", GOOD, true).await;
-        let star = paste(&d, "Alex Spare", OTHER, false).await;
+        let spare = paste(&d, "Alex Spare", OTHER, false).await;
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| {
             r.state = SessionState::Idle;
             r.cli_session_id = None;
         });
-        assert!(d.switch_account(s.id, Some(star), None).await.is_err());
+        assert!(d.switch_account(s.id, Some(spare), None).await.is_err());
         let v = d.view(s.id).unwrap();
         assert_eq!(
             (v.account.map(|a| a.id), v.switching_to),
