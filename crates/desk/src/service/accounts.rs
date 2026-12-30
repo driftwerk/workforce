@@ -13,7 +13,7 @@ use chrono::Utc;
 use uuid::Uuid;
 use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
-use super::failover::{Bar, Probing};
+use super::failover::{opening, Bar, Probing};
 use super::identities::On;
 use super::{Desk, DeskError, MayCost, Yes, SIGN_IN_WAIT};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
@@ -2376,7 +2376,10 @@ impl Desk {
             let note = match landing {
                 Ok(note) => note,
                 Err(bar) => {
-                    let refused = self.at_limit_said(to, &bar);
+                    let refused = match self.goes_on_elsewhere(id, &r, to, &bar) {
+                        Some(why) => why,
+                        None => self.at_limit_said(to, &bar),
+                    };
                     let why = self.bar_said(to, &bar);
                     if self.didnt_land(id, &r, to, &why, waited).await {
                         continue;
@@ -2431,6 +2434,33 @@ impl Desk {
             }
             // A switch asked for while it restarted: carried out next.
         }
+    }
+
+    /// Why session `r` can't go on where it stopped, when `bar` keeps it off
+    /// what it would be started on: another sign-in than it runs on, by now.
+    /// No yes was asked for that one, and none can be before it runs there,
+    /// so the app isn't told to ask.
+    fn goes_on_elsewhere(
+        &self,
+        id: Uuid,
+        r: &SessionRecord,
+        to: Option<Uuid>,
+        bar: &Bar,
+    ) -> Option<DeskError> {
+        let on = {
+            let st = self.0.state.lock();
+            if r.account != to || !Self::runs_elsewhere(&st, id) {
+                return None;
+            }
+            Self::on_login(&st, to)
+        };
+        Some(DeskError::Conflict(format!(
+            "{}. This session last ran on another sign-in, and would go on there, where a turn \
+             may be charged as extra usage. A yes to the one it ran on doesn't cover that, so \
+             nothing was stopped. Restart the session first: it then runs there, and you can \
+             choose to go on",
+            opening(&self.bar_said_on(&on, bar))
+        )))
     }
 
     /// Session `id`'s switch is over: what it was to be told of it, and for
