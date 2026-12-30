@@ -248,6 +248,26 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The first word on `ask` a call waiting on it takes: its answer, or
+    /// a message to who asked it in reply to it, which leaves it open (a
+    /// boss's "wait" on what waits for the person).
+    pub async fn line_word_on(&self, ask: Uuid) -> Result<Option<LineMessage>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM line_messages \
+                     WHERE in_reply_to = $1 AND kind IN ('answer', 'tell') \
+                     AND delivery <> 'withdrawn' ORDER BY at LIMIT 1"
+                ),
+                &[&ask],
+            )
+            .await?
+            .as_ref()
+            .map(message)
+            .transpose()
+    }
+
     /// The message to `recipient` (a party's id) whose marker is `mark`
     /// (the first characters of its id), newest first.
     pub async fn line_marked(&self, recipient: &str, mark: &str) -> Result<Option<LineMessage>> {

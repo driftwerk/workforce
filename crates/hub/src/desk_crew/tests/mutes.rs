@@ -534,6 +534,52 @@ async fn a_wait_from_the_boss_doesnt_lose_a_muted_sessions_question() {
     .await;
 }
 
+/// A call still waiting on a muted session's question takes its boss's
+/// words at once, a wait or an answer taken for one, and isn't told to go
+/// on by itself; the question stays the person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_muted_sessions_waiting_call_gets_its_bosss_words_at_once() {
+    use workforce_desk::line::Asked;
+    use workforce_desk::open_item::OpenState;
+    use workforce_desk::LineSender;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let hold = "Hold until the person decides.";
+        for (question, words) in [
+            ("May I erase the staging records?", hold),
+            ("May I drop the old invoices?", "Not now, keep the records."),
+        ] {
+            let item = given(&crew, &d, s.id, question).await;
+            let ask = item.line_message.unwrap();
+            let call = {
+                let (d, id) = (d.clone(), s.id);
+                let step = std::time::Duration::from_secs(50);
+                tokio::spawn(async move { d.line_await(id, ask, step).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!call.is_finished(), "it waits");
+            let boss = LineSender::Overseer(By::manager("desk", "Desk", "They are out."));
+            d.line_answer(ask, boss, words.into()).await.unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+                .await
+                .expect("at once, not as its wait runs out")
+                .unwrap()
+                .unwrap();
+            let answer = got["answer"].as_str().unwrap_or_default();
+            assert!(answer.contains(words), "{got}");
+            let asked = d.store().line_message(ask).await.unwrap().unwrap().asked;
+            assert_eq!(asked, Some(Asked::Escalated), "{words}");
+            crew.look_at_items().await;
+            let now = d.store().open_item(item.id).await.unwrap().unwrap();
+            assert_eq!(now.state, OpenState::Open, "{words}");
+        }
+    })
+    .await;
+}
+
 /// So for what a muted session stopped on with no question on its line:
 /// told to wait, it waits on the person still.
 #[tokio::test(flavor = "multi_thread")]

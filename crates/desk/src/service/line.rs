@@ -1512,7 +1512,7 @@ impl Desk {
     ) -> Result<LineMessage, LineError> {
         let by = by.into();
         if let Some(asker) = self.puts_off_held(ask, &by.from, &text).await? {
-            tracing::info!(%ask, session = %asker, "a boss's wait goes as a message: the question is the person's, held by their mute");
+            tracing::info!(%ask, session = %asker, "a boss's wait goes as a message, to the call waiting on the question if one is: that is the person's still, held by their mute");
             let send = Send::Tell {
                 to: Target::Session(asker),
                 text,
@@ -1535,7 +1535,7 @@ impl Desk {
     /// The session that asked `ask`, when `text` is only its boss's wait on
     /// a question given to the person while they had that session muted: it
     /// answers nothing, and the question still waits for the person, who
-    /// hasn't seen it.
+    /// hasn't seen it. Refused as an answer of that boss's would be.
     async fn puts_off_held(
         &self,
         ask: Uuid,
@@ -1548,15 +1548,37 @@ impl Desk {
         if !line::puts_off(text, &b.party.name) {
             return Ok(None);
         }
-        let question = self.0.store.line_message(ask).await?;
-        Ok(question
-            .filter(|q| {
-                q.kind == LineKind::Ask
-                    && q.escalation.is_some()
-                    // Its call stopped waiting: the person may answer it yet.
-                    && matches!(q.asked, Some(Asked::Escalated | Asked::Lapsed))
-            })
-            .and_then(|q| q.from_session().filter(|s| self.hushed(*s, q.at))))
+        let question = self.0.store.line_message(ask).await?.filter(|q| {
+            q.kind == LineKind::Ask
+                && q.escalation.is_some()
+                // Its call stopped waiting: the person may answer it yet.
+                && matches!(q.asked, Some(Asked::Escalated | Asked::Lapsed))
+        });
+        let Some(q) = question else {
+            return Ok(None);
+        };
+        let Some(asker) = q.from_session().filter(|s| self.hushed(*s, q.at)) else {
+            return Ok(None);
+        };
+        self.boss_may_answer(&q, b)?;
+        Ok(Some(asker))
+    }
+
+    /// Refuses the boss `b` the question `q` unless it is the one asked, of
+    /// a session it reaches and may act on now.
+    fn boss_may_answer(&self, q: &LineMessage, b: &By) -> Result<(), LineError> {
+        let asker = q.from_session();
+        if q.to.kind != PartyKind::Manager
+            || q.to.id != b.party.id
+            || !self.boss_reaches(&b.party.id, q.group.as_deref(), asker)
+        {
+            return Err(Refusal::NoSuchAsk(q.id).into());
+        }
+        if let Some(asker) = asker {
+            self.boss_holds(asker, Some(b))?;
+            self.mode_lets(asker, Some(b))?;
+        }
+        Ok(())
     }
 
     /// `by`'s reply to the line message `to`, that answered no question
@@ -1621,23 +1643,12 @@ impl Desk {
             Sender::Session(id) if question.to_session() == Some(*id) => {
                 Party::session(&self.view(*id)?)
             }
-            Sender::Overseer(b)
-                if question.to.kind == PartyKind::Manager
-                    && question.to.id == b.party.id
-                    && self.boss_reaches(
-                        &b.party.id,
-                        question.group.as_deref(),
-                        question.from_session(),
-                    ) =>
-            {
-                if let Some(asker) = question.from_session() {
-                    self.boss_holds(asker, Some(b))?;
-                    self.mode_lets(asker, Some(b))?;
-                }
+            Sender::Overseer(b) => {
+                self.boss_may_answer(&question, b)?;
                 b.party.clone()
             }
             Sender::Person => Party::you(),
-            Sender::Session(_) | Sender::Overseer(_) => return Err(Refusal::NoSuchAsk(ask).into()),
+            Sender::Session(_) => return Err(Refusal::NoSuchAsk(ask).into()),
         };
         let mut a = LineMessage::new(
             party,
@@ -1705,9 +1716,10 @@ impl Desk {
         Ok(a)
     }
 
-    /// Waits up to `wait` for the answer to `ask` a tool call waits on,
-    /// and takes it as the call's result. The question stays the call's
-    /// until `until`, so its answer isn't also sent as a message.
+    /// Waits up to `wait` for the answer to `ask` a tool call waits on, or
+    /// its boss's word that answers nothing yet, and takes it as the call's
+    /// result. The question stays the call's until `until`, so that isn't
+    /// also sent as a message.
     pub(super) async fn line_wait_answer(
         &self,
         ask: Uuid,
@@ -1727,13 +1739,14 @@ impl Desk {
         }
         let deadline = tokio::time::Instant::now() + wait;
         let found = loop {
-            if let Some(a) = self.0.store.line_reply_to(ask).await? {
+            if let Some(a) = self.0.store.line_word_on(ask).await? {
                 break Some(a);
             }
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Err(_) => break None,
                 Ok(Ok(DeskEvent::Line { message, .. }))
-                    if message.in_reply_to == Some(ask) && message.kind == LineKind::Answer => {}
+                    if message.in_reply_to == Some(ask)
+                        && matches!(message.kind, LineKind::Answer | LineKind::Tell) => {}
                 // The person set it aside, or it never reached its
                 // session: no answer is coming.
                 Ok(Ok(DeskEvent::Line { message, .. }))
