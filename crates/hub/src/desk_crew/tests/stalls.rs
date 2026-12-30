@@ -428,6 +428,56 @@ async fn an_answer_a_boss_words_itself_never_passes_as_the_persons() {
     .await;
 }
 
+/// A boss's own answer that can't go to the session leaves the item open: to
+/// a question put to the person directly, which only they answer, and from a
+/// boss that may not message sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bosss_own_answer_that_may_not_go_leaves_the_question_open() {
+    use super::holds::call;
+    use workforce_desk::line::{Send, Target as LineTarget};
+    let no_nudge = ACT.replace("nudge = true", "nudge = false");
+    for (config, to_person) in [(ACT, true), (no_nudge.as_str(), false)] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", config, &[]).await;
+            let s = new_session(&d, dir.path(), "cutover").await;
+            let boss = overseer.agent_id.as_str();
+            let mut new = NewItem::ask(boss, OpenKind::Ask, Some(s.id), "Which window?");
+            new.dedupe_key = super::super::waiting::stall_key(s.id);
+            if to_person {
+                let ask = Send::Ask {
+                    to: LineTarget::Person,
+                    text: "Which window?".into(),
+                    wait: Duration::ZERO,
+                    chose: None,
+                    parts: Default::default(),
+                };
+                let from = workforce_desk::LineSender::Session(s.id);
+                let asked = d.line_send(from, ask).await.unwrap();
+                new.line_message = Some(asked.id);
+                new.dedupe_key = format!("asked:{}", asked.id);
+            }
+            let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
+                panic!("a new item");
+            };
+            let own = "I'd take the late window";
+            let input = json!({ "item_id": open.id.to_string(), "answer": own });
+            let refused = call(&crew, "crew.close_item", input).await;
+            assert!(!refused.success);
+            let why = refused.error.unwrap();
+            assert!(
+                why.contains("Nor was it sent as yours") && why.contains("The item is still open"),
+                "{why}"
+            );
+            let item = d.store().open_item(open.id).await.unwrap().unwrap();
+            assert_eq!(item.state, OpenState::Open);
+            let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+            assert!(!thread.iter().any(|m| m.text.contains(own)), "{thread:?}");
+        })
+        .await;
+    }
+}
+
 /// A short "yes" answers what the boss said last where it was written: the
 /// DM, or that one thread of it.
 #[tokio::test(flavor = "multi_thread")]

@@ -5401,9 +5401,22 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
             assert!(said[0].contains(says), "{says}: {said:?}");
         }
         let raw = Desk::raw_of(&d.0.state.lock(), None);
+        // Its plan has stopped too, which no sign-in ends.
+        {
+            let mut st = d.0.state.lock();
+            let standing = Desk::standing_mut(&mut st, &raw);
+            standing.hit_at = Some(before);
+            standing.hit_until = Some(before + chrono::Duration::hours(2));
+        }
+        let full = |d: &Desk| {
+            let standing = Desk::standing_of(&d.0.state.lock(), None);
+            standing.full(chrono::Utc::now()).is_some()
+        };
+        assert!(full(&d));
 
         d.signed_in_inside(Uuid::new_v4()).await;
         assert!(held(&d).is_empty());
+        assert!(full(&d), "its plan's stop stands after a /login");
         // Refusals from before it, told again or only read now.
         let resets = Some(before + chrono::Duration::days(2));
         for model in ["fable", "opus"] {
@@ -5424,6 +5437,7 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
         let back = &back[&gmail().key];
         assert_eq!(back.model_bars(chrono::Utc::now()).count(), 0);
         assert!(back.model_holds_from.is_some());
+        assert!(back.full(chrono::Utc::now()).is_some(), "and is kept");
 
         // Refused again since: held again. Signed out, then in, ends it too,
         // and leaves the plan's own stop.
