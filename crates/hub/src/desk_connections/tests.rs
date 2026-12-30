@@ -332,7 +332,8 @@ async fn freeagent_company(h: HeaderMap) -> Response {
 /// Slack's `oauth.v2.access`, as a test has it: a code is the workspace
 /// signed in to (`acme`, `harbor`), `org` an organisation's install and
 /// `used` one already exchanged. An app has its own secret and, unless it
-/// was distributed once, signs in to its own workspace alone.
+/// was distributed once, signs in to its own workspace alone. What follows
+/// a dot in a code is that workspace's new name ([`slack_auth_test`]).
 async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value> {
     let app = SLACK_APPS.iter().find(|(id, secret, _)| {
         form.get("client_id").map(String::as_str) == Some(*id)
@@ -359,7 +360,7 @@ async fn slack_access(Form(form): Form<BTreeMap<String, String>>) -> Json<Value>
                 "refresh_token": "xoxe-1", "expires_in": 43200,
             },
         }),
-        Some(code) if code != *workspace && *workspace != "any" => {
+        Some(code) if code.split('.').next() != Some(*workspace) && *workspace != "any" => {
             json!({ "ok": false, "error": "invalid_team_for_non_distributed_app" })
         }
         Some(code) => json!({
@@ -5645,6 +5646,83 @@ mod setups {
         let before = kept(&h);
         let said = approves(&h, &view, "acme").await.unwrap_err();
         assert!(said.contains("connected already as 'Acme Inc.'."), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// Acme, connected for Ben alone on [`ACME_APP`], labelled `label` and
+    /// called `team` when he signed in.
+    fn acme_is_bens(h: &Hub, label: &str, team: &str) {
+        for (sub, value) in [
+            ("user_token", token_of("acme", team).as_str()),
+            ("label", label),
+            ("team", team),
+            ("team_id", "T0ACME"),
+            ("client_id", ACME_APP.0),
+            ("client_secret", ACME_APP.1),
+        ] {
+            let path = mine(&format!("skills/slack/workspaces/acme/{sub}"));
+            h.ben.set(&path, value).unwrap();
+        }
+    }
+
+    /// The code Slack gives once signed in to workspace `key`, which it now
+    /// calls `team`.
+    fn code_of(key: &str, team: &str) -> String {
+        token_of(key, team).replacen("xoxp-", "", 1)
+    }
+
+    /// A workspace another agent has for itself goes on its one app for this
+    /// one too, though the agent named it loosely or it was renamed since:
+    /// nobody could be asked about that agent's own.
+    #[tokio::test]
+    async fn a_slack_workspace_another_agent_has_is_connected_on_its_app() {
+        for (label, team, asked, now, key) in [
+            (
+                "Acme Inc.",
+                "Acme, Inc.",
+                "Acme Inc.",
+                "Acme, Inc.",
+                "acme-inc",
+            ),
+            ("Acme", "Acme", "Lumen", "Lumen", "lumen"),
+        ] {
+            let (h, s) = setups().await;
+            acme_is_bens(&h, label, team);
+            let bens = app_of(&h.ben, "acme");
+            let view = to_approve(&s, &caller("allan"), asked, ACME_APP)
+                .await
+                .unwrap();
+            approves(&h, &view, &code_of("acme", now)).await.unwrap();
+            assert_eq!(app_of(&h.allan, key), whole(ACME_APP), "{asked}");
+            let id = mine(&format!("skills/slack/workspaces/{key}/team_id"));
+            assert_eq!(h.allan.get(&id).as_deref(), Some("T0ACME"));
+            assert_eq!(app_of(&h.ben, "acme"), bens);
+        }
+    }
+
+    /// But only as the workspace it is: asked for by another's name, it is
+    /// refused once Slack says which it is. One this agent can be asked
+    /// about, or an app given in Settings, is still refused at the start.
+    #[tokio::test]
+    async fn a_slack_workspace_another_agent_has_is_never_kept_as_another() {
+        let (h, s) = setups().await;
+        let allan = caller("allan");
+        acme_is_bens(&h, "Acme", "Acme");
+        let before = kept(&h);
+        let view = to_approve(&s, &allan, "Harbor", ACME_APP).await.unwrap();
+        let said = approves(&h, &view, "acme").await.unwrap_err();
+        assert!(said.contains("Acme") && said.contains("Harbor"), "{said}");
+        assert_eq!(kept(&h), before);
+        let said = adds(&h, Some("Harbor"), ACME_APP, "acme")
+            .await
+            .unwrap_err();
+        assert!(said.contains("signs in on"), "{said}");
+        keep_workspace(&h, "acme", "Acme", "Acme", ACME_APP);
+        let before = kept(&h);
+        let said = to_approve(&s, &allan, "Harbor", ACME_APP)
+            .await
+            .unwrap_err();
+        assert!(said.contains("signs in on"), "{said}");
         assert_eq!(kept(&h), before);
     }
 

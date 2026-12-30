@@ -386,15 +386,25 @@ impl AppUser {
     /// only Slack's name in plain characters may be another's name.
     fn is_meant(&self, meant: &Meant, name: Option<&str>) -> bool {
         match meant {
-            Meant::New(asked) => fit(
-                asked,
-                self.kept(catalog::LABEL).as_deref(),
-                self.kept("team").as_deref(),
-                self.kept(TEAM_BEFORE).as_deref(),
-            )
-            .is_some_and(|fit| fit != Fit::Alike),
+            Meant::New(asked) => self.fit(asked).is_some_and(|fit| fit != Fit::Alike),
             _ => name.is_some_and(|name| self.called(name)),
         }
+    }
+
+    fn fit(&self, name: &str) -> Option<Fit> {
+        fit(
+            name,
+            self.kept(catalog::LABEL).as_deref(),
+            self.kept("team").as_deref(),
+            self.kept(TEAM_BEFORE).as_deref(),
+        )
+    }
+
+    /// Whether it is one a setup at `level` finds: not another agent's own.
+    fn reached_at(&self, level: &Level) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|conn| conn.level == Level::All || conn.level == *level)
     }
 
     fn name(&self) -> String {
@@ -1412,7 +1422,7 @@ impl Connections {
                     key: key.clone(),
                 });
                 let name = name.as_deref();
-                self.app_for(person, c, app, own.as_ref(), name, &meant, given)
+                self.app_for(person, c, app, &level, own.as_ref(), name, &meant, given)
                     .await?
             }
             false => match self.app_state(c) {
@@ -1465,12 +1475,18 @@ impl Connections {
     /// keeps. A given app another workspace signs in on is refused, for
     /// `own` as for a new one (called `name`, if it has a name yet): `own` is
     /// told apart by its workspace's id, never by a name.
+    ///
+    /// An agent setting one up at `level` was never asked about another
+    /// agent's own connection. One on this app may be the same workspace,
+    /// whatever it is called: [`Self::complete`] checks that once Slack says
+    /// which workspace it is.
     #[allow(clippy::too_many_arguments)]
     async fn app_for(
         &self,
         person: &str,
         c: &Connector,
         app: &App,
+        level: &Level,
         own: Option<&Conn>,
         name: Option<&str>,
         meant: &Meant,
@@ -1509,13 +1525,18 @@ impl Connections {
                 vault.get(&key_at(tier, person, &c.at(&own.key, app.identity)))
             }),
         };
-        let other = self.app_of_another(c, &creds.id, person, &beside, |user| match own {
+        let mut users = self.app_users(c, &creds.id, person, &beside);
+        let its = users.iter().any(|user| match own {
             Some(own) => {
                 user.conn.as_ref() == Some(own)
                     || (account.is_some() && user.kept(app.identity) == account)
             }
             None => user.is_meant(meant, name),
         });
+        if matches!(meant, Meant::New(_)) {
+            users.retain(|user| user.reached_at(level));
+        }
+        let other = users.into_iter().next().filter(|_| !its);
         match other {
             Some(other) => Err(Refusal::Invalid(app.anothers_app(&other.name()))),
             None => Ok(creds),
@@ -1796,6 +1817,28 @@ impl Connections {
                     (conn, true)
                 }
                 None => {
+                    // An agent's setup may be on the app of another agent's
+                    // own connection ([`Self::app_for`]): only for the
+                    // workspace it was asked for.
+                    if let Meant::New(asked) = &p.meant {
+                        let others = beside.as_deref().unwrap_or_default();
+                        let its: Vec<AppUser> = self
+                            .app_users(c, &p.creds.id, &f.person, others)
+                            .into_iter()
+                            .filter(|user| {
+                                !user.reached_at(&f.level)
+                                    && user.kept(app.identity).is_some_and(|id| {
+                                        id.eq_ignore_ascii_case(&account.identity)
+                                    })
+                            })
+                            .collect();
+                        let named = fit(asked, None, Some(&account.name), None).is_some()
+                            || its.iter().any(|user| user.fit(asked).is_some());
+                        if !its.is_empty() && !named {
+                            let said = app.made_elsewhere(&account.name, asked, None);
+                            return self.sign_in_failed(&p.flow, said).await;
+                        }
+                    }
                     // Another sign-in may have kept its key meanwhile: this
                     // one is then a connection of its own, never over it.
                     let kept: std::collections::BTreeSet<String> = self
