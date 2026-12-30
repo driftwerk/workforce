@@ -4468,6 +4468,53 @@ async fn with_its_own_moves_off_desk_only_offers_a_login_with_extra_usage_off() 
     .await;
 }
 
+/// The person's own yes, to going on where it stopped or to a move there,
+/// ends the hold at once. An old report doesn't bring it back; a new refusal
+/// does.
+#[tokio::test]
+async fn the_persons_yes_to_a_held_model_ends_its_hold_until_it_is_refused_again() {
+    use super::MayCost;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, next, [a, b, opus]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let held = |login| {
+            let now = chrono::Utc::now();
+            work_standing(&d, login).model_bars(now).count()
+        };
+        let yes = MayCost::PersonSaidYes;
+        let old = held_for_fable();
+        assert!(d.hub_model_held(work, old.clone()));
+        assert!(d.hub_model_held(next, held_for_fable()));
+        // A session on another model says nothing of Fable's.
+        d.switch_account_as(opus, Some(next), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!((held(work), held(next)), (1, 1));
+        // Going on where it is.
+        d.switch_account_as(a, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!((held(work), held(next)), (0, 1));
+        assert!(!d.hub_model_held(work, old), "heard before the yes");
+        // A move there.
+        d.switch_account_as(b, Some(next), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!(login_of(&d, b), Some(next));
+        assert_eq!(held(next), 0);
+        stops_on_fable(&d, b).await;
+        assert_eq!(held(next), 1);
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

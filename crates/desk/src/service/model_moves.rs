@@ -10,6 +10,7 @@ use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
 use super::failover::{and_list, opening, told_apart, when, Probing, MOVES_AT_MOST};
+use super::identities::Raw;
 use super::{Desk, State};
 use crate::crew::{By, Event, Kind, Party};
 use crate::engine::Engine;
@@ -58,6 +59,44 @@ impl Desk {
             let there = Self::standing_of(st, Self::canonical(st, to));
             there.by_itself(&hold.model, now) != ByItself::Moves
         })
+    }
+
+    /// The person, told that it may be charged, chose to run session `id` on
+    /// `login` all the same: what `login` is held for that the session is
+    /// known to run on ends now. Refused again, it is held anew. Whether that
+    /// ended any.
+    pub(super) fn try_held_model(st: &mut State, id: Uuid, login: Option<Uuid>) -> bool {
+        let now = Utc::now();
+        let runs = Self::runs_on(st, id);
+        let side = Self::canonical(st, login);
+        let models: Vec<String> = Self::standing_of(st, side)
+            .model_bars(now)
+            .filter(|h| runs.on(&h.model))
+            .map(|h| h.model.clone())
+            .collect();
+        if models.is_empty() {
+            return false;
+        }
+        // Each credential of the login keeps what was heard on it.
+        let mut raws = vec![Self::raw_of(st, side)];
+        raws.extend(
+            st.own_standing
+                .keys()
+                .map(|key| Raw::Own(key.clone()))
+                .filter(|raw| Self::side_of_raw(st, raw) == Some(side)),
+        );
+        for raw in raws {
+            for hold in &mut Self::standing_mut(st, &raw).model_holds {
+                if models.contains(&hold.model) && hold.over_at.is_none() {
+                    hold.over_at = Some(now);
+                }
+            }
+        }
+        // Held anew, it is news again.
+        let ended: Vec<String> = models.iter().map(|m| Self::held_of(side, m)).collect();
+        st.held_told
+            .retain(|key, _| !ended.iter().any(|of| key.starts_with(of.as_str())));
+        true
     }
 
     /// Every session on a model its login is held for that a move would take,
@@ -131,12 +170,18 @@ impl Desk {
 
     /// What the person is told of a hold by: a reset said anew is news.
     fn held_key(from: Option<Uuid>, hold: &ModelHold) -> String {
-        let from = from.map_or_else(|| "own".to_string(), |id| id.to_string());
         let reset = match hold.said {
             true => hold.until.to_rfc3339(),
             false => String::new(),
         };
-        format!("{from}|{}|{reset}", hold.model)
+        format!("{}{reset}", Self::held_of(from, &hold.model))
+    }
+
+    /// How [`Self::held_key`] begins for every hold on `model` of login
+    /// `from`.
+    fn held_of(from: Option<Uuid>, model: &str) -> String {
+        let from = from.map_or_else(|| "own".to_string(), |id| id.to_string());
+        format!("{from}|{model}|")
     }
 
     /// Tells the person of the sessions that stay on a login held for their

@@ -2145,7 +2145,7 @@ impl Desk {
                 kept = kept.max(held.map(|h| h.bars_until()));
             }
         }
-        {
+        let tried = {
             let mut st = self.0.state.lock();
             match kept {
                 Some(until) => st.kept_at_limit.insert(id, (to, until)),
@@ -2162,6 +2162,13 @@ impl Desk {
                 Some(by) => st.switch_by.insert(id, by.clone()),
                 None => st.switch_by.remove(&id),
             };
+            may == MayCost::PersonSaidYes
+                && r.engine == Engine::Claude
+                && Self::try_held_model(&mut st, id, to)
+        };
+        if tried {
+            self.keep_standing();
+            self.announce_accounts();
         }
         self.drive_switch(id, by).await
     }
