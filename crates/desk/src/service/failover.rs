@@ -288,7 +288,8 @@ impl Desk {
         let now = Utc::now();
         let (account, news) = {
             let st = self.0.state.lock();
-            let Some(Some(account)) = Self::side_of_raw(&st, raw) else {
+            let (raw, _) = Self::stopped_on(&st, id, raw);
+            let Some(Some(account)) = Self::side_of_raw(&st, &raw) else {
                 return;
             };
             let news = !Self::refused_now(&st, account, now)
