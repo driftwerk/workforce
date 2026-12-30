@@ -869,6 +869,12 @@ impl CrewHub {
         if let Some(why) = self.denies_a_read(action) {
             return Gate::No(why.into());
         }
+        // Not a card either: its yes would be refused.
+        if let Action::SwitchLogin { session, login } = action {
+            if let Some(why) = self.desk.switch_held(*session, *login) {
+                return Gate::No(why.into());
+            }
+        }
         // A command on a machine: what no boss does is the person's at
         // every level, unbound too.
         if let Action::MachineRun { .. } = action {
@@ -1297,7 +1303,7 @@ impl CrewHub {
                     ),
                 Wait::Draft => "the person's draft is waiting in its prompt: it gets this once they send or clear it".into(),
                 Wait::Paused => "Desk's breaker paused it: it gets it once the person lets it go on".into(),
-                Wait::HeldModel => "its login is held for the model it runs on, where a turn may be charged: it gets it once that ends, or the person moves it or picks another model".into(),
+                Wait::HeldModel => "its login is held for the model it runs on, or may run on, where a turn may be charged: it gets it once that ends, the person moves it, or it has replied on another model".into(),
                 Wait::ModeEnding => "Desk starts it again in its own mode first, then it gets it".into(),
                 Wait::Restarting => "Desk starts it again in the permissions it now runs in first, then it gets it".into(),
                 Wait::PersonDriving => "the person is driving it, so your message waits until they stop giving it input for a little while or hand it back".into(),
@@ -3913,8 +3919,7 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
 fn unsaid_charge(now: Option<String>, said: &str) -> Result<(), String> {
     match now {
         Some(now) if !said.contains(workforce_desk::Desk::MAY_CHARGE) => Err(format!(
-            "{now} The suggestion didn't say so when it was made, so nothing was done. Do it \
-             from the session's own menu if you still want it, or ask for it again."
+            "{now} The suggestion didn't say so when it was made, so nothing was done."
         )),
         _ => Ok(()),
     }

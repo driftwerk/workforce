@@ -495,9 +495,14 @@ impl Desk {
             .until()
             .map(|u| format!(" until {}", when(u, tz)))
             .unwrap_or_default();
+        // Today's app has no way to give a yes to a held model.
+        let choose = match bar {
+            Bar::Model(_) => "",
+            Bar::Plan(_) | Bar::MayCharge => ": only the person can choose to",
+        };
         DeskError::AtLimit(format!(
             "{} is {}{until}. {}. A move there may use extra usage, which is charged, \
-             so nothing was moved to it: only the person can choose to",
+             so nothing was moved to it{choose}",
             opening(&Self::login_called(&st, side)),
             bar.what(),
             last_heard(&standing, tz)

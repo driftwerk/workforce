@@ -1737,7 +1737,7 @@ pub(crate) fn delivered(
         (_, Some(Wait::Asking)) => queued("is waiting on the person's answer; it gets this once they answer"),
         (_, Some(Wait::Dialog)) => queued("has a dialog waiting on an answer; it gets this once that is answered and its turn ends"),
         (_, Some(Wait::Paused)) => queued("was paused by Desk's breaker; it gets this once the person lets it go on"),
-        (_, Some(Wait::HeldModel)) => queued("is on a login held for the model it runs on, where a turn may be charged; it gets this once that ends, or the person moves it or picks another model"),
+        (_, Some(Wait::HeldModel)) => queued("is on a login held for the model it runs on, or may run on, where a turn may be charged; it gets this once that ends, the person moves it, or it has replied on another model"),
         (_, Some(Wait::NextCall)) => queued("is mid-turn; it reads this with its next tool call's result"),
         (_, Some(Wait::Awaited)) => queued("has a call waiting on its question; it takes this as the answer"),
         (_, Some(Wait::ModeEnding | Wait::Restarting)) => queued("is being started again in its own mode; it gets this then"),

@@ -268,7 +268,7 @@ impl Desk {
             return Err(match wait {
                 line::Wait::Paused => "Desk's breaker paused it: only your own messages go in.",
                 line::Wait::HeldModel => {
-                    "Its login is held for the model it runs on, and a turn there may be charged: only your own messages go in."
+                    "Its login is held for the model it runs on, or may run on, and a turn there may be charged: only your own messages go in."
                 }
                 line::Wait::PersonDriving => {
                     "You're driving it: hand it back for its boss's messages to go in."

@@ -4830,11 +4830,13 @@ async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() 
                 "Work is held for Fable until ",
                 Desk::MAY_CHARGE,
                 "Desk would type words into the session that start a turn there",
-                "type in the session yourself, pick another model in it, or choose to try Fable",
-                "you can click again later",
+                "type in the session yourself, or pick another model in it first",
+                "you can click again once the hold has ended",
             ] {
                 assert!(refused.contains(said), "{said}: {refused}");
             }
+            // The app has nothing for that yet.
+            assert!(!refused.contains("try Fable"), "{refused}");
             // Nothing was allowed, and it is still theirs to allow.
             let view = d.view(a).unwrap();
             assert_eq!(view.state, SessionState::Asking);

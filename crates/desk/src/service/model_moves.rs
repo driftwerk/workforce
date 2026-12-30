@@ -104,6 +104,22 @@ impl Desk {
         })
     }
 
+    /// Why no one can move session `id` to `login` yet, where that is held
+    /// for a model it may run on: the person's yes to the charge can't be
+    /// asked for, so Desk refuses the move.
+    pub fn switch_held(&self, id: Uuid, login: Uuid) -> Option<String> {
+        let side = Some(login);
+        let hold = {
+            let st = self.0.state.lock();
+            let engine = st.records.get(&id)?.engine;
+            Self::held_from(&st, id, engine, side)?
+        };
+        Some(format!(
+            "{} Name another login: Desk moves nothing there while it is held",
+            self.held_warning(side, hold)
+        ))
+    }
+
     /// What is known of the model `r`, to be resumed, runs on, and what its
     /// login is held for of it.
     fn resumes_on_held(&self, r: &SessionRecord) -> Option<(RunsOn, ModelHold)> {
@@ -127,8 +143,7 @@ impl Desk {
     pub(super) fn may_hand_back(&self, r: &SessionRecord, said_yes: bool) -> Result<(), DeskError> {
         match self.back_may_charge(r).filter(|_| !said_yes) {
             Some(warning) => Err(DeskError::AtLimit(format!(
-                "{warning} Nothing was handed back. Move that session to another login or pick \
-                 another model for it first"
+                "{warning} Nothing was handed back. Move that session to another login first"
             ))),
             None => Ok(()),
         }
@@ -228,8 +243,8 @@ impl Desk {
         let hold = self.holds_back(id, side, off);
         match hold {
             Some(hold) => Err(DeskError::Conflict(format!(
-                "{} Only the person's own messages go in until the hold ends, or they move it or \
-                 pick another model",
+                "{} Only the person's own messages go in until the hold ends, they move it to \
+                 another login, or it has replied on another model",
                 self.held_warning(side, hold)
             ))),
             None => Ok(()),
@@ -249,12 +264,11 @@ impl Desk {
         let Some((side, hold)) = held else {
             return Ok(());
         };
-        let model = family_name(&hold.model);
         Err(DeskError::Conflict(format!(
             "{} To allow this, Desk would type words into the session that start a turn there, so \
-             nothing was allowed yet. You can type in the session yourself, pick another model in \
-             it, or choose to try {model} there all the same. While the session still asks for \
-             this, you can click again later",
+             nothing was allowed yet. You can type in the session yourself, or pick another model \
+             in it first and then type. While the session still asks for this, you can click again \
+             once the hold has ended",
             self.held_warning(side, hold)
         )))
     }
@@ -548,7 +562,8 @@ impl Desk {
             ));
         }
         format!(
-            "{stay} {} You can also pick another model for them: Desk never changes it.",
+            "{stay} {} You can also pick another model in a session and type to it: once it has \
+             replied on that one, what waits for it goes in. Desk never changes the model.",
             offers.join(" ")
         )
     }
