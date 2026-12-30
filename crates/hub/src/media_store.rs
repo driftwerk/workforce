@@ -254,14 +254,14 @@ mod tests {
         assert_eq!(paid(&provider).await, 1);
     }
 
-    /// The hub goes down once the music is kept and let go of, before the
-    /// turn's record has the call's result.
-    #[tokio::test]
-    async fn a_file_made_just_before_a_restart_is_told_of_and_not_asked_for_again() {
+    /// The hub goes down once a request has ended with `answer` and is let go
+    /// of, before the turn's record has the call's result: what the call
+    /// gave, and what the turn taken up again is told.
+    async fn a_restart_just_after(answer: ResponseTemplate) -> (ToolResult, String) {
         let provider = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/music"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"ID3\x04sound"[..]))
+            .respond_with(answer)
             .mount(&provider)
             .await;
         let dir = tempfile::tempdir().unwrap();
@@ -277,9 +277,7 @@ mod tests {
         let input = json!({ "workspace": "studio", "prompt": "slow piano" });
         let journal: Arc<dyn TurnJournal> = journal;
         let call = ToolCall::new(Some(journal), input.clone());
-        let made = hub.run(call.scope(hub.music.execute(input))).await.unwrap();
-        assert!(made.success, "{:?}", made.error);
-        let id = made.output["files"][0]["artifact_id"].as_str().unwrap();
+        let ended = hub.run(call.scope(hub.music.execute(input))).await.unwrap();
 
         let mut session = hub.sessions.get(&session.id).unwrap().expect("kept");
         let (_, left) = SessionJournal::open(Arc::clone(&hub.sessions), &mut session, None);
@@ -290,14 +288,34 @@ mod tests {
             left[0].checkpoint.clone(),
         );
         let told = hub.run(collected).await.unwrap();
-        assert!(failed(&told).contains(id), "{told:?}");
-        assert!(failed(&told).contains("charged for again"), "{told:?}");
         assert_eq!(paid(&provider).await, 1);
+        (ended, failed(&told).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_file_made_just_before_a_restart_is_told_of_and_not_asked_for_again() {
+        let music = ResponseTemplate::new(200).set_body_bytes(&b"ID3\x04sound"[..]);
+        let (made, told) = a_restart_just_after(music).await;
+        assert!(made.success, "{:?}", made.error);
+        let id = made.output["files"][0]["artifact_id"].as_str().unwrap();
+        assert!(told.contains(id), "{told}");
+        assert!(told.contains("charged for again"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_just_before_a_restart_is_told_of_as_one_with_no_file() {
+        let refusal = json!({ "detail": { "status": "bad_prompt", "message": "Name no artist" } });
+        let answer = ResponseTemplate::new(422).set_body_json(refusal);
+        let (refused, told) = a_restart_just_after(answer).await;
+        assert!(failed(&refused).contains("Name no artist"));
+        assert!(told.contains("with no file"), "{told}");
+        assert!(told.contains("'studio'"), "{told}");
+        assert!(told.contains("isn't known to have been charged"), "{told}");
+        assert!(!told.contains("refused for a day"), "{told}");
     }
 
     /// `input`, sent just now with no known outcome, is refused, says when
-    /// it was sent, and an argument the tool doesn't have
-    /// changes nothing.
+    /// it was sent, and an argument the tool doesn't have changes nothing.
     async fn refused_since(hub: &Hub, input: serde_json::Value) {
         let mut insisting = input.clone();
         insisting["again"] = json!(true);

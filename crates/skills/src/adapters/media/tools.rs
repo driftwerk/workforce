@@ -152,9 +152,25 @@ pub async fn models_answer(access: &Access, refresh: bool) -> Result<Value> {
         .map(|(makes, _)| (makes.to_string(), json!(access.default_model(makes))))
         .collect();
     out["defaults"] = Value::Object(chosen);
-    // It may quote the provider.
-    wrap_fields_in_place(&mut out, &["stale"], access.service.id);
+    // The provider's own words, and what may quote them.
+    let from = access.service.id;
+    wrap_fields_in_place(&mut out, &["stale"], from);
+    for model in out["models"].as_array_mut().into_iter().flatten() {
+        wrap_fields_in_place(model, &["name", "about"], from);
+        // An id is left as it is passed, unless it could be read as words.
+        if !model["id"].as_str().is_some_and(is_plain) {
+            wrap_fields_in_place(model, &["id"], from);
+        }
+    }
     Ok(out)
+}
+
+/// Whether `id` is made only of what model ids are made of.
+fn is_plain(id: &str) -> bool {
+    id.len() <= 100
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
 }
 
 pub fn tool_names(connector: &'static Connector) -> Vec<&'static str> {
