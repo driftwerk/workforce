@@ -1,6 +1,6 @@
 //! The floor's tables in Postgres, schema `floor`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use workforce_desk::masked_rows::{mask_columns, Column};
 
 use async_trait::async_trait;
@@ -15,6 +15,7 @@ use workforce_desk::floor::{
     self, Gists, Outcome, Scope, Settling, SubjectKey, Target, Turn, TurnOp,
 };
 use workforce_desk::gist::{self, Asked, Gist, Paragraph, Reach};
+use workforce_desk::needs_aside::{self, Mark, Marks, Why};
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
@@ -523,6 +524,72 @@ impl PgFloorStore {
         Ok(rows.iter().filter_map(reading_of).collect())
     }
 
+    /// The needs `owner` set aside.
+    pub async fn aside(&self, owner: &str) -> Result<Marks> {
+        let conn = self.pool.get().await?;
+        let rows = conn
+            .query(
+                "SELECT need, revision, why, at FROM needs_aside WHERE owner = $1",
+                &[&owner],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let mark = Mark {
+                    revision: row.get("revision"),
+                    not_needed: row.get::<_, &str>("why") == Why::NotNeeded.as_str(),
+                    at: row.get("at"),
+                };
+                (row.get("need"), mark)
+            })
+            .collect())
+    }
+
+    /// `owner` set `needs` aside at `now`, the last word standing where one
+    /// already was. Marks kept long enough whose need isn't among those
+    /// `open` go.
+    pub async fn set_aside(
+        &self,
+        owner: &str,
+        needs: &BTreeMap<&str, &str>,
+        why: Why,
+        open: &[&str],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let (ids, revisions): (Vec<&str>, Vec<&str>) = needs.iter().unzip();
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(
+            "INSERT INTO needs_aside (owner, need, revision, why, at) \
+             SELECT $1, need, revision, $4, $5 \
+             FROM unnest($2::text[], $3::text[]) AS set (need, revision) \
+             ON CONFLICT (owner, need) DO UPDATE \
+             SET revision = EXCLUDED.revision, why = EXCLUDED.why, at = EXCLUDED.at",
+            &[&owner, &ids, &revisions, &why.as_str(), &now],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM needs_aside WHERE owner = $1 AND at < $2 AND need <> ALL($3)",
+            &[&owner, &(now - needs_aside::KEPT), &open],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes back that `owner` set `needs` aside; whether any was.
+    pub async fn put_back(&self, owner: &str, needs: &[String]) -> Result<bool> {
+        let conn = self.pool.get().await?;
+        let gone = conn
+            .execute(
+                "DELETE FROM needs_aside WHERE owner = $1 AND need = ANY($2)",
+                &[&owner, &needs],
+            )
+            .await?;
+        Ok(gone > 0)
+    }
+
     /// For everyone the floor keeps turns or plan readings of, how many.
     pub async fn holders(&self) -> Result<std::collections::BTreeMap<String, usize>> {
         let conn = self.pool.get().await?;
@@ -530,7 +597,8 @@ impl PgFloorStore {
             .query(
                 "SELECT owner, count(*) FROM (SELECT owner FROM turns \
                  UNION ALL SELECT owner FROM plan_readings \
-                 UNION ALL SELECT owner FROM gists UNION ALL SELECT owner FROM summaries) kept \
+                 UNION ALL SELECT owner FROM gists UNION ALL SELECT owner FROM summaries \
+                 UNION ALL SELECT owner FROM needs_aside) kept \
                  WHERE owner IS NOT NULL GROUP BY owner",
                 &[],
             )
@@ -558,9 +626,10 @@ impl PgFloorStore {
         Ok((count(0), count(1)))
     }
 
-    /// Makes `from`'s turns, plan readings and gists `into`'s; how many
-    /// moved. Where both have a gist of one subject, `into`'s stays; their
-    /// paragraphs are written again.
+    /// Makes `from`'s turns, plan readings, gists and needs set aside
+    /// `into`'s; how many moved. Where both have a gist of one subject, or
+    /// set one need aside, `into`'s stays; their paragraphs are written
+    /// again.
     pub async fn reassign(&self, from: &str, into: &str) -> Result<u64> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
@@ -570,10 +639,16 @@ impl PgFloorStore {
             &[&from, &into],
         )
         .await?;
+        tx.execute(
+            "DELETE FROM needs_aside n WHERE owner = $1 \
+             AND EXISTS (SELECT 1 FROM needs_aside m WHERE m.owner = $2 AND m.need = n.need)",
+            &[&from, &into],
+        )
+        .await?;
         tx.execute("DELETE FROM summaries WHERE owner = $1", &[&from])
             .await?;
         let mut moved = 0;
-        for table in ["turns", "plan_readings", "gists"] {
+        for table in ["turns", "plan_readings", "gists", "needs_aside"] {
             moved += tx
                 .execute(
                     &format!("UPDATE {table} SET owner = $2 WHERE owner = $1"),
@@ -585,13 +660,19 @@ impl PgFloorStore {
         Ok(moved)
     }
 
-    /// Removes `person`'s turns, plan readings, gists and paragraphs; how
-    /// many went.
+    /// Removes `person`'s turns, plan readings, gists, paragraphs and needs
+    /// set aside; how many went.
     pub async fn forget(&self, person: &str) -> Result<u64> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         let mut removed = 0;
-        for table in ["turns", "plan_readings", "gists", "summaries"] {
+        for table in [
+            "turns",
+            "plan_readings",
+            "gists",
+            "summaries",
+            "needs_aside",
+        ] {
             removed += tx
                 .execute(&format!("DELETE FROM {table} WHERE owner = $1"), &[&person])
                 .await?;
@@ -1023,6 +1104,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn needs_set_aside_are_the_persons_move_and_go_with_them() {
+        with_test_pool(PgFloorStore::build_pool, |pool| async move {
+            let store = store(pool).await;
+            let now = at("2026-12-26T10:00:00Z");
+            let long_ago = now - needs_aside::KEPT - chrono::Duration::hours(1);
+            let of = async |owner: &str| -> BTreeMap<String, Mark> {
+                store.aside(owner).await.unwrap().into_iter().collect()
+            };
+            let mark = |revision: &str, not_needed, at| Mark {
+                revision: revision.into(),
+                not_needed,
+                at,
+            };
+            let set = async |owner: &str, need: &str, revision: &str, why, open: &[&str], at| {
+                let needs = BTreeMap::from([(need, revision)]);
+                store.set_aside(owner, &needs, why, open, at).await.unwrap()
+            };
+            set("u1", "a", "1", Why::NotNeeded, &["a"], long_ago).await;
+            set("u1", "b", "1", Why::NotNeeded, &["a", "b"], long_ago).await;
+            set("u2", "a", "9", Why::NotNeeded, &["a"], long_ago).await;
+            assert_eq!(of("u1").await.len(), 2);
+
+            set("u1", "c", "1", Why::Answered, &["a", "c"], now).await;
+            set("u1", "c", "2", Why::NotNeeded, &["a", "c"], now).await;
+            assert_eq!(
+                of("u1").await,
+                BTreeMap::from([
+                    ("a".to_string(), mark("1", true, long_ago)),
+                    ("c".to_string(), mark("2", true, now)),
+                ]),
+                "the last word stands, and one long gone isn't kept"
+            );
+            assert_eq!(of("u2").await.len(), 1, "another's is as it was");
+
+            assert!(store.put_back("u1", &["c".into()]).await.unwrap());
+            assert!(!store.put_back("u1", &["c".into()]).await.unwrap());
+            set("u1", "d", "1", Why::Answered, &["a", "d"], now).await;
+            assert_eq!(store.holders().await.unwrap()["u1"], 2);
+            assert_eq!(store.reassign("u1", "u2").await.unwrap(), 1);
+            assert!(of("u1").await.is_empty());
+            assert_eq!(
+                of("u2").await,
+                BTreeMap::from([
+                    ("a".to_string(), mark("9", true, long_ago)),
+                    ("d".to_string(), mark("1", false, now)),
+                ]),
+                "where both set one aside, theirs stays"
+            );
+            assert_eq!(store.forget("u2").await.unwrap(), 2);
+            assert!(of("u2").await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_store_keeps_the_logs_semantics() {
         with_test_pool(PgFloorStore::build_pool, |pool| async move {
             let store = store(pool).await;
@@ -1036,6 +1172,7 @@ mod tests {
                 ask: "Run cargo test?".into(),
                 answer: Answer::Reply,
                 options: None,
+                permission: false,
             };
             let ops = vec![
                 begin(&first, true),

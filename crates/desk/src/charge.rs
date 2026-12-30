@@ -1292,6 +1292,7 @@ mod tests {
                 cwd: cwd.map(str::to_string),
                 read_only: false,
             }),
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

@@ -154,6 +154,11 @@ pub struct PendingApproval {
     /// wire; none when Desk wasn't sent it whole.
     #[serde(skip)]
     pub request: Option<Request>,
+    /// It asks to allow something, though it comes as a question would: a
+    /// dialog Desk knows only from the CLI's notice, an MCP server's request,
+    /// a tool call to approve by its options. Never on the wire.
+    #[serde(skip)]
+    pub permission: bool,
     /// The engine's id for the tool call it asks about (Claude Code's
     /// `tool_use_id`), when it says: what the call's end, refusal, or the
     /// next call of its thread is matched by.
@@ -575,7 +580,8 @@ pub enum DeskEvent {
     },
     /// One of the person's settings changed (`memory.paused`,
     /// `memory.group.<id>`, `memory.session.<id>` for a session's own
-    /// switch): read it again.
+    /// switch, `hand:<agent>` for whether an agent may hand their boss
+    /// requests): read it again.
     Setting {
         key: String,
     },
