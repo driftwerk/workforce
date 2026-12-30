@@ -38,13 +38,15 @@ const MOVES_AT_MOST: usize = 8;
 /// Where what the person was last told of no login having room is kept,
 /// so it is said once until it changes, a restart too.
 pub(super) const NO_ROOM_TOLD: &str = "accounts.noRoomTold";
+/// The model a probe runs on.
+const PROBE_MODEL: &str = "haiku";
 /// The call a probe makes: one word, on the cheapest model, with no tools,
 /// hooks, MCP servers or saved session, streamed so the plan's limits Claude
 /// Code reports come with its answer.
 const PROBE_ARGS: &[&str] = &[
     "-p",
     "--model",
-    "haiku",
+    PROBE_MODEL,
     "--output-format",
     "stream-json",
     "--verbose",
@@ -688,6 +690,7 @@ impl Desk {
             });
         }
         let raw = Self::raw_of(&self.0.state.lock(), side);
+        let began = Utc::now();
         let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
         let said = out.as_deref().map_or_else(
@@ -695,6 +698,19 @@ impl Desk {
             accounts::claude_probe_said,
         );
         let limits = out.as_deref().ok().and_then(accounts::claude_probe_limits);
+        if let Ok(out) = out.as_deref() {
+            let (report, fields) = accounts::claude_probe_report(out);
+            if !fields.is_empty() {
+                // Names alone, to see which arrive.
+                tracing::info!(fields = %fields.join(" "), "the fields a login's report came with");
+            }
+            // As its limits are: the CLI's own sign-in's only once it is
+            // known who that is.
+            let known = !matches!(raw, identities::Raw::Own(_)) || self.0.state.lock().own_read;
+            if known {
+                self.report_seen(&raw, &report.room(Some(PROBE_MODEL)), report.extra, began);
+            }
+        }
         let file = |limits: Option<serde_json::Value>| {
             limits.map_or_else(Vec::new, |l| self.file_read(&raw, l, now))
         };

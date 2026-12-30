@@ -3953,6 +3953,102 @@ async fn a_hub_call_stopped_with_no_reset_said_holds_the_login_past_the_hubs_nex
     .await;
 }
 
+/// Step one of holding a login for one model: the hub's calls are told of
+/// it, no session is moved off, and none is moved on until it ends.
+#[tokio::test]
+async fn a_login_the_hub_found_held_for_one_model_keeps_its_sessions_and_takes_no_more() {
+    use workforce_common::model_limit::{ExtraUsage, ModelHold, ModelRoom, INCLUDED_WINDOW};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let now = chrono::Utc::now();
+        let mins = chrono::Duration::minutes;
+        let hold = |at| ModelHold {
+            model: "fable".into(),
+            window: Some(INCLUDED_WINDOW.into()),
+            until: now + chrono::Duration::days(3),
+            said: true,
+            at,
+            over_at: None,
+        };
+        // On the login its sessions run on: they stay.
+        assert!(d.hub_model_held(work, hold(now)));
+        assert_eq!(d.pool_models(work).0, [hold(now)]);
+        assert_eq!(d.pool_accounts()[0].1, None, "not full for other models");
+        d.accounts_moved().await;
+        assert_eq!(login_of(&d, a), Some(work));
+        assert!(d.account_needs().is_empty());
+        // On the other: no move lands there, and no check is made on it.
+        assert!(d.hub_model_held(next, hold(now)));
+        let before = probes_on(dir.path(), USAGE);
+        let moved = d.switch_account(a, Some(next), None).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert_eq!(probes_on(dir.path(), USAGE), before);
+        // A call on another model that served leaves the hub's hold.
+        d.hub_served(next, now + mins(1));
+        assert_eq!(d.pool_models(next).0.len(), 1);
+        // One that shows room for it ends it, and what it said of extra
+        // usage is kept until it is too old.
+        let room = [ModelRoom {
+            model: "fable",
+            window: INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        d.hub_reported(next, &room, Some(ExtraUsage::Off), now);
+        assert_eq!(d.pool_models(next), (Vec::new(), ExtraUsage::Off));
+        assert_eq!(work_standing(&d, next).at_limit(now), None);
+        d.hub_reported(next, &[], None, now + mins(1));
+        assert_eq!(
+            work_standing(&d, next).extra_usage(now + mins(16)),
+            ExtraUsage::Unknown,
+            "a report without the field renews nothing"
+        );
+        // An account Desk doesn't have: the hub keeps the hold itself.
+        assert!(!d.hub_model_held(Uuid::new_v4(), hold(now)));
+        // Signed in again since: neither is known any more.
+        work_standing_mut(&d, work, |s| s.signed_in_at = Some(now + mins(2)));
+        assert_eq!(d.pool_models(work), (Vec::new(), ExtraUsage::Unknown));
+    })
+    .await;
+}
+
+/// A check Desk makes anyway reads extra usage with it.
+#[tokio::test]
+async fn a_check_of_a_login_says_whether_its_extra_usage_is_on() {
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let usage = paste(&d, "Usage", USAGE, true).await;
+        let extra = paste(&d, "Extra", EXTRA, false).await;
+        d.check_usage(None).await;
+        let read = |id| d.pool_models(id).1;
+        assert_eq!(read(extra), ExtraUsage::On);
+        assert_eq!(read(usage), ExtraUsage::Unknown, "its reports don't say");
+    })
+    .await;
+}
+
+/// Changes what is kept of login `id`.
+fn work_standing_mut(
+    d: &Desk,
+    id: Uuid,
+    change: impl FnOnce(&mut crate::engine_accounts::Standing),
+) {
+    change(d.0.state.lock().standing.entry(Some(id)).or_default());
+}
+
 /// A refusal Claude Code wrote at `at`, on the weekly window resetting at
 /// `resets`.
 fn weekly_refusal(

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use uuid::Uuid;
+use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
 use super::failover::Probing;
 use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
@@ -622,6 +623,86 @@ impl Desk {
                 self.sign_in_read(id, Some(accounts::SignInProblem::Unreadable));
                 None
             }
+        }
+    }
+
+    /// The models account `id` is held for, and whether a call past its
+    /// limits is charged, as the hub's own calls pass it over or prefer it.
+    pub fn pool_models(&self, id: Uuid) -> (Vec<ModelHold>, ExtraUsage) {
+        let now = Utc::now();
+        let standing = Self::standing_of(&self.0.state.lock(), Some(id));
+        (standing.held_models(now), standing.extra_usage(now))
+    }
+
+    /// A call of the hub's own on `account` was refused for one model alone:
+    /// no session is moved off for it, and until it ends none is moved on
+    /// ([`accounts::Standing::at_limit`]). Whether Desk keeps the hold: not
+    /// for an account it no longer has.
+    pub fn hub_model_held(&self, account: Uuid, mut hold: ModelHold) -> bool {
+        let now = Utc::now();
+        hold.at = hold.at.min(now);
+        let (model, until) = (hold.model.clone(), hold.until);
+        {
+            let mut st = self.0.state.lock();
+            if !st.accounts.iter().any(|a| a.id == account) {
+                return false;
+            }
+            // Kept as the account's own: the call ran on its token.
+            let raw = super::identities::Raw::Account(account);
+            let standing = Self::standing_mut(&mut st, &raw);
+            if !model_limit::keep_hold(&mut standing.model_holds, hold, now) {
+                return true;
+            }
+        }
+        tracing::info!(%account, %model, %until, "the hub's own call found an account at its limit for one model");
+        self.models_changed();
+        true
+    }
+
+    /// What a call on the credential `raw`, begun at `began`, reported beyond how full its plan is: the models it
+    /// showed `room` for, and whether extra usage is on, when it said.
+    pub(super) fn report_seen(
+        &self,
+        raw: &super::identities::Raw,
+        room: &[ModelRoom],
+        extra: Option<ExtraUsage>,
+        began: chrono::DateTime<Utc>,
+    ) {
+        let ended = {
+            let mut st = self.0.state.lock();
+            let standing = Self::standing_mut(&mut st, raw);
+            if let Some(extra) = extra {
+                standing.read_extra_usage(extra, began);
+            }
+            model_limit::end_holds(&mut standing.model_holds, room, began)
+        };
+        if ended {
+            tracing::info!("a login has room again for a model it was held for");
+            self.models_changed();
+        }
+    }
+
+    /// [`Self::report_seen`], of a call of the hub's own on `account`.
+    pub fn hub_reported(
+        &self,
+        account: Uuid,
+        room: &[ModelRoom],
+        extra: Option<ExtraUsage>,
+        began: chrono::DateTime<Utc>,
+    ) {
+        if self.0.state.lock().accounts.iter().any(|a| a.id == account) {
+            let raw = super::identities::Raw::Account(account);
+            self.report_seen(&raw, room, extra, began);
+        }
+    }
+
+    /// Which models an account is held for changed: kept across restarts,
+    /// and where sessions may move is asked again. Told from wherever a
+    /// login is resolved, which may have no runtime.
+    fn models_changed(&self) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let desk = self.clone();
+            rt.spawn(async move { desk.accounts_moved().await });
         }
     }
 
