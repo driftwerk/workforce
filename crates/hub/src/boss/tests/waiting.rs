@@ -826,7 +826,8 @@ async fn a_store_that_cannot_be_read_holds_up_only_a_boss() {
         let shown = app.send(Uuid::new_v4(), LATER).await;
         assert!(shown.contains(UNKEPT), "one the DM doesn't hold: {shown}");
         assert_eq!(rounds_on(&hub, LATER).await, 0);
-        write_config(&hub.overseer, "");
+        // An empty config would leave its oversight as last read.
+        write_config(&hub.overseer, "[oversight]\nenabled = false\n");
         eventually("an agent's own", async || {
             let taken = resent(&hub.overseer, PERSON, id).await.ok()?;
             (taken == Resent::As(id)).then_some(())
