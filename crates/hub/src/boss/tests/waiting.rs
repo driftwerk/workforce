@@ -1555,6 +1555,74 @@ async fn an_answer_a_round_had_is_told_of_and_not_asked_for_again() {
     }
 }
 
+/// While its notice can't be read an answer is neither asked for again nor
+/// told of: what is due is done once it can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_looked_for_until_its_notice_is_read() {
+    for had in [false, true] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, main) = started(dir.path(), pool, &kept).await;
+            let _held = unheard(&hub, &main).await;
+            let (item, notice) = answered(&hub, &main, None).await;
+            let seq = row(&kept, &notice).await.seq;
+            if had {
+                kept.store.give(main.id, &[seq], "round-1").await.unwrap();
+            }
+            assert!(kept.store.close_words(seq, HANDED_BACK).await.unwrap());
+            write_config(&hub.overseer, CLASSIC);
+            let sql = async |sql: &str| {
+                let rows = kept.rows.get().await.unwrap();
+                rows.batch_execute(sql).await.unwrap();
+            };
+            sql("ALTER TABLE inbox RENAME TO inbox_away").await;
+            hub.crew.answers_lost_before(Utc::now()).await;
+            assert!(!is_open(&hub, item).await, "{had}: not asked unread");
+            assert_eq!(told(&hub, &["Which bucket is it?"]), 0, "{had}");
+            sql("ALTER TABLE inbox_away RENAME TO inbox").await;
+            eventually("read", async || {
+                let due = match had {
+                    true => told(&hub, &["Which bucket is it?", MAYBE]) == 1,
+                    false => is_open(&hub, item).await,
+                };
+                due.then_some(())
+            })
+            .await;
+            assert_eq!(is_open(&hub, item).await, !had, "{had}");
+        })
+        .await;
+    }
+}
+
+/// An answer whose notice is never read is told of, its question closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_notice_is_never_read_is_told_of() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main) = started(dir.path(), pool, &kept).await;
+        let _held = unheard(&hub, &main).await;
+        let (item, _) = answered(&hub, &main, None).await;
+        write_config(&hub.overseer, CLASSIC);
+        let closed = hub.d.store().open_item(item).await.unwrap().unwrap();
+        let rows = kept.rows.get().await.unwrap();
+        let away = "ALTER TABLE inbox RENAME TO inbox_away";
+        rows.batch_execute(away).await.unwrap();
+        hub.crew
+            .answer_looked_for(
+                &hub.overseer,
+                PERSON,
+                &closed,
+                SAID,
+                std::time::Duration::ZERO,
+            )
+            .await;
+        let says = |m: &&SessionMessage| m.content.contains("I couldn't check whether your answer");
+        assert_eq!(dm(&hub).messages.iter().filter(says).count(), 1);
+        assert!(!is_open(&hub, item).await);
+    })
+    .await;
+}
+
 /// An answer a child passed to main is asked for again as main's copy says:
 /// not when the child had it.
 #[tokio::test(flavor = "multi_thread")]

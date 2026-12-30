@@ -48,14 +48,14 @@ const EDITED: &str = "edited by its person since";
 /// The note of words their person deleted, which no round had.
 const DELETED: &str = "deleted by its person since";
 /// The note of an answer its person took back.
-const TAKEN_BACK: &str = "taken back by its person since";
+pub(super) const TAKEN_BACK: &str = "taken back by its person since";
 
 /// How long words wait for their line before each sweep logs an error.
 const DRAGS_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// How long a line about words no turn took up is tried for, and how often.
-const UNREAD_WITHIN: Duration = Duration::from_secs(10 * 60);
-const UNREAD_AGAIN: Duration = Duration::from_secs(1);
+pub(super) const UNREAD_WITHIN: Duration = Duration::from_secs(10 * 60);
+pub(super) const UNREAD_AGAIN: Duration = Duration::from_secs(1);
 
 /// What the person is told of their `words`, which a round `had` or not.
 fn said_of(had: bool, words: &str) -> String {
