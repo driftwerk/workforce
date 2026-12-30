@@ -4950,8 +4950,9 @@ impl WorkflowRuntime {
                     description: &cc_description,
                     resume: crate::mcp_gate::RouteResume::Nowhere,
                 };
-                // A round the worker already has is collected whatever its
-                // model is held for: that makes no new call.
+                // A round that reached a job is collected whatever its model is
+                // held for. Its job was noted just before it was sent, so one
+                // the worker never got is started here, as it would have been.
                 let checked = match coding_round::collects(&instance, &exec.step_id) {
                     true => engine.preflight(&ctx),
                     false => engine.preflight_for(&ctx, exec.model.as_deref()),

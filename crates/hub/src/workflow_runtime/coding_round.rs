@@ -107,8 +107,8 @@ pub(super) fn clear_note(instance: &mut WorkflowInstance) -> bool {
 }
 
 /// Whether `step` has a round noted that reached a job: picking the step up
-/// collects that round, and asks for no model anew. One noted but not yet at
-/// a job is still to run.
+/// goes on with that round's job. One noted but not yet at a job is still to
+/// run.
 pub(super) fn collects(instance: &WorkflowInstance, step: &str) -> bool {
     note_of(instance).is_some_and(|note| note.step == step && note.checkpoint.is_some())
 }
