@@ -1297,8 +1297,13 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
         for ((agent, machine), n) in lost.lock().due(Instant::now()) {
             let crew = Arc::clone(&crew);
             tokio::spawn(async move {
-                crew.tell_dm(&agent, None, &unanswered_more(&machine, n), Saying::NeedsYou)
-                    .await
+                crew.tell_dm(
+                    &agent,
+                    None,
+                    &unanswered_more(&machine, n),
+                    Saying::NeedsYou,
+                )
+                .await
             });
         }
         // What each pump keeps (the notices said and still to be said taken)
@@ -1559,10 +1564,7 @@ async fn take(
             let words = format!("On {machine}: {words}");
             match note.quiet {
                 true => crew.say_quietly(&agent, &words).await,
-                false => {
-                    crew.tell_dm(&agent, None, &words, Saying::NeedsYou)
-                        .await
-                }
+                false => crew.tell_dm(&agent, None, &words, Saying::NeedsYou).await,
             }
         }
         if said && kept {

@@ -600,7 +600,13 @@ mod tests {
         let mut m = Mutes::default();
         own(&mut m, id, MuteFor::Hour, 0);
         own(&mut m, id, MuteFor::Hour, 120);
-        for (minutes, was) in [(30, true), (60, false), (90, false), (150, true), (180, false)] {
+        for (minutes, was) in [
+            (30, true),
+            (60, false),
+            (90, false),
+            (150, true),
+            (180, false),
+        ] {
             assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
         }
         // Nor is it muted by what is remembered.

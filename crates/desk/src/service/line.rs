@@ -1518,11 +1518,9 @@ impl Desk {
                 text,
                 when: When::Queue,
             };
-            return Ok(
-                Box::pin(self.line_send_threaded(by, send, None, Some(ask)))
-                    .await?
-                    .0,
-            );
+            return Ok(Box::pin(self.line_send_threaded(by, send, None, Some(ask)))
+                .await?
+                .0);
         }
         match self.line_answer_ask(ask, by.clone(), text.clone()).await {
             Err(LineError::Refused(r)) if line::replies_as_message(&r, by.from.replier()) => {

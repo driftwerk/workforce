@@ -1621,9 +1621,7 @@ async fn no_roundup_comes_for_what_a_muted_session_did_then_or_after() {
             .await;
             let roundups: Vec<SessionMessage> = rows(&hub, "")
                 .into_iter()
-                .filter(|m| {
-                    m.desk.as_ref().and_then(|d| d.said.as_deref()) == Some("roundup")
-                })
+                .filter(|m| m.desk.as_ref().and_then(|d| d.said.as_deref()) == Some("roundup"))
                 .collect();
             assert_eq!(roundups.len(), usize::from(beside), "over: {over}");
             for text in [shards, merged, "test run"] {

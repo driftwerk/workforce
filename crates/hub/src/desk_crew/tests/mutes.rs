@@ -468,7 +468,12 @@ async fn a_boss_woken_by_a_muted_session_alone_says_nothing_in_the_chat() {
             .unwrap();
         for (s, posts) in [(muted.id, 0), (other.id, 1)] {
             let (service, o) = crew.overseer_named("desk").unwrap();
-            let news = crew.news_about("desk", s, format!("import:{s}"), "Its import stopped.".into());
+            let news = crew.news_about(
+                "desk",
+                s,
+                format!("import:{s}"),
+                "Its import stopped.".into(),
+            );
             assert!(crew.wake(service, o, vec![news]).await, "its turn ran");
             assert_eq!(marked(&overseer, said).len(), posts);
         }
@@ -498,7 +503,10 @@ async fn a_wait_from_the_boss_doesnt_lose_a_muted_sessions_question() {
         let wait = "Wait until they are back.";
         d.line_answer(ask, boss(), wait.into()).await.unwrap();
         let line = d.line_thread(s.id, None, None).await.unwrap();
-        assert!(line.iter().any(|m| m.text.contains(wait)), "it is told to wait");
+        assert!(
+            line.iter().any(|m| m.text.contains(wait)),
+            "it is told to wait"
+        );
         let asked = async || d.store().line_message(ask).await.unwrap().unwrap().asked;
         assert_eq!(asked().await, Some(Asked::Escalated), "and still asks");
         crew.look_at_items().await;
@@ -826,10 +834,7 @@ async fn what_was_asked_while_muted_reminds_them_one_at_a_time() {
             at.push(kept.next_nudge_at.expect("a reminder is planned"));
         }
         at.sort();
-        assert!(
-            at.windows(2).all(|w| w[1] - w[0] >= QUIET_APART),
-            "{at:?}"
-        );
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= QUIET_APART), "{at:?}");
     })
     .await;
 }

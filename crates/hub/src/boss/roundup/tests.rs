@@ -523,7 +523,14 @@ fn a_bosss_lines_about_muted_sessions_are_left_out_of_its_roundup() {
     let left = unmuted(&w, &quiet, &|s| s == "web");
     assert_eq!(left.lines, w.lines[2..]);
     let link = |_: &str| None;
-    let a = assemble(at(12, 0), &[], &[said], &Aside::default(), Some(&left), &link);
+    let a = assemble(
+        at(12, 0),
+        &[],
+        &[said],
+        &Aside::default(),
+        Some(&left),
+        &link,
+    );
     assert_eq!(a.headline, a.roundup.plain_headline());
     let text = cadence::render(&a.headline, &a.roundup);
     assert!(text.contains("Published the docs."), "{text}");

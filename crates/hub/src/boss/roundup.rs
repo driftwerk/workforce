@@ -242,11 +242,7 @@ async fn sift(hands: &dyn Hands, c: &Conversation, held: Vec<Held>) -> Sifted {
 
 /// `activity` of `c`: what is told, and apart, what came of sessions while
 /// the person had them muted.
-fn heard(
-    hands: &dyn Hands,
-    c: &Conversation,
-    activity: Vec<Notice>,
-) -> (Vec<Notice>, Vec<Notice>) {
+fn heard(hands: &dyn Hands, c: &Conversation, activity: Vec<Notice>) -> (Vec<Notice>, Vec<Notice>) {
     activity.into_iter().partition(|n| {
         !session_of(n.notice.about.as_deref())
             .is_some_and(|s| hands.hushed(c, s, n.recorded_at) || hands.hushed(c, s, n.notice.at))
@@ -848,11 +844,7 @@ async fn post(
         .map(|r| r.due_at)
         .find(|at| *at < slot.due_at);
     let since = since(slot, earlier, &cadence, &tz);
-    let (activity, silent) = heard(
-        hands,
-        c,
-        store.activity(c.id, since, slot.due_at).await?,
-    );
+    let (activity, silent) = heard(hands, c, store.activity(c.id, since, slot.due_at).await?);
     let now = store.now().await?;
     let Sifted {
         held,
@@ -862,11 +854,8 @@ async fn post(
     quiet.extend(silent.iter().map(notice_handle));
     let alone = quiet_alone(&silent, &activity);
     let boss_lines = written.map_or(0, |w| w.lines.len());
-    let written = written.map(|w| {
-        unmuted(w, &quiet, &|s| {
-            alone.contains(s) || hands.hushed(c, s, now)
-        })
-    });
+    let written =
+        written.map(|w| unmuted(w, &quiet, &|s| alone.contains(s) || hands.hushed(c, s, now)));
     let g = gather(hands, c, (&cadence, &tz), since, now, held).await?;
     let muted = g.aside.muted
         || !quiet.is_empty()

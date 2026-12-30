@@ -966,10 +966,9 @@ pub fn puts_off(text: &str, boss: &str) -> bool {
         || holds_session(text)
         || clauses.map(str::trim).any(|c| {
             PUTS_OFF.contains(&c)
-                || PUTS_OFF_TO.iter().any(|p| {
-                    c.strip_prefix(p)
-                        .is_some_and(|rest| whole_at("", rest))
-                })
+                || PUTS_OFF_TO
+                    .iter()
+                    .any(|p| c.strip_prefix(p).is_some_and(|rest| whole_at("", rest)))
         })
 }
 

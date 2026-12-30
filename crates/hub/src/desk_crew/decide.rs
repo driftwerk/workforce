@@ -894,9 +894,9 @@ impl CrewHub {
         // One said of a muted session's request reached nobody: it never
         // stands for another session's.
         let quiet = self.muted_requests();
-        let said = told.iter().any(|(id, (b, w))| {
-            *b == s.boss && w.last() == Some(&s.why) && !quiet.contains(id)
-        });
+        let said = told
+            .iter()
+            .any(|(id, (b, w))| *b == s.boss && w.last() == Some(&s.why) && !quiet.contains(id));
         let reasons = before.into_iter().chain([s.why.clone()]).collect();
         told.insert(s.approval, (s.boss.clone(), reasons));
         if !s.retry {

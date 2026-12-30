@@ -2565,12 +2565,8 @@ impl CrewHub {
                         // What a session waited on, settled elsewhere: one
                         // line, which says how.
                         _ if waiting::is_waiting(&closed.dedupe_key) && closed.said() => {
-                            self.say(
-                                &closed,
-                                why.clone(),
-                                Saying::Report(EventKind::Routine),
-                            )
-                            .await;
+                            self.say(&closed, why.clone(), Saying::Report(EventKind::Routine))
+                                .await;
                         }
                         // A session's question shows its own end where it is.
                         _ if closed.said()

@@ -1383,8 +1383,7 @@ mod tests {
             let q = ask(asker.clone(), boss.clone());
             s.put_line(&q).await.unwrap();
             let said = |kind, text: &str, after: i64| {
-                let mut m =
-                    LineMessage::new(boss.clone(), asker.clone(), kind, text.into(), 1);
+                let mut m = LineMessage::new(boss.clone(), asker.clone(), kind, text.into(), 1);
                 m.in_reply_to = Some(q.id);
                 m.at = q.at + chrono::Duration::seconds(after);
                 m
