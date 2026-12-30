@@ -25,7 +25,12 @@ const MAKES: Record<string, string> = {
   speech: "Speech",
   sound_effects: "Sound effects",
   music: "Music",
+  images: "Images",
 };
+
+/** `us` is US, `china` is China. */
+const regionLabel = (region: string) =>
+  region.length <= 2 ? region.toUpperCase() : region.charAt(0).toUpperCase() + region.slice(1);
 
 const makesLabel = (makes: string) => MAKES[makes] ?? makes.replaceAll("_", " ");
 
@@ -169,7 +174,7 @@ function AddAccount({ connector, onDone }: { connector: MediaConnector; onDone: 
             >
               {connector.regions.map((region, i) => (
                 <option key={region} value={i === 0 ? "" : region}>
-                  {i === 0 ? "Usual" : region.toUpperCase()}
+                  {i === 0 ? `${regionLabel(region)} (usual)` : regionLabel(region)}
                 </option>
               ))}
             </select>

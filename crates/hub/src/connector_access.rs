@@ -374,6 +374,8 @@ mod tests {
         "fish_audio.workspaces",
         "fish_audio.models",
         "fish_audio.voices",
+        "seedream.workspaces",
+        "seedream.models",
     ];
 
     fn registered(connector: &str) -> Vec<&'static str> {

@@ -1464,6 +1464,10 @@ struct Inner {
     /// Judges where a boss acts fully, each time it is asked: the hub's
     /// crew ([`crate::charge::FullJudge`]).
     full_judge: Mutex<Option<Arc<dyn crate::charge::FullJudge>>>,
+    /// How many calls of sessions served bosses run were judged
+    /// ([`Desk::served_refuses`]).
+    #[cfg(test)]
+    served_judged: std::sync::atomic::AtomicU32,
     /// The person's timezone, which budgets' periods are in.
     budget_tz: Mutex<Option<chrono_tz::Tz>>,
     /// Held while a session's line messages are delivered: one typed in
@@ -2334,6 +2338,8 @@ impl Desk {
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
+            #[cfg(test)]
+            served_judged: std::sync::atomic::AtomicU32::new(0),
             budget_tz: Mutex::new(None),
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
@@ -2948,28 +2954,11 @@ impl Desk {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
             let raw = Self::raw_running(st, id);
-            // What Claude Code said; else what the words name, if not the
-            // plan's own window.
-            let in_words = view
-                .failure
-                .is_none()
-                .then(|| {
-                    transitions.iter().find_map(|t| match t {
-                        Transition::Finished { reply } => {
-                            Some(crate::limit::LimitHit::in_words(reply))
-                        }
-                        _ => None,
-                    })
-                })
-                .flatten();
             Self::mark_hit(
                 st,
                 id,
                 &raw,
-                view.failure
-                    .as_ref()
-                    .and_then(|f| f.limit())
-                    .or(in_words.as_ref()),
+                view.failure.as_ref().and_then(|f| f.limit()),
                 Utc::now(),
             );
             let desk = self.clone();
@@ -7757,7 +7746,9 @@ impl Desk {
                     .ship_check(id, "Bash", &serde_json::json!({ "command": command }))
                     .await
                 {
-                    Some(charge::ServedCheck::Deny(why)) => Some(why),
+                    Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                        Some(why)
+                    }
                     Some(charge::ServedCheck::Ask(_)) | None => None,
                 },
             ),
@@ -7788,6 +7779,7 @@ impl Desk {
     /// a sub-agent's tool calls while the session's own turn is done are
     /// its background work, not the session working.
     async fn apply_hook(&self, id: Uuid, hook: Hook, inside: Option<String>) -> Value {
+        let came = tokio::time::Instant::now();
         let empty = || Value::Object(Default::default());
         // The calls each thread has running, whatever comes of its hook
         // below: what a permission it then asks for is matched to, and
@@ -7854,7 +7846,7 @@ impl Desk {
             }
         }
         // A call the person allowed for the session runs without asking.
-        let allowed = match &hook {
+        let person_allowed = || match &hook {
             Hook::ToolStart { call, .. } => self
                 .0
                 .state
@@ -7864,21 +7856,45 @@ impl Desk {
                 .is_some_and(|l| l.allowed.contains(call)),
             _ => false,
         };
+        // Its boss's home not heard from: waited for, briefly, before
+        // anything below is judged, and what is left of the hook's time then
+        // bounds all of it.
+        let waited = match (&hook, person_allowed()) {
+            (Hook::ToolStart { call, input, .. }, false) => {
+                self.wait_for_home(id, &call.tool, input, came).await
+            }
+            _ => None,
+        };
+        let allowed = person_allowed();
+        let (until, unheard) = match waited {
+            Some((until, unheard)) => (Some(until), unheard.filter(|_| !allowed)),
+            None => (None, None),
+        };
         // Desk's breaker holding it from this turn refuses the call, why
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
         // is watched (when loops are).
+        let mut unread = None;
         let shipped = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(charge::ServedCheck::Deny(why)),
-                None => self.ship_check(id, &call.tool, input).await,
+                None if unheard.is_some() => unheard,
+                None => match self.ship_check_by(id, &call.tool, input, until).await {
+                    charge::Shipped::Checked(checked) => checked,
+                    charge::Shipped::NotFully(boss) => {
+                        unread = Some(boss);
+                        None
+                    }
+                },
             },
             _ => None,
         };
         let (held, asked) = match shipped {
-            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
             Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
             None => (None, None),
         };
@@ -7889,16 +7905,42 @@ impl Desk {
         // Sub-agents' calls too.
         let served = match (&hook, held.is_some() || asked.is_some() || allowed) {
             (Hook::ToolStart { call, input, .. }, false) => {
-                let mode = self.0.state.lock().modes_seen.get(&id).copied();
-                self.served_refuses(id, &call.tool, input, None, mode)
+                self.served_check(id, &call.tool, input, until).await
             }
             _ => None,
+        };
+        // A served boss's merge or push passed over above, as that boss
+        // didn't act fully just then, and about to run all the same: checked
+        // now, within the hook's time. One the person allowed is theirs to
+        // run unchecked, unless its boss acts fully now.
+        let late = match (&hook, unread) {
+            (Hook::ToolStart { call, input, .. }, Some(boss))
+                if served.is_none()
+                    && crate::grant::is_served(&boss)
+                    && (!allowed || self.acts_fully(&boss)) =>
+            {
+                let by = came + charge::HOOK_BY;
+                self.ship_check_late(id, &call.tool, input, &boss, by).await
+            }
+            _ => None,
+        };
+        let (held, asked) = match late {
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
+            None => (held, asked),
         };
         let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
             (None, Some(why), ..) => claude::ask_call(&why),
             (None, None, true, _) => claude::allow_call(),
-            (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
+            (
+                None,
+                None,
+                false,
+                Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)),
+            ) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
             (None, None, false, None) => empty(),
         };
@@ -8580,10 +8622,7 @@ impl Desk {
         let said_whole = said.clone().filter(|_| unsure);
         // It ended well: a call on its sign-in succeeded, so a stop on that
         // sign-in from before is over.
-        let ended_well = !failed
-            && said
-                .as_deref()
-                .is_none_or(|s| !crate::limit::says_plan_limit(s));
+        let ended_well = !failed;
         let reader = unsure.then(|| self.reader()).flatten();
         let running = self.running_now(id).await;
         let found = self.0.state.lock().sight.get(&id).map(|s| s.found.clone());

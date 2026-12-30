@@ -20,6 +20,7 @@ pub const ADAPTERS: &[&str] = &[
     "sendgrid",
     "elevenlabs",
     "fish_audio",
+    "seedream",
     "hubspot",
     "notion",
     "browser",
@@ -219,6 +220,8 @@ const NAMED: &[(&str, bool)] = &[
     ("fish_audio.workspaces", true),
     ("fish_audio.models", true),
     ("fish_audio.voices", true),
+    ("seedream.workspaces", true),
+    ("seedream.models", true),
 ];
 
 /// Whether connector `tool` only reads. Its name after the connector, split
@@ -395,6 +398,7 @@ mod tests {
             "elevenlabs.sound_effect",
             "elevenlabs.music",
             "fish_audio.speech",
+            "seedream.image",
             "nameless",
         ] {
             assert!(!is_read(write), "{write} writes");

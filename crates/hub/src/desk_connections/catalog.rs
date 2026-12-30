@@ -356,6 +356,17 @@ const FISH_AUDIO_FIELDS: &[Field] = &[secret(
     "api_key",
 )];
 const FISH_AUDIO_HELD: &[&str] = &["skills/fish_audio/api_key"];
+const SEEDREAM_FIELDS: &[Field] = &[
+    secret("api_key", "API key", "skills/seedream/api_key", "api_key"),
+    optional(plain(
+        "region",
+        "Region",
+        "Where the key was made: asia (the usual), eu or china",
+        "skills/seedream/region",
+        "region",
+    )),
+];
+const SEEDREAM_HELD: &[&str] = &["skills/seedream/api_key", "skills/seedream/region"];
 const BANK_FIELDS: &[Field] = &[
     secret(
         "api_key",
@@ -684,6 +695,23 @@ pub const CATALOG: &[Connector] = &[
         site: None,
         name_hint: "Studio",
         extras: &[("skills/fish_audio/speech_model", "speech_model")],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "seedream",
+        name: "Seedream",
+        about: "Images your agents make and edit. What they make is charged to your ByteDance ModelArk account.",
+        sign_in: SignIn::Fields,
+        fields: SEEDREAM_FIELDS,
+        held: SEEDREAM_HELD,
+        primary: "skills/seedream/api_key",
+        prefix: Some("skills/seedream/workspaces/"),
+        subs: &["api_key", "region"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[("skills/seedream/image_model", "image_model")],
         renewal: None,
         reads_only: false,
     },

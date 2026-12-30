@@ -284,6 +284,7 @@ const ADDRESS_FIELDS: &[(&str, &[&str])] = &[
     ("metabase", &["site_url"]),
     ("grafana", &["site_url"]),
     ("elevenlabs", &["region"]),
+    ("seedream", &["region"]),
     (
         "email",
         &["imap_host", "smtp_host", "imap_port", "smtp_port", "tls"],
@@ -306,6 +307,7 @@ const CONNECTION_CONNECTORS: &[&str] = &[
     "bank",
     "elevenlabs",
     "fish_audio",
+    "seedream",
 ];
 
 /// `path` below `skills/`, however its case, slashes or `.` segments are
@@ -809,6 +811,7 @@ mod tests {
             "users/sam/skills/email/accounts/work/smtp_host",
             "skills/elevenlabs/region",
             "users/sam/skills/elevenlabs/workspaces/acme/region",
+            "users/sam/skills/seedream/workspaces/acme/region",
         ] {
             assert!(is_connection_address(path), "{path}");
             assert_eq!(
@@ -882,6 +885,7 @@ mod tests {
             ("email", "smtp_port"),
             ("email", "tls"),
             ("elevenlabs", "region"),
+            ("seedream", "region"),
         ];
         for (connector, field) in read {
             assert!(is_connection_address(&format!(

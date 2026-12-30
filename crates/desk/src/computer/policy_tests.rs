@@ -1095,6 +1095,7 @@ fn namespaces_classify_tools_by_prefix() {
         "sendgrid",
         "elevenlabs",
         "fish_audio",
+        "seedream",
         "hubspot",
         "notion",
         "browser",
