@@ -35,7 +35,7 @@ fn fake_cli(dir: &Path, name: &str) -> PathBuf {
     workforce_common::executable::write(
         &path,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = app-server ]; then echo \"${{3#unix://}}\" > '{d}/listen'; else echo \"$@\" >> '{d}/{name}-args'; fi\nexec sleep 60\n",
+            "#!/bin/sh\nif [ -e '{d}/{name}-signs-in' ]; then case \"$1 $2\" in '--version ') echo '2.1.300 (Claude Code)'; exit ;; 'auth status') echo '{{\"loggedIn\":true,\"authMethod\":\"api_key\"}}'; exit ;; esac; fi\nif [ \"$1\" = app-server ]; then echo \"${{3#unix://}}\" > '{d}/listen'; else echo \"$@\" >> '{d}/{name}-args'; fi\nexec sleep 60\n",
             d = dir.display()
         ),
     )
@@ -478,7 +478,11 @@ async fn a_handoff_starts_the_target_on_a_short_prompt_and_its_brief_is_read_on_
 async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        // Its yes ends a hold of this computer's sign-in only once that is
+        // read.
+        std::fs::write(dir.path().join("claude-signs-in"), "").unwrap();
         let w = world(&pool, dir.path(), false).await;
+        w.d.read_engine_now(Engine::Claude).await;
         {
             let client = w.store.pool().get().await.unwrap();
             client
@@ -538,7 +542,11 @@ async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new()
         let back = w.d.handoff(codex, &ask, By::you()).await.unwrap();
         assert_eq!(held(), 0, "the yes ended the hold");
         assert!(
-            Desk::said_yes(&w.d.0.state.lock(), w.acme, None, chrono::Utc::now()),
+            {
+                let st = w.d.0.state.lock();
+                let own = Desk::raw_of(&st, None);
+                Desk::said_yes(&st, w.acme, Some(&own), chrono::Utc::now())
+            },
             "and is kept for a model that isn't known"
         );
         assert_eq!(back.session.id, w.acme, "resumed, not started afresh");

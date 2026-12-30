@@ -53,6 +53,7 @@ const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
 /// (and by itself, unless the file `SIGNED_OUT_HERE` names is there: a
 /// computer it was never logged in on; one that says `garbled`, it says
 /// nothing readable; `key`, an API key), counts each look at its own sign-in in `own-reads`,
+/// answers none of them while a file `own-waits` is there,
 /// is served at the limit on extra usage by its own sign-in while a file
 /// `own-extra` is there, runs `setup-token` as the real one shows it (its page shortened unless
 /// asked for whole; with the code `slow` it stops for a while partway
@@ -69,6 +70,7 @@ fn claude(dir: &Path) -> PathBuf {
              'auth status') t=$(cat <&3 2>/dev/null); case \"$t\" in\n\
                sk-ant-oat01-good*) echo '{{\"loggedIn\":true,\"authMethod\":\"oauth_token\"}}' ;;\n\
                '') echo x >> '{d}/own-reads'; said=; [ -n \"$SIGNED_OUT_HERE\" ] && [ -e \"$SIGNED_OUT_HERE\" ] && {{ read -r said < \"$SIGNED_OUT_HERE\"; said=${{said:-out}}; }}\n\
+               while [ -e '{d}/own-waits' ]; do sleep 0.05; done\n\
                case \"$said\" in\n\
                  out) echo '{{\"loggedIn\":false}}' ;;\n\
                  garbled) echo 'Something went wrong' ;;\n\
@@ -5605,15 +5607,406 @@ async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
         d.started_afresh(own);
         assert_eq!(boss_refused(&d, own), None);
         assert_eq!(d.0.state.lock().own_keys[&own], star().key);
+    })
+    .await;
+}
 
-        // The person's yes to going on there is to the one it runs on.
-        d.0.state.lock().live.get_mut(&own).unwrap().own_key = Some(gmail().key);
-        assert!(boss_refused(&d, own).is_some());
-        let yes = super::MayCost::PersonSaidYes;
-        d.switch_account_as(own, None, Some(By::you()), yes)
-            .await
-            .unwrap();
-        assert_eq!(boss_refused(&d, own), None);
+/// A session on this computer's own sign-in as it is now, on Fable.
+async fn own_on_fable(d: &Desk, dir: &Path) -> Uuid {
+    let new = session(dir, Some(None));
+    let id = d.create(new, Some(By::you())).await.unwrap().id;
+    started(dir, id, 0).await;
+    d.change(id, |r, _| {
+        r.state = SessionState::Idle;
+        r.model = Some("fable".into());
+    });
+    id
+}
+
+/// This computer's sign-in `who` is held for Fable.
+fn own_held(d: &Desk, who: &crate::identity::Identity) {
+    let own = super::identities::Raw::Own(who.key.clone());
+    Desk::standing_mut(&mut d.0.state.lock(), &own).model_holds = vec![held_for_fable()];
+}
+
+/// How many models the sign-in `who` is held for.
+fn own_bars(d: &Desk, who: &crate::identity::Identity) -> usize {
+    let st = d.0.state.lock();
+    let standing = st.own_standing.get(&who.key).cloned().unwrap_or_default();
+    standing.model_bars(chrono::Utc::now()).count()
+}
+
+/// Which model session `id` runs on isn't known, nor that its last turn
+/// stopped: a yes for it ends no hold, and starts nothing again.
+fn model_not_known(d: &Desk, id: Uuid) {
+    d.0.state.lock().turn_failures.remove(&id);
+    d.change(id, |r, _| r.model = None);
+    d.model_heard(id, crate::transcript::LastModel::Changed);
+}
+
+/// The person tries session `id` on its login `on` anyway.
+async fn says_yes(d: &Desk, id: Uuid, on: Option<Uuid>) -> Result<(), DeskError> {
+    let yes = super::MayCost::PersonSaidYes;
+    let done = d.switch_account_as(id, on, Some(By::you()), yes).await;
+    done.map(drop)
+}
+
+/// Why session `id` isn't started again with words of Desk's.
+async fn restart_refused(d: &Desk, id: Uuid) -> String {
+    let pid = d.attach(id).unwrap().pid();
+    let by = By::desk("it stopped");
+    let refused = d.restart(id, Some("carry on".into()), by).await;
+    let why = refused.unwrap_err().to_string();
+    assert_eq!(d.attach(id).unwrap().pid(), pid, "nothing was stopped");
+    why
+}
+
+/// A session on the sign-in this computer had before, and one on the present
+/// one, both held: a yes for the first is to the sign-in it runs on alone.
+#[tokio::test]
+async fn a_yes_is_to_the_sign_in_its_session_runs_on_and_ends_no_other_hold() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        let b = own_on_fable(&d, dir.path()).await;
+        own_held(&d, &star());
+        // Not stopped itself, so the yes starts nothing again.
+        d.0.state.lock().turn_failures.remove(&a);
+        assert!(boss_refused(&d, a).is_some() && boss_refused(&d, b).is_some());
+
+        says_yes(&d, a, None).await.unwrap();
+        let key = d.0.state.lock().live[&a].own_key.clone();
+        assert_eq!(key, Some(gmail().key), "still on the earlier one");
+        assert_eq!(boss_refused(&d, a), None);
+        assert!(boss_refused(&d, b).is_some());
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 1));
+        // Started again it would run on the present one, held too.
+        let why = restart_refused(&d, a).await;
+        assert!(why.contains("sign-in is held for Fable"), "{why}");
+
+        // A refusal there spends it.
+        stops_on_fable(&d, a).await;
+        assert!(boss_refused(&d, a).is_some());
+    })
+    .await;
+}
+
+/// Stopped on the sign-in this computer had before, a session would go on on
+/// the present one, which the person wasn't warned about.
+#[tokio::test]
+async fn going_on_after_a_stop_on_an_earlier_sign_in_takes_a_yes_to_the_present_one() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        own_held(&d, &star());
+        let pid = d.attach(a).unwrap().pid();
+        let refused = says_yes(&d, a, None).await.unwrap_err();
+        let DeskError::Conflict(why) = refused else {
+            panic!("the app would ask for the same yes again: {refused}");
+        };
+        assert!(
+            why.starts_with("This computer's sign-in is held for Fable until ")
+                && why.contains("Restart the session first"),
+            "{why}"
+        );
+        assert_eq!(d.attach(a).unwrap().pid(), pid, "nothing was stopped");
+        assert_eq!(own_bars(&d, &star()), 1);
+
+        d.restart(a, None, By::you()).await.unwrap();
+        started(dir.path(), a, 1).await;
+        assert!(boss_refused(&d, a).is_some());
+        assert_eq!(d.0.state.lock().own_keys[&a], star().key);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(boss_refused(&d, a), None);
+    })
+    .await;
+}
+
+/// The person's yes to this computer's sign-in counts for as long as a read
+/// says it is that one: set aside while none does, and never for another.
+#[tokio::test]
+async fn a_yes_is_set_aside_while_the_sign_in_cant_be_read_and_never_counts_for_another() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        model_not_known(&d, a);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(own_bars(&d, &gmail()), 1);
+        let boss = By::manager("desk", "Desk", "");
+        let starts = || d.held_model_refuses_start(a, Some(&boss)).is_ok();
+        assert_eq!(boss_refused(&d, a), None);
+        assert!(starts());
+
+        // Read again as the same person.
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        assert!(boss_refused(&d, a).is_none() && starts());
+        // Not read: it still runs on that one, but a start may be on another.
+        cli_signs_in_as(&d, dir.path(), "garbled").await;
+        assert!(boss_refused(&d, a).is_none() && !starts());
+        let why = restart_refused(&d, a).await;
+        assert!(why.contains("held for Fable"), "{why}");
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        assert!(boss_refused(&d, a).is_none() && starts());
+        // Someone else, held too.
+        own_held(&d, &star());
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        assert!(!starts());
+        assert_eq!(own_bars(&d, &star()), 1);
+
+        // One given while it isn't known is over once a read says, and stays
+        // so when the next says nothing.
+        cli_signs_in_as(&d, dir.path(), "garbled").await;
+        let b = own_on_fable(&d, dir.path()).await;
+        assert!(boss_refused(&d, b).is_some());
+        says_yes(&d, b, None).await.unwrap();
+        assert_eq!(boss_refused(&d, b), None);
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 1));
+        for who in ["star", "garbled"] {
+            cli_signs_in_as(&d, dir.path(), who).await;
+            assert!(boss_refused(&d, b).is_some(), "{who}");
+        }
+    })
+    .await;
+}
+
+/// Signed in as someone else in a terminal of its own, which no one told Desk
+/// of: read before words of Desk's start a session on the yes to the last.
+#[tokio::test]
+async fn a_sign_in_made_in_a_terminal_is_read_before_a_start_goes_by_a_yes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        model_not_known(&d, a);
+        says_yes(&d, a, None).await.unwrap();
+        own_held(&d, &star());
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        // As if the last read were long ago.
+        *d.0.engine_reads[&Engine::Claude].lock().await = None;
+        let why = restart_refused(&d, a).await;
+        assert!(why.contains("held for Fable"), "{why}");
+        assert_eq!(Desk::own_key(&d.0.state.lock()), star().key);
+        assert_eq!(boss_refused(&d, a), None, "it runs on the one before");
+    })
+    .await;
+}
+
+/// Until Desk has heard of a `/login` whose read hasn't ended.
+async fn login_unread(d: &Desk) {
+    until(|| d.0.state.lock().own_login_unread.then_some(())).await;
+}
+
+/// From when Desk hears of a `/login` until it has read who that is, any hold
+/// counts in the session it was typed in; the others stay on the one before.
+#[tokio::test]
+async fn a_login_counts_as_no_one_known_until_it_is_read() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        model_not_known(&d, a);
+        says_yes(&d, a, None).await.unwrap();
+        let b = own_on_fable(&d, dir.path()).await;
+        let work = paste(&d, "Work", GOOD, false).await;
+        let new = session(dir.path(), Some(Some(work)));
+        let on_work = d.create(new, None).await.unwrap().id;
+        started(dir.path(), on_work, 0).await;
+        assert_eq!(boss_refused(&d, a), None);
+        assert_eq!(boss_refused(&d, on_work), None);
+        // Started in a terminal, so not known to be on it before a read.
+        d.0.state.lock().live.get_mut(&b).unwrap().own_key = None;
+
+        let before = std::time::Instant::now();
+        let waits = dir.path().join("own-waits");
+        std::fs::write(&waits, "").unwrap();
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        let desk = d.clone();
+        let login = tokio::spawn(async move { desk.signed_in_inside(a).await });
+        login_unread(&d).await;
+        assert!(boss_refused(&d, a).is_some());
+        assert_eq!(
+            d.0.state.lock().live[&b].own_key,
+            Some(gmail().key),
+            "the others stay on the one there was"
+        );
+        // A read from before it says nothing of it.
+        assert!(!d.own_identity_read_since(Some(Some(gmail())), before));
+        assert!(boss_refused(&d, a).is_some());
+        std::fs::remove_file(&waits).unwrap();
+        login.await.unwrap();
+        assert_eq!(d.0.state.lock().own_keys[&a], star().key);
+        assert_eq!(boss_refused(&d, a), None, "that one isn't held");
+        assert_eq!(own_bars(&d, &gmail()), 1);
+
+        // One found in the transcript, in a session on an account.
+        std::fs::write(&waits, "").unwrap();
+        let desk = d.clone();
+        let found = Some(("in-1".to_string(), chrono::Utc::now()));
+        let login = tokio::spawn(async move { desk.login_in_transcript(on_work, found).await });
+        login_unread(&d).await;
+        assert!(d.0.state.lock().relogged.contains(&on_work));
+        assert!(boss_refused(&d, on_work).is_some());
+        std::fs::remove_file(&waits).unwrap();
+        login.await.unwrap();
+        assert_eq!(boss_refused(&d, on_work), None);
+    })
+    .await;
+}
+
+/// A session on an account that was signed in again inside runs on this
+/// computer's sign-in, and so is its yes; one that stays on the account keeps
+/// its yes whatever that sign-in becomes.
+#[tokio::test]
+async fn a_yes_on_an_account_goes_by_what_the_session_runs_on() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let [inside, stays] = two_idle(&d, dir.path()).await;
+        d.change(inside, |r, _| r.model = Some("fable".into()));
+        assert!(d.hub_model_held(work, held_for_fable()));
+        own_held(&d, &star());
+        model_not_known(&d, stays);
+        says_yes(&d, stays, Some(work)).await.unwrap();
+        assert_eq!(boss_refused(&d, stays), None);
+
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        d.signed_in_inside(inside).await;
+        // That ended the holds from before it: refused again since.
+        own_held(&d, &star());
+        assert!(boss_refused(&d, inside).is_some());
+        says_yes(&d, inside, Some(work)).await.unwrap();
+        assert_eq!(boss_refused(&d, inside), None);
+        let now = chrono::Utc::now();
+        assert_eq!(work_standing(&d, work).model_bars(now).count(), 1);
+        assert_eq!(own_bars(&d, &star()), 1);
+        for who in ["garbled", "gmail"] {
+            cli_signs_in_as(&d, dir.path(), who).await;
+            assert_eq!(boss_refused(&d, stays), None, "{who}");
+        }
+    })
+    .await;
+}
+
+/// A hold heard while Claude Code doesn't say who it is signed in as goes to
+/// whoever it next says, whatever the session did meanwhile, and a sign-in
+/// heard of meanwhile ends no hold of the one before.
+#[tokio::test]
+async fn a_hold_heard_while_the_sign_in_cant_be_read_is_the_next_one_nameds() {
+    use super::identities::NOT_KNOWN;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        cli_signs_in_as(&d, dir.path(), "garbled").await;
+        let s = own_on_fable(&d, dir.path()).await;
+        stops_on_fable(&d, s).await;
+        let ends = crate::claude::Hook::Stop {
+            transcript: None,
+            reply: Some("Done.".into()),
+            background: None,
+        };
+        d.apply_hook(s, ends, None).await;
+        assert!(boss_refused(&d, s).is_some());
+        assert_eq!(own_bars(&d, &gmail()), 0, "not known to be that one's");
+        let kept = super::accounts::KeptStanding::of(&d.0.state.lock());
+        assert_eq!(kept.own[NOT_KNOWN].model_holds.len(), 1, "saved");
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (0, 1));
+        assert!(boss_refused(&d, s).is_some());
+        assert!(!d.0.state.lock().own_standing.contains_key(NOT_KNOWN));
+
+        // A `/login`, and the read after it says nothing.
+        std::fs::write(dir.path().join("signed-out"), "garbled").unwrap();
+        d.signed_in_inside(Uuid::new_v4()).await;
+        assert!(own_bars(&d, &star()) == 1 && boss_refused(&d, s).is_some());
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        assert!(own_bars(&d, &star()) == 1 && boss_refused(&d, s).is_some());
+        assert!(d.0.state.lock().own_login_at.is_none());
+
+        // The one it was typed as is no longer held for what came before.
+        own_held(&d, &gmail());
+        std::fs::write(dir.path().join("signed-out"), "garbled").unwrap();
+        d.signed_in_inside(Uuid::new_v4()).await;
+        assert_eq!(own_bars(&d, &gmail()), 1);
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        assert_eq!(own_bars(&d, &gmail()), 0);
+    })
+    .await;
+}
+
+/// The hub restarts while a session it keeps runs on the sign-in this
+/// computer had before: the session is taken back on that one, held as it
+/// was, and the person's yes is over.
+#[tokio::test]
+async fn a_session_on_an_earlier_sign_in_is_taken_back_on_it_after_a_hub_restart() {
+    with_test_pool(build_pool, |pool| async move {
+        let (_hdir, socket, holder_cancel) = crate::holder::tests::holder().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = signed_out_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.holder = Some(super::HolderOptions {
+            socket,
+            token: crate::holder::tests::TOKEN.into(),
+        });
+        std::fs::write(dir.path().join("signed-out"), "gmail").unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let hub = async |cancel: &CancellationToken| {
+            let store = DeskStore::from_pool(pool.clone());
+            Desk::start(store, o.clone(), Default::default(), cancel.clone())
+                .await
+                .unwrap()
+        };
+        let stops = CancellationToken::new();
+        let first = hub(&stops).await;
+        first.set_auto_switch(false).await.unwrap();
+        first.read_engine_now(Engine::Claude).await;
+        let a = own_on_fable(&first, dir.path()).await;
+        own_held(&first, &gmail());
+        first.keep_standing();
+        model_not_known(&first, a);
+        says_yes(&first, a, None).await.unwrap();
+        cli_signs_in_as(&first, dir.path(), "star").await;
+        assert_eq!(boss_refused(&first, a), None);
+        let pid = first.attach(a).unwrap().pid();
+        let mut saved = false;
+        for _ in 0..200 {
+            let store = &first.0.store;
+            let keys = store.state(super::identities::OWN_KEYS).await.unwrap();
+            let kept = store.state(super::accounts::STANDING).await.unwrap();
+            saved = keys.is_some_and(|e| e.value[a.to_string()] == gmail().key.as_str())
+                && kept.is_some_and(|e| {
+                    let holds = &e.value["own"][&gmail().key]["modelHolds"];
+                    holds.as_array().is_some_and(|holds| holds.len() == 1)
+                });
+            if saved {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saved, "its key and the hold");
+        first.persisted().await;
+        let port = first.0.hook_port;
+        stops.cancel();
+        until(|| {
+            let released = first.0.holder.lock().is_none();
+            let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+            (released && free).then_some(())
+        })
+        .await;
+
+        std::fs::write(dir.path().join("signed-out"), "garbled").unwrap();
+        let second = hub(&CancellationToken::new()).await;
+        for who in ["garbled", "star"] {
+            cli_signs_in_as(&second, dir.path(), who).await;
+            assert_eq!(second.attach(a).unwrap().pid(), pid, "{who}");
+            let key = second.0.state.lock().live[&a].own_key.clone();
+            assert_eq!(key, Some(gmail().key), "{who}");
+            assert!(boss_refused(&second, a).is_some(), "{who}");
+        }
+        assert!(second.0.state.lock().kept_at_limit.is_empty());
+        second.stop(a, None).unwrap();
+        holder_cancel.cancel();
     })
     .await;
 }
