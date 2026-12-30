@@ -1501,7 +1501,7 @@ impl CrewHub {
                             if !self.clean_untold(boss, plan, r.id, work, &said, &why).await {
                                 continue;
                             }
-                            self.leave(r.id);
+                            self.mark_left(r.id);
                         }
                     }
                     // Kept once its plan is told: a restart between the
@@ -1568,7 +1568,7 @@ impl CrewHub {
                                     .clean_unread(service, o, plan, &l, work, head, &why)
                                     .await
                             {
-                                self.leave(r.id);
+                                self.mark_left(r.id);
                             }
                             continue;
                         }
@@ -1679,7 +1679,7 @@ impl CrewHub {
 
     /// Whether Desk tries to record review session `id` now, or to say that
     /// the hold question `id` is over: not while it waits to try again. One
-    /// left to someone else ([`Self::leave`]) waits for nothing.
+    /// left to someone else ([`Self::mark_left`]) waits for nothing.
     fn record_due(&self, id: Uuid) -> bool {
         let w = self.plan_watch.lock();
         let tried = w.unrecorded.get(&id);
@@ -1712,14 +1712,14 @@ impl CrewHub {
 
     /// Keeps that what is known by `id`, given up on, was left to its boss
     /// or the person: it is said by none again.
-    fn leave(&self, id: Uuid) {
+    fn mark_left(&self, id: Uuid) {
         if let Some(t) = self.plan_watch.lock().unrecorded.get_mut(&id) {
             t.left = true;
         }
     }
 
     /// Whether what is known by `id` was left to someone else
-    /// ([`Self::leave`]).
+    /// ([`Self::mark_left`]).
     fn was_left(&self, id: Uuid) -> bool {
         let w = self.plan_watch.lock();
         w.unrecorded.get(&id).is_some_and(|t| t.left)
@@ -2036,7 +2036,7 @@ impl CrewHub {
                         {
                             continue;
                         }
-                        self.leave(h.question);
+                        self.mark_left(h.question);
                     }
                 }
             }
