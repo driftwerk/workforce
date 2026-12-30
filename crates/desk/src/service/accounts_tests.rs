@@ -5827,7 +5827,7 @@ async fn still_waits(d: &Desk, m: &crate::line::LineMessage) -> bool {
     d.0.store.line_message(m.id).await.unwrap().unwrap().waits()
 }
 
-/// Until message `m` has gone in.
+/// Until message `m` waits no more.
 async fn goes_in(d: &Desk, m: &crate::line::LineMessage) {
     for _ in 0..400 {
         if !still_waits(d, m).await {
@@ -5835,7 +5835,15 @@ async fn goes_in(d: &Desk, m: &crate::line::LineMessage) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("never went in: {:?}", m.text);
+    panic!("it waits still: {:?}", m.text);
+}
+
+/// Until message `m` of a boss's, overtaken by the person's own words to its
+/// session, is withdrawn: it never goes in.
+async fn withdrawn(d: &Desk, m: &crate::line::LineMessage) {
+    goes_in(d, m).await;
+    let kept = d.0.store.line_message(m.id).await.unwrap().unwrap();
+    assert_eq!(kept.delivery, crate::line::Delivery::Withdrawn);
 }
 
 /// Someone else signed in in a terminal, which no one told Desk of, on a login
@@ -5931,6 +5939,7 @@ async fn a_read_that_hangs_holds_up_no_other_words_and_is_shared() {
             .await
             .unwrap();
         goes_in(&d, &own).await;
+        withdrawn(&d, &theirs).await;
         let work = boss_tells(&d, on_work, "Go on 5.").await;
         goes_in(&d, &work).await;
         // Looked at again and again meanwhile.
@@ -5954,8 +5963,9 @@ async fn a_read_that_hangs_holds_up_no_other_words_and_is_shared() {
             .unwrap();
         let next = asked.await.unwrap().expect("handed while the read hangs");
         assert!(next["text"].as_str().unwrap().contains("Tag it."), "{next}");
-        assert!(waits.exists() && still_waits(&d, &kept_back).await);
-        for m in [&sent[0].2, &sent[1].2, &handed, &theirs] {
+        withdrawn(&d, &kept_back).await;
+        assert!(waits.exists());
+        for m in [&sent[0].2, &sent[1].2, &handed] {
             // As the next start of the hub would find it.
             let kept = d.0.store.line_message(m.id).await.unwrap().unwrap();
             assert_eq!(kept.delivery, crate::line::Delivery::Queued);
