@@ -2456,13 +2456,23 @@ impl Desk {
         to: Option<Uuid>,
         bar: &Bar,
     ) -> Option<DeskError> {
-        let on = {
+        let (on, unsure) = {
             let st = self.0.state.lock();
             if r.account != to || !Self::runs_elsewhere(&st, id) {
                 return None;
             }
-            Self::on_login(&st, to)
+            let on = Self::on_login(&st, to);
+            let unsure = on == On::Unread || Self::on_session(&st, id) == On::Unread;
+            (on, unsure)
         };
+        if unsure {
+            return Some(DeskError::Conflict(format!(
+                "{}. Desk can't tell whether that is the sign-in this session last ran on, and \
+                 going on would start it there, where a turn may be charged as extra usage. \
+                 Nothing was stopped. Restart the session first: you can then choose to go on",
+                opening(&self.bar_said_on(&on, bar))
+            )));
+        }
         Some(DeskError::Conflict(format!(
             "{}. This session last ran on another sign-in, and going on would start it on that \
              login, where a turn may be charged as extra usage. A yes to the sign-in it ran on \
