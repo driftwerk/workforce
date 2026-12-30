@@ -1621,7 +1621,7 @@ pub(super) async fn a_request_answered_at_a_partial_end_is_owed_its_last_outcome
         store.as_ref(),
         &c,
         &first,
-        &[ask.id],
+        (&[ask.id], None),
         "The first build finished green.",
     )
     .await;
@@ -1767,7 +1767,7 @@ pub(super) async fn a_request_whose_work_is_set_going_again_waits_on_it_again(
         store.as_ref(),
         &c,
         &first,
-        &[both.id],
+        (&[both.id], None),
         "The first build finished green.",
     )
     .await;
@@ -2073,7 +2073,7 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
         store.as_ref(),
         &watch,
         &heard,
-        &[ask.id],
+        (&[ask.id], None),
         "The nightly build is green.",
     )
     .await;
@@ -2144,6 +2144,66 @@ async fn carried_on(store: &dyn BossStore, c: &Conversation, asks: &[Uuid]) -> V
         .collect()
 }
 
+/// The request of the person's words `id` said to another conversation,
+/// on `c`'s list: one `c`'s word naming none never replies to.
+async fn left_ask(store: &dyn BossStore, c: &Conversation, id: &str, words: &str) -> WorkItem {
+    let words = NewNotice {
+        conversation: Uuid::new_v4(),
+        kind: NoticeKind::Person,
+        source: "desk".into(),
+        about: None,
+        dedupe: format!("dm:{id}"),
+        text: words.into(),
+        at: Utc::now().trunc_subsecs(6),
+        digest: None,
+    };
+    let left = asks::asked(words.conversation, c.id, &words, Utc::now()).unwrap();
+    store.add_item(&left).await.unwrap()
+}
+
+/// The session a turn of `c`, given `asks` come back to carry on as
+/// `give`, sets going for them.
+async fn going_for(
+    store: &Arc<dyn BossStore>,
+    c: &Conversation,
+    give: &str,
+    asks: &[Uuid],
+) -> String {
+    use crate::boss::closing::BossTurn;
+    let session = Uuid::new_v4().to_string();
+    let given = carried_on(store.as_ref(), c, asks).await;
+    let turn = BossTurn::new(give.into(), &given);
+    let (kept, at, going) = (Arc::clone(store), c.clone(), session.clone());
+    in_turn(&turn, async move {
+        waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
+    })
+    .await;
+    for ask in asks {
+        assert!(waits::work_waited(
+            &store.item(*ask).await.unwrap().unwrap()
+        ));
+    }
+    session
+}
+
+/// Hands `ask` of `c` to a helper of its, anchored at `row`.
+async fn helped_with(store: &dyn BossStore, c: &Conversation, ask: Uuid, row: &str) {
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), c, ask, row)
+        .await
+        .unwrap();
+    assert!(store.hand(ask, helper.id).await.unwrap());
+}
+
+/// Asserts `ask` was told no reply: open, unreplied and owed back.
+async fn owed_back(store: &dyn BossStore, ask: Uuid) {
+    let back = store.item(ask).await.unwrap().unwrap();
+    assert!(
+        back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
+        "no reply on it: owed back to be named, {back:?}"
+    );
+}
+
 /// Main telling the person of a session's ended work, or replying to the
 /// request it came back with, naming none, is no reply on one of that
 /// work's a helper holds, or one of words said to another: neither is
@@ -2155,39 +2215,15 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
     let c = conversation(store.as_ref()).await;
     let cases = [(true, false), (false, false), (true, true), (false, true)];
     for (n, (held, replies)) in cases.into_iter().enumerate() {
+        let id = format!("m{n}");
         let ask = match held {
-            true => asked(store.as_ref(), &c, &format!("m{n}"), "is the build green?").await,
-            false => {
-                let words = NewNotice {
-                    conversation: Uuid::new_v4(),
-                    kind: NoticeKind::Person,
-                    source: "desk".into(),
-                    about: None,
-                    dedupe: format!("dm:m{n}"),
-                    text: "and the docs build?".into(),
-                    at: Utc::now().trunc_subsecs(6),
-                    digest: None,
-                };
-                let left = asks::asked(words.conversation, c.id, &words, Utc::now()).unwrap();
-                store.add_item(&left).await.unwrap()
-            }
+            true => asked(store.as_ref(), &c, &id, "is the build green?").await,
+            false => left_ask(store.as_ref(), &c, &id, "and the docs build?").await,
         }
         .id;
-        let session = Uuid::new_v4().to_string();
-        let given = carried_on(store.as_ref(), &c, &[ask]).await;
-        let turn = BossTurn::new(format!("t:{n}"), &given);
-        let (kept, at, going) = (Arc::clone(&store), c.clone(), session.clone());
-        in_turn(&turn, async move {
-            waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
-        })
-        .await;
-        assert!(waits::work_waited(&store.item(ask).await.unwrap().unwrap()));
+        let session = going_for(&store, &c, &format!("t:{n}"), &[ask]).await;
         if held {
-            let helper = store
-                .ensure_helper(Uuid::new_v4(), &c, ask, &format!("row-{n}"))
-                .await
-                .unwrap();
-            assert!(store.hand(ask, helper.id).await.unwrap());
+            helped_with(store.as_ref(), &c, ask, &format!("row-{n}")).await;
         }
 
         let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
@@ -2196,7 +2232,7 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
         hears(store.as_ref(), &heard, &c, &end, &give).await;
         let said = "The build finished green.";
         match replies {
-            true => waits::reply_told(store.as_ref(), &c, &heard, &[ask], said).await,
+            true => waits::reply_told(store.as_ref(), &c, &heard, (&[ask], None), said).await,
             false => {
                 let (kept, at, about) =
                     (Arc::clone(&store), c.clone(), format!("session:{session}"));
@@ -2207,11 +2243,7 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
             }
         }
         assert!(settled(store.as_ref(), &heard).await.is_empty(), "case {n}");
-        let back = store.item(ask).await.unwrap().unwrap();
-        assert!(
-            back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
-            "no reply on it: owed back to be named, case {n}: {back:?}"
-        );
+        owed_back(store.as_ref(), ask).await;
     }
 }
 
@@ -2223,30 +2255,6 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
 pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: Arc<dyn BossStore>) {
     use crate::boss::closing::BossTurn;
     let c = conversation(store.as_ref()).await;
-    let helps = |ask: Uuid, row: &'static str| {
-        let (store, c) = (Arc::clone(&store), c.clone());
-        async move {
-            let helper = store
-                .ensure_helper(Uuid::new_v4(), &c, ask, row)
-                .await
-                .unwrap();
-            assert!(store.hand(ask, helper.id).await.unwrap());
-        }
-    };
-    let going_for = |give: &'static str, asks: Vec<Uuid>| {
-        let (store, c) = (Arc::clone(&store), c.clone());
-        async move {
-            let session = Uuid::new_v4().to_string();
-            let given = carried_on(store.as_ref(), &c, &asks).await;
-            let turn = BossTurn::new(give.into(), &given);
-            let (kept, at, going) = (Arc::clone(&store), c.clone(), session.clone());
-            in_turn(&turn, async move {
-                waits::set_going(kept.as_ref(), &at, waits::Going::of(&going, None)).await;
-            })
-            .await;
-            session
-        }
-    };
     let tells =
         |give: &'static str, session: String, asks: Vec<Uuid>, place: Option<&'static str>| {
             let (store, c) = (Arc::clone(&store), c.clone());
@@ -2272,16 +2280,6 @@ pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: A
                 settled(store.as_ref(), &turn).await
             }
         };
-    let back = |ask: Uuid| {
-        let store = Arc::clone(&store);
-        async move {
-            let back = store.item(ask).await.unwrap().unwrap();
-            assert!(
-                back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
-                "not named: owed back to be named, {back:?}"
-            );
-        }
-    };
     let replied = |ask: Uuid| {
         let store = Arc::clone(&store);
         async move { !asks::unreplied(&store.item(ask).await.unwrap().unwrap()) }
@@ -2292,40 +2290,29 @@ pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: A
     let session = Uuid::new_v4().to_string();
     let (given, _) = given_words(store.as_ref(), &c, &["m1", "m2"]).await;
     waits::set_going(store.as_ref(), &given, waits::Going::of(&session, None)).await;
-    helps(held.id, "row-1").await;
+    helped_with(store.as_ref(), &c, held.id, "row-1").await;
     let closing = tells("t:1", session, vec![named.id], None).await;
     assert_eq!(closing, [named.id], "held by a helper and not named");
     assert!(replied(named.id).await);
-    back(held.id).await;
+    owed_back(store.as_ref(), held.id).await;
 
     let own = asked(store.as_ref(), &c, "m3", "is the release out?").await;
-    let words = NewNotice {
-        conversation: Uuid::new_v4(),
-        kind: NoticeKind::Person,
-        source: "desk".into(),
-        about: None,
-        dedupe: "dm:m4".into(),
-        text: "and the changelog?".into(),
-        at: Utc::now().trunc_subsecs(6),
-        digest: None,
-    };
-    let left = asks::asked(words.conversation, c.id, &words, Utc::now()).unwrap();
-    let left = store.add_item(&left).await.unwrap();
-    let session = going_for("t:2", vec![own.id, left.id]).await;
+    let left = left_ask(store.as_ref(), &c, "m4", "and the changelog?").await;
+    let session = going_for(&store, &c, "t:2", &[own.id, left.id]).await;
     let closing = tells("t:3", session, vec![own.id], None).await;
     assert_eq!(closing, [own.id], "said to another and not named");
-    back(left.id).await;
+    owed_back(store.as_ref(), left.id).await;
 
     let elsewhere = asked_in(store.as_ref(), &c, "thread:p1:m5", "is the deploy done?").await;
-    let session = going_for("t:4", vec![elsewhere.id]).await;
+    let session = going_for(&store, &c, "t:4", &[elsewhere.id]).await;
     let dm = Some(crate::boss::person::DM);
     let closing = tells("t:5", session, Vec::new(), dm).await;
     assert!(closing.is_empty(), "said in a thread, told in the DM");
-    back(elsewhere.id).await;
+    owed_back(store.as_ref(), elsewhere.id).await;
 
     let helped = asked(store.as_ref(), &c, "m6", "is the backup done?").await;
-    let session = going_for("t:6", vec![helped.id]).await;
-    helps(helped.id, "row-2").await;
+    let session = going_for(&store, &c, "t:6", &[helped.id]).await;
+    helped_with(store.as_ref(), &c, helped.id, "row-2").await;
     assert_eq!(
         tells("t:7", session, vec![helped.id], None).await,
         [helped.id],
@@ -4242,7 +4229,7 @@ mod table {
                     .await;
                 }
                 Reply(text) => {
-                    waits::reply_told(store, &self.c, &self.turn, &self.given, text).await
+                    waits::reply_told(store, &self.c, &self.turn, (&self.given, None), text).await
                 }
                 End(s) => {
                     let end = self.ending(s).await;

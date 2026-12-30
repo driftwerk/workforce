@@ -423,7 +423,8 @@ pub(crate) async fn reply_told(
     told: Option<&Reply>,
 ) {
     if let Some(reply) = told {
-        work::waits::reply_told(store, c, turn, &reply.answers, &reply.text).await;
+        let to = (reply.answers.as_slice(), reply.place.as_deref());
+        work::waits::reply_told(store, c, turn, to, &reply.text).await;
     }
 }
 

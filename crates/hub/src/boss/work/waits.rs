@@ -1186,7 +1186,11 @@ async fn uncounted(
     let reached = turn.work(|w| w.reached(answers, about));
     for id in reached.into_iter().filter(|id| !named.contains(id)) {
         let counts = match store.item(id).await {
-            Ok(item) => item.is_some_and(|i| asks::counts(c, place, &i)),
+            Ok(Some(item)) => asks::counts(c, place, &item),
+            Ok(None) => {
+                tracing::warn!(conversation = %c.id, ask = %id, "a request a word to the person told of is gone: the word is no reply on it");
+                false
+            }
             Err(e) => {
                 tracing::warn!(conversation = %c.id, ask = %id, error = %format!("{e:#}"), "a request a word to the person told of couldn't be read: the word is no reply on it");
                 false
@@ -1215,19 +1219,20 @@ fn names_session(about: &str) -> bool {
     session_key(session_said(about)).is_some()
 }
 
-/// Notes on `turn` of `c` that its closing words, `said`, replied to `to`,
-/// the requests it was given ([`TurnWork::replied`]), none it is no reply
-/// on ([`uncounted`]), and makes what that changes of their work. A
-/// guard: `owed` gives main only its own requests.
+/// Notes on `turn` of `c` that its closing words, `said` where it named
+/// `place`, replied to `to`, the requests it was given
+/// ([`TurnWork::replied`]), none it is no reply on ([`uncounted`]), and
+/// makes what that changes of their work. A guard: `owed` gives main only
+/// its own requests.
 pub(crate) async fn reply_told(
     store: &dyn BossStore,
     c: &Conversation,
     turn: &crate::boss::closing::BossTurn,
-    to: &[Uuid],
+    (to, place): (&[Uuid], Option<&str>),
     said: &str,
 ) {
     let answers = replies_to(to, said);
-    let no_reply = uncounted(store, c, turn, (answers, None), (&[], None)).await;
+    let no_reply = uncounted(store, c, turn, (answers, None), (&[], place)).await;
     let changes = turn.work(|w| w.replied((to, answers), said, &no_reply));
     noted(store, &changes).await;
 }

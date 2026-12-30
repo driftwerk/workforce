@@ -1254,7 +1254,7 @@ impl CrewHub {
             c,
             (text, kind, done),
             (&words_of, answer.is_none()),
-            place,
+            Some(answered.as_str()),
             about,
         )
         .await;

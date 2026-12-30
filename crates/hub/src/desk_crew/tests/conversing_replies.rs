@@ -1488,3 +1488,82 @@ async fn one_reply_to_two_messages_while_their_work_goes_on_closes_neither() {
     })
     .await;
 }
+
+/// The person asked in a thread and wrote last in their DM: a tell naming
+/// no place reaches them in the DM, so, of the work it tells of, it is no
+/// reply on their words in the thread, which come back for the boss to
+/// answer there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tell_in_the_dm_of_work_for_words_in_a_thread_replies_to_none() {
+    use crate::boss::work::{asks, waits};
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = main.c.clone();
+        let in_thread = format!("thread:{}:m1", Uuid::new_v4());
+        heard(&store, &c, &in_thread, "Is PR 12 merged?").await;
+        let session = Uuid::new_v4().to_string();
+        waits::set_going(store.as_ref(), &c, waits::Going::of(&session, None)).await;
+        let ask = asks::ask_id(c.id, &in_thread);
+        assert!(waits::work_waited(&store.item(ask).await.unwrap().unwrap()));
+        heard(&store, &c, "dm:m2", "When is the release?").await;
+
+        let seq = store
+            .record(&NewNotice {
+                conversation: c.id,
+                kind: NoticeKind::TurnEnd,
+                source: "crew".into(),
+                about: Some(format!("session:{session}")),
+                dedupe: format!("end:{session}"),
+                text: "A session finished its turn.".into(),
+                at: store.now().await.unwrap(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let end: Vec<Notice> = store
+            .pending(c.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        let turn = BossTurn::new(c.latest_turn(), &[]);
+        let released = waits::work_ended(store.as_ref(), &c, &end, turn.id(), waits::unlined)
+            .await
+            .unwrap();
+        turn.work(|w| w.release(released));
+        let (_, oversight) = main.crew.overseer_named(&c.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&c.key.agent, &oversight.scope)
+            .unwrap();
+        let (crew, at) = (Arc::clone(&main.crew), c.clone());
+        crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), async move {
+            let about = format!("session:{session}");
+            let telling = crate::desk_crew::conversing::Telling {
+                text: "PR 12 is merged.",
+                place: None,
+                kind: Some(workforce_desk::update_write::EventKind::Finished),
+                done: false,
+                asks: &[],
+                answer: None,
+                about: Some(&about),
+            };
+            crew.tell_person(&bound, &at, telling).await.unwrap();
+        })
+        .await;
+
+        let released = turn.work(|w| w.take_released(|_| true));
+        assert!(waits::settle(store.as_ref(), &released)
+            .await
+            .unwrap()
+            .is_empty());
+        let back = store.item(ask).await.unwrap().unwrap();
+        assert!(
+            back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
+            "told in the DM, not where they asked: owed back, {back:?}"
+        );
+    })
+    .await;
+}
