@@ -169,6 +169,10 @@ async fn process_chat_request(
     let desk = request.desk.clone();
     let asked = request.content.clone();
     let (session_id, tail, live) = run_chat_turn(&nats, &progress_subject, &service, request).await;
+    // One that failed before it ran is over too.
+    if let Some(live) = &live {
+        live.over();
+    }
     // A turn refused as busy ran nothing, so it was no command.
     let ran = live.as_ref().map(|_| asked.as_str());
     let end = desk.as_ref().map(|desk| {
@@ -206,7 +210,7 @@ async fn run_chat_turn(
 ) -> (String, Vec<ChatProgress>, Option<LiveTurn>) {
     let requested = request.session_id.clone();
     let (mut live, inbox) = match service
-        .begin_live_turn(
+        .begin_chat_turn(
             &requested,
             SelfServe::answerable_if(request.answers_approvals),
             request.desk.as_ref(),

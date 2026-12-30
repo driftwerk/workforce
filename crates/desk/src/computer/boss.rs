@@ -4896,6 +4896,14 @@ pub(crate) mod tests {
                 "Desk can't tell which repository this git command works on",
             ),
             (
+                "git -C ../acme-api grep -c -E \"Database::new|mod database\" -- crates",
+                "Desk can't tell which repository this git command works on",
+            ),
+            (
+                "git -C ../acme-api grep -n -E \"Database::new|mod database\" -- crates",
+                "Desk can't tell which repository this git command works on",
+            ),
+            (
                 "git checkout main && git push origin feat/date-picker",
                 "may discard uncommitted changes; that's the person's to allow",
             ),
