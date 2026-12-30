@@ -4823,6 +4823,7 @@ async fn words_wait_for_a_session_whose_model_isnt_known_on_a_held_login() {
 /// on another model: not at the line's next look, half a minute on.
 #[tokio::test]
 async fn what_a_hold_kept_waiting_goes_in_as_soon_as_it_ends() {
+    use super::MayCost;
     use crate::line::{Send, Target, Wait, When};
     use crate::transcript::LastModel;
     use workforce_common::model_limit::{ExtraUsage, ModelRoom, INCLUDED_WINDOW};
@@ -4834,14 +4835,14 @@ async fn what_a_hold_kept_waiting_goes_in_as_soon_as_it_ends() {
         )
         .await;
         let ago = chrono::Duration::minutes(1);
-        let (work, _, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
-        for id in [a, b] {
+        let (work, _, [a, b, c]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        for id in [a, b, c] {
             d.change(id, |r, _| r.model = None);
         }
         assert!(d.hub_model_held(work, held_for_fable()));
         settled(&d).await;
         let mut sent = Vec::new();
-        for id in [a, b] {
+        for id in [a, b, c] {
             let tell = Send::Tell {
                 to: Target::Session(id),
                 text: "carry on".into(),
@@ -4868,6 +4869,11 @@ async fn what_a_hold_kept_waiting_goes_in_as_soon_as_it_ends() {
 
         d.model_heard(a, LastModel::On("opus"));
         assert!(gone_in(sent[0]).await, "heard on another model");
+        let yes = MayCost::PersonSaidYes;
+        d.switch_account_as(c, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert!(gone_in(sent[2]).await, "the person's yes");
         let kept = d.0.store.line_message(sent[1]).await.unwrap().unwrap();
         assert!(kept.waits(), "{kept:?}");
 

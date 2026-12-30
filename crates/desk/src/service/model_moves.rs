@@ -440,9 +440,15 @@ impl Desk {
     }
 
     /// [`Self::held_words_go`], for session `id` alone. Told from wherever
-    /// its model is heard, which may have no runtime.
+    /// its model is heard, which may have no runtime. Never while it is to be
+    /// moved, or started again where it is: typed in then, they would be lost
+    /// as it stops. They go once that is done ([`Self::drive_switch`]).
     pub(super) fn held_words_go_to(&self, id: Uuid) {
-        let kept = self.0.state.lock().held_waits.contains(&id);
+        let kept = {
+            let st = self.0.state.lock();
+            let moving = st.switches.contains_key(&id) || st.switching.contains(&id);
+            st.held_waits.contains(&id) && !moving
+        };
         if kept
             && self.held_model_refuses(id, None).is_ok()
             && tokio::runtime::Handle::try_current().is_ok()

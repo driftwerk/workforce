@@ -2209,6 +2209,7 @@ impl Desk {
         }
         let result = self.drive_switch_now(id, by).await;
         self.0.state.lock().switching.remove(&id);
+        self.held_words_go_to(id);
         result
     }
 
