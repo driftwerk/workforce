@@ -3324,20 +3324,27 @@ impl Desk {
     }
 
     /// Words of `by`'s are about to start session `id` on this computer's own
-    /// sign-in, on the person's yes to that: it is read again first, unless
-    /// it was in the last [`UNREAD_EVERY`], as another may have been made in
+    /// sign-in (`to`: moved to that login; `None`: on the one its record
+    /// names), on the person's yes to that: it is read again first, unless it
+    /// was in the last [`UNREAD_EVERY`], as another may have been made in
     /// a terminal since. The person's own words need no yes.
-    async fn own_read_for_yes(&self, id: Uuid, by: Option<&By>) {
+    pub(super) async fn own_read_for_yes(
+        &self,
+        id: Uuid,
+        to: Option<Option<Uuid>>,
+        by: Option<&By>,
+    ) {
         if Giver::of(by) == Giver::Person {
             return;
         }
         let on_yes = {
             let st = self.0.state.lock();
-            let own = st.records.get(&id).is_some_and(|r| r.account.is_none());
-            own && st
-                .kept_at_limit
-                .get(&id)
-                .is_some_and(|yes| !matches!(yes.of, Some(identities::Raw::Account(_))))
+            let login = to.or_else(|| st.records.get(&id).map(|r| r.account));
+            login == Some(None)
+                && st
+                    .kept_at_limit
+                    .get(&id)
+                    .is_some_and(|yes| !matches!(yes.of, Some(identities::Raw::Account(_))))
         };
         if !on_yes {
             return;
@@ -4988,7 +4995,7 @@ impl Desk {
         let note = prompt.is_none() && self.0.state.lock().cut_off.contains_key(&id);
         if note || (prompt.is_some() && !decided) {
             let giver = by.as_ref().or(carrier).filter(|_| !note);
-            self.own_read_for_yes(id, giver).await;
+            self.own_read_for_yes(id, None, giver).await;
         }
         // Its run before ends whole first ([`Self::on_exit`]), and it is
         // read after: what that end said is never saved over.
@@ -5338,7 +5345,7 @@ impl Desk {
         self.breaker_refuses_prompt(id, Some(&by))?;
         // Decided here alone, while it still runs.
         if prompt.is_some() {
-            self.own_read_for_yes(id, Some(&by)).await;
+            self.own_read_for_yes(id, None, Some(&by)).await;
             self.hear_model(id, None).await;
             self.held_model_refuses_start(id, Some(&by))?;
         }
