@@ -54,13 +54,17 @@ pub struct Place {
     /// Whose Desk conversation it is, when not the person's own id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk_owner: Option<String>,
+    /// Nobody would read what is posted there, so whatever the person must
+    /// hear goes to their own chat.
+    #[serde(default)]
+    pub unread: bool,
 }
 
 impl Place {
     fn of(turn: &SessionContext, person: &str) -> Self {
         let said = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
         let desk = turn.desk.as_ref();
-        Self {
+        let mut place = Self {
             session: said(&turn.id),
             scope: said(&turn.artifact_scope),
             channel: said(&turn.channel_id),
@@ -68,7 +72,10 @@ impl Place {
             workspace: said(&turn.workspace_id),
             desk: desk.map(|d| d.target.clone()),
             desk_owner: desk.map(|d| d.owner.clone()).filter(|o| o != person),
-        }
+            unread: false,
+        };
+        place.unread = place.is_unread(turn);
+        place
     }
 
     /// Whether nobody would read what is posted there. A turn no person
@@ -228,6 +235,9 @@ pub struct Planned {
     pub access: Access,
     pub model: String,
     pub body: Value,
+    /// What the provider publishes that leaving something out of `body`
+    /// means. Only for telling requests apart: it isn't sent.
+    pub usual: Value,
     /// What was asked, to name the file by when it has no title.
     pub asked: String,
     pub send: Submit,
@@ -249,7 +259,7 @@ pub async fn start(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| eyre!("nobody is asking for this, so nothing was sent"))?;
     let place = Place::of(&turn, &person);
-    if deliver && place.is_unread(&turn) {
+    if deliver && place.unread {
         bail!(
             "there is no conversation here for a person to get the result in, so nothing was \
              sent. Ask for it from a chat, or pass `deliver`: false and fetch it by its job"
@@ -292,9 +302,10 @@ async fn run(
                 "This same request was sent at {}, as job {id}, and is still being made or may \
                  have been made and charged for, so it wasn't sent again. {}.status says where \
                  it stands. Unless it is still being made then, it can be asked for again after \
-                 {}. Tell the person, and that the usage page of the account '{}' shows whether it was charged for: they should \
-                 look there first. Asking in other words, or with other settings, is a new \
-                 request, charged for again: do that only if they say so.",
+                 {}. Tell the person, and that the usage page of the account '{}' shows whether \
+                 it was charged for: they should look there first. Asking in other words, or \
+                 with other settings, is a new request, charged for again: do that only if they \
+                 say so.",
                 sent.format("%Y-%m-%d %H:%M UTC"),
                 job.service,
                 // A minute on, as the seconds aren't said.
@@ -318,10 +329,9 @@ async fn run(
         if let Err(e) = call.pending(&job.tool, plan).await {
             let why = "nothing was sent, as it couldn't be written down first";
             let save = || jobs.unsent(begun, true, why, true);
-            if !saved(QUICK_TRIES, Duration::from_millis(500), save).await {
-                tracing::warn!(job = %id, "a job that wasn't sent still holds its request back");
+            if !saved_and_told(save, tell, Err(eyre!("{why}: {e:#}"))).await {
+                tracing::error!(job = %id, "a job that wasn't sent still holds its request back");
             }
-            let _ = tell.send(Err(eyre!("{why}: {e:#}")));
             return;
         }
     }
@@ -340,11 +350,7 @@ async fn run(
                 },
             });
             let save = || jobs.accepted(begun, &provider_id);
-            // The turn isn't kept waiting on a database that is away; the
-            // save is tried on without it.
-            let kept = saved(QUICK_TRIES, Duration::from_millis(500), save).await;
-            let _ = tell.send(Ok(answer));
-            if !kept && !saved(PATIENT_TRIES, Duration::from_secs(10), save).await {
+            if !saved_and_told(save, tell, Ok(answer)).await {
                 tracing::error!(job = %id, provider_job = %provider_id, "a paid job's id could not be saved");
             }
         }
@@ -352,19 +358,35 @@ async fn run(
             let failed = !matches!(e, Trouble::Unclear(_));
             let why = e.said();
             // A turn that was stopped hears nothing: the person is told
-            // where they asked instead.
-            let heard = !tell.is_closed();
+            // where they asked instead. So are they of money that may have
+            // been spent by a turn whose own words nobody reads.
+            let heard = !tell.is_closed() && (failed || !job.place.unread);
             let save = || jobs.unsent(begun, failed, &why, heard);
-            if !saved(QUICK_TRIES, Duration::from_millis(500), save).await {
-                tracing::warn!(job = %id, "how a job's request ended wasn't saved");
+            if !saved_and_told(save, tell, Err(e.into())).await {
+                tracing::error!(job = %id, "how a job's request ended could not be saved");
             }
-            let _ = tell.send(Err(e.into()));
         }
     }
 }
 
 const QUICK_TRIES: u32 = 3;
 const PATIENT_TRIES: u32 = 180;
+
+/// Whether `save` took, with the turn given its `answer` meanwhile: it isn't
+/// kept waiting on a database that is away, and the save is tried on without
+/// it.
+async fn saved_and_told<F>(
+    save: impl Fn() -> F,
+    tell: oneshot::Sender<Result<Value>>,
+    answer: Result<Value>,
+) -> bool
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let kept = saved(QUICK_TRIES, Duration::from_millis(500), &save).await;
+    let _ = tell.send(answer);
+    kept || saved(PATIENT_TRIES, Duration::from_secs(10), &save).await
+}
 
 /// Whether `save` took, tried up to `tries` times, `apart` from each other.
 async fn saved<F>(tries: u32, apart: Duration, save: impl Fn() -> F) -> bool
@@ -449,8 +471,12 @@ fn described(id: Uuid, standing: &Standing) -> Value {
 pub enum Look {
     /// Still being made, or nothing that says it ended.
     Waiting,
-    /// Made: the address to fetch it from, for a while. Never kept.
-    Made(String),
+    /// Made, and `at` when, if it says: the address to fetch it from, which
+    /// it gives for a while. Never kept.
+    Made {
+        url: Option<String>,
+        at: Option<DateTime<Utc>>,
+    },
     /// It ended with nothing made, in the provider's words.
     Ended(String),
 }

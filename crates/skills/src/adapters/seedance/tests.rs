@@ -39,8 +39,19 @@ enum Wrote {
 #[derive(Default)]
 struct Kept {
     wrote: Mutex<Vec<Wrote>>,
-    /// The next saves of an accepted job that fail.
+    /// The next saves of what came of a request that fail.
     away: Mutex<u32>,
+}
+
+impl Kept {
+    fn is_there(&self) -> Result<()> {
+        let mut away = self.away.lock();
+        if *away > 0 {
+            *away -= 1;
+            bail!("the database is away");
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -62,16 +73,13 @@ impl Jobs for Kept {
     }
 
     async fn accepted(&self, _: Begun, provider_id: &str) -> Result<()> {
-        let mut away = self.away.lock();
-        if *away > 0 {
-            *away -= 1;
-            bail!("the database is away");
-        }
+        self.is_there()?;
         self.wrote.lock().push(Wrote::Accepted(provider_id.into()));
         Ok(())
     }
 
     async fn unsent(&self, _: Begun, failed: bool, why: &str, told: bool) -> Result<()> {
+        self.is_there()?;
         let why = why.to_string();
         self.wrote.lock().push(Wrote::Unsent { failed, told, why });
         Ok(())
@@ -163,6 +171,18 @@ impl Fake {
                 (key, serde_json::from_slice(&r.body).unwrap())
             })
             .collect()
+    }
+
+    /// What was written down, once there are two of them.
+    async fn wrote_both(&self) -> Vec<Wrote> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.wrote().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        self.wrote()
     }
 
     fn watcher(&self, account: &str) -> Watcher {
@@ -427,6 +447,67 @@ async fn saving_the_jobs_id_is_tried_again_and_the_request_never_is() {
     assert_eq!(f.wrote().pop(), Some(Wrote::Accepted("cgt-1".into())));
 }
 
+/// With the database away past the tries a turn waits for, what came of the
+/// request is still saved as it was, and not left to be taken for unknown.
+#[tokio::test]
+async fn what_came_of_a_request_is_saved_once_the_database_is_back() {
+    for (status, failed) in [(200, false), (400, true), (500, false)] {
+        let f = Fake::new().await;
+        let answer = match status {
+            200 => taken(),
+            _ => ResponseTemplate::new(status),
+        };
+        f.answers(answer, 1).await;
+        *f.kept.away.lock() = 3;
+        let done = f.call("seedance.video", ask()).await;
+        assert_eq!(done.success, status == 200, "{status}");
+        match &f.wrote_both().await[1] {
+            Wrote::Accepted(id) => assert_eq!((status, id.as_str()), (200, "cgt-1")),
+            Wrote::Unsent {
+                failed: as_failed, ..
+            } => assert_eq!(*as_failed, failed, "{status}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let f = Fake::new().await;
+    f.answers(taken(), 0).await;
+    *f.kept.away.lock() = 3;
+    let record = Record {
+        away: true,
+        ..Record::default()
+    };
+    let call = ToolCall::new(Some(Arc::new(record)), ask());
+    let done = call.scope(f.call("seedance.video", ask())).await;
+    assert!(error(&done).contains("nothing was sent"));
+    assert!(matches!(
+        f.wrote_both().await[1],
+        Wrote::Unsent { failed: true, .. }
+    ));
+}
+
+/// What a scheduled run is answered nobody reads, so the person is told of
+/// what may have been charged for, and only of that.
+#[tokio::test]
+async fn an_unclear_answer_to_a_turn_nobody_reads_is_left_to_be_told() {
+    for (status, told_already) in [(500, false), (400, true)] {
+        let f = Fake::new().await;
+        f.answers(ResponseTemplate::new(status), 1).await;
+        let mut quiet = ask();
+        quiet["deliver"] = json!(false);
+        let tools = f.skill.tools();
+        let tool = tools.iter().find(|t| t.name() == "seedance.video").unwrap();
+        let run = CURRENT_CHAT_ORIGIN.scope(false, tool.execute(quiet));
+        error(&f.as_robin(run).await.unwrap());
+        let wrote = f.wrote();
+        let [Wrote::Begun(job), Wrote::Unsent { told, .. }] = wrote.as_slice() else {
+            panic!("{wrote:?}");
+        };
+        assert!(job.place.unread);
+        assert_eq!(*told, told_already, "{status}");
+    }
+}
+
 #[tokio::test]
 async fn two_accounts_are_each_sent_and_read_on_their_own_key() {
     let f = Fake::new().await;
@@ -453,12 +534,28 @@ async fn a_job_ends_only_when_the_provider_says_so() {
         json!({ "status": "queued" }),
         json!({ "status": "running" }),
         json!({ "status": "a new word" }),
-        json!({ "status": "succeeded" }),
         json!({}),
     ] {
         f.task(ok(waiting.clone())).await;
         assert_eq!(w.look("cgt-1").await.unwrap(), Look::Waiting, "{waiting}");
     }
+    // Made, whether or not it still says where, and when.
+    f.task(ok(json!({ "status": "succeeded" }))).await;
+    let nowhere = Look::Made {
+        url: None,
+        at: None,
+    };
+    assert_eq!(w.look("cgt-1").await.unwrap(), nowhere);
+    let made = json!({
+        "status": "succeeded", "updated_at": 1_700_000_000,
+        "content": { "video_url": "https://example.com/v" },
+    });
+    f.task(ok(made)).await;
+    let there = Look::Made {
+        url: Some("https://example.com/v".into()),
+        at: DateTime::from_timestamp(1_700_000_000, 0),
+    };
+    assert_eq!(w.look("cgt-1").await.unwrap(), there);
     for status in [401, 404, 429, 500, 503] {
         f.task(ResponseTemplate::new(status)).await;
         assert!(w.look("cgt-1").await.is_err(), "{status}");
@@ -482,7 +579,7 @@ async fn the_finished_video_is_fetched_without_the_key() {
     let body = json!({ "status": "succeeded", "content": { "video_url": url } });
     f.task(ResponseTemplate::new(200).set_body_json(body)).await;
     let w = f.watcher("studio");
-    let Look::Made(url) = w.look("cgt-1").await.unwrap() else {
+    let Look::Made { url: Some(url), .. } = w.look("cgt-1").await.unwrap() else {
         panic!("it was made");
     };
     assert_eq!(w.fetch(&url).await.unwrap().mime, "video/mp4");
@@ -638,5 +735,61 @@ async fn saying_what_it_would_have_used_anyway_sends_nothing_more() {
         same[key] = value;
         let again = error(&f.call("seedance.video", same).await);
         assert!(again.contains("wasn't sent again"), "{key}: {again}");
+    }
+}
+
+/// What ByteDance publishes as a model's defaults is the same as leaving
+/// them out; any other value, or an id it doesn't publish, makes a new
+/// request.
+#[tokio::test]
+async fn a_models_published_default_named_is_the_same_request() {
+    for (model, key, value, same) in [
+        (
+            "dreamina-seedance-2-6-261215",
+            "resolution",
+            json!("720p"),
+            true,
+        ),
+        (
+            "dreamina-seedance-2-6-261215",
+            "resolution",
+            json!("1080p"),
+            false,
+        ),
+        (
+            "dreamina-seedance-2-0-fast-260128",
+            "audio",
+            json!(true),
+            true,
+        ),
+        (
+            "dreamina-seedance-2-0-fast-260128",
+            "audio",
+            json!(false),
+            false,
+        ),
+        ("dreamina-seedance-2-5-260628", "seed", json!(-1), true),
+        ("seedance-1-0-pro-250528", "seed", json!(-1), true),
+        (
+            "seedance-1-0-pro-250528",
+            "resolution",
+            json!("720p"),
+            false,
+        ),
+        ("seedance-9", "resolution", json!("720p"), false),
+    ] {
+        let f = Fake::new().await;
+        f.answers(ResponseTemplate::new(500), if same { 1 } else { 2 })
+            .await;
+        let mut input = ask();
+        input["model"] = json!(model);
+        error(&f.call("seedance.video", input.clone()).await);
+        input[key] = value.clone();
+        let again = error(&f.call("seedance.video", input).await);
+        assert_eq!(
+            again.contains("wasn't sent again"),
+            same,
+            "{model} {key} {value}: {again}"
+        );
     }
 }

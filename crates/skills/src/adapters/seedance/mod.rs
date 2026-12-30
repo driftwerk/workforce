@@ -2,6 +2,7 @@
 //! accounts ([`super::model_ark`]). A video takes minutes, so it is a job
 //! ([`super::media::jobs`]) which the hub follows to its end.
 
+use chrono::DateTime;
 use eyre::{bail, Result};
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -120,6 +121,7 @@ async fn plan(access: Access, input: Value) -> Result<Planned> {
         },
     };
     let model = access.choose("video", text(&input, "model")).await?;
+    let usual = usual(&model);
     let mut body = given(&input, &["resolution", "ratio", "seed"]);
     body.insert("model".into(), json!(model));
     body.insert("content".into(), Value::Array(content));
@@ -132,9 +134,32 @@ async fn plan(access: Access, input: Value) -> Result<Planned> {
         access,
         model,
         body: Value::Object(body),
+        usual,
         asked: prompt,
         send: |access, body| submit(access, body).boxed(),
     })
+}
+
+/// What ByteDance publishes that leaving a setting out means, by model
+/// (https://docs.byteplus.com/docs/en/modelark/create-video-generation-task-api.md),
+/// under the ids it gives them there: `dreamina-seedance-2-0-fast-260128`,
+/// `seedance-1-0-pro-250528`. Nothing for any other id.
+fn usual(model: &str) -> Value {
+    let id = model.strip_prefix("dreamina-").unwrap_or(model);
+    let version = id
+        .strip_prefix("seedance-")
+        .and_then(|id| id.rsplit_once('-'))
+        .filter(|(_, date)| date.len() == 6 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(version, _)| version);
+    let body = match version {
+        Some("2-6" | "2-6-flash" | "2-5" | "2-5-flash" | "2-0" | "2-0-fast" | "2-0-mini") => {
+            json!({ "resolution": "720p", "generate_audio": true, "seed": -1 })
+        }
+        // No usual resolution is published for these, and no sound.
+        Some("1-0-pro" | "1-0-pro-fast") => json!({ "seed": -1 }),
+        _ => return Value::Null,
+    };
+    json!({ "body": body })
 }
 
 /// The words, and the images each in its place.
@@ -202,10 +227,14 @@ fn look<'a>(access: &'a Access, id: &'a str) -> BoxFuture<'a, Result<Look, Troub
             access.hidden(said).chars().take(400).collect::<String>()
         };
         Ok(match task["status"].as_str().unwrap_or_default() {
-            "succeeded" => match task["content"]["video_url"].as_str() {
-                Some(url) if !url.is_empty() => Look::Made(url.to_string()),
-                _ => Look::Waiting,
-            },
+            "succeeded" => {
+                let url = task["content"]["video_url"].as_str();
+                let at = task["updated_at"].as_i64();
+                Look::Made {
+                    url: url.filter(|url| !url.is_empty()).map(str::to_string),
+                    at: at.and_then(|at| DateTime::from_timestamp(at, 0)),
+                }
+            }
             "failed" => Look::Ended(why("no reason given")),
             "cancelled" => Look::Ended(why("it was cancelled")),
             "expired" => Look::Ended(why("it waited too long to be made")),

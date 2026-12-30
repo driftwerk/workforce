@@ -194,9 +194,12 @@ impl Jobs for PgMediaStore {
             State::Unknown
         };
         let conn = self.pool.get().await?;
+        // One saved so late that it was taken for unknown: whoever was told
+        // that hears how it ended after all.
         conn.execute(
             "UPDATE video_jobs SET state = $3, why = $4, blocking = $5, ended_at = now(), \
-             told_at = CASE WHEN $6 THEN now() END, due_at = now(), \
+             told_at = CASE WHEN $6 AND state IN ('submitting', $3) THEN now() END, \
+             due_at = now(), tries = 0, \
              lease = NULL, leased_until = NULL \
              WHERE id = $1 AND token = $2 AND provider_id IS NULL \
              AND state IN ('submitting', 'unknown')",
@@ -535,6 +538,26 @@ pub(crate) mod tests {
             one.accepted(sent, "cgt-2").await.unwrap();
             pass(&one, 1).await;
             assert_eq!(only(&one).await.provider_id.as_deref(), Some("cgt-1"));
+        })
+        .await;
+    }
+
+    /// The turn that asked heard it was refused, and the person, while the
+    /// database was away, that nobody knew.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_saved_late_is_told_to_whoever_heard_it_was_unknown() {
+        stored(|one, _| async move {
+            let sent = begun(&one, "p").await;
+            pass(&one, 1).await;
+            let lost = only(&one).await;
+            assert!(one.ended(&lost, "the hub stopped").await.unwrap());
+            assert!(one.told(&lost).await.unwrap());
+            one.unsent(sent, true, "not allowed", true).await.unwrap();
+            pass(&one, 1).await;
+            let job = only(&one).await;
+            assert_eq!(job.state, State::Failed);
+            assert_eq!(job.why.as_deref(), Some("not allowed"));
+            assert!(!is_held_back(&one, "p").await);
         })
         .await;
     }

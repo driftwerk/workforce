@@ -379,7 +379,7 @@ impl MediaTool {
         let planned = plan(access, input.clone()).await?;
         let account = &planned.access.account;
         let sent = json!({ "model": planned.model, "body": planned.body });
-        let print = order::print_of(self.spec.name, account, sent, &Value::Null);
+        let print = order::print_of(self.spec.name, account, sent, &planned.usual);
         let stem = stem(&input, &planned.asked);
         let deliver = input["deliver"] != false;
         jobs::start(planned, self.spec.name, print, stem, deliver).await

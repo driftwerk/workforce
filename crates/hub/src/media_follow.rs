@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eyre::{eyre, Result};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ use workforce_agent::artifacts::{ArtifactBody, ArtifactId};
 use workforce_agent::runner::{
     CURRENT_AGENT_ID, CURRENT_ARTIFACT_SCOPE, CURRENT_SESSION_ID, CURRENT_USER_ID,
 };
-use workforce_common::channels::desk::DeliveryKind;
+use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget, DESK_CHANNEL};
 use workforce_common::channels::{ChannelHint, OutboundMessage};
 use workforce_common::session::{estimate_tokens, MessageRole, SessionMessage};
 use workforce_skills::adapters::media::account::{Account, Net};
@@ -47,13 +47,21 @@ const AT_ONCE: usize = 2;
 /// this one still works at it.
 const STEP: Duration = Duration::from_secs(600);
 const LEASE: Duration = Duration::from_secs(660);
+/// How much of a step bringing in a video, and telling the person, may each
+/// take, beside asking how it stands. One that takes longer is trouble like
+/// any other, and counted.
+const FETCHING: Duration = Duration::from_secs(300);
+const TELLING: Duration = Duration::from_secs(240);
+/// How long counting a step cut short may take, while its claim lasts.
+const COUNTING: Duration = Duration::from_secs(30);
 /// How long a provider remembers a job.
 const REMEMBERED: Duration = Duration::from_secs(7 * 24 * 3600);
 /// After how many failed looks in a row the person hears of it: about a
 /// quarter of an hour.
 const WARN_AFTER: u32 = 6;
-/// How often a video whose address ran out is looked up again for a new one.
-const GONE_TRIES: u32 = 4;
+/// How long a provider keeps a finished video. Until then one it refuses to
+/// hand over is asked for again, however often it did.
+const FETCHABLE: Duration = Duration::from_secs(24 * 3600);
 /// After how many failed tries to post a video, about seven hours, the person
 /// is told in words alone: it is kept for a day.
 const UNPOSTED_AFTER: u32 = 20;
@@ -112,8 +120,8 @@ impl News {
                 line(why)
             ),
             News::Stuck(why) => format!(
-                "Your video is still being made, but it can't be checked just now, with {model} \
-                 on account '{account}': {}. I keep trying, and it arrives here if it is made.",
+                "Your video isn't here yet: it can't be checked or fetched just now, with \
+                 {model} on account '{account}': {}. I keep trying.",
                 line(why)
             ),
             News::Unposted => format!(
@@ -132,6 +140,14 @@ fn line(why: &str) -> String {
     short.trim_end_matches('.').to_string()
 }
 
+/// How long a step, and what it waits on longest, may take.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub step: Duration,
+    pub fetch: Duration,
+    pub tell: Duration,
+}
+
 /// What following a job touches beside the store.
 #[async_trait]
 pub trait Around: Send + Sync {
@@ -144,6 +160,21 @@ pub trait Around: Send + Sync {
     /// Tells the person where they asked for `job`. Told twice, it shows
     /// once wherever messages have ids of their own.
     async fn tell(&self, job: &Held, news: &News) -> Result<()>;
+
+    fn limits(&self) -> Limits {
+        Limits {
+            step: STEP,
+            fetch: FETCHING,
+            tell: TELLING,
+        }
+    }
+}
+
+/// [`Around::tell`], for no longer than it may take.
+async fn told_in_time(around: &dyn Around, job: &Held, news: &News) -> Result<()> {
+    tokio::time::timeout(around.limits().tell, around.tell(job, news))
+        .await
+        .unwrap_or_else(|_| Err(eyre!("posting it took too long")))
 }
 
 /// How long to wait before looking at a job again that is `age` old.
@@ -163,6 +194,28 @@ fn backoff(tries: u32) -> Duration {
 fn age(job: &Held) -> Duration {
     let since = job.submitted_at.map(|at| Utc::now() - at);
     since.and_then(|d| d.to_std().ok()).unwrap_or_default()
+}
+
+/// [`step`], for no longer than one may take. One cut short is counted as
+/// trouble, so it is tried on more and more slowly, and is told of if it
+/// lasts.
+async fn follow(store: &PgMediaStore, around: &dyn Around, job: Held) {
+    let cut = job.clone();
+    match tokio::time::timeout(around.limits().step, step(store, around, job)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(job = %cut.id, error = %format!("{e:#}"), "following a video job");
+        }
+        Err(_) => {
+            tracing::warn!(job = %cut.id, "following a video job took too long");
+            let why = Some("it took too long");
+            let count = store.later(&cut, backoff(cut.tries), why);
+            // Not counted, it is taken on again once its claim ends.
+            if !matches!(tokio::time::timeout(COUNTING, count).await, Ok(Ok(_))) {
+                tracing::warn!(job = %cut.id, "a step cut short wasn't counted");
+            }
+        }
+    }
 }
 
 /// Moves `job` on as far as it goes now.
@@ -202,8 +255,8 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
         Ok(watcher) => watcher,
         Err(e) => return trouble(store, around, job, format!("{e:#}")).await,
     };
-    let url = match watcher.look(&provider_id).await {
-        Ok(Look::Made(url)) => url,
+    let (url, at) = match watcher.look(&provider_id).await {
+        Ok(Look::Made { url, at }) => (url, at),
         Ok(Look::Waiting) => {
             store.later(job, pace(age(job)), None).await?;
             return Ok(false);
@@ -217,15 +270,22 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
             return trouble(store, around, job, why).await;
         }
     };
-    let media = match watcher.fetch(&url).await {
+    let fetched = match url {
+        Some(url) => tokio::time::timeout(around.limits().fetch, watcher.fetch(&url))
+            .await
+            .unwrap_or_else(|_| Err(Unfetched::Passing(eyre!("it took too long")))),
+        None => Err(Unfetched::Gone(eyre!("the provider gave no address"))),
+    };
+    let media = match fetched {
         Ok(media) => media,
         Err(Unfetched::Passing(e)) => {
             let why = format!("it was made, but couldn't be fetched yet: {e:#}");
             return trouble(store, around, job, why).await;
         }
-        // The next look gives its address anew.
-        Err(Unfetched::Gone(e)) if job.tries < GONE_TRIES => {
-            let why = format!("it was made, but its address ran out: {e:#}");
+        // The next look gives its address anew. With no word of when it was
+        // made, that goes on for as long as the provider knows the job.
+        Err(Unfetched::Gone(e)) if !at.is_some_and(is_past_fetching) => {
+            let why = format!("it was made, but the provider wouldn't hand it over: {e:#}");
             return trouble(store, around, job, why).await;
         }
         Err(Unfetched::Gone(e)) => {
@@ -248,6 +308,11 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
     Ok(held)
 }
 
+/// Whether a video made `at` then is no longer kept by its provider.
+fn is_past_fetching(at: DateTime<Utc>) -> bool {
+    (Utc::now() - at).to_std().is_ok_and(|age| age > FETCHABLE)
+}
+
 async fn fail(store: &PgMediaStore, job: &mut Held, why: String) -> Result<bool> {
     let held = store.ended(job, &why).await?;
     job.state = State::Failed;
@@ -265,7 +330,7 @@ async fn trouble(
     why: String,
 ) -> Result<bool> {
     if job.tries >= WARN_AFTER && !job.warned {
-        match around.tell(job, &News::Stuck(why.clone())).await {
+        match told_in_time(around, job, &News::Stuck(why.clone())).await {
             Ok(()) => {
                 store.warned(job).await?;
             }
@@ -290,7 +355,7 @@ async fn tell(store: &PgMediaStore, around: &dyn Around, job: &Held) -> Result<(
         _ => Some(News::Failed(why())),
     };
     if let Some(news) = news {
-        if let Err(e) = around.tell(job, &news).await {
+        if let Err(e) = told_in_time(around, job, &news).await {
             let error = format!("{e:#}");
             if job.tries < TELL_TRIES {
                 tracing::warn!(job = %job.id, %error, "telling how a video job ended; trying again later");
@@ -343,17 +408,7 @@ async fn drive(store: Arc<PgMediaStore>, registry: Weak<AgentRegistry>, cancel: 
         };
         for job in due {
             let (store, around) = (Arc::clone(&store), Arc::clone(&around));
-            steps.spawn(async move {
-                let id = job.id;
-                // One cut short is taken on again once its claim ends.
-                match tokio::time::timeout(STEP, step(&store, around.as_ref(), job)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(job = %id, error = %format!("{e:#}"), "following a video job");
-                    }
-                    Err(_) => tracing::warn!(job = %id, "following a video job took too long"),
-                }
-            });
+            steps.spawn(async move { follow(&store, around.as_ref(), job).await });
         }
     }
 }
@@ -432,6 +487,22 @@ impl Around for Hub {
             _ => None,
         };
         let place = &job.place;
+        // Their own chat with the agent, as a reminder's: Slack for one who
+        // has it, else Desk's.
+        let own = place.unread.then(|| DeskTarget {
+            place: DeskPlace::Dm { thread: None },
+            channel: DESK_CHANNEL.to_string(),
+            device: None,
+            spoken: false,
+        });
+        if own.is_some() {
+            match crate::scheduler::slack_dm(&service, &job.owner, text.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::debug!(job = %job.id, error = %format!("{e:#}"), "not told in Slack, so in Desk");
+                }
+            }
+        }
         if let Some(channel) = &place.channel {
             let hint =
                 ChannelHint::from_parts(None, place.workspace.clone(), Some(channel.clone()));
@@ -471,7 +542,7 @@ impl Around for Hub {
             .collect();
         let shown: Vec<_> = files.iter().map(|f| f.delivered(&job.agent)).collect();
         let message = news.message(job.id).to_string();
-        if let Some(target) = &place.desk {
+        if let Some(target) = own.as_ref().or(place.desk.as_ref()) {
             let owner = place.desk_owner.as_deref().unwrap_or(&job.owner);
             let kind = match files.is_empty() {
                 true => DeliveryKind::Job,
@@ -531,8 +602,8 @@ mod tests {
     use serde_json::{json, Value};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use workforce_agent::artifacts::store::{set_global_store, FsArtifactStore};
-    use workforce_common::channels::desk::{DeskPlace, DeskTarget, DESK_CHANNEL};
+    use workforce_agent::artifacts::store::{set_global_store, ArtifactStore, FsArtifactStore};
+    use workforce_agent::runner::CURRENT_ARTIFACT_STORE;
     use workforce_common::channels::{ChannelCapabilities, ChannelSurface, Reaction, SurfaceKey};
     use workforce_common::session::{files_by_message, Session};
     use workforce_skills::adapters::media::jobs::Place;
@@ -554,6 +625,9 @@ mod tests {
         heard: Mutex<Vec<(Uuid, String)>>,
         /// The next times the person can't be told.
         deaf: Mutex<u32>,
+        limits: Mutex<Limits>,
+        /// How long telling takes.
+        slow: Mutex<Duration>,
     }
 
     impl Fake {
@@ -569,6 +643,12 @@ mod tests {
                 kept: Mutex::default(),
                 heard: Mutex::default(),
                 deaf: Mutex::default(),
+                limits: Mutex::new(Limits {
+                    step: STEP,
+                    fetch: FETCHING,
+                    tell: TELLING,
+                }),
+                slow: Mutex::default(),
             }
         }
 
@@ -588,6 +668,21 @@ mod tests {
 
         async fn stands(&self, task: Value) {
             self.says(ResponseTemplate::new(200).set_body_json(task))
+                .await;
+        }
+
+        /// Made `hours` ago, at an address that answers `status`.
+        async fn is_refused(&self, status: u16, hours: i64) {
+            let url = format!("{}/refused", self.provider.uri());
+            let at = (Utc::now() - chrono::Duration::hours(hours)).timestamp();
+            let task = json!({
+                "status": "succeeded", "updated_at": at, "content": { "video_url": url },
+            });
+            self.stands(task).await;
+            Mock::given(method("GET"))
+                .and(path("/refused"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&self.provider)
                 .await;
         }
 
@@ -628,7 +723,13 @@ mod tests {
             })
         }
 
+        fn limits(&self) -> Limits {
+            *self.limits.lock()
+        }
+
         async fn tell(&self, job: &Held, news: &News) -> Result<()> {
+            let slow = *self.slow.lock();
+            tokio::time::sleep(slow).await;
             let mut deaf = self.deaf.lock();
             if *deaf > 0 {
                 *deaf -= 1;
@@ -822,6 +923,87 @@ mod tests {
         .await;
     }
 
+    /// ByteDance keeps a video for a day, so nothing it answers before that
+    /// is the end of one, whatever other trouble came first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_it_wont_hand_over_is_asked_for_until_its_day_is_over() {
+        stored(|one, _| async move {
+            let fake = Fake::new().await;
+            let job = begun(&one, "p").await;
+            jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
+            for _ in 0..5 {
+                fake.says(ResponseTemplate::new(500)).await;
+                turn(&one, &fake).await;
+            }
+            for status in [403, 404, 403, 403, 403, 403] {
+                fake.is_refused(status, 23).await;
+                turn(&one, &fake).await;
+                assert_eq!(standing(&one, job.id).await.state, State::Submitted);
+            }
+            assert_eq!(fake.heard().len(), 1, "that it isn't here yet");
+            fake.is_refused(403, 25).await;
+            turn(&one, &fake).await;
+            assert_eq!(standing(&one, job.id).await.state, State::Failed);
+            assert!(fake.heard()[1].contains("made and charged for"));
+        })
+        .await;
+    }
+
+    /// Whichever part of a step runs out of time, it is counted, and the
+    /// person hears of it if it lasts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_that_runs_out_of_time_is_counted_as_trouble() {
+        const SHORT: Duration = Duration::from_millis(300);
+        const LONG: Duration = Duration::from_secs(30);
+        stored(|one, _| async move {
+            let fake = Fake::new().await;
+            let job = begun(&one, "p").await;
+            jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
+            let next = || async {
+                pass(&one, 1).await;
+                one.due(5, LEASE).await.unwrap().remove(0)
+            };
+
+            // Its download.
+            let url = format!("{}/video", fake.provider.uri());
+            let task = json!({ "status": "succeeded", "content": { "video_url": url } });
+            Mock::given(path(TASK))
+                .respond_with(ResponseTemplate::new(200).set_body_json(task))
+                .mount(&fake.provider)
+                .await;
+            Mock::given(path("/video"))
+                .respond_with(ResponseTemplate::new(200).set_delay(LONG))
+                .mount(&fake.provider)
+                .await;
+            fake.limits.lock().fetch = SHORT;
+            for tries in 0..=WARN_AFTER {
+                let held = next().await;
+                assert_eq!(held.tries, tries);
+                follow(&one, &fake, held).await;
+            }
+            let heard = fake.heard();
+            assert!(heard[0].contains("took too long"), "{heard:?}");
+
+            // Telling of it, once it is here.
+            fake.is_made().await;
+            fake.limits.lock().fetch = FETCHING;
+            fake.limits.lock().tell = SHORT;
+            *fake.slow.lock() = LONG;
+            follow(&one, &fake, next().await).await;
+            let held = next().await;
+            assert_eq!((held.state, held.tries), (State::Made, 1));
+
+            // The whole of it.
+            fake.limits.lock().tell = LONG;
+            fake.limits.lock().step = SHORT;
+            follow(&one, &fake, held).await;
+            let held = next().await;
+            assert_eq!((held.state, held.tries), (State::Made, 2));
+            assert_eq!(fake.kept.lock().len(), 1, "fetched once");
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_that_cant_be_posted_is_told_of_while_it_is_kept() {
         stored(|one, _| async move {
@@ -918,9 +1100,48 @@ mod tests {
         .await;
     }
 
-    /// A Slack that keeps the files it is sent.
+    /// What a scheduled run asked for and wasn't to show: that it failed
+    /// reaches the person in their own chat.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_failure_of_a_job_nobody_would_read_of_reaches_the_persons_own_chat() {
+        stored(|one, _| async move {
+            let service = crate::mcp_turn::testing::service().await;
+            let agent = service.agent_id.to_string();
+            let sessions = Arc::clone(&service.sessions);
+            let agents = HashMap::from([(agent.clone(), service)]);
+            let registry = Arc::new(AgentRegistry::from_parts(agents, agent.clone()));
+            let hub = Hub {
+                registry: Arc::downgrade(&registry),
+            };
+            let mut quiet = asked("p");
+            quiet.agent = agent;
+            quiet.deliver = false;
+            quiet.place.unread = true;
+            let jobs::Down::Ours(job) = jobs::Jobs::begin(&one, &quiet).await.unwrap() else {
+                panic!("nothing is down yet");
+            };
+            jobs::Jobs::unsent(&one, job, false, "no answer", false)
+                .await
+                .unwrap();
+            for held in one.due(5, LEASE).await.unwrap() {
+                step(&one, &hub, held).await.unwrap();
+            }
+            let dm = sessions.find(DESK_CHANNEL, "robin").unwrap();
+            let dm = sessions.get(&dm.expect("a chat").id).unwrap().unwrap();
+            let said = &dm.messages.last().expect("a message").content;
+            assert!(
+                said.contains("may have been made and charged for"),
+                "{said}"
+            );
+            assert!(one.due(5, LEASE).await.unwrap().is_empty());
+        })
+        .await;
+    }
+
+    /// A Slack that keeps the files it is sent, though it answers the first
+    /// so many with a failure.
     #[derive(Default)]
-    struct Slack(Mutex<Vec<(String, Vec<u8>, Option<String>)>>);
+    struct Slack(Mutex<Vec<(String, Vec<u8>, Option<String>)>>, Mutex<u32>);
 
     #[async_trait]
     impl ChannelSurface for Slack {
@@ -950,8 +1171,75 @@ mod tests {
         ) -> Result<String> {
             let sent = (channel.into(), content.to_vec(), thread.map(str::to_string));
             self.0.lock().push(sent);
+            let mut lost = self.1.lock();
+            if *lost > 0 {
+                *lost -= 1;
+                return Err(eyre!("its answer was lost"));
+            }
             Ok("F1".into())
         }
+    }
+
+    /// Slack has no id of ours to know a message by, so one whose answer was
+    /// lost is posted again. That shows a video twice, and pays for nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_post_slack_took_and_didnt_answer_is_made_again() {
+        stored(|one, _| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let files: Arc<dyn ArtifactStore> =
+                Arc::new(FsArtifactStore::new(dir.path().join("files")).unwrap());
+            let service = crate::mcp_turn::testing::service().await;
+            let slack = Arc::new(Slack(Mutex::default(), Mutex::new(1)));
+            service.surface_registry.write().await.register(
+                SurfaceKey::workspace("slack", "T1"),
+                Arc::clone(&slack) as Arc<dyn ChannelSurface>,
+            );
+            let agent = service.agent_id.to_string();
+            let agents = HashMap::from([(agent.clone(), service)]);
+            let registry = Arc::new(AgentRegistry::from_parts(agents, agent.clone()));
+            let hub = Hub {
+                registry: Arc::downgrade(&registry),
+            };
+            let mut job = asked("p");
+            job.agent = agent;
+            job.place = Place {
+                channel: Some("C1".into()),
+                workspace: Some("T1".into()),
+                ..Place::default()
+            };
+            let jobs::Down::Ours(job) = jobs::Jobs::begin(&one, &job).await.unwrap() else {
+                panic!("nothing is down yet");
+            };
+            jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
+            pass(&one, 1).await;
+            let mut held = one.due(5, LEASE).await.unwrap().remove(0);
+            let media = Media {
+                bytes: MP4.to_vec(),
+                mime: "video/mp4",
+            };
+            let made = CURRENT_ARTIFACT_STORE
+                .sync_scope(Arc::clone(&files), || hub.keep(&held, media))
+                .unwrap();
+            assert!(one.made(&held, &made).await.unwrap());
+            held.state = State::Made;
+            held.made = Some(made);
+            let told = step(&one, &hub, held);
+            CURRENT_ARTIFACT_STORE
+                .scope(Arc::clone(&files), told)
+                .await
+                .unwrap();
+            pass(&one, 1).await;
+            let again = one.due(5, LEASE).await.unwrap().remove(0);
+            let told = step(&one, &hub, again);
+            CURRENT_ARTIFACT_STORE
+                .scope(Arc::clone(&files), told)
+                .await
+                .unwrap();
+            assert_eq!(slack.0.lock().len(), 2);
+            pass(&one, 1).await;
+            assert!(one.due(5, LEASE).await.unwrap().is_empty(), "told");
+        })
+        .await;
     }
 
     /// The hub's own way from a finished video to the person: kept as theirs
