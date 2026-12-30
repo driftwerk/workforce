@@ -83,6 +83,12 @@ impl CredentialScope {
         }
     }
 
+    /// [`Self::resolve_on`], for a call whose model isn't known, or whose
+    /// plan is never held for one.
+    pub(crate) fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+        self.resolve_on(kind, Asks::Unsaid)
+    }
+
     /// The login some `kind` call made now would run on, whatever its model,
     /// asked without making one: nothing is said of whom it would serve.
     pub(crate) fn probe(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
@@ -229,7 +235,7 @@ impl PlanLogins {
 
     /// The login that pays for a `kind` call made now, or why none would.
     pub fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
-        self.scope.resolve_on(kind, Asks::Unsaid)
+        self.scope.resolve(kind)
     }
 
     /// [`Self::resolve`], asked without making a call ([`CredentialScope::probe`]).
