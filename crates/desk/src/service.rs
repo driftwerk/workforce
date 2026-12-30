@@ -1012,6 +1012,10 @@ struct State {
     /// Sessions signed in again inside (`/login`): on the CLI's own
     /// sign-in until they start afresh.
     relogged: HashSet<Uuid>,
+    /// Those of them whose reports since that `/login` aren't taken back from
+    /// their account yet: never kept as signed in again, so that a hub that
+    /// stops meanwhile looks for it anew at its next start.
+    relogged_unsettled: HashSet<Uuid>,
     /// Which sign-in each session on the CLI's own runs on, by its identity
     /// key ([`Live::own_key`]), for the hub's next start to take it back
     /// with.
@@ -3014,8 +3018,8 @@ impl Desk {
         st.records.insert(r.id, r.clone());
         // Closed: whatever it was signed in to inside is over.
         if r.state == SessionState::Closed && st.relogged.remove(&r.id) {
-            let ids: Vec<Uuid> = st.relogged.iter().copied().collect();
-            self.keep_state(identities::RELOGGED, serde_json::json!(ids));
+            st.relogged_unsettled.remove(&r.id);
+            self.keep_state(identities::RELOGGED, Self::relogged_kept(st));
         }
         if r.state == SessionState::Closed && st.own_keys.remove(&r.id).is_some() {
             self.keep_own_keys();

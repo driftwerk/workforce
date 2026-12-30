@@ -7094,6 +7094,178 @@ async fn what_a_session_reports_while_its_transcript_is_read_waits_and_is_filed_
     .await;
 }
 
+/// A `/login` handled before the hub restarted, told of again by its
+/// session's transcript while that is still searched, is left for the search
+/// to find: what was reported since is taken back.
+#[tokio::test]
+async fn a_login_handled_before_a_restart_is_still_found_by_the_scan_under_way() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        let (work, _, a, _) = one_on_work_started_an_hour_ago(&d, dir.path()).await;
+        d.report_usage(weekly(26.0, in_secs(6 * 86_400)), Some(a));
+        assert!(work_standing(&d, work).read_at.is_some());
+        let login = chrono::Utc::now() - chrono::Duration::minutes(10);
+        {
+            let mut st = d.0.state.lock();
+            st.logins_at.insert(a, login);
+            st.scan_pending.insert(a);
+        }
+        let found = login_at(login, None);
+        d.login_in_transcript(a, Some((found.last_id.clone(), login)))
+            .await;
+        assert!(!d.0.state.lock().relogged.contains(&a), "left for the scan");
+        d.login_scan_done(a, Some(found)).await;
+        assert!(d.0.state.lock().relogged.contains(&a));
+        assert_eq!(work_standing(&d, work).read_at, None, "taken back");
+    })
+    .await;
+}
+
+/// The hub stops after a `/login` is found inside a session and before what
+/// the session reported since is taken back from its account. Nothing kept
+/// says it was found, whatever else is saved meanwhile, so the next start
+/// looks for it again and takes that back.
+#[tokio::test]
+async fn a_login_found_as_the_hub_stops_is_found_again_and_taken_back_at_its_next_start() {
+    use super::identities::RELOGGED;
+    for scanned in [true, false] {
+        with_test_pool(build_pool, |pool| async move {
+            let (_hdir, socket, holder_cancel) = crate::holder::tests::holder().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut o = signed_out_options(dir.path(), Arc::new(MemoryKeys::default()));
+            o.holder = Some(super::HolderOptions {
+                socket,
+                token: crate::holder::tests::TOKEN.into(),
+            });
+            std::fs::write(dir.path().join("signed-out"), "gmail").unwrap();
+            DeskStore::migrate(&pool).await.unwrap();
+            let plans = Arc::new(Plans::default());
+            let hub = async |cancel: &CancellationToken| {
+                let floor = super::Floor {
+                    plans: Some(plans.clone()),
+                    ..Default::default()
+                };
+                let store = DeskStore::from_pool(pool.clone());
+                Desk::start(store, o.clone(), floor, cancel.clone())
+                    .await
+                    .unwrap()
+            };
+            // The sessions kept as signed in again, once `ready` says so.
+            let kept = async |d: &Desk, ready: &dyn Fn(&[String]) -> bool| {
+                for _ in 0..400 {
+                    let e = d.0.store.state(RELOGGED).await.unwrap();
+                    let ids: Vec<String> = e
+                        .map(|e| serde_json::from_value(e.value).unwrap())
+                        .unwrap_or_default();
+                    if ready(&ids) {
+                        return ids;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                panic!("never kept so");
+            };
+            // The reading made since the `/login`, as Work's.
+            let filed = |s: &crate::engine_accounts::Standing| {
+                s.windows.iter().any(|w| w.used_percent == 26.0)
+            };
+
+            let stops = CancellationToken::new();
+            let first = hub(&stops).await;
+            first.set_auto_switch(false).await.unwrap();
+            first.read_engine_now(Engine::Claude).await;
+            let (work, _, a, b) = two_on_work(&first, dir.path()).await;
+            // The other one signed in again inside, and is kept so.
+            first.signed_in_inside(b).await;
+            kept(&first, &|ids| ids == [b.to_string()]).await;
+
+            // From here on no read of the sign-in ends on this hub.
+            let gate = first.0.engine_reads[&Engine::Claude].clone();
+            let reading = gate.lock().await;
+            let typed = chrono::Utc::now();
+            let at = typed.to_rfc3339();
+            let line = |uuid: &str, said: &str| {
+                serde_json::json!({
+                    "type": "user", "uuid": uuid, "timestamp": at,
+                    "message": { "role": "user", "content": said },
+                })
+                .to_string()
+            };
+            let lines = [
+                line("in-1", "<command-name>/login</command-name>"),
+                line(
+                    "in-1s",
+                    "<local-command-stdout>Login successful</local-command-stdout>",
+                ),
+            ];
+            transcript_says(&first, dir.path(), a, &lines);
+            first.report_usage(weekly(26.0, in_secs(6 * 86_400)), Some(a));
+            assert!(filed(&work_standing(&first, work)));
+            let looking = tokio::spawn({
+                let d = first.clone();
+                async move {
+                    let login = "in-1".to_string();
+                    if scanned {
+                        let found = crate::transcript::SignedInAgain {
+                            first_at: typed,
+                            last_id: login,
+                            last_at: typed,
+                            hit_before: None,
+                        };
+                        d.login_scan_done(a, Some(found)).await;
+                    } else {
+                        d.login_in_transcript(a, Some((login, typed))).await;
+                    }
+                }
+            });
+            until(|| first.0.state.lock().relogged.contains(&a).then_some(())).await;
+            // Saved for another reason: the other one started afresh.
+            first.started_afresh(b);
+            let ids = kept(&first, &|ids| !ids.contains(&b.to_string())).await;
+            assert!(ids.is_empty(), "found, not taken back: {ids:?}");
+            assert!(filed(&work_standing(&first, work)));
+            assert!(first.write_standing().await);
+            first.persisted().await;
+            looking.abort();
+            let port = first.0.hook_port;
+            stops.cancel();
+            until(|| {
+                let released = first.0.holder.lock().is_none();
+                let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+                (released && free).then_some(())
+            })
+            .await;
+            assert!(plans.1.lock().is_empty(), "nothing taken back yet");
+
+            let second = hub(&CancellationToken::new()).await;
+            // Its turn may end, and its transcript be read, before that.
+            second
+                .login_in_transcript(a, Some(("in-1".into(), typed)))
+                .await;
+            let ids = kept(&second, &|ids| !ids.is_empty()).await;
+            assert_eq!(ids, [a.to_string()], "found again");
+            until(|| {
+                let st = second.0.state.lock();
+                (st.relogged.contains(&a) && st.scan_pending.is_empty()).then_some(())
+            })
+            .await;
+            assert!(!filed(&work_standing(&second, work)), "taken back");
+            assert!(!plans.1.lock().is_empty(), "from its card too");
+            // Kept as signed in again only once that was written.
+            let standing = second.0.store.state(super::accounts::STANDING).await;
+            let standing = standing.unwrap().unwrap().value;
+            let read = &standing["standing"][&work.to_string()]["readAt"];
+            assert!(!read.is_string(), "{read}");
+            for id in [a, b] {
+                second.stop(id, None).unwrap();
+            }
+            drop(reading);
+            holder_cancel.cancel();
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn what_waited_on_a_scan_that_found_nothing_is_filed_as_it_was() {
     with_test_pool(build_pool, |pool| async move {

@@ -1022,6 +1022,7 @@ impl Desk {
         let (was, moved) = {
             let mut st = self.0.state.lock();
             let was = st.relogged.remove(&id);
+            st.relogged_unsettled.remove(&id);
             let key = Self::own_key_known(&st);
             (was, Self::runs_on_own(&mut st, id, key))
         };
@@ -1034,8 +1035,30 @@ impl Desk {
     }
 
     fn keep_relogged(&self) {
-        let ids: Vec<Uuid> = self.0.state.lock().relogged.iter().copied().collect();
-        self.keep_state(RELOGGED, serde_json::json!(ids));
+        let kept = Self::relogged_kept(&self.0.state.lock());
+        self.keep_state(RELOGGED, kept);
+    }
+
+    /// The sessions signed in again inside, as they are kept for the hub's
+    /// next start: only once what each reported since is taken back.
+    pub(super) fn relogged_kept(st: &State) -> serde_json::Value {
+        let settled = st.relogged.difference(&st.relogged_unsettled);
+        serde_json::json!(settled.collect::<Vec<_>>())
+    }
+
+    /// What session `id` reported since a `/login` inside it is taken back
+    /// from its account: once that is written, the session is kept as signed
+    /// in again. Not written, the hub's next start looks for the `/login`
+    /// anew.
+    async fn login_settled(&self, id: Uuid) {
+        self.standing_changed();
+        if !self.write_standing().await {
+            return;
+        }
+        let settled = self.0.state.lock().relogged_unsettled.remove(&id);
+        if settled {
+            self.keep_relogged();
+        }
     }
 
     /// Who wrote `raw`'s last reading.
@@ -1134,9 +1157,14 @@ impl Desk {
         let (new, unread) = {
             let mut st = self.0.state.lock();
             let started = st.live.get(&id).map(|l| l.started_at);
-            let before = st.logins_seen.insert(id, last.clone());
             let handled = st.logins_at.get(&id).copied();
             let again = !release && handled.is_some_and(|at| last_at <= at + SAME_LOGIN);
+            // Handled before the hub restarted, though maybe not taken back:
+            // left for the scan under way to find as new.
+            let before = match again && st.scan_pending.contains(&id) {
+                true => None,
+                false => st.logins_seen.insert(id, last.clone()),
+            };
             let new = !again
                 && match before {
                     Some(seen) => seen != last,
@@ -1165,12 +1193,14 @@ impl Desk {
                 true => Self::signed_in_there(&mut st, id),
                 false => Self::login_heard(&mut st, Some(id), since),
             };
+            if moved {
+                st.relogged_unsettled.insert(id);
+            }
             (was_on, moved)
         };
         self.keep_own_keys();
         if moved {
             tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
-            self.keep_relogged();
         }
         // Which account it signed in to there, as the CLI says now. One
         // found as the hub took it back was before this hub started: the
@@ -1218,6 +1248,9 @@ impl Desk {
         self.held_words_go();
         let desk = self.clone();
         tokio::spawn(async move { desk.accounts_moved().await });
+        if moved {
+            self.login_settled(id).await;
+        }
     }
 
     /// Session `id` ran on another sign-in from `since`, though it was filed

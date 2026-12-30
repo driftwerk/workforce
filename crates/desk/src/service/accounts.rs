@@ -2755,30 +2755,43 @@ impl Desk {
     /// Writes each account's standing and the moves off full ones, when
     /// they changed since last written.
     pub(super) fn keep_standing(&self) {
-        let kept = KeptStanding::of(&self.0.state.lock());
-        {
-            let mut last = self.0.standing_kept.lock();
-            if last.as_ref() == Some(&kept) {
-                return;
-            }
-            *last = Some(kept);
+        if !self.standing_changed() {
+            return;
         }
         let desk = self.clone();
-        tokio::spawn(async move {
-            let _one = desk.0.standing_writes.lock().await;
-            // The newest, whichever change asked for this write.
-            let kept = desk.0.standing_kept.lock().clone();
-            let value = match serde_json::to_value(&kept) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(error = %e, "couldn't write accounts' standing");
-                    return;
-                }
-            };
-            if let Err(e) = desk.0.store.put_state(STANDING, &value).await {
-                tracing::warn!(error = %format!("{e:#}"), "couldn't keep accounts' standing");
+        tokio::spawn(async move { desk.write_standing().await });
+    }
+
+    /// Notes each account's standing as what [`Self::write_standing`] writes
+    /// next. Whether it changed since last noted.
+    pub(super) fn standing_changed(&self) -> bool {
+        let kept = KeptStanding::of(&self.0.state.lock());
+        let mut last = self.0.standing_kept.lock();
+        if last.as_ref() == Some(&kept) {
+            return false;
+        }
+        *last = Some(kept);
+        true
+    }
+
+    /// Writes each account's standing as last noted, one write at a time.
+    /// Whether it is written.
+    pub(super) async fn write_standing(&self) -> bool {
+        let _one = self.0.standing_writes.lock().await;
+        // The newest, whichever change asked for this write.
+        let kept = self.0.standing_kept.lock().clone();
+        let value = match serde_json::to_value(&kept) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "couldn't write accounts' standing");
+                return false;
             }
-        });
+        };
+        if let Err(e) = self.0.store.put_state(STANDING, &value).await {
+            tracing::warn!(error = %format!("{e:#}"), "couldn't keep accounts' standing");
+            return false;
+        }
+        true
     }
 }
 
