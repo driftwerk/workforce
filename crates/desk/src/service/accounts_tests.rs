@@ -7153,7 +7153,7 @@ async fn a_login_found_as_the_hub_stops_is_found_again_and_taken_back_at_its_nex
             };
             // The sessions kept as signed in again, once `ready` says so.
             let kept = async |d: &Desk, ready: &dyn Fn(&[String]) -> bool| {
-                for _ in 0..400 {
+                for _ in 0..1600 {
                     let e = d.0.store.state(RELOGGED).await.unwrap();
                     let ids: Vec<String> = e
                         .map(|e| serde_json::from_value(e.value).unwrap())
@@ -7224,7 +7224,13 @@ async fn a_login_found_as_the_hub_stops_is_found_again_and_taken_back_at_its_nex
             let ids = kept(&first, &|ids| !ids.contains(&b.to_string())).await;
             assert!(ids.is_empty(), "found, not taken back: {ids:?}");
             assert!(filed(&work_standing(&first, work)));
+            // That reading is saved as Work's, for the next start to read.
+            first.standing_changed();
             assert!(first.write_standing().await);
+            let standing = first.0.store.state(super::accounts::STANDING).await;
+            let standing = standing.unwrap().unwrap().value;
+            let read = &standing["standing"][&work.to_string()]["readAt"];
+            assert!(read.is_string(), "{read}");
             first.persisted().await;
             looking.abort();
             let port = first.0.hook_port;
