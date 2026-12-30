@@ -10,6 +10,7 @@ use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
 use super::handoff_tests::{started_with, to, world, ACME, GLOBEX};
+use super::Desk;
 use crate::crew::By;
 use crate::engine::Engine;
 use crate::handoff::{After, Ask};
@@ -238,6 +239,38 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
                 .await
                 .unwrap();
         assert!(preview.brief.contains("zebracorn"), "{}", preview.brief);
+        // The login it names is held for a model: it says so first.
+        let named = Ask {
+            account: Some(None),
+            ..to(Engine::Claude)
+        };
+        let warned = async || {
+            w.d.machine_handoff_preview(MACHINE, there, &named)
+                .await
+                .unwrap()
+                .may_charge
+        };
+        assert_eq!(warned().await, None);
+        let hold = |holds| {
+            let mut st = w.d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds = holds;
+        };
+        let now = chrono::Utc::now();
+        hold(vec![workforce_common::model_limit::ModelHold {
+            model: "fable".into(),
+            window: None,
+            until: now + chrono::Duration::days(2),
+            said: true,
+            at: now,
+            over_at: None,
+        }]);
+        let warning = warned().await.unwrap();
+        assert!(
+            warning.contains("held for Fable") && warning.ends_with(Desk::MAY_CHARGE),
+            "{warning}"
+        );
+        hold(Vec::new());
         let folder = dir.path().join("acme-api").to_string_lossy().into_owned();
         let ask = Ask {
             egress_confirmed: true,

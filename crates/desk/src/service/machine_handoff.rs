@@ -433,7 +433,8 @@ impl Desk {
             only_brief: (!search).then_some("Only the brief goes across."),
             notes_pending: false,
             back: None,
-            may_charge: None,
+            // Which model it ran on there isn't known here.
+            may_charge: self.handoff_may_charge(id, c.target, ask.account),
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,
