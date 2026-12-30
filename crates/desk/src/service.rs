@@ -4334,7 +4334,9 @@ impl Desk {
 
     /// Starts a session the person asked for in Desk, as the session `id`:
     /// work handed on from the person's own computer, which kept its brief
-    /// for that id. An id Desk has, or had, is refused.
+    /// for that id. An id Desk has, or had, is refused, and so is one this
+    /// computer's login is held for: nobody is asked here
+    /// ([`Self::hands_on_to_held`]).
     pub async fn create_handed(&self, new: NewSession, id: Uuid) -> Result<SessionView, DeskError> {
         if id.is_nil() || self.0.store.get(id).await?.is_some() {
             return Err(DeskError::Conflict(format!(
@@ -4342,8 +4344,7 @@ impl Desk {
             )));
         }
         let by = By::you().in_desks_words();
-        self.start_session(new, Some(id), None, Some(by), true, false)
-            .await
+        self.start_handed_on(new, id, by, true, false).await
     }
 
     /// Starts a session for `boss`, which runs it from the start: it is in

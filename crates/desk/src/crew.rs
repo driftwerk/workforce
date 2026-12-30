@@ -735,12 +735,16 @@ pub fn holder_only(suggestion: &Suggestion) -> bool {
         .is_some_and(|t| HOLDERS_TOOLS.contains(&t))
 }
 
+/// The tools whose cards say so where what they start may run on a held
+/// login.
+pub const STARTS_TOOLS: [&str; 1] = ["crew.handoff"];
+
 /// Whether accepting `suggestion` says yes to a charge its card warns of:
-/// work handed on, or a session moved, to a login a turn may be charged on.
-/// Only the hub's holder says that yes; anyone who may answer it dismisses it.
+/// work started on a held login. Only the hub's holder says that yes; anyone
+/// who may answer it dismisses it.
 pub fn may_charge(suggestion: &Suggestion) -> bool {
     let tool = suggestion.action["tool"].as_str();
-    matches!(tool, Some("crew.handoff" | "crew.switch_login"))
+    tool.is_some_and(|t| STARTS_TOOLS.contains(&t))
         && suggestion.text.contains(crate::Desk::MAY_CHARGE)
 }
 

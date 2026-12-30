@@ -55,6 +55,15 @@ enum Leave {
 }
 
 impl Desk {
+    /// This computer's own sign-in is held as `hold` says: for tests of what
+    /// asks before it starts there.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_own_sign_in(&self, hold: ModelHold) {
+        let mut st = self.0.state.lock();
+        let own = Self::raw_of(&st, None);
+        Self::standing_mut(&mut st, &own).model_holds = vec![hold];
+    }
+
     /// How Desk says, before the person says yes, that it may cost. A yes to
     /// words without it is no yes to a charge.
     pub const MAY_CHARGE: &'static str = "A turn there may be charged as extra usage.";
@@ -87,7 +96,7 @@ impl Desk {
     }
 
     /// What the person is told before a session of `engine` starts on `model`
-    /// on the login `named` ([`Self::login_named`]): that it is held for that
+    /// on the login `named` ([`Self::sure_login`]): that it is held for that
     /// model, or may be.
     pub(super) fn start_may_charge(
         &self,
@@ -96,7 +105,7 @@ impl Desk {
         model: Option<&str>,
     ) -> Option<String> {
         let side = self
-            .login_named(named)
+            .sure_login(named)
             .filter(|_| engine == Engine::Claude)?;
         let (whoever, held) = {
             let st = self.0.state.lock();

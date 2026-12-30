@@ -295,6 +295,22 @@ async fn may_cost(
     })
 }
 
+/// Lets in who may ask for what may be charged: the hub's holder alone where
+/// the person's yes to that comes with it (`said_yes`), by their own sign-in
+/// or the Desk paired with it, which is no administrator; else an
+/// administrator, as for anything asked here.
+pub(crate) async fn yes_guard(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+    said_yes: bool,
+) -> Result<(), Response> {
+    match said_yes {
+        true => holder_guard(auth, h, q, ONLY_YOU_SPEND).await.map(drop),
+        false => guard(auth, h, q).await,
+    }
+}
+
 macro_rules! holder_only {
     ($s:expr, $h:expr, $q:expr, $why:expr) => {
         if let Err(r) = holder_guard(&*$s.auth, &$h, &$q, $why).await {
@@ -2485,6 +2501,17 @@ async fn handoff_preview(
         .into_response()
 }
 
+/// `refused`, with what the person can do where an app doesn't ask them
+/// whether to go ahead all the same.
+pub(crate) fn or_update(refused: DeskError) -> DeskError {
+    match refused {
+        DeskError::AtLimit(why) => DeskError::AtLimit(format!(
+            "{why}. If you aren't asked here whether to go ahead, update Desk"
+        )),
+        refused => refused,
+    }
+}
+
 /// Continues a session in another engine, or hands its work back.
 async fn handoff(
     State(s): S,
@@ -2493,14 +2520,15 @@ async fn handoff(
     Path(id): Path<Uuid>,
     body: Result<Json<crate::handoff::Ask>, JsonRejection>,
 ) -> Response {
-    guarded!(s, h, q);
+    // One on a machine is asked for its own sign-in there: no yes to it here.
+    let said_yes = (body.as_ref()).is_ok_and(|b| b.may_cost && b.machine.is_none());
+    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
+        return r;
+    }
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
-    if ask.may_cost {
-        holder_only!(s, h, q, ONLY_YOU_SPEND);
-    }
     match ask.machine {
         // Desk starts it there, as the brief kept here says.
         Some(_) => s
@@ -2513,6 +2541,7 @@ async fn handoff(
             .desk
             .handoff(id, &ask, By::you())
             .await
+            .map_err(or_update)
             .map(Json)
             .into_response(),
     }
@@ -2578,17 +2607,18 @@ async fn machine_handoff(
     Path((machine, id)): Path<(String, Uuid)>,
     body: Result<Json<crate::handoff::Ask>, JsonRejection>,
 ) -> Response {
-    guarded!(s, h, q);
+    let said_yes = body.as_ref().is_ok_and(|b| b.may_cost);
+    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
+        return r;
+    }
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
-    if ask.may_cost {
-        holder_only!(s, h, q, ONLY_YOU_SPEND);
-    }
     s.desk
         .handoff_from_machine(&machine, id, &ask, By::you())
         .await
+        .map_err(or_update)
         .map(Json)
         .into_response()
 }

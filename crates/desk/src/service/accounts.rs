@@ -636,7 +636,7 @@ impl Desk {
     ) -> Result<(), DeskError> {
         let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
         let no_accounts = self.0.opts.account_keys.is_none();
-        let side = self.login_named(named);
+        let side = self.sure_login(named);
         let Some(side) = side.filter(|_| engine == Engine::Claude && !theirs) else {
             return Ok(());
         };
@@ -660,15 +660,15 @@ impl Desk {
 
     /// The login a start naming `named` is sure to run on: where this hub
     /// keeps no accounts, one naming none runs on the CLI's own sign-in.
-    pub(super) fn login_named(&self, named: Option<Option<Uuid>>) -> Option<Option<Uuid>> {
+    pub(super) fn sure_login(&self, named: Option<Option<Uuid>>) -> Option<Option<Uuid>> {
         let no_accounts = self.0.opts.account_keys.is_none();
         named.or(no_accounts.then_some(None))
     }
 
     /// [`Self::only_the_person_starts_on_held`], for work handed on: the
     /// person too is warned first, and it goes ahead only once they `said_yes`
-    /// to what it may cost. Nobody else's yes counts. An app that can't ask
-    /// for theirs shows what is said here: what else they can do.
+    /// to what it may cost. Nobody else's yes counts. What is said here is
+    /// what else they can do: an app that can't ask for their yes shows it.
     pub(super) fn hands_on_to_held(
         &self,
         by: Option<&By>,
@@ -687,8 +687,8 @@ impl Desk {
             false => "another login or engine",
         };
         Err(DeskError::AtLimit(format!(
-            "{warning} Nothing was started. To go on without that, choose {instead}, or try again \
-             once this login is no longer held"
+            "{warning} Nothing was started. Choose {instead}, or wait until this login is no \
+             longer held"
         )))
     }
 

@@ -2427,7 +2427,7 @@ async fn removing_an_account_says_so_when_its_sign_in_could_not_be_deleted() {
     .await;
 }
 
-async fn api(
+pub(super) async fn api(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -5475,10 +5475,53 @@ async fn a_handoffs_preview_warns_of_the_sign_ins_own_hold_on_a_hub_with_no_acco
         let refused = d.handoff(a, &ask, By::you()).await.unwrap_err();
         assert!(matches!(refused, DeskError::AtLimit(_)), "{refused:?}");
         assert!(
-            refused.to_string().contains("choose another engine, or"),
+            refused.to_string().contains("Choose another engine, or"),
             "there is no other login: {refused}"
         );
         assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+    })
+    .await;
+}
+
+/// Work handed to this computer, as a machine, starts on its own sign-in: not
+/// while that is held, as nobody is asked here.
+#[tokio::test]
+async fn work_handed_here_starts_nothing_while_this_computers_sign_in_is_held() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let handed = |model: Option<&str>| {
+            serde_json::json!({
+                "engine": "claude", "name": "web", "cwd": dir.path(), "goal": "Fix it",
+                "prompt": "Go on.", "model": model, "handed": true, "id": Uuid::new_v4(),
+            })
+        };
+        let app = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        let uri = "/api/desk/sessions";
+        d.hold_own_sign_in(held_for_fable());
+        let mut agreed = handed(None);
+        agreed["mayCost"] = true.into();
+        for ask in [handed(None), handed(Some("fable")), agreed] {
+            let (code, said) = api(&app, "POST", uri, Some(ask)).await;
+            assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+            let why = said["error"].as_str().unwrap();
+            assert!(why.contains("Nothing was started."), "{why}");
+        }
+        assert!(d.0.state.lock().records.is_empty(), "nothing was started");
+
+        // Known to run another model, or not held: as before.
+        let (code, said) = api(&app, "POST", uri, Some(handed(Some("opus")))).await;
+        assert_eq!(code, 200, "{said}");
+        {
+            let mut st = d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds.clear();
+        }
+        let (code, said) = api(&app, "POST", uri, Some(handed(None))).await;
+        assert_eq!(code, 200, "{said}");
     })
     .await;
 }
@@ -5515,7 +5558,8 @@ async fn an_app_that_sends_no_yes_is_told_nothing_was_started_and_what_to_do_ins
         for part in [
             Desk::MAY_CHARGE,
             "Nothing was started.",
-            "choose another login or engine",
+            "Choose another login or engine",
+            "update Desk",
         ] {
             assert!(why.contains(part), "{part}: {why}");
         }
@@ -5524,6 +5568,12 @@ async fn an_app_that_sends_no_yes_is_told_nothing_was_started_and_what_to_do_ins
         assert_eq!(code, 401, "{said}");
         assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
 
+        // The person's own Desk, paired with them and no administrator, gives
+        // it; without it that Desk is let in no more than before.
+        let mut silent = agreed.clone();
+        silent["mayCost"] = false.into();
+        let (code, said) = api(&person, "POST", &uri, Some(silent)).await;
+        assert_eq!(code, 403, "{said}");
         let (code, said) = api(&person, "POST", &uri, Some(agreed)).await;
         assert_eq!(code, 200, "{said}");
         assert_eq!(d.0.state.lock().records.len(), 3);

@@ -69,6 +69,9 @@ async fn guard(
 
 /// What a card that isn't there, or isn't the caller's, is said to be.
 const GONE: &str = "That isn’t open any more.";
+/// Said to whoever accepts a card that warns of a charge and isn't the
+/// hub's holder, or whose app doesn't say that it is them.
+const ONLY_THEIR_YES: &str = "Only the person whose Desk this is can agree to a charge, so nothing was started. If that is you, start it yourself in Desk, or update Desk and answer this again.";
 const NO_DECISION: &str = "That decision isn’t there.";
 
 /// The card `id` names, as `card` reads it, when the caller may settle it:
@@ -209,8 +212,18 @@ async fn answer(
     Query(q): Query<TokenQuery>,
     Path((id, what)): Path<(String, Answer)>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
+    // The hub's holder needn't be an administrator (the Desk paired with
+    // them isn't): let in as the holder, they may only say yes to a charge.
+    // Read from the header alone, never a token in the address.
+    let holder = match what {
+        Answer::Accept => s.auth.authorize_holder(&h, None).await.map(drop),
+        Answer::Dismiss => Err(StatusCode::FORBIDDEN),
+    };
+    let not_let_in = guard(&s, &h, q.token.as_deref()).await.err();
+    if holder.is_err() {
+        if let Some(r) = not_let_in {
+            return r;
+        }
     }
     let mut suggestion = match s.desk.store().suggestion(&id).await {
         Ok(Some(found)) => found,
@@ -222,11 +235,25 @@ async fn answer(
         }
         Err(e) => return failed(e),
     };
+    // The yes to what may be charged is the holder's alone. Refused as a
+    // conflict: who asks is signed in, and is told what to do instead.
+    match matches!(what, Answer::Accept) && crate::crew::may_charge(&suggestion) {
+        true => match holder {
+            Ok(()) => {}
+            Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                return error(StatusCode::SERVICE_UNAVAILABLE, crate::api::CANT_TELL)
+            }
+            Err(_) => return error(StatusCode::CONFLICT, ONLY_THEIR_YES),
+        },
+        false => {
+            if let Some(r) = not_let_in {
+                return r;
+            }
+        }
+    }
     // An overseer's own limits are the holder's to change, as plans and
     // breakers are: nobody else's accept (or dismiss) of that card counts.
-    // Nor does anyone else's yes to what may be charged.
-    let charged = matches!(what, Answer::Accept) && crate::crew::may_charge(&suggestion);
-    if charged || crate::crew::holder_only(&suggestion) {
+    if crate::crew::holder_only(&suggestion) {
         if let Err(status) = s.auth.authorize_holder(&h, q.token.as_deref()).await {
             return error(status, "not allowed");
         }
@@ -2289,8 +2316,13 @@ mod tests {
             };
             let plain = "Continue web in Claude Code?";
             let warned = format!("{plain} Next is held for Fable. {}", Desk::MAY_CHARGE);
-            let charged = ["crew.handoff", "crew.switch_login"].map(|tool| card(tool, &warned));
-            let ordinary = [card("crew.handoff", plain), card("crew.nudge", "Nudge web")];
+            let charged = crate::crew::STARTS_TOOLS.map(|tool| card(tool, &warned));
+            // A move to another login is as before, whatever its card says.
+            let ordinary = [
+                card("crew.handoff", plain),
+                card("crew.nudge", "Nudge web"),
+                card("crew.switch_login", &warned),
+            ];
             let dropped = card("crew.handoff", &warned);
             for s in charged.iter().chain(&ordinary).chain([&dropped]) {
                 d.store().put_suggestion(s).await.unwrap();
@@ -2298,8 +2330,12 @@ mod tests {
             let to =
                 |s: &Suggestion, answer: &str| format!("/api/desk/suggestions/{}/{answer}", s.id);
             for s in &charged {
-                let (status, _) = call(&app, "POST", &to(s, "accept")).await;
-                assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", s.action);
+                let (status, said) = call(&app, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{}", s.action);
+                let why = said["error"].as_str().unwrap();
+                for part in ["Only the person", "nothing was started", "update Desk"] {
+                    assert!(why.contains(part), "{part}: {why}");
+                }
                 let kept = d.store().suggestion(&s.id).await.unwrap().unwrap();
                 assert_eq!(kept.state, SuggestionState::Open);
             }
@@ -2313,8 +2349,20 @@ mod tests {
             let (status, _) = call(&app, "POST", &to(&dropped, "dismiss")).await;
             assert_eq!(status, StatusCode::OK);
 
-            let holder = crew_router(d.clone(), Arc::new(Bearer), hub.clone());
-            let (status, _) = call(&holder, "POST", &to(&charged[0], "accept")).await;
+            // The Desk paired with the holder is no administrator: it says
+            // yes to a charge, and answers nothing else.
+            let refused = [card("crew.nudge", "Nudge web"), card("crew.handoff", plain)];
+            for s in &refused {
+                d.store().put_suggestion(s).await.unwrap();
+            }
+            let paired = crew_router(d.clone(), crate::testing::paired_desk(), hub.clone());
+            for s in &refused {
+                let (status, _) = call(&paired, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{}", s.action);
+            }
+            let (status, _) = call(&paired, "POST", &to(&charged[0], "dismiss")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let (status, _) = call(&paired, "POST", &to(&charged[0], "accept")).await;
             assert_eq!(status, StatusCode::OK);
         })
         .await;

@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
+use super::accounts_tests::api;
 use super::handoff_tests::{started_with, to, world, ACME, GLOBEX};
 use super::Desk;
 use crate::crew::By;
@@ -42,8 +43,8 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let w = world(&pool, dir.path(), false).await;
-        // This computer's sign-in is held for a model: it runs on that one
-        // here, never on the machine.
+        // This computer's sign-in is held for a model: what is said of it is
+        // of work started here.
         {
             let now = chrono::Utc::now();
             let mut st = w.d.0.state.lock();
@@ -316,6 +317,31 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
             matches!(refused, crate::service::DeskError::AtLimit(_)),
             "{refused:?}"
         );
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        // Nor on a yes from anyone but the person's own Desk.
+        let app = crate::api::sessions_router(w.d.clone(), crate::testing::hub_token_alone());
+        let uri = format!("/api/desk/machines/{MACHINE}/sessions/{there}/handoff");
+        let sent = |yes: bool| {
+            json!({
+                "engine": "claude", "egressConfirmed": true, "folder": &folder,
+                "goal": "Queue the zebracorn job", "mayCost": yes,
+            })
+        };
+        let (code, said) = api(&app, "POST", &uri, Some(sent(false))).await;
+        assert_eq!((code, &said["code"]), (409, &json!("at_limit")), "{said}");
+        let (code, said) = api(&app, "POST", &uri, Some(sent(true))).await;
+        assert_eq!(code, 401, "{said}");
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        // That Desk is no administrator: let in with the yes alone.
+        let paired = crate::api::sessions_router(w.d.clone(), crate::testing::paired_desk());
+        let (code, said) = api(&paired, "POST", &uri, Some(sent(false))).await;
+        assert_eq!(code, 403, "{said}");
+        let gone = format!(
+            "/api/desk/machines/{MACHINE}/sessions/{}/handoff",
+            Uuid::new_v4()
+        );
+        let (code, said) = api(&paired, "POST", &gone, Some(sent(true))).await;
+        assert!(code != 401 && code != 403, "let in: {code} {said}");
         assert_eq!(w.d.list().len(), had, "nothing was started");
         let ask = Ask {
             may_cost: true,

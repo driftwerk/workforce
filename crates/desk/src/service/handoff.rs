@@ -813,7 +813,7 @@ impl Desk {
                 self.hear_model(s.id, None).await;
                 self.back_may_charge(s)
             }
-            // On a machine, it runs on that machine's own sign-in.
+            // A machine is asked for its own sign-in as it starts there.
             None if c.ask.machine.is_some() => None,
             None => self.start_may_charge(c.target, c.ask.account, c.model_kept()),
         };
