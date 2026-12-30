@@ -506,11 +506,37 @@ async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new()
         assert!(!p.brief.contains("HttpOnly"), "nothing of before the handoff");
         assert!(p.brief.contains("This brief holds only what happened there since."));
 
-        let back = w
-            .d
-            .handoff(codex, &Ask { back: true, ..Ask::default() }, By::you())
-            .await
-            .unwrap();
+        // Its login is held for a model it may run on: handing back says so
+        // first, and goes ahead only on a yes to that.
+        let held = || {
+            let st = w.d.0.state.lock();
+            Desk::standing_of(&st, None).model_bars(chrono::Utc::now()).count()
+        };
+        w.d.change(w.acme, |r, _| r.model = Some("fable".into()));
+        {
+            let mut st = w.d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            let now = chrono::Utc::now();
+            Desk::standing_mut(&mut st, &own).model_holds = vec![workforce_common::model_limit::ModelHold {
+                model: "fable".into(),
+                window: None,
+                until: now + chrono::Duration::days(2),
+                said: true,
+                at: now,
+                over_at: None,
+            }];
+        }
+        let ask = Ask { back: true, ..Ask::default() };
+        let p = w.d.handoff_preview(codex, &ask, false).await.unwrap();
+        assert!(p.may_charge.unwrap().ends_with(Desk::MAY_CHARGE));
+        let refused = w.d.handoff(codex, &ask, By::you()).await.unwrap_err();
+        assert!(refused.to_string().contains("Nothing was handed back"), "{refused}");
+        assert_eq!(held(), 1);
+        assert!(started_with(dir.path(), "claude").is_empty());
+
+        let ask = Ask { may_cost: true, ..ask };
+        let back = w.d.handoff(codex, &ask, By::you()).await.unwrap();
+        assert_eq!(held(), 0, "the yes ended the hold");
         assert_eq!(back.session.id, w.acme, "resumed, not started afresh");
         until("claude resumed", async || !started_with(dir.path(), "claude").is_empty()).await;
         let args = started_with(dir.path(), "claude");

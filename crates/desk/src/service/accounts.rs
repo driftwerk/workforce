@@ -2162,9 +2162,10 @@ impl Desk {
                 Some(by) => st.switch_by.insert(id, by.clone()),
                 None => st.switch_by.remove(&id),
             };
+            let runs = Self::runs_on(&st, id);
             may == MayCost::PersonSaidYes
                 && r.engine == Engine::Claude
-                && Self::try_held_model(&mut st, id, to)
+                && Self::try_held_model(&mut st, runs, to)
         };
         if tried {
             self.keep_standing();

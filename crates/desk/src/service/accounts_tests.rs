@@ -4328,7 +4328,11 @@ async fn a_stop_on_one_model_moves_its_sessions_only_where_extra_usage_is_off() 
             assert_eq!(work_standing(&d, work).full(chrono::Utc::now()), None);
             // With nobody at the Mac, no login was called for it.
             assert_eq!(probes_on(dir.path(), USAGE), before);
+            let warned = d.switch_may_charge(a, next);
+            assert_eq!(warned.is_some(), !moves, "{warned:?}");
+            assert_eq!(d.switch_may_charge(opus, next), None);
             if !moves {
+                assert!(warned.unwrap().ends_with(Desk::MAY_CHARGE));
                 // Nor is it a boss's to move there, but the person may.
                 let boss = By::manager("desk", "Desk", "");
                 let refused = d.switch_account(a, Some(next), Some(boss)).await;
@@ -4631,6 +4635,19 @@ async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
         d.change(a, |r, _| r.model = Some("opus".into()));
         let done = d.handoff(a, &ask, boss).await.unwrap();
         assert_eq!(done.session.account.map(|x| x.id), Some(next));
+
+        // What a suggestion of it says first, and its preview.
+        let named = Some(Some(next));
+        let said = d.handoff_may_charge(b, Engine::Claude, named).unwrap();
+        assert!(
+            said.starts_with("Next is held for Fable until ") && said.ends_with(Desk::MAY_CHARGE),
+            "{said}"
+        );
+        assert_eq!(d.handoff_may_charge(a, Engine::Claude, named), None);
+        assert_eq!(d.handoff_may_charge(b, Engine::Claude, None), None);
+        assert_eq!(d.handoff_may_charge(b, Engine::Codex, named), None);
+        let preview = d.handoff_preview(b, &ask, false).await.unwrap();
+        assert_eq!(preview.may_charge, Some(said));
 
         let mut events = d.events();
         let done = d.handoff(b, &ask, By::you()).await.unwrap();

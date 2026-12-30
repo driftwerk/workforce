@@ -433,6 +433,7 @@ impl Desk {
             only_brief: (!search).then_some("Only the brief goes across."),
             notes_pending: false,
             back: None,
+            may_charge: None,
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,

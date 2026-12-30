@@ -1664,6 +1664,26 @@ impl CrewHub {
         }
     }
 
+    /// What the person is to read before they say yes to `action`: that what
+    /// it runs may be charged ([`workforce_desk::Desk::MAY_CHARGE`]).
+    fn charge_warning(&self, action: &Action) -> Option<String> {
+        match action {
+            Action::Handoff {
+                session,
+                engine,
+                account,
+            } => self.desk.handoff_may_charge(*session, *engine, *account),
+            Action::SwitchLogin { session, login } => self.desk.switch_may_charge(*session, *login),
+            _ => None,
+        }
+    }
+
+    /// Refuses the person's yes to a card that `said` nothing of a charge
+    /// `action` may bring now: they didn't agree to that.
+    pub(super) fn said_what_it_may_cost(&self, action: &Action, said: &str) -> Result<(), String> {
+        unsaid_charge(self.charge_warning(action), said)
+    }
+
     /// The action in plain words, naming who it is for: a suggestion's text.
     pub(crate) fn describe(&self, action: &Action) -> String {
         let request = |s: &Uuid| {
@@ -1676,6 +1696,11 @@ impl CrewHub {
                     what.trim_end_matches('?').to_string()
                 })
                 .unwrap_or_else(|| "go ahead".into())
+        };
+        let warned = || {
+            self.charge_warning(action)
+                .map(|said| format!(" {said}"))
+                .unwrap_or_default()
         };
         match action {
             Action::Nudge {
@@ -1777,10 +1802,11 @@ impl CrewHub {
             Action::Handoff {
                 session, engine, ..
             } => format!(
-                "Continue {} in {}? {}",
+                "Continue {} in {}? {}{}",
                 self.session_name(*session),
                 engine.title(),
-                workforce_desk::handoff::egress(*engine)
+                workforce_desk::handoff::egress(*engine),
+                warned()
             ),
             Action::SetMode { session, mode } => format!(
                 "Put {} in {} mode",
@@ -1788,9 +1814,14 @@ impl CrewHub {
                 mode.title()
             ),
             Action::SwitchLogin { session, login } => format!(
-                "Move {} to the login {}, its conversation kept",
+                "Move {} to the login {}, its conversation kept{}{}",
                 self.session_name(*session),
-                self.login_name(*login)
+                self.login_name(*login),
+                match self.charge_warning(action) {
+                    Some(_) => ".",
+                    None => "",
+                },
+                warned()
             ),
             Action::ChangeOversight { agent, change } => {
                 let mut said = change.describe();
@@ -3876,9 +3907,33 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
     }
 }
 
+/// Refuses where `now` warns of a charge and the card, which `said` this,
+/// didn't.
+fn unsaid_charge(now: Option<String>, said: &str) -> Result<(), String> {
+    match now {
+        Some(now) if !said.contains(workforce_desk::Desk::MAY_CHARGE) => Err(format!(
+            "{now} The suggestion didn't say so when it was made, so nothing was done. Do it \
+             from the session's own menu if you still want it, or ask for it again."
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yes_to_a_card_that_said_nothing_of_a_charge_is_no_yes_to_one() {
+        let may = workforce_desk::Desk::MAY_CHARGE;
+        let now = || Some(format!("Next is held for Fable. {may}"));
+        let refused = unsaid_charge(now(), "Continue web in Claude Code?").unwrap_err();
+        assert!(refused.starts_with("Next is held for Fable."), "{refused}");
+        // Said, though the hold has changed since, or nothing to say.
+        let said = format!("Continue web in Claude Code? Next is held for Opus. {may}");
+        assert_eq!(unsaid_charge(now(), &said), Ok(()));
+        assert_eq!(unsaid_charge(None, "Continue web in Claude Code?"), Ok(()));
+    }
 
     /// A session the boss starts runs on the person's default engine and
     /// model; one the person asked for runs as asked.

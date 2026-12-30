@@ -2290,6 +2290,7 @@ impl Crew for CrewHub {
             return done;
         }
         let action = actions::Action::from_suggestion(&suggestion.action)?;
+        self.said_what_it_may_cost(&action, &suggestion.text)?;
         let mut by = By::you();
         by.suggestion_id = Some(suggestion.id.clone());
         // An interrupt suggested for a stand-down not read in time: of that

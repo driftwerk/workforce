@@ -9,12 +9,14 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
-use super::failover::{and_list, opening, told_apart, when, Probing, MOVES_AT_MOST};
+use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
 use super::identities::Raw;
-use super::{Desk, State};
+use super::{Desk, DeskError, State};
 use crate::crew::{By, Event, Kind, Party};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
+use crate::model::SessionRecord;
+use crate::runs_on::RunsOn;
 
 /// Where what the person was told of sessions left on a login held for their
 /// model is kept, so each is said once, a restart too.
@@ -42,6 +44,103 @@ enum Leave {
 }
 
 impl Desk {
+    /// How Desk says, before the person says yes, that it may cost. A yes to
+    /// words without it is no yes to a charge.
+    pub const MAY_CHARGE: &'static str = "A turn there may be charged as extra usage.";
+
+    /// `side` is held as `hold` says, and what a turn there may cost.
+    fn held_warning(&self, side: Option<Uuid>, hold: ModelHold) -> String {
+        format!(
+            "{}. {}",
+            opening(&self.bar_said(side, &Bar::Model(hold))),
+            Self::MAY_CHARGE
+        )
+    }
+
+    /// What the person is told before session `id`'s work is handed to a new
+    /// session of `engine` on the login `named`: that it is held for the
+    /// model that one would run on, or may.
+    pub fn handoff_may_charge(
+        &self,
+        id: Uuid,
+        engine: Engine,
+        named: Option<Option<Uuid>>,
+    ) -> Option<String> {
+        let side = named.filter(|_| engine == Engine::Claude)?;
+        let hold = {
+            let st = self.0.state.lock();
+            // The model it ran on, on the same engine.
+            let model = st.records.get(&id).filter(|r| r.engine == engine);
+            let runs = RunsOn::starting(model.and_then(|r| r.model.as_deref()));
+            Self::model_barred(&st, side, runs)?
+        };
+        Some(self.held_warning(side, hold))
+    }
+
+    /// What the person is told before session `id`, its own login held for
+    /// its model, is moved to `login`.
+    pub fn switch_may_charge(&self, id: Uuid, login: Uuid) -> Option<String> {
+        let side = Some(login);
+        let st = self.0.state.lock();
+        if st.records.get(&id)?.engine != Engine::Claude || !Self::persons_to_move(&st, id, side) {
+            return None;
+        }
+        let hold = Self::held_from(&st, id, Engine::Claude, side);
+        let name = Self::login_called(&st, side);
+        drop(st);
+        Some(match hold {
+            Some(hold) => self.held_warning(side, hold),
+            None => format!(
+                "{}'s extra usage isn't known to be off. {}",
+                opening(&name),
+                Self::MAY_CHARGE
+            ),
+        })
+    }
+
+    /// What is known of the model `r`, to be resumed, runs on, and what its
+    /// login is held for of it.
+    fn resumes_on_held(&self, r: &SessionRecord) -> Option<(RunsOn, ModelHold)> {
+        if r.engine != Engine::Claude {
+            return None;
+        }
+        let st = self.0.state.lock();
+        let runs = Self::runs_on(&st, r.id);
+        Self::model_barred(&st, r.account, runs).map(|hold| (runs, hold))
+    }
+
+    /// What the person is told before work is handed back to `r`, which goes
+    /// on where it ran.
+    pub(super) fn back_may_charge(&self, r: &SessionRecord) -> Option<String> {
+        let (_, hold) = self.resumes_on_held(r)?;
+        Some(self.held_warning(r.account, hold))
+    }
+
+    /// Refuses to hand work back to `r` while its login is held for a model
+    /// it may run on, unless the person `said_yes` to what that may cost.
+    pub(super) fn may_hand_back(&self, r: &SessionRecord, said_yes: bool) -> Result<(), DeskError> {
+        match self.back_may_charge(r).filter(|_| !said_yes) {
+            Some(warning) => Err(DeskError::AtLimit(format!(
+                "{warning} Nothing was handed back. Move that session to another login or pick \
+                 another model for it first"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `r` is about to go on where it ran, on the person's yes to what that
+    /// may cost: what its login is held for of its model ends.
+    pub(super) fn hands_back_all_the_same(&self, r: &SessionRecord) {
+        let Some((runs, _)) = self.resumes_on_held(r) else {
+            return;
+        };
+        let ended = Self::try_held_model(&mut self.0.state.lock(), runs, r.account);
+        if ended {
+            self.keep_standing();
+            self.announce_accounts();
+        }
+    }
+
     /// The hold on the login session `id` runs on for the model it runs on.
     fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
         let runs = Self::runs_on(st, id);
@@ -61,13 +160,12 @@ impl Desk {
         })
     }
 
-    /// The person, told that it may be charged, chose to run session `id` on
+    /// The person, told that it may be charged, chose to run a session on
     /// `login` all the same: what `login` is held for that the session is
-    /// known to run on ends now. Refused again, it is held anew. Whether that
+    /// known to run on, as `runs` says, ends now. Refused again, it is held anew. Whether that
     /// ended any.
-    pub(super) fn try_held_model(st: &mut State, id: Uuid, login: Option<Uuid>) -> bool {
+    pub(super) fn try_held_model(st: &mut State, runs: RunsOn, login: Option<Uuid>) -> bool {
         let now = Utc::now();
-        let runs = Self::runs_on(st, id);
         let side = Self::canonical(st, login);
         let models: Vec<String> = Self::standing_of(st, side)
             .model_bars(now)

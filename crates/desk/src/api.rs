@@ -2497,6 +2497,9 @@ async fn handoff(
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if ask.may_cost {
+        holder_only!(s, h, q, ONLY_YOU_SPEND);
+    }
     match ask.machine {
         // Desk starts it there, as the brief kept here says.
         Some(_) => s

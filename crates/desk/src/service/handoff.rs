@@ -124,6 +124,9 @@ pub struct HandoffPreview {
     pub notes_pending: bool,
     /// A hand back is offered: resume the session the work came from.
     pub back: Option<Hop>,
+    /// Said when a turn where the work goes may be charged: its login is
+    /// held for the model it would run on, or may.
+    pub may_charge: Option<String>,
     pub lineage: LineageView,
 }
 
@@ -805,6 +808,10 @@ impl Desk {
             )
             .await?;
         let search = self.has_tools(c.target);
+        let may_charge = match &c.back {
+            Some(s) => self.back_may_charge(s),
+            None => self.handoff_may_charge(id, c.target, c.ask.account),
+        };
         let back = match &c.back {
             Some(s) => Some(self.hop(s.id, None).await),
             None => None,
@@ -844,6 +851,7 @@ impl Desk {
             only_brief: (!search).then_some("Only the brief goes across."),
             notes_pending,
             back,
+            may_charge,
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,
@@ -861,8 +869,11 @@ impl Desk {
         }
         let _one = self.0.handoff.write.lock().await;
         let c = self.handoff_checked(id, ask).await?;
-        if !c.ask.back {
-            // Before its brief is written or a worktree made for it.
+        // Before its brief is written or a worktree made for it.
+        if let Some(s) = &c.back {
+            let yes = c.ask.may_cost && by.party.kind == crate::crew::PartyKind::You;
+            self.may_hand_back(s, yes)?;
+        } else {
             self.only_the_person_starts_on_held(
                 Some(&by),
                 c.target,
@@ -1064,6 +1075,8 @@ impl Desk {
         tools: bool,
         by: &By,
     ) -> Result<SessionView, DeskError> {
+        // Held since it was checked: only a yes that was given goes on.
+        self.may_hand_back(back, c.ask.may_cost)?;
         let was: Option<KeptLineage> = self.0.store.lineage_row(back.id).await?;
         self.still_in_group(c, &[c.r.id, back.id])?;
         self.0
@@ -1077,6 +1090,7 @@ impl Desk {
             })
             .await?;
         let prompt = brief::short_prompt(c.r.engine, named(&c.r), true, tools);
+        self.hands_back_all_the_same(back);
         let by = by.clone().in_desks_words();
         match self.resume(back.id, Some(prompt), Some(by)).await {
             Ok(view) => Ok(view),
