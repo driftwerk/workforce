@@ -17,6 +17,8 @@ use super::{
 };
 use crate::boss::channels::persons_words;
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::helpers::is_ended;
+use crate::boss::work::asks;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -121,7 +123,10 @@ impl Rows {
 impl Rows {
     /// Leaves every notice of `id`'s not done nor [`LEFT`] done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
-    /// from the phone it came from: whether any was.
+    /// from the phone it came from, the person's words an ask of main's
+    /// unless they have one, but for those no longer owed
+    /// ([`asks::no_longer_owed`]): whether any was. An ask of theirs `id`
+    /// marked done and never answered whole is opened again, unreplied.
     fn left(
         &mut self,
         id: Uuid,
@@ -130,13 +135,40 @@ impl Rows {
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
         let open = |n: &Notice| n.state != NoticeState::Done && !n.left();
-        let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
+        let mut left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = Vec::new();
+        let (mut asked, mut unanswered) = (Vec::<WorkItem>::new(), Vec::new());
+        for n in self
             .inbox
             .values()
             .filter(|n| n.notice.conversation == id && open(n))
-            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
-            .collect();
+        {
+            let ask = (n.notice.kind == NoticeKind::Person)
+                .then(|| self.items.get(&asks::ask_id(id, &n.notice.dedupe)))
+                .flatten();
+            if let Some(notice) =
+                told(n).filter(|_| !ask.is_some_and(|a| asks::no_longer_owed(a, id)))
+            {
+                unanswered.extend(ask.filter(|a| !a.state.is_open()).map(|a| a.id));
+                asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
+                left.push((notice, n.ended_well, n.phone));
+            }
+        }
         let said = self.copied(&left)?;
+        for id in unanswered {
+            if let Some(ask) = self.items.get_mut(&id) {
+                ask.state = ItemState::Open;
+                (ask.evidence, ask.done_at, ask.replied_at) = (None, None, None);
+                ask.updated_at = now;
+            }
+        }
+        for ask in asked {
+            let there = self.items.values().any(|i| {
+                i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)
+            });
+            if !there {
+                self.items.insert(ask.id, ask);
+            }
+        }
         for n in self.notices(id).filter(|n| open(n)) {
             n.state = NoticeState::Done;
             n.done_at = Some(now);
@@ -2155,10 +2187,11 @@ impl BossStore for MemoryBossStore {
             return owned_by(there.clone(), item.conversation, |i| i.conversation);
         }
         rows.parent_kept(item)?;
+        let open = |by: &Uuid| !rows.conversations.get(by).is_some_and(is_ended);
         let added = WorkItem {
-            held_by: item
-                .parent
-                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+            held_by: item.parent.map_or(item.held_by.filter(open), |parent| {
+                rows.items[&parent].held_by
+            }),
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());

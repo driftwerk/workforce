@@ -301,6 +301,22 @@ impl CrewHub {
         agent: &str,
         ceiling: &super::served::Ceiling,
     ) -> Result<RelayAnswer, workforce_desk::crew::MachineRefused> {
+        self.relay_within(machine, group, tool, input, (agent, ceiling), Duration::MAX)
+            .await
+    }
+
+    /// [`Self::relay_as`] for the overseer and ceiling `by`, its answer
+    /// waited for no longer than `most`.
+    pub(crate) async fn relay_within(
+        &self,
+        machine: &str,
+        group: &str,
+        tool: &str,
+        input: Value,
+        by: (&str, &super::served::Ceiling),
+        most: Duration,
+    ) -> Result<RelayAnswer, workforce_desk::crew::MachineRefused> {
+        let (agent, ceiling) = by;
         use workforce_desk::crew::MachineRefused;
         let unreached = || {
             MachineRefused::Unreached(format!(
@@ -311,7 +327,7 @@ impl CrewHub {
         if !self.relay.polling() {
             return Err(unreached());
         }
-        let wait = *self.relay_wait.lock();
+        let wait = most.min(*self.relay_wait.lock());
         let call = RelayCall {
             outside: self.desk().turn_read_outside(),
             ..RelayCall::of(machine, group, tool, input, agent, ceiling)
@@ -324,9 +340,13 @@ impl CrewHub {
         }
         match self.relay.send(call, wait).await {
             Ok(answer) => {
-                self.machine_reached
-                    .lock()
-                    .insert(machine.to_string(), std::time::Instant::now());
+                // A refusal may be Desk's native side's own, of a call that
+                // never reached the machine.
+                if answer.status != super::served::ServedStatus::Refused {
+                    self.machine_reached
+                        .lock()
+                        .insert(machine.to_string(), std::time::Instant::now());
+                }
                 Ok(answer)
             }
             // Desk took it: it may have been done there. Not to be sent
@@ -341,7 +361,7 @@ impl CrewHub {
         }
     }
 
-    /// When `machine` last answered a call, of any kind.
+    /// When `machine` last answered a call, of any kind, that wasn't refused.
     pub(crate) fn machine_reached(&self, machine: &str) -> Option<std::time::Instant> {
         self.machine_reached.lock().get(machine).copied()
     }

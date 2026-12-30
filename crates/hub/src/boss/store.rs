@@ -1050,6 +1050,11 @@ pub trait BossStore: Send + Sync {
     /// and looked past, while one a replica gives the person now is left to
     /// it; each notice of its not done that `told` words for its main
     /// recorded there, oldest first, each watch's end as well as it ended,
+    /// and the person's words among them an ask of main's unless they have
+    /// one, so they are owed until they are answered: one dropped, or
+    /// closed by what answered them or by another that had it, is told main
+    /// no more, and one it marked done any other way is opened again,
+    /// unreplied;
     /// what it holds handed back to main with the sessions on it, and every
     /// notice of its not done left done with `note`. The helper as it is now
     /// and whether main was told or asked anything, or `None` when it was
@@ -1099,7 +1104,9 @@ pub trait BossStore: Send + Sync {
     /// looked past, while one a replica gives the person now is left to it,
     /// and the child retired again once that claim lapses; each notice of
     /// its not done that `told` words for main recorded there, oldest
-    /// first, from the phone it came from, and left done with `note`; and,
+    /// first, from the phone it came from, the person's words an ask of
+    /// main's unless they have one, as [`BossStore::end_helper`] tells
+    /// them, and left done with `note`; and,
     /// retired for the first time, not archived already, with a Slack
     /// thread, owed [`CLOSING_LINE`]. What came back open from a child the
     /// person stopped ([`Conversation::stopped_by_person`]) is left waiting
@@ -1387,7 +1394,8 @@ pub trait BossStore: Send + Sync {
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
     /// An item under another is acted on by whoever acts on its parent;
-    /// one under none by the child it says, or its conversation.
+    /// one under none by the child it says, or its conversation, which has
+    /// it too when that child is a helper that ended.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another

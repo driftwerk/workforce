@@ -309,6 +309,48 @@ pub struct FullGrant {
     pub group: Option<String>,
 }
 
+/// What keeps a boss relayed from its home from acting fully, when nothing
+/// but its home's word does ([`FullJudge::held_back`]). The person has
+/// nothing to answer in either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeldBack {
+    /// Its home was heard, and its word is being settled.
+    Settling,
+    /// Its home hasn't been heard from in time.
+    LinkDown,
+    /// Its home is heard, but the two computers' clocks are too far apart to
+    /// tell how old what it says is.
+    ClocksApart,
+}
+
+impl HeldBack {
+    /// What the session is told of a call that didn't run for it.
+    pub fn why(self) -> String {
+        let what = match self {
+            // Trying again changes nothing until the clocks agree.
+            Self::ClocksApart => {
+                return "Not run: the clocks of this machine and of the computer its boss runs on \
+                        are too far apart, so Desk couldn't check this call with it. Nobody \
+                        refused it. It will be refused the same way until both computers set \
+                        their time automatically: say so, and go on with other work."
+                    .into()
+            }
+            Self::LinkDown => {
+                "the link to the computer its boss runs on is down or slow, so Desk couldn't \
+                 check this call with it"
+            }
+            Self::Settling => {
+                "Desk is still settling with the computer its boss runs on whether Act fully is \
+                 on, so it couldn't check this call yet"
+            }
+        };
+        format!(
+            "Not run: {what}. Nobody refused it, and there is nothing for the person to answer. \
+             Wait about 30 seconds, then try the same call again."
+        )
+    }
+}
+
 /// The hub's judge of where a boss acts fully, asked each time and never
 /// kept: a boss served from a grant (`<hub>/<agent>`) by its grant here as
 /// it is then, so a grant turned down holds at the next thing asked; the
@@ -320,6 +362,13 @@ pub trait FullJudge: Send + Sync {
     fn full_of(&self, boss: &str) -> Option<FullGrant>;
     /// Whether a live grant serving `boss` holds session `session` now.
     fn holds(&self, boss: &str, session: uuid::Uuid) -> bool;
+    /// Why `boss`, relayed from its home, doesn't act fully on `session`
+    /// now, when all that is missing is its home's word that it does: none
+    /// when anything else stands in the way (the person turned Act fully
+    /// off, its budget is spent, its grant isn't at it).
+    fn held_back(&self, _boss: &str, _session: uuid::Uuid) -> Option<HeldBack> {
+        None
+    }
     /// Whether the hub's own boss `boss` is unbound by its settings now:
     /// one lowered, or whose budget is spent, since the hub last said
     /// ([`crate::Desk::set_full`]) no longer is. True when it can't say,
