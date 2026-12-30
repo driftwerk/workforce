@@ -712,7 +712,12 @@ pub(super) mod tests {
                 assert!(engine.preflight_for(&ctx, Some("opus")).is_ok());
                 for held in [Some("fable"), None] {
                     let refused = engine.preflight_for(&ctx, held).unwrap_err();
-                    assert!(refused.reason.contains("Fable"), "{}", refused.reason);
+                    assert_eq!(
+                        refused.trigger,
+                        workforce_common::settings::FallbackTrigger::RateLimited,
+                        "{}",
+                        refused.reason
+                    );
                 }
             }
         })
