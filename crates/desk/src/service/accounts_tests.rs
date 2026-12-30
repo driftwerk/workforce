@@ -5664,33 +5664,286 @@ async fn restart_refused(d: &Desk, id: Uuid) -> String {
     why
 }
 
-/// A session on the sign-in this computer had before, and one on the present
-/// one, both held: a yes for the first is to the sign-in it runs on alone.
+/// What the view of session `id` says keeps a yes from being enough.
+fn restart_for(d: &Desk, id: Uuid) -> Option<crate::model::RestartFor> {
+    d.view(id).unwrap().model_held?.restart_for
+}
+
+/// Why the person's yes for session `id` on `on` isn't taken, as the app
+/// shows it: it isn't told to ask for one.
+async fn yes_refused(d: &Desk, id: Uuid, on: Option<Uuid>) -> String {
+    let pid = d.attach(id).unwrap().pid();
+    let kept = d.0.state.lock().kept_at_limit.clone();
+    let DeskError::Conflict(why) = says_yes(d, id, on).await.unwrap_err() else {
+        panic!("the app would ask for the same yes again");
+    };
+    assert_eq!(d.0.state.lock().kept_at_limit, kept, "as it was");
+    assert_eq!(d.attach(id).unwrap().pid(), pid, "nothing was stopped");
+    why
+}
+
+/// A session on the sign-in this computer had before: which of the two a turn
+/// would use isn't known, so words that aren't the person's wait while either
+/// is held. A yes covers the one it runs on; a restart puts it on the other.
 #[tokio::test]
-async fn a_yes_is_to_the_sign_in_its_session_runs_on_and_ends_no_other_hold() {
+async fn words_wait_while_either_the_earlier_or_the_present_sign_in_is_held() {
+    use crate::model::RestartFor;
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (d, a) = held_on_own(pool, dir.path()).await;
-        cli_signs_in_as(&d, dir.path(), "star").await;
-        let b = own_on_fable(&d, dir.path()).await;
-        own_held(&d, &star());
-        // Not stopped itself, so the yes starts nothing again.
+        // Not stopped itself, so a yes starts nothing again.
         d.0.state.lock().turn_failures.remove(&a);
-        assert!(boss_refused(&d, a).is_some() && boss_refused(&d, b).is_some());
-
-        says_yes(&d, a, None).await.unwrap();
-        let key = d.0.state.lock().live[&a].own_key.clone();
-        assert_eq!(key, Some(gmail().key), "still on the earlier one");
-        assert_eq!(boss_refused(&d, a), None);
-        assert!(boss_refused(&d, b).is_some());
-        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 1));
-        // Started again it would run on the present one, held too.
-        let why = restart_refused(&d, a).await;
-        assert!(why.contains("sign-in is held for Fable"), "{why}");
-
-        // A refusal there spends it.
-        stops_on_fable(&d, a).await;
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        // Only the earlier one: a yes is enough, and ends no hold.
         assert!(boss_refused(&d, a).is_some());
+        assert_eq!(restart_for(&d, a), None);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(boss_refused(&d, a), None);
+        assert_eq!(own_bars(&d, &gmail()), 1);
+
+        // Both: that yes doesn't cover the present one, nor does another.
+        own_held(&d, &star());
+        let why = boss_refused(&d, a).unwrap();
+        assert!(
+            why.starts_with("This computer's sign-in is held for Fable"),
+            "{why}"
+        );
+        assert_eq!(restart_for(&d, a), Some(RestartFor::OtherSignIn));
+        assert!(d.held_model_refuses(a, Some(&By::you())).is_ok());
+        let why = yes_refused(&d, a, None).await;
+        for says in [
+            "a yes for one isn't enough",
+            "Restart the session: it then runs on the present sign-in",
+            "a turn in progress is stopped",
+            "messages that wait for it may go in soon after",
+            "It will start on the model fable.",
+        ] {
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        assert!(!why.contains("may be better"), "{why}");
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 1));
+
+        // Only the present one: a restart takes it there.
+        d.0.state.lock().own_standing.remove(&gmail().key);
+        assert!(boss_refused(&d, a).is_some());
+        let why = yes_refused(&d, a, None).await;
+        assert!(
+            why.contains("moving it to another login may be better"),
+            "{why}"
+        );
+        // Known to be on another model now, whatever it would start on.
+        d.model_heard(a, crate::transcript::LastModel::On("opus"));
+        assert_eq!(boss_refused(&d, a), None);
+        d.model_heard(a, crate::transcript::LastModel::On("fable"));
+
+        d.restart(a, None, By::you()).await.unwrap();
+        started(dir.path(), a, 1).await;
+        assert!(boss_refused(&d, a).is_some());
+        assert_eq!(restart_for(&d, a), None);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(boss_refused(&d, a), None, "one yes is enough");
+        let said = |r| serde_json::to_value(r).unwrap();
+        assert_eq!(said(RestartFor::OtherSignIn), "other_sign_in");
+        assert_eq!(said(RestartFor::SignInUnread), "sign_in_unread");
+    })
+    .await;
+}
+
+/// Claude Code never says who this computer is signed in as: after a restart
+/// one yes, to whoever that is, is enough for as long as it doesn't.
+#[tokio::test]
+async fn a_restart_and_one_yes_are_enough_where_the_sign_in_can_never_be_read() {
+    use crate::model::{Origin, RestartFor};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, a) = held_on_own(pool, dir.path()).await;
+        d.0.state.lock().turn_failures.remove(&a);
+        cli_signs_in_as(&d, dir.path(), "garbled").await;
+        assert_eq!(restart_for(&d, a), Some(RestartFor::SignInUnread));
+        let why = yes_refused(&d, a, None).await;
+        for says in [
+            "Claude Code doesn't say who this computer is signed in as",
+            "you can then say yes for whoever this computer is signed in as",
+        ] {
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        // Desk can't restart one in a terminal of its own.
+        d.change(a, |r, _| r.origin = Origin::External);
+        assert!(d.view(a).unwrap().model_held.is_some());
+        assert_eq!(restart_for(&d, a), None);
+        d.change(a, |r, _| r.origin = Origin::Desk);
+
+        d.restart(a, None, By::you()).await.unwrap();
+        started(dir.path(), a, 1).await;
+        d.change(a, |r, _| r.state = SessionState::Idle);
+        assert!(boss_refused(&d, a).is_some());
+        assert_eq!(restart_for(&d, a), None);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(own_bars(&d, &gmail()), 1);
+        let boss = || By::manager("desk", "Desk", "");
+        for _ in 0..2 {
+            cli_signs_in_as(&d, dir.path(), "garbled").await;
+            assert_eq!(boss_refused(&d, a), None);
+        }
+        d.prompt_for(a, "carry on", boss()).await.unwrap();
+    })
+    .await;
+}
+
+/// A message of a boss's for session `id`, sent.
+async fn boss_tells(d: &Desk, id: Uuid, text: &str) -> crate::line::LineMessage {
+    let tell = crate::line::Send::Tell {
+        to: crate::line::Target::Session(id),
+        text: text.into(),
+        when: crate::line::When::Queue,
+    };
+    let boss = By::manager("desk", "Desk", "It should go on.");
+    d.line_send(super::line::Sender::Overseer(boss), tell)
+        .await
+        .unwrap()
+}
+
+/// Whether message `m` waits still, as it is kept.
+async fn still_waits(d: &Desk, m: &crate::line::LineMessage) -> bool {
+    d.0.store.line_message(m.id).await.unwrap().unwrap().waits()
+}
+
+/// Until message `m` has gone in.
+async fn goes_in(d: &Desk, m: &crate::line::LineMessage) {
+    for _ in 0..400 {
+        if !still_waits(d, m).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never went in: {:?}", m.text);
+}
+
+/// Someone else signed in in a terminal, which no one told Desk of, on a login
+/// held for the session's model: that is read just before a boss's words go
+/// in, or start a session.
+#[tokio::test]
+async fn a_sign_in_made_in_a_terminal_is_read_before_a_bosss_words_go_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        let a = own_on_fable(&d, dir.path()).await;
+        own_held(&d, &star());
+        let boss = || By::manager("desk", "Desk", "");
+        let unseen = async |who: &str| {
+            std::fs::write(dir.path().join("signed-out"), who).unwrap();
+            // As if the last read were long ago.
+            *d.0.engine_reads[&Engine::Claude].lock().await = None;
+        };
+        assert_eq!(boss_refused(&d, a), None);
+        unseen("star").await;
+        let sent = boss_tells(&d, a, "Go on 1.").await;
+        d.line_pump(a).await;
+        until(|| (Desk::own_key(&d.0.state.lock()) == star().key).then_some(())).await;
+        assert!(boss_refused(&d, a).is_some());
+        d.line_pump(a).await;
+        assert!(still_waits(&d, &sent).await);
+        let view = d.view(a).unwrap();
+        assert_eq!(
+            d.line_gate(&view, &sent),
+            Some(crate::line::Wait::HeldModel)
+        );
+
+        // Seen signed in as the first again, it goes in, once.
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        goes_in(&d, &sent).await;
+        d.line_pump(a).await;
+        until(|| {
+            let shown = d.terminal_text(a, 4000).unwrap();
+            shown.contains("Go on 1.").then_some(())
+        })
+        .await;
+        let shown = d.terminal_text(a, 4000).unwrap();
+        assert_eq!(shown.matches("Go on 1.").count(), 1, "{shown}");
+
+        // Typed by a boss, and a start on that sign-in.
+        unseen("star").await;
+        assert!(d.prompt_for(a, "carry on", boss()).await.is_err());
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        unseen("star").await;
+        let new = NewSession {
+            model: Some("fable".into()),
+            ..session(dir.path(), Some(None))
+        };
+        let refused = d.create(new, Some(boss())).await.unwrap_err().to_string();
+        assert!(refused.contains("is held for Fable"), "{refused}");
+    })
+    .await;
+}
+
+/// A read that hangs keeps back only words that aren't the person's own, in
+/// sessions on this computer's sign-in, and is one for them all. Nothing is
+/// taken off the line before it ends, and each message goes in once.
+#[tokio::test]
+async fn a_read_that_hangs_holds_up_no_other_words_and_is_shared() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        paste(&d, "Work", GOOD, true).await;
+        let [on_work, _] = two_idle(&d, dir.path()).await;
+        let a = own_on_fable(&d, dir.path()).await;
+        let b = own_on_fable(&d, dir.path()).await;
+        let plugin = own_on_fable(&d, dir.path()).await;
+        let person = own_on_fable(&d, dir.path()).await;
+        own_held(&d, &star());
+        *d.0.engine_reads[&Engine::Claude].lock().await = None;
+        let reads = own_reads(dir.path());
+        let waits = dir.path().join("own-waits");
+        std::fs::write(&waits, "").unwrap();
+
+        let mut sent = Vec::new();
+        for (id, text) in [(a, "Go on 1."), (b, "Go on 2.")] {
+            sent.push((id, text, boss_tells(&d, id, text).await));
+        }
+        let handed = boss_tells(&d, plugin, "Go on 3.").await;
+        let theirs = boss_tells(&d, person, "Go on 4.").await;
+        until(|| (own_reads(dir.path()) > reads).then_some(())).await;
+        // Neither the person's own words nor another login's wait on it.
+        let own = d
+            .line_post(person, "Tag it.".into(), crate::line::When::Queue)
+            .await
+            .unwrap();
+        goes_in(&d, &own).await;
+        let work = boss_tells(&d, on_work, "Go on 5.").await;
+        goes_in(&d, &work).await;
+        // Looked at again and again meanwhile.
+        for _ in 0..3 {
+            for id in [a, b] {
+                d.line_pump(id).await;
+            }
+        }
+        let next = d.line_next(plugin, Duration::from_millis(300)).await;
+        assert!(next.is_none(), "{next:?}");
+        for m in [&sent[0].2, &sent[1].2, &handed, &theirs] {
+            // As the next start of the hub would find it.
+            let kept = d.0.store.line_message(m.id).await.unwrap().unwrap();
+            assert_eq!(kept.delivery, crate::line::Delivery::Queued);
+        }
+        assert_eq!(own_reads(dir.path()), reads + 1);
+
+        std::fs::remove_file(&waits).unwrap();
+        for (id, text, m) in &sent {
+            goes_in(&d, m).await;
+            d.line_pump(*id).await;
+            until(|| {
+                let shown = d.terminal_text(*id, 4000).unwrap();
+                shown.contains(text).then_some(())
+            })
+            .await;
+            let shown = d.terminal_text(*id, 4000).unwrap();
+            assert_eq!(shown.matches(text).count(), 1, "{shown}");
+        }
+        let next = d.line_next(plugin, Duration::from_secs(5)).await;
+        assert!(next.is_some());
+        let again = d.line_next(plugin, Duration::from_millis(300)).await;
+        assert!(again.is_none(), "{again:?}");
     })
     .await;
 }
@@ -5709,11 +5962,7 @@ async fn going_on_after_a_stop_on_an_earlier_sign_in_takes_a_yes_to_the_present_
         let DeskError::Conflict(why) = refused else {
             panic!("the app would ask for the same yes again: {refused}");
         };
-        assert!(
-            why.starts_with("This computer's sign-in is held for Fable until ")
-                && why.contains("Restart the session first"),
-            "{why}"
-        );
+        assert!(why.contains("Restart the session: "), "{why}");
         assert_eq!(d.attach(a).unwrap().pid(), pid, "nothing was stopped");
         assert_eq!(own_bars(&d, &star()), 1);
 
@@ -5745,17 +5994,16 @@ async fn a_yes_is_set_aside_while_the_sign_in_cant_be_read_and_never_counts_for_
         // Read again as the same person.
         cli_signs_in_as(&d, dir.path(), "gmail").await;
         assert!(boss_refused(&d, a).is_none() && starts());
-        // Not read: it still runs on that one, but a start may be on another.
+        // Not read: a turn there, or a start, may be on another.
         cli_signs_in_as(&d, dir.path(), "garbled").await;
-        assert!(boss_refused(&d, a).is_none() && !starts());
+        assert!(boss_refused(&d, a).is_some() && !starts());
         let why = restart_refused(&d, a).await;
         assert!(why.contains("held for Fable"), "{why}");
         d.0.state
             .lock()
             .turn_failures
             .insert(a, crate::limit::TurnFailure::Limit(fable_stop(None)));
-        let why = says_yes(&d, a, None).await.unwrap_err().to_string();
-        assert!(why.contains("Desk can't tell whether"), "{why}");
+        yes_refused(&d, a, None).await;
         d.0.state.lock().turn_failures.remove(&a);
         cli_signs_in_as(&d, dir.path(), "gmail").await;
         assert!(boss_refused(&d, a).is_none() && starts());
@@ -5777,6 +6025,12 @@ async fn a_yes_is_set_aside_while_the_sign_in_cant_be_read_and_never_counts_for_
             cli_signs_in_as(&d, dir.path(), who).await;
             assert!(boss_refused(&d, b).is_some(), "{who}");
         }
+        // Stopped, and asked to go on without a yes, by an app of before.
+        let stopped = crate::limit::TurnFailure::Limit(fable_stop(None));
+        d.0.state.lock().turn_failures.insert(a, stopped);
+        let goes_on = d.switch_account(a, None, Some(By::you())).await;
+        let why = goes_on.unwrap_err().to_string();
+        assert!(why.contains("Desk can't tell whether"), "{why}");
     })
     .await;
 }
@@ -5797,7 +6051,8 @@ async fn a_sign_in_made_in_a_terminal_is_read_before_a_start_goes_by_a_yes() {
         let why = restart_refused(&d, a).await;
         assert!(why.contains("held for Fable"), "{why}");
         assert_eq!(Desk::own_key(&d.0.state.lock()), star().key);
-        assert_eq!(boss_refused(&d, a), None, "it runs on the one before");
+        // It runs on the one before, which the yes covers: not this one.
+        assert!(boss_refused(&d, a).is_some());
     })
     .await;
 }
@@ -5895,6 +6150,15 @@ async fn a_yes_on_an_account_goes_by_what_the_session_runs_on() {
             cli_signs_in_as(&d, dir.path(), who).await;
             assert_eq!(boss_refused(&d, stays), None, "{who}");
         }
+        // The present sign-in is held too: that is asked of the one signed in
+        // inside, which a restart puts back on its account.
+        own_held(&d, &gmail());
+        assert!(boss_refused(&d, inside).is_some());
+        let other = crate::model::RestartFor::OtherSignIn;
+        assert_eq!(restart_for(&d, inside), Some(other));
+        let why = yes_refused(&d, inside, Some(work)).await;
+        assert!(why.contains("it then runs on Work again"), "{why}");
+        assert_eq!(boss_refused(&d, stays), None);
     })
     .await;
 }
