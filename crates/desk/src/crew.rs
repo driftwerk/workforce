@@ -1684,12 +1684,12 @@ fn either_or(question: &str) -> Option<Vec<String>> {
     (fine(&a) && fine(&b) && a != b).then(|| vec![a, b])
 }
 
-/// Whether a reply says the work stopped on a usage or rate limit. The
-/// last resort: a Claude Code session's limit is read from its
-/// `StopFailure` and transcript ([`crate::limit`]) first.
-pub fn hit_limit(reply: &str) -> bool {
-    let r = reply.to_lowercase();
-    crate::limit::says_plan_limit(reply)
+/// Whether the failure a turn ended on, as `failed` says it, is a usage
+/// limit. Asked of a failure alone, never of a reply, which may quote any
+/// service's limit.
+fn hit_limit(failed: &str) -> bool {
+    let r = failed.to_lowercase();
+    crate::limit::says_plan_limit(failed)
         || [
             "usage limit",
             "limit reached",
@@ -1704,12 +1704,13 @@ pub fn hit_limit(reply: &str) -> bool {
 pub const ANSWER_CHARS: usize = 120;
 
 /// What a turn's answer (or, as `Err`, its failure) means: how it ended,
-/// its first line, and the question it leaves the person.
+/// its first line, and the question it leaves the person. An answer never
+/// says its turn stopped on a limit, whatever its words: only a failure does.
 pub fn outcome_of(answer: Result<&str, &str>) -> (Outcome, Option<String>, Option<ItemQuestion>) {
     let (Ok(text) | Err(text)) = answer;
     let line = Some(one_line(text, ANSWER_CHARS)).filter(|l| !l.is_empty());
     match answer {
-        _ if hit_limit(text) => (Outcome::Limit, line, None),
+        Err(failed) if hit_limit(failed) => (Outcome::Limit, line, None),
         Ok(reply) => match question_in(reply) {
             Some(q) => {
                 let options = options_in(reply, &q);
@@ -2026,7 +2027,7 @@ mod tests {
             )
         );
         assert_eq!(
-            outcome_of(Ok("You've hit your usage limit.")).0,
+            outcome_of(Err("You've hit your usage limit.")).0,
             Outcome::Limit
         );
         assert_eq!(
@@ -2044,8 +2045,17 @@ mod tests {
             "You've hit your session limit · resets 9am (Europe/London)",
             "You've hit your 5-hour limit · resets 2:20pm",
         ] {
-            assert_eq!(outcome_of(Ok(said)).0, Outcome::Limit, "{said}");
+            assert_eq!(outcome_of(Err(said)).0, Outcome::Limit, "{said}");
+            // The same words in an answer are only words.
+            assert_eq!(outcome_of(Ok(said)).0, Outcome::Finished, "{said}");
         }
+        assert_eq!(
+            outcome_of(Ok(
+                "The tracker refused it: usage limit exceeded. Try again?"
+            ))
+            .0,
+            Outcome::Asked
+        );
         assert_eq!(
             outcome_of(Err("connection refused")),
             (Outcome::Failed, Some("connection refused".into()), None)

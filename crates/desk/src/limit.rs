@@ -32,7 +32,7 @@ pub struct LimitHit {
     pub window: Option<String>,
     pub resets_at: Option<DateTime<Utc>>,
     /// When Claude Code wrote the refusal, as its transcript line says.
-    /// None when it is heard as it happens (a hook, a reply's words): now.
+    /// None when it is heard as it happens (a hook): now.
     /// A line read again later (a restart, a transcript re-read) keeps its
     /// own time, so it is never taken for a fresh refusal.
     pub at: Option<DateTime<Utc>>,
@@ -348,6 +348,62 @@ mod tests {
             of_stop_failure("overloaded", Some("You've hit your limit")),
             TurnFailure::Failed("overloaded".into())
         );
+    }
+
+    #[test]
+    fn every_wording_of_a_stop_is_one_once_claude_code_marks_it_and_only_then() {
+        let line = |said: &str, marked: bool| {
+            let content = serde_json::json!([{ "type": "text", "text": said }]);
+            match marked {
+                true => serde_json::json!({
+                    "type": "assistant", "isApiErrorMessage": true,
+                    "apiError": "usage_limit_reached", "error": "rate_limit",
+                    "message": { "content": content },
+                }),
+                false => serde_json::json!({
+                    "type": "assistant", "message": { "content": content },
+                }),
+            }
+        };
+        // Whether its failed-turn event is enough; else its transcript's
+        // line, written just after, says it was the plan's.
+        for (said, event) in [
+            // Claude Code from 2.1.312.
+            (
+                "You've hit your 5-hour limit · resets 9am (Europe/London)",
+                true,
+            ),
+            // Before 2.1.312.
+            ("You've hit your session limit · resets 9am", true),
+            // As its transcripts have it: 2.1.310 to 2.1.358, and one
+            // model's in 2.1.337 to 2.1.341.
+            ("You’ve hit your weekly limit · resets Fri 9am", true),
+            ("You've hit your Fable limit · resets Fri 9am", true),
+            ("You've hit your Opus limit · resets Nov 16, 9am", true),
+            ("You've hit your limit", true),
+            // Older wordings this rule already read.
+            ("You have hit your weekly limit", true),
+            ("5-hour limit reached ∙ resets 3pm", true),
+            ("Claude AI usage limit reached|1792137600", true),
+            // Its other notices (`USAGE_LIMIT_OPENINGS` in hub-core).
+            ("You're out of extra usage · resets Dec 1, 12am (UTC)", true),
+            (
+                "You're out of usage credits. Switch to another model to continue.",
+                true,
+            ),
+            (
+                "You've reached your Fable limit. Switch to another model to continue.",
+                false,
+            ),
+            ("Your org is out of usage · contact your admin", false),
+            ("A wording not seen yet", false),
+        ] {
+            let heard = of_stop_failure("rate_limit", Some(said));
+            assert_eq!(heard.limit().is_some(), event, "{said}");
+            let marked = in_transcript_line(&line(said, true)).unwrap();
+            assert!(marked.limit().is_some(), "{said}");
+            assert_eq!(in_transcript_line(&line(said, false)), None, "{said}");
+        }
     }
 
     #[test]
