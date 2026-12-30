@@ -17,7 +17,7 @@ use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
 use crate::given::Giver;
 use crate::line::{LineMessage, Wait};
-use crate::model::{DeskEvent, ModelHeld, SessionRecord, SessionState};
+use crate::model::{DeskEvent, ModelHeld, Origin, RestartFor, SessionRecord, SessionState};
 use crate::runs_on::RunsOn;
 
 /// Where what the person was told of sessions left on a login held for their
@@ -372,9 +372,18 @@ impl Desk {
             true => Self::held_now(st, id, now),
             false => Self::held_at_start(st, id, now),
         }?;
+        let r = st.records.get(&id)?;
+        let own_terminal = r.terminal_id.is_some() || r.origin == Origin::External;
+        let restart_for = Self::other_held(st, id, now)
+            .filter(|_| !own_terminal)
+            .map(|_| match st.own_known {
+                true => RestartFor::OtherSignIn,
+                false => RestartFor::SignInUnread,
+            });
         Some(ModelHeld {
             until: hold.said.then_some(hold.until),
             model: hold.model,
+            restart_for,
         })
     }
 

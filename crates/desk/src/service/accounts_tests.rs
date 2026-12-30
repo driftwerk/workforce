@@ -4996,6 +4996,7 @@ async fn a_sessions_view_says_while_a_message_to_it_may_be_charged() {
             Some(ModelHeld {
                 model: "fable".into(),
                 until,
+                restart_for: None,
             })
         };
         let said = fable(Some(hold.until));
