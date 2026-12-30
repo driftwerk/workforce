@@ -52,11 +52,22 @@ async fn mute(d: &Desk, s: uuid::Uuid, how: MuteFor) {
     d.mute(MuteOf::Session(s), how).await.unwrap();
 }
 
-/// The cards held now, due: as a minute later finds them.
+/// The cards held now, due: as a minute later finds them. One the crew's
+/// own look is posting is left to it, and waited for: put off under it, it
+/// would be posted twice.
 async fn a_minute_on(crew: &Arc<CrewHub>, d: &Desk) {
-    for card in d.store().cards_held("desk").await.unwrap() {
-        let due = chrono::Utc::now() - chrono::Duration::seconds(1);
-        d.store().card_put_off(card.id, due).await.unwrap();
+    let store = d.store();
+    for card in store.cards_held("desk").await.unwrap() {
+        eventually("the card free, or gone", async || {
+            if store.card_take(card.id).await.unwrap() {
+                let due = chrono::Utc::now() - chrono::Duration::seconds(1);
+                store.card_put_off(card.id, due).await.unwrap();
+                return Some(());
+            }
+            let held = store.cards_held("desk").await.unwrap();
+            held.iter().all(|c| c.id != card.id).then_some(())
+        })
+        .await;
     }
     crew.post_due_cards().await;
 }

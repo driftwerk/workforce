@@ -1761,6 +1761,16 @@ impl Desk {
         let Some(answer) = found else {
             return Ok(None);
         };
+        // A boss's "wait" the answer came after isn't read after it: gone
+        // before the question stops being the call's, which holds it back.
+        if answer.kind == LineKind::Answer {
+            match self.0.store.line_withdraw_waits(ask).await {
+                Ok(waits) => waits.iter().for_each(|m| self.line_announce(m)),
+                Err(e) => {
+                    tracing::warn!(%ask, error = %e, "couldn't withdraw a boss's wait on an answered question")
+                }
+            }
+        }
         self.0.state.lock().lines.waiting.remove(&ask);
         if answer.waits() {
             if let Some(taken) = self

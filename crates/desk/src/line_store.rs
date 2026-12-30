@@ -320,6 +320,21 @@ impl DeskStore {
         .await
     }
 
+    /// Withdraws what a boss said in reply to the question `ask` that
+    /// answered nothing and hasn't gone in: its answer is there, so it
+    /// never will.
+    pub async fn line_withdraw_waits(&self, ask: Uuid) -> Result<Vec<LineMessage>> {
+        self.lines_changed(
+            &format!(
+                "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
+                 WHERE in_reply_to = $1 AND sender ->> 'kind' = 'manager' \
+                 AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+            ),
+            &[&ask],
+        )
+        .await
+    }
+
     /// Withdraws what the boss `boss` said to any session that hasn't gone
     /// in: it is held by Desk's breaker, so it never will.
     pub async fn line_withdraw_from_boss(&self, boss: &str) -> Result<Vec<LineMessage>> {

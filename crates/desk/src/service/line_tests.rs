@@ -1186,6 +1186,59 @@ async fn a_bosss_wait_is_refused_where_its_answer_would_be() {
     .await;
 }
 
+/// A boss's "wait" still queued as its answer is taken never goes in: the
+/// session doesn't read "hold" after its answer.
+#[tokio::test]
+async fn a_bosss_wait_is_withdrawn_once_the_answer_is_taken() {
+    use crate::mutes::{MuteFor, MuteOf};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let by = sarah_bosses(&d);
+        d.mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "text": "Archive them?", "wait_seconds": 60}),
+                Some(Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
+        let mut q = row(&d, ask).await;
+        q.to = by.party.clone();
+        q.asked = Some(Asked::Escalated);
+        q.escalation = Some(line::Escalation {
+            why: "Archiving is the person's.".into(),
+            options: vec![],
+            draft: None,
+        });
+        d.0.store.put_line(&q).await.unwrap();
+        // Both between two of the plugin's polls.
+        let boss = || Sender::Overseer(by.clone());
+        let hold = "Hold until the person decides.";
+        let wait = d.line_answer(ask, boss(), hold.into()).await.unwrap();
+        assert_eq!(wait.kind, LineKind::Tell);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Queued);
+        let yes = "Yes, archive them.";
+        let answer = d.line_answer(ask, boss(), yes.into()).await.unwrap();
+        assert_eq!(answer.kind, LineKind::Answer);
+        let got = d
+            .line_await(s.id, ask, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(got["answer"].as_str().unwrap().contains(yes), "{got}");
+        assert_eq!(row(&d, answer.id).await.delivery, Delivery::Delivered);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Withdrawn);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_overseers_answer_counts_against_the_session_that_asked() {
     with_test_pool(build_pool, |pool| async move {

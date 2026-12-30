@@ -940,7 +940,7 @@ fn undelivered(d: Delivery) -> Option<&'static str> {
         }
         Delivery::Refused => Some("the session has gone"),
         Delivery::Withdrawn => Some(
-            "it was withdrawn before it went in: the person runs it now, or took your message back",
+            "it was withdrawn before it went in: the person runs it now or took your message back, or the question it replied to was answered",
         ),
         Delivery::Queued
         | Delivery::Held
