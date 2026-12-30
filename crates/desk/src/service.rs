@@ -1027,6 +1027,11 @@ struct State {
     /// The last `/login` heard of while it wasn't known: what the sign-in the
     /// next read names was held for before then is over.
     own_login_at: Option<DateTime<Utc>>,
+    /// When a sign-in there was last heard of: a read begun before it doesn't
+    /// say who it is now.
+    own_login_heard: Option<std::time::Instant>,
+    /// Whether no read has ended since one was heard of: its readings wait.
+    own_login_unread: bool,
     own_waiting: Vec<(Value, Option<Uuid>, DateTime<Utc>)>,
     /// The last `/login` each session's transcript showed.
     logins_seen: HashMap<Uuid, String>,
@@ -3341,6 +3346,7 @@ impl Desk {
             return;
         }
         let began = std::time::Instant::now();
+        let began_at = Utc::now();
         let read = self.read_engine(engine, &program).await;
         let was_out = self.engine_read(engine) == Some(engine::SignIn::Out);
         let back_in = was_out && matches!(read.sign_in, engine::SignIn::In { .. });
@@ -3349,11 +3355,15 @@ impl Desk {
                 engine::SignIn::Unknown => None,
                 said => Some(said.claude_identity()),
             };
-            self.own_identity_read(own);
+            if !self.own_identity_read_since(own, began) {
+                // From before a sign-in: whoever heard of it reads again.
+                return;
+            }
         }
         self.0.engines.lock().insert(engine, read);
         if engine == Engine::Claude && back_in {
-            self.own_signed_in_again(Utc::now());
+            // What was refused as it was read may be this one's.
+            self.own_signed_in_again(began_at);
         }
         *last = Some(EngineRead {
             began,
@@ -3485,8 +3495,10 @@ impl Desk {
                 Some(id) => Self::raw_running(&st, id),
                 None => Self::raw_of(&st, None),
             };
-            // The CLI's own sign-in, not read yet: held until it is.
-            if matches!(raw, identities::Raw::Own(_)) && !st.own_read {
+            // The CLI's own sign-in, not read yet, or not since a `/login`:
+            // held until it is.
+            let unread = !st.own_read || st.own_login_unread;
+            if matches!(raw, identities::Raw::Own(_)) && unread {
                 if st.own_waiting.len() >= OWN_WAITING_MAX {
                     st.own_waiting.remove(0);
                 }

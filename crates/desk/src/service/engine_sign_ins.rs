@@ -1060,9 +1060,13 @@ impl Desk {
         }
         // Devin's was read already, to say it was done.
         if done && engine != Engine::Devin {
+            let at = chrono::Utc::now();
+            if engine == Engine::Claude {
+                self.own_login_made(at);
+            }
             self.read_engine_now(engine).await;
             if engine == Engine::Claude {
-                self.own_signed_in_again(chrono::Utc::now());
+                self.own_signed_in_again(at);
             }
         }
         let desk = self.clone();

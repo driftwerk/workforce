@@ -185,11 +185,26 @@ impl Desk {
     /// when the read said nothing (it is kept as it was). Its readings held
     /// until now are filed.
     pub(super) fn own_identity_read(&self, own: Option<Option<Identity>>) {
+        self.own_identity_read_since(own, std::time::Instant::now());
+    }
+
+    /// [`Self::own_identity_read`], of a read begun at `began`: false, and
+    /// nothing kept, for one begun before the last sign-in heard of
+    /// ([`Self::login_heard`]), which may say who it was before.
+    pub(super) fn own_identity_read_since(
+        &self,
+        own: Option<Option<Identity>>,
+        began: std::time::Instant,
+    ) -> bool {
         // Read, whatever it said: what was held is filed now, under the
         // identity said, or (it said nothing) under none, as before.
         let (changed, moved, pinned, holds, waiting) = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
+            if st.own_login_heard.is_some_and(|heard| began < heard) {
+                return false;
+            }
+            st.own_login_unread = false;
             let changed = own.as_ref().is_some_and(|o| st.own_identity != *o);
             let was_known = st.own_known;
             // What has run on it so far runs on it as it was until now.
@@ -226,6 +241,40 @@ impl Desk {
                 self.fail_over_soon();
             }
         }
+        true
+    }
+
+    /// The CLI's own sign-in changed at `at`, in session `id` where it was a
+    /// `/login` inside one, and is about to be read: who it is isn't known
+    /// until then, so any hold counts on what isn't known to run on another.
+    /// The other sessions stay on the one there was. Whether session `id` ran
+    /// on an account until now.
+    fn login_heard(st: &mut State, id: Option<Uuid>, at: DateTime<Utc>) -> bool {
+        Self::pin_own_keys(st);
+        let moved = id.is_some_and(|id| Self::signed_in_there(st, id));
+        st.own_known = false;
+        st.own_login_at = st.own_login_at.max(Some(at));
+        st.own_login_heard = Some(std::time::Instant::now());
+        st.own_login_unread = true;
+        // Given for whoever it was: it might be another by now.
+        st.kept_at_limit.retain(|_, yes| yes.of.is_some());
+        moved
+    }
+
+    /// Session `id` was signed in again inside: it runs on the CLI's own
+    /// sign-in, as who isn't read yet. Whether it ran on an account until now.
+    fn signed_in_there(st: &mut State, id: Uuid) -> bool {
+        let on_account = st.records.get(&id).is_some_and(|r| r.account.is_some());
+        let moved = on_account && st.relogged.insert(id);
+        Self::runs_on_own(st, id, None);
+        moved
+    }
+
+    /// The CLI's own sign-in was made anew through Desk at `at`, in no
+    /// session: it is to be read again ([`Self::login_heard`]).
+    pub(super) fn own_login_made(&self, at: DateTime<Utc>) {
+        Self::login_heard(&mut self.0.state.lock(), None, at);
+        self.keep_own_keys();
     }
 
     /// The identity key a session that starts on the CLI's own sign-in now
@@ -881,11 +930,7 @@ impl Desk {
     /// changed and is read again. Kept across a restart of the hub.
     pub(super) async fn signed_in_inside(&self, id: Uuid) {
         let at = Utc::now();
-        let moved = {
-            let mut st = self.0.state.lock();
-            let on_account = st.records.get(&id).is_some_and(|r| r.account.is_some());
-            on_account && st.relogged.insert(id)
-        };
+        let moved = Self::login_heard(&mut self.0.state.lock(), Some(id), at);
         if moved {
             tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
             self.keep_relogged();
@@ -1034,6 +1079,20 @@ impl Desk {
             }
             return;
         }
+        // It runs on that sign-in from here on, whoever it is.
+        let (was_on, moved) = {
+            let mut st = self.0.state.lock();
+            let was_on = Self::running_on(&st, id);
+            let moved = match release {
+                true => Self::signed_in_there(&mut st, id),
+                false => Self::login_heard(&mut st, Some(id), since),
+            };
+            (was_on, moved)
+        };
+        if moved {
+            tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
+            self.keep_relogged();
+        }
         // Which account it signed in to there, as the CLI says now. One
         // found as the hub took it back was before this hub started: the
         // read the hub starts with (or one since) says it.
@@ -1044,13 +1103,10 @@ impl Desk {
             self.read_engine_now(Engine::Claude).await;
             self.own_signed_in_again(since);
         }
-        // Taken back, moved to the sign-in and what waited filed in one go:
-        // nothing it reports in between is filed on the account.
-        let (moved, taken, waiting) = {
+        // Taken back, and what waited filed, in one go.
+        let (taken, waiting) = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
-            let was_on = Self::running_on(st, id);
-            let moved = was_on.is_some() && st.relogged.insert(id);
             let key = Self::own_key_known(st);
             Self::runs_on_own(st, id, key);
             let taken = was_on
@@ -1061,12 +1117,8 @@ impl Desk {
             } else {
                 Vec::new()
             };
-            (moved, taken.map(|t| (was_on, t)), waiting)
+            (taken.map(|t| (was_on, t)), waiting)
         };
-        if moved {
-            tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
-            self.keep_relogged();
-        }
         self.keep_own_keys();
         if let Some((Some(account), t)) = taken {
             tracing::info!(session = %id, %account, forgot = t.taken.is_some(), "a session ran on this computer's sign-in since a /login inside it: what it reported since is no longer its account's");
