@@ -423,8 +423,8 @@ pub trait CodingEngine: Send + Sync {
     /// workspace is touched.
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal>;
 
-    /// [`Self::preflight`] for a round known to ask for `model`: a chain's
-    /// own check, so it moves past a login held for that model alone.
+    /// [`Self::preflight`] for a round known to ask for `model` (`None`: it
+    /// names none): a login held for that model alone doesn't serve it.
     fn preflight_for(&self, ctx: &RoundContext<'_>, _model: Option<&str>) -> Result<(), Refusal> {
         self.preflight(ctx)
     }

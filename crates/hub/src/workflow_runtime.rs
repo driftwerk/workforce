@@ -4950,7 +4950,7 @@ impl WorkflowRuntime {
                     description: &cc_description,
                     resume: crate::mcp_gate::RouteResume::Nowhere,
                 };
-                if let Err(reason) = engine.preflight(&ctx) {
+                if let Err(reason) = engine.preflight_for(&ctx, exec.model.as_deref()) {
                     let msg = format!("Claude Code engine cannot run this step: {reason}");
                     error!(instance_id = %instance_id, step = %exec.step_id, %msg);
                     self.halt(

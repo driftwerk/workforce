@@ -1120,15 +1120,17 @@ impl Tool for CodingFanoutTool {
         // Its payer's own logins only when their own route says so: the
         // call came back through the gated MCP, outside the turn's scope.
         let own_logins = crate::personal_route::own_logins_only(&self.service).await;
+        let model = input.model.as_deref().or(self.profile.model.as_deref());
         let preflight = async {
-            engine.preflight(&RoundContext {
+            let ctx = RoundContext {
                 service: &self.service,
                 identity: identity_id.as_deref(),
                 stand_in: SCHEDULER,
                 ticket_id: None,
                 description: "coding.fanout",
                 resume: crate::mcp_gate::RouteResume::Nowhere,
-            })
+            };
+            engine.preflight_for(&ctx, model)
         };
         if let Err(reason) = crate::agent_turn::personal_if(own_logins, preflight).await {
             return Ok(ToolResult::failure(reason.reason, elapsed()));

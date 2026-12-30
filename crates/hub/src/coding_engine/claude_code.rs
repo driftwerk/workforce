@@ -676,6 +676,50 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn the_early_check_of_a_round_misses_no_hold_on_its_model() {
+        use crate::coding_engine::fallback::{FallbackEngine, Link};
+        use workforce_common::model_limit::{ModelHold, INCLUDED_WINDOW};
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_in(tmp.path(), |_| {}).await;
+        service
+            .vault
+            .as_ref()
+            .unwrap()
+            .set(SubscriptionKind::Claude.vault_key(), &unique("held"))
+            .unwrap();
+        crate::user_config::as_principal(&alice(), async {
+            let login = service.logins.resolve(SubscriptionKind::Claude).unwrap();
+            let now = chrono::Utc::now();
+            crate::subscription::CooldownStore::global().note_model(
+                &login.key,
+                ModelHold {
+                    model: "fable".into(),
+                    window: Some(INCLUDED_WINDOW.into()),
+                    until: now + chrono::Duration::days(3),
+                    said: true,
+                    at: now,
+                    over_at: None,
+                },
+                now,
+            );
+            let ctx = context(&service);
+            let chain = FallbackEngine::new(
+                vec![Link::lead(std::sync::Arc::new(ClaudeCodeEngine))],
+                false,
+            );
+            for engine in [&ClaudeCodeEngine as &dyn CodingEngine, &chain] {
+                assert!(engine.preflight(&ctx).is_ok(), "no model asked about");
+                assert!(engine.preflight_for(&ctx, Some("opus")).is_ok());
+                for held in [Some("fable"), None] {
+                    let refused = engine.preflight_for(&ctx, held).unwrap_err();
+                    assert!(refused.reason.contains("Fable"), "{}", refused.reason);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn coding_round_without_login_gets_connect_notice() {
         let tmp = tempfile::tempdir().unwrap();
         let service = service_in(tmp.path(), |_| {}).await;

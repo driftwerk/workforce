@@ -697,6 +697,11 @@ impl CodingSessionTool {
         }
     }
 
+    /// The model a round runs on: the call's, else the profile's.
+    fn model_of(input: &Input, profile: &DriverProfile) -> Option<String> {
+        input.model.clone().or_else(|| profile.model.clone())
+    }
+
     /// One round of the driver's session: the profile and the call say how it
     /// runs, the sandbox's setup shapes what it is told.
     fn build_round(
@@ -713,7 +718,7 @@ impl CodingSessionTool {
             task: input.message.clone(),
             max_turns: Some(profile.budget.max_turns),
             timeout: profile.budget.wall_clock,
-            model: input.model.clone().or_else(|| profile.model.clone()),
+            model: Self::model_of(input, profile),
             effort: input.effort.clone().or_else(|| profile.effort.clone()),
             tools: CODING_BASE_TOOLS.iter().map(|s| s.to_string()).collect(),
             system_prompt: Some(driver_append_prompt(
@@ -1236,7 +1241,8 @@ impl Tool for CodingSessionTool {
         // Its payer's own logins only when their own route says so: the
         // call came back through the gated MCP, outside the turn's scope.
         let own = crate::personal_route::own_logins_only(&self.service).await;
-        let preflight = async { self.engine_of(&plan).preflight(&ctx) };
+        let model = Self::model_of(&input, &self.profile);
+        let preflight = async { self.engine_of(&plan).preflight_for(&ctx, model.as_deref()) };
         if let Err(refusal) = crate::agent_turn::personal_if(own, preflight).await {
             return Ok(ToolResult::failure(refusal.reason, elapsed()));
         }
