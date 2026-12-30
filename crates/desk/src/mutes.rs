@@ -38,6 +38,10 @@ const NIGHT_ENDS: NaiveTime = match NaiveTime::from_hms_opt(4, 0, 0) {
     None => NaiveTime::MIN,
 };
 
+/// How long after it ended an earlier mute is still remembered, as of the
+/// next change.
+const REMEMBERED: Duration = Duration::days(7);
+
 /// How long a mute is for, or that it is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,23 +160,46 @@ pub struct MutesNow {
 
 /// One mute as it is kept: on since `from`, until `until` or until it is
 /// turned off; or off since `at`, when what it was on since is `from`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Kept {
     on: bool,
     from: DateTime<Utc>,
     /// When the person last set it.
     at: DateTime<Utc>,
     until: Option<DateTime<Utc>>,
+    /// The earlier times it was on, each from when until when: what came
+    /// in them was held back too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+/// Whether `t` is from `from` on and before `end`, when there is one.
+fn within(from: DateTime<Utc>, end: Option<DateTime<Utc>>, t: DateTime<Utc>) -> bool {
+    from <= t && end.is_none_or(|end| t < end)
 }
 
 impl Kept {
-    /// Whether it held at `t`.
-    fn held(&self, t: DateTime<Utc>) -> bool {
-        let end = match self.on {
+    /// When it ended, or will by itself.
+    fn end(&self) -> Option<DateTime<Utc>> {
+        match self.on {
             true => self.until,
             false => Some(self.at),
-        };
-        self.from <= t && end.is_none_or(|end| t < end)
+        }
+    }
+
+    /// Whether it held at `t`, the times before it aside.
+    fn held(&self, t: DateTime<Utc>) -> bool {
+        within(self.from, self.end(), t)
+    }
+
+    /// When it was on at `t`, now or before: since when.
+    fn on_since(&self, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.before
+            .iter()
+            .map(|(from, end)| (*from, Some(*end)))
+            .chain([(self.from, self.end())])
+            .find(|(from, end)| within(*from, *end, t))
+            .map(|(from, _)| from)
     }
 }
 
@@ -212,9 +239,8 @@ impl Mutes {
         Ok(())
     }
 
-    /// The project's mute over the session `id` in `cwd`, unless the
-    /// person set the session's own since they set the project's.
-    fn over(&self, id: Uuid, cwd: &str) -> Option<Kept> {
+    /// The mute of the project `cwd` belongs to.
+    fn project_of(&self, cwd: &str) -> Option<&Kept> {
         if self.projects.is_empty() {
             return None;
         }
@@ -224,24 +250,27 @@ impl Mutes {
             .entry(cwd.to_string())
             .or_insert_with(|| project_key(cwd))
             .clone();
-        self.projects
-            .get(&project)
-            .filter(|p| {
-                self.sessions
-                    .get(&id)
-                    .is_none_or(|own| own.on || own.at < p.at)
-            })
-            .copied()
+        self.projects.get(&project)
+    }
+
+    /// The project's mute over the session `id` in `cwd`, unless the
+    /// person set the session's own since they set the project's.
+    fn over(&self, id: Uuid, cwd: &str) -> Option<&Kept> {
+        self.project_of(cwd).filter(|p| {
+            self.sessions
+                .get(&id)
+                .is_none_or(|own| own.on || own.at < p.at)
+        })
     }
 
     /// Whether the session `id` in `cwd` is muted at `now`, by the mute
     /// that holds it longest.
     pub fn of(&self, id: Uuid, cwd: &str, now: DateTime<Utc>) -> Option<Muted> {
-        let muted = |k: Option<Kept>, by| {
+        let muted = |k: Option<&Kept>, by| {
             k.filter(|k| k.on && k.held(now))
                 .map(|k| Muted { until: k.until, by })
         };
-        let own = muted(self.sessions.get(&id).copied(), MutedBy::Session);
+        let own = muted(self.sessions.get(&id), MutedBy::Session);
         let project = muted(self.over(id, cwd), MutedBy::Project);
         match (own, project) {
             (Some(own), Some(project)) => Some(
@@ -258,10 +287,16 @@ impl Mutes {
     }
 
     /// Whether what came of the session `id` in `cwd` at `t` was held back
-    /// by a mute, one that is over since or not.
+    /// by a mute, one that is over since or not: its own, or its project's
+    /// unless it was turned back on out of that by then.
     pub fn hushed(&self, id: Uuid, cwd: &str, t: DateTime<Utc>) -> bool {
-        self.sessions.get(&id).is_some_and(|k| k.held(t))
-            || self.over(id, cwd).is_some_and(|k| k.held(t))
+        let own = self.sessions.get(&id);
+        let back = own.filter(|k| !k.on).map(|k| k.at);
+        own.is_some_and(|k| k.on_since(t).is_some())
+            || self
+                .project_of(cwd)
+                .and_then(|p| p.on_since(t))
+                .is_some_and(|from| !back.is_some_and(|back| from <= back && back <= t))
     }
 
     /// Everything muted at `now`, each session named by `name`; one it
@@ -304,16 +339,24 @@ impl Mutes {
         now: DateTime<Utc>,
         tz: &Tz,
     ) -> Result<Change, String> {
-        let held = [self.sessions.get(&id).copied(), self.over(id, cwd)]
+        let own = self.sessions.get(&id);
+        let held = [own, self.over(id, cwd)]
             .into_iter()
             .flatten()
             .filter(|k| k.held(now))
             .map(|k| k.from)
             .min();
-        Ok((format!("{SESSION}{id}"), kept(held, how, now, tz)?))
+        let mut next = kept(own, held, how, now, tz)?;
+        // Off already: it was turned back on when it first was, not now.
+        if let Some(own) = own.filter(|k| how == MuteFor::Off && held.is_none() && !k.on) {
+            next = own.clone();
+        }
+        Ok((format!("{SESSION}{id}"), setting(&next)?))
     }
 
-    /// The setting that mutes `project` for `how` from `now`.
+    /// The setting that mutes `project` for `how` from `now`. Muted anew
+    /// while it is, that is a time of its own: a session turned back on out
+    /// of the one before is muted again by it.
     pub(crate) fn project(
         &self,
         project: &str,
@@ -321,29 +364,46 @@ impl Mutes {
         now: DateTime<Utc>,
         tz: &Tz,
     ) -> Result<Change, String> {
-        let held = self
-            .projects
-            .get(project)
-            .filter(|k| k.held(now))
+        let old = self.projects.get(project);
+        let held = old
+            .filter(|k| how == MuteFor::Off && k.held(now))
             .map(|k| k.from);
-        Ok((format!("{PROJECT}{project}"), kept(held, how, now, tz)?))
+        let next = kept(old, held, how, now, tz)?;
+        Ok((format!("{PROJECT}{project}"), setting(&next)?))
     }
 }
 
-/// A mute as it is kept once set to `how` at `now`, on since `held` when it
-/// was on already.
+/// The mute `old` as it is kept once set to `how` at `now`, on since `held`
+/// when that goes on; else the time it was on is over by `now`, and is
+/// remembered.
 fn kept(
+    old: Option<&Kept>,
     held: Option<DateTime<Utc>>,
     how: MuteFor,
     now: DateTime<Utc>,
     tz: &Tz,
-) -> Result<Value, String> {
-    let kept = Kept {
+) -> Result<Kept, String> {
+    let mut before = Vec::new();
+    if let Some(old) = old {
+        before.extend(old.before.iter().copied());
+        let ended = old
+            .end()
+            .filter(|end| *end <= now)
+            .or(held.is_none().then_some(now));
+        before.extend(ended.map(|end| (old.from, end)));
+    }
+    before.retain(|(from, end)| from < end && now - *end <= REMEMBERED);
+    Ok(Kept {
         on: how != MuteFor::Off,
         from: held.unwrap_or(now),
         at: now,
         until: how.until(now, tz)?,
-    };
+        before,
+    })
+}
+
+/// `kept` as the person's settings hold it.
+fn setting(kept: &Kept) -> Result<Value, String> {
     serde_json::to_value(kept).map_err(|e| e.to_string())
 }
 
@@ -497,6 +557,106 @@ mod tests {
         set(&mut m, change);
         assert!(m.hushed(other, "/w/a", later(5)));
         assert!(!m.hushed(other, "/w/a", later(31)));
+    }
+
+    /// Whether what came of `id` in `/w/a` so many minutes after [`NOW`]
+    /// was held back.
+    fn hushed_at(m: &Mutes, id: Uuid, minutes: i64) -> bool {
+        m.hushed(id, "/w/a", at(NOW) + Duration::minutes(minutes))
+    }
+
+    /// Sets session `id`'s own mute to `how`, so many minutes after [`NOW`].
+    fn own(m: &mut Mutes, id: Uuid, how: MuteFor, minutes: i64) {
+        let change = m_session(m, id, how, at(NOW) + Duration::minutes(minutes));
+        set(m, change);
+    }
+
+    /// Sets the mute of the project `/w/a`, as [`own`] does a session's.
+    fn whole(m: &mut Mutes, how: MuteFor, minutes: i64) {
+        let change = m.project("/w/a", how, at(NOW) + Duration::minutes(minutes), &TZ);
+        set(m, change);
+    }
+
+    #[test]
+    fn a_mute_that_ended_by_itself_is_remembered_once_muted_again() {
+        let id = Uuid::new_v4();
+        let mut m = Mutes::default();
+        own(&mut m, id, MuteFor::Hour, 0);
+        own(&mut m, id, MuteFor::Hour, 120);
+        for (minutes, was) in [(30, true), (60, false), (90, false), (150, true), (180, false)] {
+            assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
+        }
+        // Nor is it muted by what is remembered.
+        let later = at(NOW) + Duration::minutes(200);
+        assert_eq!(m.of(id, "/w/a", later), None);
+    }
+
+    #[test]
+    fn a_mute_turned_off_by_hand_is_remembered_once_muted_again() {
+        let id = Uuid::new_v4();
+        let mut m = Mutes::default();
+        own(&mut m, id, MuteFor::Always, 5);
+        own(&mut m, id, MuteFor::Off, 30);
+        own(&mut m, id, MuteFor::Always, 35);
+        own(&mut m, id, MuteFor::Off, 50);
+        for (minutes, was) in [(4, false), (20, true), (32, false), (40, true), (55, false)] {
+            assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
+        }
+    }
+
+    #[test]
+    fn a_projects_mute_is_remembered_once_a_session_of_it_was_muted_on_its_own() {
+        let id = Uuid::new_v4();
+        let mut m = Mutes::default();
+        whole(&mut m, MuteFor::Hour, 0);
+        own(&mut m, id, MuteFor::Always, 90);
+        own(&mut m, id, MuteFor::Off, 105);
+        for (minutes, was) in [(30, true), (70, false), (100, true), (110, false)] {
+            assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
+        }
+    }
+
+    #[test]
+    fn a_session_turned_back_on_in_a_muted_project_is_heard_until_that_is_muted_again() {
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut m = Mutes::default();
+        whole(&mut m, MuteFor::Always, 0);
+        own(&mut m, id, MuteFor::Off, 10);
+        // Off already: nothing moves.
+        own(&mut m, id, MuteFor::Off, 15);
+        whole(&mut m, MuteFor::Always, 20);
+        whole(&mut m, MuteFor::Off, 30);
+        whole(&mut m, MuteFor::Hour, 40);
+        for (minutes, was) in [(5, true), (12, false), (25, true), (35, false), (45, true)] {
+            assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
+        }
+        assert!(hushed_at(&m, other, 12), "one never turned back on");
+    }
+
+    #[test]
+    fn a_mute_saved_with_no_earlier_ones_still_reads() {
+        let id = Uuid::new_v4();
+        let saved = serde_json::json!({
+            "on": true, "from": NOW, "at": NOW, "until": "2026-03-02T11:00:00Z",
+        });
+        let mut m = Mutes::from_settings(vec![(format!("{SESSION}{id}"), saved)]);
+        assert!(m.of(id, "/w/a", at(NOW)).is_some());
+        own(&mut m, id, MuteFor::Hour, 120);
+        assert!(hushed_at(&m, id, 30), "and is remembered in its turn");
+    }
+
+    #[test]
+    fn a_mute_that_ended_over_a_week_ago_is_forgotten_at_the_next_change() {
+        const DAY: i64 = 24 * 60;
+        let id = Uuid::new_v4();
+        let mut m = Mutes::default();
+        own(&mut m, id, MuteFor::Hour, 0);
+        own(&mut m, id, MuteFor::Hour, 6 * DAY);
+        assert!(hushed_at(&m, id, 30), "within the week");
+        own(&mut m, id, MuteFor::Hour, 7 * DAY + 61);
+        assert!(!hushed_at(&m, id, 30), "over a week");
+        assert!(hushed_at(&m, id, 6 * DAY + 30), "the one since stays");
+        assert_eq!(m.sessions[&id].before.len(), 1);
     }
 
     #[test]
