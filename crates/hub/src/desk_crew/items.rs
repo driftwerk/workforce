@@ -35,7 +35,6 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
-use workforce_desk::given::Giver;
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::needs_you::approvals::{decided_only, Decided, DECIDED_ONLY};
@@ -45,7 +44,7 @@ use workforce_desk::open_item::{
     FOLLOW_KEY, LAPSE_AFTER, RESTATED_AT_ONCE, SWEEP_AFTER,
 };
 
-use super::actions::{Action, Handout, Target, STATUS_QUESTION};
+use super::actions::{Action, Gate, Handout, Target, STATUS_QUESTION};
 use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
@@ -82,7 +81,7 @@ const CHECK_ORDERS: &str = "Not asked yet: check this against the person's own i
 /// may be asked again without being checked anew.
 const CHECKED_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
-pub const CLOSE_DESCRIPTION: &str = "Close one of your open items (item_id from crew.open_items or the open items Desk gives you): with answer when the person answered it in their own words (for a session's question, their answer goes on to the session), or with why when it no longer applies or you decided it yourself. A why is never said to the person. For a promise or one of their orders that ended in a real result they would want, say what was done in done (at most 12 words, e.g. \"Cufflink migration: 18 of 20 tables moved\"): it reaches them once as \"✓ <done>\". One that simply ended (its time or condition passed, the person came back or checked in, the morning came) or duplicated another item takes why only: nothing is said of it.";
+pub const CLOSE_DESCRIPTION: &str = "Close one of your open items (item_id from crew.open_items or the open items Desk gives you): with answer when the person answered it: word for word as they wrote it to you, the whole message, and it is taken as theirs (for a session's question, it goes on to the session as theirs). An answer in any other words is yours: a session gets it as your message, under your own limits, and the item isn't kept as answered by the person. Or with why when it no longer applies or you decided it yourself. A why is never said to the person. For a promise or one of their orders that ended in a real result they would want, say what was done in done (at most 12 words, e.g. \"Cufflink migration: 18 of 20 tables moved\"): it reaches them once as \"✓ <done>\". One that simply ended (its time or condition passed, the person came back or checked in, the morning came) or duplicated another item takes why only: nothing is said of it.";
 pub const PROMISE_DESCRIPTION: &str = "Keep a promise you made the person about a session (session_id): what you promised (text, in full) and when it is kept (done_when: \"merged\", \"in production\", \"PR open\", or your own words). Desk tracks it until the session's account shows it done, then reports it once; it lapses if the session ends or nothing changes for 3 days. For something you'll bring the person, set due_minutes; if not kept by then you're woken to fetch it, then they're told it's owed, and it doesn't lapse before that. To check on it, look inside the session (crew.inside); crew.ask_session keeps its own promise to report back.";
 pub const ORDER_DESCRIPTION: &str = "Keep one of the person's orders you are carrying out (text, in their words) with the sessions working on it (session_ids), and done_when if it has a clear end (\"merged\", \"in production\"). An order you act on from their message (starting, telling or handing work to a session) is kept for you; use this for one that started nothing yet (\"leave the export alone\"). It is in every turn of yours until it is done or closed with crew.close_item.";
 pub const OPEN_DESCRIPTION: &str = "What you owe the person now (\"what's open?\"): the questions you asked them, the decisions you want confirmed, your promises, their orders, and the parked ones (no longer restated; they can answer or drop them), each with its item_id, when it was opened and last said, and what it holds up.";
@@ -206,7 +205,7 @@ pub fn schema(name: &str) -> Value {
         }, "required": ["text"] }),
         CLOSE => json!({ "type": "object", "properties": {
             "item_id": { "type": "string" },
-            "answer": { "type": "string", "description": "The person's answer, in their words" },
+            "answer": { "type": "string", "description": "The person's answer: the whole message they wrote you, word for word. In any other words it is your answer, never theirs" },
             "why": { "type": "string", "description": "Why it is settled without their answer; never said to the person" },
             "done": { "type": "string", "description": "A promise or order that ended in a real result: what was done, at most 12 words, said once as \"✓ <done>\". Leave it out when it simply ended or was a duplicate" }
         }, "required": ["item_id"] }),
@@ -507,7 +506,7 @@ impl CrewHub {
         match name {
             ASK => self.ask_person(b, input).await,
             CLOSE => {
-                let closed = self.close_item_tool(boss, input).await;
+                let closed = self.close_item_tool(b, input).await;
                 self.show_asks().await;
                 closed
             }
@@ -1437,7 +1436,11 @@ impl CrewHub {
             .map(|d| d.text.clone())
     }
 
-    async fn close_item_tool(&self, boss: &str, input: &Value) -> Result<Value, String> {
+    /// Closes an item of `b`'s as its tool asks. An `answer` is the person's
+    /// only when it is a whole message they wrote `b`, letter for letter
+    /// ([`Self::person_wrote_exactly`]); any other is the boss's own.
+    async fn close_item_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
+        let boss = b.service.agent_id.as_str();
         let id: Uuid = input["item_id"]
             .as_str()
             .and_then(|s| s.parse().ok())
@@ -1490,28 +1493,30 @@ impl CrewHub {
             return Ok(json!(format!("Closed: the person reads “✓ {done}” once.")));
         }
         match (text("answer"), text("why")) {
+            (Some(answer), _)
+                if !self.person_wrote_exactly(&b.service, answer, item.opened_at) =>
+            {
+                self.close_with_own_answer(b, &item, answer).await
+            }
             // A session's question: the person's answer goes on to it, as
-            // theirs, and that closes the item. The words are the boss's to
-            // Desk, which can't tell that the person said them: on a login
-            // held for the session's model they wait.
+            // theirs, and that closes the item.
             (Some(answer), _) if waiting::is_waiting(&item.dedupe_key) => {
-                self.answer_wait(&item, answer, Some(Giver::Agent)).await?;
+                self.answer_wait(&item, answer).await?;
                 Ok(json!(
-                    "Their answer goes to the session, and the item is closed. On a login held for the session's model it waits there."
+                    "Their answer goes to the session, and the item is closed."
                 ))
             }
             (Some(answer), _) if item.line_message.is_some() => {
                 let ask = item.line_message.unwrap_or_default();
-                let by = workforce_desk::LineSender::Person.in_words_of(Some(Giver::Agent));
                 self.desk
-                    .line_answer(ask, by, answer.to_string())
+                    .line_answer(ask, workforce_desk::LineSender::Person, answer.to_string())
                     .await
                     .map_err(|e| match e {
                         workforce_desk::LineError::Refused(r) => r.to_string(),
                         workforce_desk::LineError::Desk(e) => Self::item_err(eyre::eyre!("{e}")),
                     })?;
                 Ok(json!(
-                    "Their answer goes to the session, and the item is closed. On a login held for the session's model it waits there."
+                    "Their answer goes to the session, and the item is closed."
                 ))
             }
             (Some(answer), _) => {
@@ -1532,6 +1537,67 @@ impl CrewHub {
             }
             (None, None) => Err("Say the person's answer, why it is settled without it, or (a promise or order) what was done.".into()),
         }
+    }
+
+    /// Closes `item` with `answer` in the boss `b`'s own words: never as the
+    /// person's. A session's question gets it as any message of the boss's,
+    /// under the same limits and waits, and the item closes once it is sent.
+    /// A question put to the person themself takes no answer but theirs, and
+    /// stays open.
+    async fn close_with_own_answer(
+        &self,
+        b: &Bound,
+        item: &OpenItem,
+        answer: &str,
+    ) -> Result<Value, String> {
+        const NOT_THEIRS: &str = "That isn't a whole message of the person's, word for word, so it isn't taken as their answer.";
+        const STILL_OPEN: &str = "The item is still open: pass their message exactly as they wrote it, leave the question to them, or close it with why.";
+        let name = super::name_of(&b.service);
+        let to_session = waiting::is_waiting(&item.dedupe_key) || item.line_message.is_some();
+        let sent = if to_session {
+            let not_sent =
+                |why: &str| format!("{NOT_THEIRS} Nor was it sent as yours: {why} {STILL_OPEN}");
+            let session =
+                waiting::waits_in(item).ok_or_else(|| not_sent("Its session is gone."))?;
+            let action = Action::Nudge {
+                to: Target::Session(session),
+                message: answer.to_string(),
+                reply_to: item.line_message,
+            };
+            match self.gate(&action, &b.oversight) {
+                Gate::Run => {}
+                Gate::Suggest(why) | Gate::No(why) => return Err(not_sent(&format!("{why}."))),
+                Gate::Refuse => return Err(not_sent("you only watch the crew.")),
+            }
+            let by = self.by_at_level(
+                self.by_bound(b, "Its own answer to what the session waits on."),
+                &b.oversight,
+            );
+            let order = super::assignments::Order::default();
+            let sent = Box::pin(self.perform_conversing(&action, by, &order))
+                .await
+                .map_err(|e| not_sent(&e.why))?;
+            if sent.line.is_none() {
+                return Err(not_sent(&sent.said));
+            }
+            Some(sent.said)
+        } else {
+            None
+        };
+        let why = match &sent {
+            Some(_) => format!("{name} answered it."),
+            None => format!("{name} closed it, taking your answer to be: {answer}"),
+        };
+        self.desk
+            .store()
+            .item_close(item.id, ClosedBy::Boss, &why)
+            .await
+            .map_err(Self::item_err)?;
+        Ok(json!(match sent {
+            Some(said) =>
+                format!("{NOT_THEIRS} It went as your own message, and the item is closed: {said}"),
+            None => format!("{NOT_THEIRS} Closed, as you settling it."),
+        }))
     }
 
     /// Whether the person has taken part in `session` themselves since
@@ -1759,7 +1825,7 @@ impl CrewHub {
             Does::Decides(decided) => return self.decide_item(decided, answer, seen).await,
             // The answer goes to it, and closes it.
             Does::AnswersWait => {
-                self.answer_wait(&item, answer, None)
+                self.answer_wait(&item, answer)
                     .await
                     .map_err(ItemRefused::Cant)?;
                 return Ok("Sent.".into());

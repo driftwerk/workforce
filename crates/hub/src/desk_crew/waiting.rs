@@ -31,8 +31,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::{Oversight, Runtime};
 use workforce_desk::crew::{self, PartyKind};
-use workforce_desk::given::Giver;
-use workforce_desk::line::{Delivery, LineKind, LineMessage, Send, Target, When};
+use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::needs_you::{follows, SourceSetting};
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, WAITING_KEY as KEY};
@@ -972,13 +971,9 @@ impl CrewHub {
     /// them settling it there and closes the item with that, in its own
     /// words and a line of its own. If the answer doesn't go, it reopens.
     ///
-    /// `words`: whose they are, when not typed or clicked by the person.
-    pub(super) async fn answer_wait(
-        &self,
-        i: &OpenItem,
-        answer: &str,
-        words: Option<Giver>,
-    ) -> Result<(), String> {
+    /// Only for the person's own words: what a boss composes goes as its own
+    /// message ([`Self::close_item_tool`]).
+    pub(super) async fn answer_wait(&self, i: &OpenItem, answer: &str) -> Result<(), String> {
         let store = self.desk.store();
         let why = format!("You answered: {answer}");
         match store.item_close(i.id, ClosedBy::Person, &why).await {
@@ -986,7 +981,7 @@ impl CrewHub {
             Ok(None) => return Err("It is closed already.".into()),
             Err(e) => return Err(format!("Desk couldn't close it, so nothing was sent: {e}")),
         }
-        let sent = self.send_wait_answer(i, answer, words).await;
+        let sent = self.send_wait_answer(i, answer).await;
         if sent.is_err() {
             self.reopen_unanswered(i).await;
         }
@@ -1034,13 +1029,7 @@ impl CrewHub {
     }
 
     /// `answer` to the session waiting item `i` waits on.
-    async fn send_wait_answer(
-        &self,
-        i: &OpenItem,
-        answer: &str,
-        words: Option<Giver>,
-    ) -> Result<(), String> {
-        let person = workforce_desk::LineSender::Person;
+    async fn send_wait_answer(&self, i: &OpenItem, answer: &str) -> Result<(), String> {
         let refused = |e: workforce_desk::LineError| match e {
             workforce_desk::LineError::Refused(r) => r.to_string(),
             workforce_desk::LineError::Desk(e) => format!("Desk couldn't send it: {e}"),
@@ -1048,19 +1037,7 @@ impl CrewHub {
         match (i.line_message, waits_in(i)) {
             (Some(m), _) => {
                 self.desk
-                    .line_answer(m, person.in_words_of(words), answer.to_string())
-                    .await
-                    .map_err(refused)?;
-            }
-            // What a boss says they answered isn't their own word to it.
-            (None, Some(s)) if words.is_some() => {
-                let tell = Send::Tell {
-                    to: Target::Session(s),
-                    text: answer.to_string(),
-                    when: When::Queue,
-                };
-                self.desk
-                    .line_send(person.in_words_of(words), tell)
+                    .line_answer(m, workforce_desk::LineSender::Person, answer.to_string())
                     .await
                     .map_err(refused)?;
             }

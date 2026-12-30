@@ -350,42 +350,80 @@ async fn an_answer_that_cant_go_leaves_its_waiting_item_open() {
     .await;
 }
 
-/// A boss that closes an item with an answer sends it as the person's, but
-/// in its own words: a login held for the session's model keeps it out. The
+/// A boss closes an item with an answer: only a whole message the person
+/// wrote it since, letter for letter, is theirs. Anything it words itself is
+/// its own message to the session, and never kept as their answer. The
 /// person's own answer from the card is theirs.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_a_boss_closes_an_item_with_is_not_the_persons_own_words() {
+async fn an_answer_a_boss_words_itself_never_passes_as_the_persons() {
     use super::holds::call;
-    use workforce_desk::given::Giver;
+    use super::plans::person_says;
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
         let boss = overseer.agent_id.as_str();
-        for by_tool in [true, false] {
-            let s = new_session(&d, dir.path(), "cutover").await;
-            let mut new = NewItem::ask(boss, OpenKind::Ask, Some(s.id), "Which window?");
-            new.dedupe_key = super::super::waiting::stall_key(s.id);
-            let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
-                panic!("a new item");
-            };
-            if by_tool {
-                let closed = call(
-                    &crew,
-                    "crew.close_item",
-                    json!({ "item_id": open.id.to_string(), "answer": "Tonight" }),
-                )
-                .await;
-                assert!(closed.success, "{:?}", closed.error);
-            } else {
-                crew.answer_item(open.id, "Tonight").await.unwrap();
+        let opened = async |session: Option<uuid::Uuid>, text: &str| {
+            let mut new = NewItem::ask(boss, OpenKind::Ask, session, text);
+            if let Some(s) = session {
+                new.dedupe_key = super::super::waiting::stall_key(s);
             }
-            let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
-            let sent = thread.iter().find(|m| m.text.contains("Tonight")).unwrap();
-            assert_eq!(sent.from.kind, PartyKind::You);
-            assert_eq!(sent.words, by_tool.then_some(Giver::Agent));
-            let item = d.store().open_item(open.id).await.unwrap().unwrap();
+            match d.store().item_open(&new).await.unwrap() {
+                Opened::New(open) => open.id,
+                Opened::Again(_) => panic!("a new item"),
+            }
+        };
+        let close = async |id: uuid::Uuid, answer: &str| {
+            let input = json!({ "item_id": id.to_string(), "answer": answer });
+            let closed = call(&crew, "crew.close_item", input).await;
+            assert!(closed.success, "{:?}", closed.error);
+        };
+        let kept = async |id: uuid::Uuid| {
+            let item = d.store().open_item(id).await.unwrap().unwrap();
             assert_eq!(item.state, OpenState::Closed);
+            (item.closed_by.unwrap(), item.closed_why.unwrap())
+        };
+        // Written before the item was opened: no answer to it.
+        person_says(&overseer, "Use the later window tonight please");
+
+        let theirs = "Tonight at ten, once the backup is done";
+        for (answer, by) in [
+            ("Use the later window tonight please", PartyKind::Manager),
+            ("Tonight at ten", PartyKind::Manager),
+            ("They want it tonight at ten", PartyKind::Manager),
+            (theirs, PartyKind::You),
+        ] {
+            let s = new_session(&d, dir.path(), "cutover").await;
+            let id = opened(Some(s.id), "Which window?").await;
+            person_says(&overseer, theirs);
+            close(id, answer).await;
+            let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+            let sent = thread.iter().find(|m| m.text.contains(answer)).unwrap();
+            assert_eq!(sent.from.kind, by, "{answer}");
+            let (closed_by, why) = kept(id).await;
+            let persons = by == PartyKind::You;
+            assert_eq!(closed_by == ClosedBy::Person, persons, "{answer}: {why}");
         }
+
+        // On no session: kept as the boss's reading, or as their answer.
+        let id = opened(None, "Which region?").await;
+        person_says(&overseer, "Frankfurt for this one, thanks");
+        close(id, "Frankfurt").await;
+        let (by, why) = kept(id).await;
+        assert_eq!(by, ClosedBy::Boss, "{why}");
+        assert!(!workforce_desk::open_item::settled_why(&why), "{why}");
+        let id = opened(None, "Which region after that?").await;
+        person_says(&overseer, "Frankfurt for that one too");
+        close(id, "Frankfurt for that one too").await;
+        let (by, why) = kept(id).await;
+        assert_eq!(by, ClosedBy::Person, "{why}");
+
+        // Their own answer from the card.
+        let s = new_session(&d, dir.path(), "cutover").await;
+        let id = opened(Some(s.id), "Which window?").await;
+        crew.answer_item(id, "Tonight").await.unwrap();
+        let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+        let sent = thread.iter().find(|m| m.text.contains("Tonight")).unwrap();
+        assert_eq!((sent.from.kind, sent.words), (PartyKind::You, None));
     })
     .await;
 }
@@ -415,7 +453,7 @@ async fn a_waiting_answer_the_hub_stopped_before_sending_is_asked_again() {
             .item_close(lost.id, ClosedBy::Person, "You answered: Tonight")
             .await
             .unwrap();
-        crew.answer_wait(&went, "Tonight", None).await.unwrap();
+        crew.answer_wait(&went, "Tonight").await.unwrap();
 
         crew.answers_lost_before(chrono::Utc::now()).await;
 
