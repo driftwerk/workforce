@@ -4366,6 +4366,12 @@ impl Desk {
         let model = session_model(new.engine, new.model.as_deref())?;
         let named_login = new.account.is_some();
         let account = self.account_for(new.engine, new.account)?;
+        self.only_the_person_starts_on_held(
+            by.as_ref(),
+            new.engine,
+            new.account,
+            model.as_deref(),
+        )?;
         if new.engine == Engine::Claude {
             self.started_on(account);
         }

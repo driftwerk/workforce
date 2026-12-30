@@ -861,6 +861,15 @@ impl Desk {
         }
         let _one = self.0.handoff.write.lock().await;
         let c = self.handoff_checked(id, ask).await?;
+        if !c.ask.back {
+            // Before its brief is written or a worktree made for it.
+            self.only_the_person_starts_on_held(
+                Some(&by),
+                c.target,
+                c.ask.account,
+                c.model_kept(),
+            )?;
+        }
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !c.ask.egress_confirmed {
@@ -994,7 +1003,7 @@ impl Desk {
             fast: c.target == Engine::Codex && (r.fast || self.fast_for(c.target, &by.party)),
             // The model the work ran on, on the same engine; another
             // engine's names aren't this one's, so it takes its own default.
-            model: r.model.clone().filter(|_| c.target == r.engine),
+            model: c.model_kept().map(str::to_string),
             account: c.ask.account,
             env: Default::default(),
             group: c.facts.source_group.clone(),
@@ -1354,6 +1363,17 @@ pub(super) struct Checked {
     pub(super) ask: Ask,
     /// A hand back's: when this session was handed the work.
     since: Option<DateTime<Utc>>,
+}
+
+impl Checked {
+    /// The model the session that continues the work runs: the one it ran
+    /// on, on the same engine.
+    fn model_kept(&self) -> Option<&str> {
+        self.r
+            .model
+            .as_deref()
+            .filter(|_| self.target == self.r.engine)
+    }
 }
 
 /// Whether `r`'s engine wrote anything of its own to its transcript; so

@@ -14,6 +14,7 @@ use workforce_postgres::test_support::with_test_pool;
 
 use super::tests::options;
 use super::{Added, Desk, DeskError, Options};
+use crate::crew::By;
 use crate::engine::Engine;
 use crate::engine_accounts::{
     AccountPatch, Keys, MemoryKeys, NewAccount, SignInAgain, SignInState, CLAUDE_TOKEN_ENV,
@@ -4041,8 +4042,8 @@ async fn a_check_of_a_login_says_whether_its_extra_usage_is_on() {
 }
 
 /// A new session passes over a login held for one model, as moves do: it may
-/// ask for that model. One whose starter names the login runs there, and the
-/// person is told what it may cost.
+/// ask for that model. One the person starts on the login by name runs there,
+/// and they are told what it may cost.
 #[tokio::test]
 async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named() {
     use workforce_common::model_limit::{ModelHold, INCLUDED_WINDOW};
@@ -4084,7 +4085,7 @@ async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named
 
             let mut events = d.events();
             let s = d
-                .create(session(dir.path(), Some(Some(work))), None)
+                .create(session(dir.path(), Some(Some(work))), Some(By::you()))
                 .await
                 .unwrap();
             assert_eq!(s.account.map(|a| a.id), Some(work));
@@ -4098,6 +4099,131 @@ async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named
         })
         .await;
     }
+}
+
+/// A hold on Fable, said to reset in three days.
+fn held_for_fable() -> workforce_common::model_limit::ModelHold {
+    let now = chrono::Utc::now();
+    workforce_common::model_limit::ModelHold {
+        model: "fable".into(),
+        window: Some(workforce_common::model_limit::INCLUDED_WINDOW.into()),
+        until: now + chrono::Duration::days(3),
+        said: true,
+        at: now,
+        over_at: None,
+    }
+}
+
+/// An agent naming a login isn't the person's yes to a charge there: its
+/// start on one held for a model is refused, unless it says it runs a model
+/// of another family.
+#[tokio::test]
+async fn only_the_person_starts_a_session_on_a_login_held_for_its_model() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(
+            pool,
+            account_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        assert!(d.hub_model_held(work, held_for_fable()));
+        let on = |login, model: Option<&str>| NewSession {
+            model: model.map(str::to_string),
+            ..session(dir.path(), Some(Some(login)))
+        };
+        let agent = By {
+            party: crate::crew::Party::agent("scout", "scout"),
+            ..By::you()
+        };
+        let boss = By::manager("desk", "Desk", "");
+        // Nor does a caller that isn't known.
+        for by in [Some(agent.clone()), Some(boss), None] {
+            for model in [
+                None,
+                Some("fable"),
+                Some("claude-fable-5-2"),
+                Some("opusplan"),
+            ] {
+                let refused = d.create(on(work, model), by.clone()).await.unwrap_err();
+                assert!(matches!(refused, DeskError::Conflict(_)), "{refused:?}");
+                let said = refused.to_string();
+                assert!(
+                    said.starts_with("Work is held for Fable, resets ")
+                        && said.contains("Name another login, or the person can choose this one"),
+                    "{model:?}: {said}"
+                );
+            }
+        }
+        assert!(d.0.state.lock().records.is_empty(), "nothing was started");
+
+        let opus = d
+            .create(on(work, Some("opus")), Some(agent.clone()))
+            .await
+            .unwrap();
+        assert_eq!(opus.account.map(|a| a.id), Some(work), "another family");
+        // On a login with no hold: as before, and nothing is said of it.
+        let mut events = d.events();
+        let s = d.create(on(next, None), Some(agent)).await.unwrap();
+        assert_eq!(s.account.map(|a| a.id), Some(next));
+        assert!(warnings(&mut events).is_empty());
+        // The person's own goes ahead, on the held model too.
+        let s = d
+            .create(on(work, Some("fable")), Some(By::you()))
+            .await
+            .unwrap();
+        assert_eq!(s.account.map(|a| a.id), Some(work));
+        assert_eq!(warnings(&mut events).len(), 1);
+    })
+    .await;
+}
+
+/// A handoff an agent asks for that names a login held for a model is
+/// refused as a start is; the person's goes ahead with the warning.
+#[tokio::test]
+async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let [a, b] = two_idle(&d, dir.path()).await;
+        assert!(d.hub_model_held(next, held_for_fable()));
+        let ask = crate::handoff::Ask {
+            engine: Some(Engine::Claude),
+            account: Some(Some(next)),
+            source: Some(crate::handoff::After::Keep),
+            goal_only: true,
+            ..Default::default()
+        };
+        let boss = By::manager("desk", "Desk", "");
+        // The work's own model goes with it: none said, or the held one.
+        for model in [None, Some("fable")] {
+            d.change(a, |r, _| r.model = model.map(str::to_string));
+            let refused = d.handoff(a, &ask, boss.clone()).await.unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("Next is held for Fable, resets "),
+                "{refused}"
+            );
+        }
+        assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+        d.change(a, |r, _| r.model = Some("opus".into()));
+        let done = d.handoff(a, &ask, boss).await.unwrap();
+        assert_eq!(done.session.account.map(|x| x.id), Some(next));
+
+        let mut events = d.events();
+        let done = d.handoff(b, &ask, By::you()).await.unwrap();
+        assert_eq!(done.session.account.map(|x| x.id), Some(next));
+        assert_eq!(warnings(&mut events).len(), 1);
+    })
+    .await;
 }
 
 /// A stop on one model's window that gives no reset: 16 minutes on, the hub

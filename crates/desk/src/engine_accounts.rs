@@ -843,10 +843,18 @@ impl Standing {
     /// last to end, until its reset has passed by [`usage::RESET_GRACE`]. It
     /// ends sooner only by a new sign-in or a report of room for that model:
     /// a call on another that served, and room in the plan's own windows, say
-    /// nothing of it. Which model a session runs on isn't asked here.
+    /// nothing of it. Which model a session runs on isn't asked here
+    /// ([`Self::model_bar_for`]).
     pub fn model_bar(&self, now: DateTime<Utc>) -> Option<&ModelHold> {
+        self.model_bar_for(None, now)
+    }
+
+    /// [`Self::model_bar`] for a session known to ask for `family`'s models
+    /// (`None`: any): a hold for another family doesn't count.
+    pub fn model_bar_for(&self, family: Option<&str>, now: DateTime<Utc>) -> Option<&ModelHold> {
         self.model_holds
             .iter()
+            .filter(|h| family.is_none_or(|f| f == h.model))
             .filter(|h| {
                 h.bars(now - usage::RESET_GRACE) && self.signed_in_at.is_none_or(|s| h.at >= s)
             })

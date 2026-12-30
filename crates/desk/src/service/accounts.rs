@@ -15,7 +15,7 @@ use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
 use super::failover::Probing;
 use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
-use crate::crew::{By, Event, Kind, Party};
+use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
     self as accounts, Account, AccountPatch, AccountRef, AccountToken, AccountView, AccountsVia,
@@ -553,6 +553,38 @@ impl Desk {
             ),
             false => format!("held for {model}, no reset time yet"),
         }
+    }
+
+    /// Refuses a start of `engine` on `model` that names its login (`named`:
+    /// an account, or the CLI's own sign-in) while that login is held for
+    /// one model, unless the person themself asks for it: what runs on that
+    /// model there may be charged, and only they say yes to that. One known
+    /// to run a model of another family goes ahead; one that doesn't say
+    /// which it runs is refused.
+    pub(super) fn only_the_person_starts_on_held(
+        &self,
+        by: Option<&By>,
+        engine: Engine,
+        named: Option<Option<Uuid>>,
+        model: Option<&str>,
+    ) -> Result<(), DeskError> {
+        let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
+        let Some(side) = named.filter(|_| engine == Engine::Claude && !theirs) else {
+            return Ok(());
+        };
+        let st = self.0.state.lock();
+        let standing = Self::standing_of(&st, Self::canonical(&st, side));
+        let family = model.and_then(model_limit::claude_family);
+        let Some(hold) = standing.model_bar_for(family, Utc::now()) else {
+            return Ok(());
+        };
+        Err(DeskError::Conflict(format!(
+            "{} is {}. What runs on {} there may use extra usage, which is charged, so nothing \
+             was started on it. Name another login, or the person can choose this one",
+            super::failover::opening(&Self::login_called(&st, side)),
+            Self::held_words(hold),
+            model_limit::family_name(&hold.model),
+        )))
     }
 
     /// `session` started on the login its starter named (its account, or the
