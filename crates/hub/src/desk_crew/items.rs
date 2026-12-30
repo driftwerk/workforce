@@ -49,7 +49,8 @@ use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
-use crate::boss::channels::{answered_key, answered_key_undated};
+use crate::boss::channels::{answered_at, answered_key, answered_key_undated, child_of, own_key};
+use crate::boss::conversation::HANDED_BACK;
 use crate::boss::deliver::{card_about, Subject};
 use crate::boss::store::{Notice, NoticeState};
 use workforce_desk::open_item_store::Opened;
@@ -2064,38 +2065,36 @@ impl CrewHub {
             })
             .collect();
         for (service, owner, item, answer) in lost {
-            if self.answer_kept(&item, &answer).await {
-                continue;
+            match self.answer_kept(&owner, &item, &answer).await {
+                Kept::Yes => {}
+                Kept::Had(n) => {
+                    let crew = self.me();
+                    tokio::spawn(async move { crew.tell_had(&service, &item, &n).await });
+                }
+                Kept::No => self.answer_lost(&service, &owner, &item).await,
             }
-            self.answer_lost(&service, &owner, &item).await;
         }
     }
 
-    /// Whether a conversation of its boss has the person's `answer` to
-    /// `closed`, and it wasn't handed back there: the question isn't asked
-    /// again then. What can't be read is taken to be so.
-    async fn answer_kept(&self, closed: &OpenItem, answer: &str) -> bool {
+    /// What became of the person's `answer` to `closed` in the conversations
+    /// its boss has with `owner`. What can't be read is taken to be kept.
+    async fn answer_kept(&self, owner: &str, closed: &OpenItem, answer: &str) -> Kept {
         let Some(bosses) = self.bosses() else {
-            return false;
+            return Kept::No;
         };
+        let (store, boss) = (bosses.store.as_ref(), closed.boss.as_str());
         let key = answered_key(closed.id, answer, closed.closed_at);
-        let kept = async {
-            let mut kept = bosses.store.noticed_by(&closed.boss, &key).await?;
+        let read = async {
+            let mut rows = store.words_known(boss, owner, &key).await?;
             let undated = answered_key_undated(&key);
-            // One kept before the item was closed is of an earlier answer.
-            let undated = bosses.store.noticed_by(&closed.boss, undated).await?;
-            let since = |n: &Notice| closed.closed_at.is_none_or(|at| n.recorded_at >= at);
-            kept.extend(undated.into_iter().filter(since));
-            eyre::Ok(kept)
+            rows.extend(store.words_known(boss, owner, undated).await?);
+            eyre::Ok(rows)
         };
-        match kept.await {
-            Ok(kept) => kept.iter().any(|n| {
-                n.state != NoticeState::Done
-                    || n.note.as_deref() != Some(crate::boss::conversation::HANDED_BACK)
-            }),
+        match read.await {
+            Ok(rows) => kept_in(&rows, closed.closed_at),
             Err(e) => {
                 tracing::warn!(item = %closed.id, error = %format!("{e:#}"), "whether the person's answer is kept for its boss couldn't be read");
-                true
+                Kept::Yes
             }
         }
     }
@@ -2922,6 +2921,49 @@ pub(super) fn persons_own(key: &str) -> bool {
 pub(super) fn answer_id(item: &OpenItem) -> Uuid {
     let at = item.closed_at.map_or(0, |at| at.timestamp_micros());
     Uuid::new_v5(&item.id, &at.to_be_bytes())
+}
+
+/// What became of an answer among its boss's conversations.
+enum Kept {
+    /// One has it, or is done with it.
+    Yes,
+    /// A round had it, known by this notice, and may have acted on it: it is
+    /// told of, never asked for again.
+    Had(Box<Notice>),
+    /// No round ever had it.
+    No,
+}
+
+/// What `rows`, the notices of an answer that closed its item `closed_at`,
+/// say became of it. One that doesn't say when it was given, kept before
+/// that, may be of an earlier answer.
+fn kept_in(rows: &[Notice], closed_at: Option<DateTime<Utc>>) -> Kept {
+    /// The child's own row, of its copy `n` in main; else `n`.
+    fn first<'n>(rows: &'n [Notice], n: &'n Notice) -> &'n Notice {
+        let child = child_of(&n.notice.dedupe);
+        rows.iter()
+            .find(|f| child == Some(f.notice.conversation))
+            .unwrap_or(n)
+    }
+    let passed = |n: &Notice| {
+        let child = Some(n.notice.conversation);
+        rows.iter().any(|c| child_of(&c.notice.dedupe) == child)
+    };
+    let its_own = |n: &Notice| {
+        answered_at(own_key(&n.notice.dedupe)).is_some()
+            || closed_at.is_none_or(|at| first(rows, n).recorded_at >= at)
+    };
+    let back = |n: &Notice| n.state == NoticeState::Done && n.note.as_deref() == Some(HANDED_BACK);
+    // Main's copy says what became of one a child passed on.
+    let last: Vec<&Notice> = rows.iter().filter(|n| !passed(n)).collect();
+    if last.iter().any(|n| its_own(n) && !back(n)) {
+        return Kept::Yes;
+    }
+    let had = |n: &Notice| n.gives > 0 || first(rows, n).gives > 0;
+    match last.into_iter().find(|n| had(n)) {
+        Some(n) => Kept::Had(Box::new(n.clone())),
+        None => Kept::No,
+    }
 }
 
 /// Whether the person's `answer` to `item` is in `service`'s DM with

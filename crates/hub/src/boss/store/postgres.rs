@@ -1769,16 +1769,6 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
-    async fn noticed_by(&self, agent: &str, dedupe: &str) -> Result<Vec<Notice>> {
-        self.many(
-            "SELECT * FROM inbox WHERE dedupe = $2 \
-             AND conversation IN (SELECT id FROM conversations WHERE agent = $1) ORDER BY seq",
-            &[&agent, &dedupe],
-            notice_of,
-        )
-        .await
-    }
-
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
         self.first(
             "SELECT conversation FROM inbox \

@@ -1339,20 +1339,6 @@ impl BossStore for MemoryBossStore {
             .collect())
     }
 
-    async fn noticed_by(&self, agent: &str, dedupe: &str) -> Result<Vec<Notice>> {
-        let rows = self.rows.lock();
-        let theirs = |c: &Uuid| {
-            let c = rows.conversations.get(c);
-            c.is_some_and(|c| c.key.agent == agent)
-        };
-        Ok(rows
-            .inbox
-            .values()
-            .filter(|n| n.notice.dedupe == dedupe && theirs(&n.notice.conversation))
-            .cloned()
-            .collect())
-    }
-
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
         let rows = self.rows.lock();
         Ok(rows

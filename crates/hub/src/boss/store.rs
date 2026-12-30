@@ -1211,9 +1211,6 @@ pub trait BossStore: Send + Sync {
     /// a child's copy of them in main, never what else a child told of them.
     /// Until they are pruned.
     async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>>;
-    /// The notices known by `dedupe` in any conversation of `agent`, those it
-    /// no longer runs too, oldest first. Until they are pruned.
-    async fn noticed_by(&self, agent: &str, dedupe: &str) -> Result<Vec<Notice>>;
     /// The child of `main`'s, ended and archived ones too, that a notice
     /// known by `dedupe` was recorded for, the first when more were; until
     /// it is pruned.

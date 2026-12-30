@@ -27,7 +27,7 @@ use workforce_common::session::{
 };
 use workforce_desk::crew;
 use workforce_desk::goal::YOU_ANSWERED;
-use workforce_desk::open_item::OpenState;
+use workforce_desk::open_item::{OpenItem, OpenState};
 
 use super::CrewHub;
 use crate::boss::again_id;
@@ -67,6 +67,14 @@ fn said_of(had: bool, words: &str) -> String {
             "I was switched over before this reached me, so I did nothing about it. If you still need it, send it again:\n\n{words}"
         ),
     }
+}
+
+/// What the person is told of their answer to `item` that a round had.
+fn answer_had(item: &OpenItem) -> String {
+    let asked = crew::one_line(&item.text, 200);
+    format!(
+        "I was switched over while I had your answer to “{asked}”, and may have acted on it. Check before you tell me again."
+    )
 }
 
 /// What the person is told of a message they deleted that a round had.
@@ -374,13 +382,11 @@ impl CrewHub {
         if !stands {
             return Ok(TAKEN_BACK);
         }
-        let asked = crew::one_line(&item.text, 200);
         let text = match had {
-            true => format!(
-                "I was switched over while I had your answer to “{asked}”, and may have acted on it. Check before you tell me again."
-            ),
+            true => answer_had(&item),
             false => format!(
-                "I was switched over before your answer to “{asked}” reached me, so I did nothing about it. Answer it again in Needs you, or tell me here if it is gone from there."
+                "I was switched over before your answer to “{}” reached me, so I did nothing about it. Answer it again in Needs you, or tell me here if it is gone from there.",
+                crew::one_line(&item.text, 200)
             ),
         };
         // Told first: reopened, it no longer stands.
@@ -389,6 +395,68 @@ impl CrewHub {
             self.desk.store().item_reopen(item.id).await?;
         }
         Ok(TOLD)
+    }
+
+    /// Tells the person, once, that a round had their answer `n`, which
+    /// closed `item`: it stays closed, so nothing is asked of them again.
+    /// Tried again until it is kept.
+    pub(super) async fn tell_had(&self, service: &Arc<AgentService>, item: &OpenItem, n: &Notice) {
+        let until = Instant::now() + UNREAD_WITHIN;
+        let mut failed = None;
+        loop {
+            match self.had_told(service, item, n).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if failed.is_none() {
+                        tracing::warn!(item = %item.id, error = %e, "the person's line about an answer a round had couldn't be kept: tried again");
+                    }
+                    failed = Some(e);
+                }
+            }
+            if Instant::now() >= until || self.stopping().is_cancelled() {
+                tracing::error!(item = %item.id, error = failed, "the person wasn't told of an answer a round had");
+                return;
+            }
+            tokio::select! {
+                () = self.stopping().cancelled() => {}
+                () = tokio::time::sleep(UNREAD_AGAIN) => {}
+            }
+        }
+    }
+
+    /// [`Self::tell_had`], tried once: false while another hub tells of
+    /// words of that conversation.
+    async fn had_told(
+        &self,
+        service: &Arc<AgentService>,
+        item: &OpenItem,
+        n: &Notice,
+    ) -> Result<bool> {
+        let Some(bosses) = self.bosses() else {
+            return Ok(true);
+        };
+        let now = self.desk.store().open_item(item.id).await?;
+        let stands = |i: &OpenItem| i.state == OpenState::Closed && i.closed_at == item.closed_at;
+        if !now.as_ref().is_some_and(stands) {
+            return Ok(true);
+        }
+        let store = bosses.store.as_ref();
+        let Some(c) = store.conversation(n.notice.conversation).await? else {
+            return Ok(true);
+        };
+        let Some(main) = store.conversation(c.root()).await? else {
+            return Ok(true);
+        };
+        let Some(teller) = TurnsClaim::to_tell(bosses, &service.sessions, main.id)? else {
+            return Ok(false);
+        };
+        let told = self
+            .told_once(bosses, service, &main, n, answer_had(item))
+            .await;
+        teller.release().await;
+        told.map(|()| true)
     }
 
     /// Whether the person sent the words keyed `key` again, and that is kept:

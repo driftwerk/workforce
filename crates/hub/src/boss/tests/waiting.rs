@@ -1483,6 +1483,88 @@ async fn an_answer_handed_back_is_asked_for_again() {
     .await;
 }
 
+/// An answer a round had, handed back by an earlier build, is told of once
+/// as a hub starts, and its question stays closed: closed then, or since.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_a_round_had_is_told_of_and_not_asked_for_again() {
+    use workforce_desk::open_item::ClosedBy;
+    for since in [false, true] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, main) = started(dir.path(), pool, &kept).await;
+            let _held = unheard(&hub, &main).await;
+            let (item, notice) = answered(&hub, &main, None).await;
+            let notice = undated(&kept, notice).await;
+            let seq = row(&kept, &notice).await.seq;
+            let given = kept.store.give(main.id, &[seq], "round-1").await.unwrap();
+            assert_eq!(given, [seq]);
+            assert!(kept.store.close_words(seq, HANDED_BACK).await.unwrap());
+            if since {
+                let store = hub.d.store();
+                assert!(store.item_reopen(item).await.unwrap());
+                let why = format!("{}{SAID}", workforce_desk::goal::YOU_ANSWERED);
+                let closed = store.item_close(item, ClosedBy::Person, &why).await;
+                assert!(closed.unwrap().is_some());
+            }
+            write_config(&hub.overseer, CLASSIC);
+            hub.crew.answers_lost_before(Utc::now()).await;
+            hub.crew.answers_lost_before(Utc::now()).await;
+            let asked = "Which bucket is it?";
+            eventually("told of", async || {
+                (told(&hub, &[asked, MAYBE]) == 1).then_some(())
+            })
+            .await;
+            hub.ready().await;
+            assert_eq!(told(&hub, &[asked]), 1, "{since}: once");
+            assert!(!is_open(&hub, item).await, "{since}");
+            assert_eq!(rounds_on(&hub, SAID).await, 0);
+        })
+        .await;
+    }
+}
+
+/// An answer a child passed to main is asked for again as main's copy says:
+/// not when the child had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_a_child_passed_on_is_asked_for_again_unless_it_had_it() {
+    for had in [true, false] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, main) = started(dir.path(), pool, &kept).await;
+            let store = &kept.store;
+            let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
+            let child = child.await.unwrap();
+            let _held = [unheard(&hub, &main).await, unheard(&hub, &child).await];
+            let (item, notice) = answered(&hub, &main, None).await;
+            let seq = row(&kept, &notice).await.seq;
+            let rows = kept.rows.get().await.unwrap();
+            let to = "UPDATE inbox SET conversation = $2 WHERE seq = $1";
+            assert_eq!(rows.execute(to, &[&seq, &child.id]).await.unwrap(), 1);
+            if had {
+                store.give(child.id, &[seq], "round-1").await.unwrap();
+                store.release(child.id, None).await.unwrap();
+            }
+            retire(&hub.bosses, main.id).await.unwrap();
+            let copy = eventually("passed to main", async || {
+                let passed = store.pending(main.id, 10).await.unwrap();
+                passed.into_iter().find(|n| n.notice.text.contains(SAID))
+            })
+            .await;
+            assert!(store.close_words(copy.seq, HANDED_BACK).await.unwrap());
+            write_config(&hub.overseer, CLASSIC);
+            hub.crew.answers_lost_before(Utc::now()).await;
+            if had {
+                eventually("told of", async || {
+                    (told(&hub, &["Which bucket is it?", MAYBE]) == 1).then_some(())
+                })
+                .await;
+            }
+            assert_eq!(is_open(&hub, item).await, !had, "{had}");
+        })
+        .await;
+    }
+}
+
 /// The same answer given again is not kept by the notice of the first, one
 /// that doesn't say when: its question is open again as a hub starts.
 #[tokio::test(flavor = "multi_thread")]
@@ -1497,7 +1579,7 @@ async fn an_answer_given_again_is_not_kept_by_an_earlier_one() {
         undated(&kept, first).await;
         let store = hub.d.store();
         assert!(store.item_reopen(item).await.unwrap());
-        // Closed with it, and the hub stopped before its notice was kept.
+        // Closed with it once more, by no notice.
         let why = format!("{}{SAID}", workforce_desk::goal::YOU_ANSWERED);
         let closed = store.item_close(item, ClosedBy::Person, &why).await;
         assert!(closed.unwrap().is_some());
