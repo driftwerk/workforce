@@ -3721,7 +3721,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            store.delete(&session.id).expect_err("its archive stays");
+            let refused = store.delete(&session.id).expect_err("its archive stays");
+            assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
             assert_eq!(store.list_for_owner("ada", 10).unwrap().len(), 1);
 
             conn.batch_execute("DROP TRIGGER refuse ON sessions.session_archive")

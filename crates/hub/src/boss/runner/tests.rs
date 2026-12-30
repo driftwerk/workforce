@@ -4516,7 +4516,8 @@ mod hangs {
             hanging.await.unwrap();
             assert_eq!(there(), 0);
 
-            say(true).await.expect_err("cut off after it was posted");
+            let e = say(true).await.expect_err("cut off after it was posted");
+            assert!(e.to_string().contains("once it was posted"), "{e:#}");
             assert_eq!(there(), 1);
             say(false).await.unwrap();
             assert_eq!(there(), 1, "said once");
