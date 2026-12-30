@@ -294,7 +294,7 @@ impl Desk {
         };
         let model = match record.and_then(|r| r.model.as_deref()) {
             Some(model) => format!(" It will start on the model {model}."),
-            None => String::new(),
+            None => " It will start on the model Claude Code picks itself.".into(),
         };
         DeskError::Conflict(format!(
             "{why} Restart the session: {then}. Its conversation is kept; a turn in progress is \

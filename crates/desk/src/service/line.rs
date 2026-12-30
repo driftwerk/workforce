@@ -161,6 +161,15 @@ impl Handoff {
     }
 }
 
+/// What Desk's plugin is handed at one look.
+enum Next {
+    /// The message, taken for it.
+    Goes(Value),
+    /// Nothing yet: this computer's sign-in is read before what waits goes in.
+    ReadFirst,
+    None,
+}
+
 /// A session's line as one look at it reads it: what [`Desk::line_hold`]
 /// judges each of its waiting rows by.
 pub(super) struct LineAt {
@@ -2253,10 +2262,21 @@ impl Desk {
         self.plugin_heard_from(caller);
         let mut rx = self.0.events.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
+        let mut read = false;
         loop {
-            match self.line_next_now(caller).await {
-                Ok(Some(next)) => return Some(next),
-                Ok(None) => {}
+            match self.line_next_now(caller, read).await {
+                Ok(Next::Goes(next)) => return Some(next),
+                Ok(Next::ReadFirst) => {
+                    // On its own task: it ends, and is shared, though this
+                    // call is over before it.
+                    let one = tokio::spawn(self.clone().line_read_first(caller));
+                    if tokio::time::timeout_at(deadline, one).await.is_err() {
+                        return None;
+                    }
+                    read = true;
+                    continue;
+                }
+                Ok(Next::None) => read = false,
                 Err(e) => {
                     tracing::warn!(session = %caller, error = %e, "couldn't read a session's line");
                     return None;
@@ -2434,19 +2454,39 @@ impl Desk {
         st.lines.pending.contains(&id)
     }
 
-    async fn line_next_now(&self, caller: Uuid) -> Result<Option<Value>, LineError> {
+    /// Whether this computer's sign-in is read before `m` goes into session
+    /// `id`: not for the person's own words ([`Self::own_read_due`]).
+    fn line_reads_first(&self, id: Uuid, m: &LineMessage) -> bool {
+        let theirs =
+            m.from.kind == PartyKind::You && m.words.unwrap_or(Giver::Person) == Giver::Person;
+        let due = |(engine, side)| self.own_read_due(None, engine, side);
+        !theirs && self.turn_on(id).is_some_and(due)
+    }
+
+    async fn line_read_first(self, id: Uuid) {
+        self.own_read_first_in(id, None).await;
+    }
+
+    /// What Desk's plugin in `caller` is handed now. `read`: this computer's
+    /// sign-in was just read for it.
+    async fn line_next_now(&self, caller: Uuid, read: bool) -> Result<Next, LineError> {
         let inbox = self.0.store.line_inbox(&caller.to_string()).await?;
         if !inbox.is_empty() {
             self.hear_model(caller, None).await;
         }
         let at = self.line_at(self.view(caller)?, &inbox);
         let mut kept = HashMap::new();
-        let mut next = None;
+        let mut next = Next::None;
         for m in inbox.iter().filter(|m| m.delivery != Delivery::Handed) {
             let hold = self.line_hold(&at, m);
             self.held_waits(caller, m, hold);
             if let Some(why) = hold {
                 kept.insert(m.id, why);
+                continue;
+            }
+            // The person's own, sent after it, doesn't wait for that.
+            if !read && self.line_reads_first(caller, m) {
+                next = Next::ReadFirst;
                 continue;
             }
             // Decided before the person's own words there: never handed in.
@@ -2465,7 +2505,7 @@ impl Desk {
             self.line_handed(caller, taken.id);
             self.line_announce(&taken);
             self.line_goes_in(&taken, &text);
-            next = Some(json!({ "id": taken.id, "text": text }));
+            next = Next::Goes(json!({ "id": taken.id, "text": text }));
             break;
         }
         self.line_kept(caller, kept);
@@ -2818,12 +2858,27 @@ impl Desk {
     /// typed in per idle, the rest held or queued with why.
     pub(super) async fn line_pump(&self, id: Uuid) {
         let _one = self.0.line_pump.lock().await;
-        if let Err(e) = self.line_pump_now(id).await {
+        self.line_pump_logged(id, false).await;
+    }
+
+    /// Delivers what waits for `id` once this computer's sign-in is read.
+    fn line_pump_once_read(&self, id: Uuid) {
+        let desk = self.clone();
+        tokio::spawn(async move {
+            desk.own_read_first_in(id, None).await;
+            let _one = desk.0.line_pump.lock().await;
+            desk.line_pump_logged(id, true).await;
+        });
+    }
+
+    async fn line_pump_logged(&self, id: Uuid, read: bool) {
+        if let Err(e) = self.line_pump_now(id, read).await {
             tracing::warn!(session = %id, error = %e, "couldn't deliver a session's line messages");
         }
     }
 
-    async fn line_pump_now(&self, id: Uuid) -> Result<(), LineError> {
+    /// `read`: this computer's sign-in was just read for it.
+    async fn line_pump_now(&self, id: Uuid, read: bool) -> Result<(), LineError> {
         let Ok(view) = self.view(id) else {
             self.0.state.lock().lines.pending.remove(&id);
             return Ok(());
@@ -2836,6 +2891,7 @@ impl Desk {
         self.hear_model(id, None).await;
         let at = self.line_at(view, &inbox);
         let mut typed_in = false;
+        let mut read_first = false;
         for mut m in inbox {
             // One its running turn's next tool call takes is left to it.
             if m.delivery == Delivery::Handed || self.waited_on(&m) || self.steer_reserved(id, &m) {
@@ -2880,6 +2936,12 @@ impl Desk {
             if hold.is_some() {
                 continue;
             }
+            // Never here: the read can take a while, and every session's
+            // line waits on this one. The person's own goes in meanwhile.
+            if !read && self.line_reads_first(id, &m) {
+                read_first = true;
+                continue;
+            }
             // In once it is shown to be, as a hand-off to Desk's plugin is
             // ([`Self::shown_in`]).
             let how = match self.shown_in(id, &m) {
@@ -2915,6 +2977,9 @@ impl Desk {
                 _ => self.line_delivered_into(id, &taken),
             }
             typed_in = true;
+        }
+        if read_first && !typed_in {
+            self.line_pump_once_read(id);
         }
         Ok(())
     }
