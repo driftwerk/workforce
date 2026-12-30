@@ -26,11 +26,14 @@ use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, DELETED_MESSAGE_NOTE,
 };
 use workforce_desk::crew;
+use workforce_desk::goal::YOU_ANSWERED;
 use workforce_desk::open_item::OpenState;
 
 use super::CrewHub;
 use crate::boss::again_id;
-use crate::boss::channels::{answered_at, answered_item, child_of, own_key};
+use crate::boss::channels::{
+    answered_at, answered_item, answered_key, answered_key_undated, child_of, own_key,
+};
 use crate::boss::person::Via;
 use crate::boss::resent::{turn_has, RESENT, TOLD};
 use crate::boss::store::{Conversation, Notice, NoticeState, LEFT};
@@ -354,9 +357,20 @@ impl CrewHub {
                 .await?;
             return Ok(TOLD);
         };
-        let at = answered_at(own_key(&n.notice.dedupe));
+        let key = own_key(&n.notice.dedupe);
         let stands = item.state == OpenState::Closed
-            && at.is_none_or(|at| item.closed_at.is_some_and(|c| c.timestamp_micros() == at));
+            && match answered_at(key) {
+                Some(at) => item.closed_at.is_some_and(|c| c.timestamp_micros() == at),
+                // One that doesn't say when: kept since the item was closed,
+                // or what closed it still.
+                None => {
+                    let why = item.closed_why.as_deref().unwrap_or_default();
+                    item.closed_at.is_none_or(|at| n.recorded_at >= at)
+                        || why.strip_prefix(YOU_ANSWERED).is_some_and(|answer| {
+                            answered_key_undated(&answered_key(item.id, answer, None)) == key
+                        })
+                }
+            };
         if !stands {
             return Ok(TAKEN_BACK);
         }

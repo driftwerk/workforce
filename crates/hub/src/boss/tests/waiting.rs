@@ -1508,6 +1508,35 @@ async fn an_answer_given_again_is_not_kept_by_an_earlier_one() {
     .await;
 }
 
+/// An answer whose notice doesn't say when, its item opened and closed since:
+/// it has its line while it is what closed it, and none once something else is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undated_answer_stands_while_it_closes_its_item() {
+    use workforce_desk::open_item::{ClosedBy, DROPPED_WHY};
+    let same = format!("{}{SAID}", workforce_desk::goal::YOU_ANSWERED);
+    for (why, stands) in [(same.as_str(), true), (DROPPED_WHY, false)] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, main) = started(dir.path(), pool, &kept).await;
+            let held = unheard(&hub, &main).await;
+            let (item, notice) = answered(&hub, &main, None).await;
+            let notice = undated(&kept, notice).await;
+            let store = hub.d.store();
+            assert!(store.item_reopen(item).await.unwrap());
+            let closed = store.item_close(item, ClosedBy::Person, why).await;
+            assert!(closed.unwrap().is_some());
+            write_config(&hub.overseer, CLASSIC);
+            held.release().await;
+            let note = done(&hub, &kept, &notice).await;
+            assert_eq!(note.as_deref() == Some(TOLD), stands, "{why}: {note:?}");
+            let about = told(&hub, &["Which bucket is it?"]);
+            assert_eq!(about, usize::from(stands), "{why}");
+            assert_eq!(is_open(&hub, item).await, stands, "{why}");
+        })
+        .await;
+    }
+}
+
 /// Words a child passed to main have one line, which says what the child's
 /// own row does.
 #[tokio::test(flavor = "multi_thread")]
