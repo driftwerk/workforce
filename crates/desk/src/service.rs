@@ -3317,6 +3317,32 @@ impl Desk {
         self.spend_signed_in();
     }
 
+    /// Words of `by`'s are about to start session `id` on this computer's own
+    /// sign-in, on the person's yes to that: it is read again first, unless
+    /// it was in the last [`UNREAD_EVERY`], as another may have been made in
+    /// a terminal since. The person's own words need no yes.
+    async fn own_read_for_yes(&self, id: Uuid, by: Option<&By>) {
+        if Giver::of(by) == Giver::Person {
+            return;
+        }
+        let on_yes = {
+            let st = self.0.state.lock();
+            let own = st.records.get(&id).is_some_and(|r| r.account.is_none());
+            own && st
+                .kept_at_limit
+                .get(&id)
+                .is_some_and(|yes| !matches!(yes.of, Some(identities::Raw::Account(_))))
+        };
+        if !on_yes {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = now.checked_sub(UNREAD_EVERY).unwrap_or(now);
+        self.read_engine_since(Engine::Claude, since, Since::Began)
+            .await;
+        self.spend_signed_in();
+    }
+
     /// Reads `engine` and keeps what it said, unless a read since `asked`
     /// already did ([`Since`]). One read of an engine at a time: a caller
     /// that comes while one is under way waits for it.
@@ -4931,12 +4957,14 @@ impl Desk {
             self.breaker_refuses_prompt(id, by.as_ref())?;
         }
         let carrier = by.clone();
-        self.resume_checked(id, prompt, by, carrier.as_ref(), restoring)
+        self.resume_checked(id, prompt, by, carrier.as_ref(), restoring, false)
             .await
     }
 
     /// [`Self::resume`], the breaker already asked; `restoring` when it is
-    /// Desk's restore, which brings back what ran together before.
+    /// Desk's restore, which brings back what ran together before; `decided`
+    /// when its login's hold was asked of the prompt already, before what ran
+    /// was stopped: refused now, it would be left so.
     async fn resume_checked(
         &self,
         id: Uuid,
@@ -4944,9 +4972,17 @@ impl Desk {
         by: Option<By>,
         carrier: Option<&By>,
         restoring: bool,
+        decided: bool,
     ) -> Result<SessionView, DeskError> {
         if self.engine_of(id).is_none() {
             self.load(id).await?;
+        }
+        // The note of what a restart stopped is Desk's own words, whoever
+        // starts it: it is kept, never refused.
+        let note = prompt.is_none() && self.0.state.lock().cut_off.contains_key(&id);
+        if note || (prompt.is_some() && !decided) {
+            let giver = by.as_ref().or(carrier).filter(|_| !note);
+            self.own_read_for_yes(id, giver).await;
         }
         // Its run before ends whole first ([`Self::on_exit`]), and it is
         // read after: what that end said is never saved over.
@@ -4955,7 +4991,7 @@ impl Desk {
         let r = self.load(id).await?;
         self.read_last_model(id).await;
         self.hear_model(id, None).await;
-        if prompt.is_some() {
+        if prompt.is_some() && !decided {
             self.held_model_refuses_start(id, by.as_ref().or(carrier))?;
         }
         if self.0.state.lock().live.contains_key(&id) {
@@ -5294,7 +5330,9 @@ impl Desk {
         self.mode_lets(id, Some(&by))?;
         // A session Desk's breaker holds goes on only by the person.
         self.breaker_refuses_prompt(id, Some(&by))?;
+        // Decided here alone, while it still runs.
         if prompt.is_some() {
+            self.own_read_for_yes(id, Some(&by)).await;
             self.hear_model(id, None).await;
             self.held_model_refuses_start(id, Some(&by))?;
         }
@@ -5317,7 +5355,7 @@ impl Desk {
         }
         self.0.state.lock().acted.insert(id);
         let view = self
-            .resume_checked(id, prompt.clone(), None, Some(&by), false)
+            .resume_checked(id, prompt.clone(), None, Some(&by), false, true)
             .await?;
         let text = match &prompt {
             Some(p) => format!("restarted {}{}", view.label(), given::with_prompt(p)),
