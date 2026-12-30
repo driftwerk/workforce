@@ -94,8 +94,53 @@ pub(crate) struct Failed {
     /// The person's newest change of the plan's scope then.
     scope: i32,
     count: u32,
+    /// Its wait after what failed: a hold neither shortens nor ends it.
     next: chrono::DateTime<chrono::Utc>,
     why: String,
+    /// When its login is looked at again, while it waits on a held one, as
+    /// its boss was told: no failure, and none is counted for it.
+    #[serde(default)]
+    look: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// How long a ticket waits on a held login before Desk looks at it again
+/// where its end isn't known, in [`super::Timing::minute`]s.
+const HELD_LOOK_MINUTES: u32 = 60;
+
+/// When a ticket that waits on `held` is looked at again, `every` being the
+/// longest wait where an end isn't sure: never before one that is.
+fn next_look(
+    held: &plan::HeldStart,
+    now: chrono::DateTime<chrono::Utc>,
+    every: chrono::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    match held.due {
+        Some(due) if held.sure => due,
+        Some(due) => due.min(now + every),
+        None => now + every,
+    }
+}
+
+/// The `tickets` of a plan its next starts are chosen from at `now`, as
+/// `failed` keeps them. One that waits on a held login is left out, so its
+/// folder isn't in use; one that waits after a failure counts as starting.
+fn rows_to_start(
+    tickets: &[PlanTicket],
+    failed: &HashMap<Uuid, Failed>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<PlanTicket> {
+    let mut rows = Vec::new();
+    for t in tickets {
+        let f = failed.get(&t.id);
+        // One no longer ready to start stands as it is: others need it.
+        if f.is_some_and(|f| f.look.is_some()) && plan::waits_to_start(t, tickets) {
+            continue;
+        }
+        let mut row = t.clone();
+        row.starting |= f.is_some_and(|f| now < f.next);
+        rows.push(row);
+    }
+    rows
 }
 
 /// Where [`Failed`] is kept over a restart.
@@ -2929,7 +2974,6 @@ impl CrewHub {
             Level::Act | Level::Full => {
                 // A ticket that failed to start waits longer each time, and
                 // is tried afresh once the plan changes.
-                let mut rows = tickets.clone();
                 let scope = self.last_scope(p.id).await;
                 let forgot = {
                     let mut failed = self.plan_failed.lock();
@@ -2941,15 +2985,12 @@ impl CrewHub {
                                 .find(|t| t.id == *id)
                                 .is_some_and(|t| f.still(scope, t))
                     });
-                    let now = chrono::Utc::now();
-                    for t in &mut rows {
-                        if failed.get(&t.id).is_some_and(|f| now < f.next) {
-                            t.starting = true;
-                        }
-                    }
                     failed.len() != was
                 };
-                if forgot {
+                let looked = self.look_at_held(&p, &tickets, scope, &by).await;
+                let mut rows =
+                    rows_to_start(&tickets, &self.plan_failed.lock(), chrono::Utc::now());
+                if forgot || looked {
                     self.keep_plan_failed().await;
                 }
                 // A ticket waiting on its clone holds no slot: it is asked
@@ -3022,13 +3063,16 @@ impl CrewHub {
                         Err(workforce_desk::StartRefused::Waits(why)) => {
                             self.plan_waits(p.id, s.ticket, why);
                         }
-                        Err(workforce_desk::StartRefused::Failed(e)) => {
+                        Err(
+                            e @ (workforce_desk::StartRefused::Failed(_)
+                            | workforce_desk::StartRefused::Held(_)),
+                        ) => {
                             self.plan_waiting.lock().remove(&s.ticket);
                             let Some(t) = tickets.iter().find(|t| t.id == s.ticket) else {
                                 tracing::warn!(plan = %p.id, ticket = %s.ticket, error = %e, "a ticket no longer in its plan didn't start");
                                 continue;
                             };
-                            self.start_failed(&p, t, scope, e).await;
+                            self.plan_not_started(&p, t, scope, e).await;
                         }
                     }
                 }
@@ -3045,10 +3089,13 @@ impl CrewHub {
                         Err(workforce_desk::StartRefused::Waits(why)) => {
                             self.plan_waits(p.id, id, why);
                         }
-                        Err(workforce_desk::StartRefused::Failed(e)) => {
+                        Err(
+                            e @ (workforce_desk::StartRefused::Failed(_)
+                            | workforce_desk::StartRefused::Held(_)),
+                        ) => {
                             self.plan_waiting.lock().remove(&id);
                             if let Some(t) = tickets.iter().find(|t| t.id == id) {
-                                self.start_failed(&p, t, scope, e).await;
+                                self.plan_not_started(&p, t, scope, e).await;
                             }
                         }
                     }
@@ -3094,6 +3141,24 @@ impl CrewHub {
             .unwrap_or(1)
     }
 
+    /// `t` of `p` wasn't started, as `e` says: on a held login it waits, and
+    /// nothing is counted; anything else is a failure, held or not.
+    pub(super) async fn plan_not_started(
+        &self,
+        p: &Plan,
+        t: &PlanTicket,
+        scope: i32,
+        e: workforce_desk::StartRefused,
+    ) {
+        match e {
+            workforce_desk::StartRefused::Held(held) => {
+                self.wait_on_held(p, t, scope, &held);
+                self.keep_plan_failed().await;
+            }
+            e => self.start_failed(p, t, scope, e.into()).await,
+        }
+    }
+
     /// `ticket` of `p` failed to start with `e`. Its boss is told once for
     /// each thing that keeps it from starting; it is tried again after a
     /// wait that doubles each time; after [`FAILS_BEFORE_PAUSE`] tries the
@@ -3134,6 +3199,7 @@ impl CrewHub {
                 count: 0,
                 next: now,
                 why: String::new(),
+                look: None,
             });
             f.count += 1;
             f.next = now + self.wait_after(f.count);
@@ -3157,6 +3223,87 @@ impl CrewHub {
             self.plan_failed.lock().remove(&ticket);
         }
         self.keep_plan_failed().await;
+    }
+
+    /// Looks at which of `p`'s `tickets` ready to start on this computer wait
+    /// on a held login: each is left until that ends, or is looked at again
+    /// when due, its boss told once. Before anything is started, so nothing
+    /// is stopped or moved for one that can't start. Whether what is kept
+    /// ([`Self::plan_failed`]) changed.
+    async fn look_at_held(&self, p: &Plan, tickets: &[PlanTicket], scope: i32, by: &By) -> bool {
+        let mut changed = false;
+        for t in tickets {
+            let here = t.machine.is_none() && plan::waits_to_start(t, tickets);
+            let Some(engine) = t.engine.filter(|_| here) else {
+                continue;
+            };
+            let model = t.model.as_deref();
+            let mut held = self.desk.plan_start_held(engine, model);
+            let now = chrono::Utc::now();
+            let look = self.plan_failed.lock().get(&t.id).and_then(|f| f.look);
+            let waits = look.is_some_and(|at| now < at);
+            if held.is_some() && !waits {
+                self.desk.read_before_start(engine, by).await;
+                held = self.desk.plan_start_held(engine, model);
+            }
+            match held {
+                Some(_) if waits => {}
+                Some(held) => {
+                    self.wait_on_held(p, t, scope, &held);
+                    changed = true;
+                }
+                None => changed |= self.held_over(t.id),
+            }
+        }
+        changed
+    }
+
+    /// Has `t` of `p` wait on `held`, and tells its boss, unless it was told
+    /// already. What it failed before stays counted, and its wait after that
+    /// stands.
+    fn wait_on_held(&self, p: &Plan, t: &PlanTicket, scope: i32, held: &plan::HeldStart) {
+        let every = chrono::Duration::from_std(self.timing.minute * HELD_LOOK_MINUTES);
+        let now = chrono::Utc::now();
+        let look = next_look(held, now, every.unwrap_or_default());
+        let told = {
+            let mut failed = self.plan_failed.lock();
+            let f = failed.entry(t.id).or_insert_with(|| Failed {
+                plan: p.id,
+                runs: where_of(t),
+                scope,
+                count: 0,
+                next: now,
+                why: String::new(),
+                look: None,
+            });
+            f.look.replace(look).is_some()
+        };
+        if told {
+            return;
+        }
+        let (key, why) = (t.name(), &held.why);
+        tracing::info!(plan = %p.id, %key, %why, %look, "a plan's ticket waits on a held login");
+        self.plan_failures.lock().push((
+            p.id,
+            format!(
+                "{key} waits to start: {why}. Its plan starts it by itself once a login is free \
+                 for it, and doesn't count this as a failed start."
+            ),
+        ));
+    }
+
+    /// Ticket `ticket` waits on a held login no more: it may start, once its
+    /// wait after what failed is over. Whether it did.
+    fn held_over(&self, ticket: Uuid) -> bool {
+        let mut failed = self.plan_failed.lock();
+        let Some(f) = failed.get_mut(&ticket).filter(|f| f.look.is_some()) else {
+            return false;
+        };
+        f.look = None;
+        if f.count == 0 {
+            failed.remove(&ticket);
+        }
+        true
     }
 
     /// Tells the boss of plan `plan` that its ticket `key` was refused on a
@@ -3199,7 +3346,9 @@ impl CrewHub {
             if let Err(workforce_desk::DeskError::NotFound) = self.desk.plan(f.plan).await {
                 continue;
             }
+            let every = chrono::Duration::from_std(self.timing.minute * HELD_LOOK_MINUTES);
             f.next = f.next.min(now + self.wait_after(f.count));
+            f.look = f.look.map(|at| at.min(now + every.unwrap_or_default()));
             still.insert(ticket, f);
         }
         *self.plan_failed.lock() = still;
@@ -4605,6 +4754,7 @@ mod tests {
             count: 4,
             next: chrono::Utc::now(),
             why: "gone".into(),
+            look: None,
         };
         // A reorder or a title is no change for it.
         assert!(f.still(3, &t));
@@ -4615,6 +4765,82 @@ mod tests {
         let mut other = t.clone();
         other.engine = Some(Engine::Codex);
         assert!(!f.still(3, &other));
+    }
+
+    #[test]
+    fn a_ticket_on_a_held_login_doesnt_keep_its_folder_from_the_plans_others() {
+        let ticket = |rank: f64| PlanTicket {
+            repo: None,
+            id: Uuid::new_v4(),
+            key: None,
+            state: TicketState::Todo,
+            rank,
+            needs: vec![],
+            engine: Some(Engine::Claude),
+            folder: Some("/work/acme-web".into()),
+            view: None,
+            machine: None,
+            model: None,
+            assigned: false,
+            session: None,
+            starting: false,
+            held_back: None,
+        };
+        let now = chrono::Utc::now();
+        let soon = now + chrono::Duration::minutes(5);
+        let mut tickets = vec![ticket(1.0), ticket(2.0)];
+        let (first, second) = (tickets[0].id, tickets[1].id);
+        let mut f = Failed {
+            plan: Uuid::new_v4(),
+            runs: where_of(&tickets[0]),
+            scope: 0,
+            count: 0,
+            next: now,
+            why: String::new(),
+            look: Some(soon),
+        };
+        let kept = |f: &Failed| HashMap::from([(first, f.clone())]);
+        let rows = rows_to_start(&tickets, &kept(&f), now);
+        let ids: Vec<Uuid> = rows.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [second]);
+        assert!(!rows[0].starting);
+
+        // Someone took it on meanwhile: it is there, for what needs it.
+        tickets[0].state = TicketState::Doing;
+        assert_eq!(rows_to_start(&tickets, &kept(&f), now).len(), 2);
+        tickets[0].state = TicketState::Todo;
+
+        // After a failure alone, it counts as starting until its wait ends.
+        (f.look, f.count, f.next) = (None, 1, soon);
+        let starting = |at| {
+            let rows = rows_to_start(&tickets, &kept(&f), at);
+            rows.iter().map(|t| t.starting).collect::<Vec<_>>()
+        };
+        assert_eq!(starting(now), [true, false]);
+        assert_eq!(starting(soon), [false, false]);
+    }
+
+    #[test]
+    fn a_ticket_on_a_held_login_is_looked_at_once_its_end_is_due_or_every_hour() {
+        let now = chrono::Utc::now();
+        let every = chrono::Duration::minutes(60);
+        let held = |minutes: Option<i64>, sure: bool| plan::HeldStart {
+            why: "held".into(),
+            due: minutes.map(|m| now + chrono::Duration::minutes(m)),
+            sure,
+        };
+        for (held, next) in [
+            // Only held, until a time that was given: never before it.
+            (held(Some(20), true), 20),
+            (held(Some(600), true), 600),
+            // No end given, or others full too: within the hour.
+            (held(None, false), 60),
+            (held(Some(20), false), 20),
+            (held(Some(600), false), 60),
+        ] {
+            let at = next_look(&held, now, every);
+            assert_eq!(at - now, chrono::Duration::minutes(next), "{held:?}");
+        }
     }
 
     #[test]

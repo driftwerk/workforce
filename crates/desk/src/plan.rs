@@ -1374,6 +1374,26 @@ fn startable(t: &PlanTicket, states: &HashMap<Uuid, TicketState>) -> bool {
             .all(|n| states.get(n) == Some(&TicketState::Done))
 }
 
+/// Whether the runner would start `t`, one of its plan's `tickets`, now if
+/// there were room.
+pub fn waits_to_start(t: &PlanTicket, tickets: &[PlanTicket]) -> bool {
+    let states = tickets.iter().map(|t| (t.id, t.state)).collect();
+    startable(t, &states)
+}
+
+/// Why a boss's start naming no login waits: each login it could run on is
+/// held for its model, or full or turned away while another is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStart {
+    /// The logins and what keeps each, in plain words.
+    pub why: String,
+    /// The earliest any of them is due to be free, where that is known.
+    pub due: Option<DateTime<Utc>>,
+    /// Whether each is only held, until an end that was given: nothing
+    /// starts before `due`.
+    pub sure: bool,
+}
+
 /// A session the runner starts for a ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

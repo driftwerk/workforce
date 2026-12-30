@@ -5541,6 +5541,166 @@ async fn a_yes_counts_only_with_the_persons_own_start() {
     .await;
 }
 
+/// What a plan's ticket waits on, on a hub with two logins: only while
+/// neither has room and one of them is held, and until the first is due to be
+/// free, which is sure only where both are held until a time that was given.
+#[tokio::test]
+async fn a_plans_ticket_waits_while_a_held_login_is_among_what_keeps_it() {
+    use crate::plan::HeldStart;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let waits = |model: Option<&str>| d.plan_start_held(Engine::Claude, model);
+        let now = chrono::Utc::now();
+        let set = |login: Uuid, change: &dyn Fn(&mut crate::engine_accounts::Standing)| {
+            let mut st = d.0.state.lock();
+            change(st.standing.entry(Some(login)).or_default());
+        };
+        let (first, later) = (
+            now + chrono::Duration::hours(3),
+            now + chrono::Duration::hours(30),
+        );
+        let hold = |until, said| workforce_common::model_limit::ModelHold {
+            until,
+            said,
+            ..held_for_fable()
+        };
+
+        assert_eq!(waits(None), None);
+        set(work, &|s| s.model_holds = vec![hold(first, true)]);
+        assert_eq!(waits(None), None, "the other has room");
+
+        // Both held, until times that were given.
+        set(next, &|s| s.model_holds = vec![hold(later, true)]);
+        let HeldStart { why, due, sure } = waits(None).unwrap();
+        assert_eq!((due, sure), (Some(first), true));
+        assert!(why.contains("held for Fable"), "{why}");
+        assert_eq!(waits(Some("opus")), None, "held for another model");
+        assert_eq!(d.plan_start_held(Engine::Codex, None), None);
+
+        // One of them until a time that wasn't.
+        set(next, &|s| s.model_holds = vec![hold(later, false)]);
+        let held = waits(None).unwrap();
+        assert_eq!((held.due, held.sure), (Some(first), false));
+
+        // One full, and the other held: due once either is free.
+        let full_until = now + chrono::Duration::hours(1);
+        set(next, &|s| {
+            s.model_holds.clear();
+            s.hit_at = Some(now);
+            s.hit_until = Some(full_until);
+        });
+        let held = waits(None).unwrap();
+        assert_eq!((held.due, held.sure), (Some(full_until), false));
+
+        // Both full and none held: no login is waited on, as before.
+        set(work, &|s| {
+            s.model_holds.clear();
+            s.hit_at = Some(now);
+            s.hit_until = Some(full_until);
+        });
+        assert_eq!(waits(None), None);
+    })
+    .await;
+}
+
+/// Where the CLI isn't signed in and no account is the default, a plan's
+/// ticket is checked against the accounts it would launch on: held, it waits,
+/// and its earlier session keeps running; once one has room, it starts there.
+#[tokio::test]
+async fn with_no_sign_in_of_its_own_a_plans_ticket_waits_on_the_accounts_it_would_launch_on() {
+    use crate::crew::Party;
+    use crate::plan::{Draft, DraftTicket, Start};
+    with_test_pool(build_pool, |pool| async move {
+        let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        crate::worktree::test_repo(repo.path()).await;
+        let keys = Arc::new(MemoryKeys::default());
+        let d = desk(pool, signed_out_options(dir.path(), keys)).await;
+        let work = paste(&d, "Work", GOOD, false).await;
+        let personal = paste(&d, "Personal", OTHER, false).await;
+        d.read_engine_now(Engine::Claude).await;
+
+        let sarah = Party::manager("sarah", "Sarah");
+        let by = || By::manager("sarah", "Sarah", "Its plan starts it.");
+        let folder = repo.path().to_string_lossy().into_owned();
+        let new = crate::NewPlan {
+            draft: Draft {
+                goal: "Ship the new checkout".into(),
+                tickets: vec![DraftTicket {
+                    title: "Fix the login race".into(),
+                    folder: folder.clone(),
+                    ..Default::default()
+                }],
+            },
+            board: None,
+            parallel: None,
+            engine: Engine::Claude,
+            group: None,
+            budget: None,
+            result: None,
+            goal_ticket: None,
+        };
+        let p = d.propose_plan(new, &sarah, &by()).await.unwrap();
+        let id = p.summary.plan.id;
+        let p = d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let ticket = &p.tickets[0].ticket;
+        let key = ticket.key.clone().unwrap();
+        let earlier = NewSession {
+            name: key.clone(),
+            worktree: Some(crate::worktree::slug(&key)),
+            ..session(repo.path(), None)
+        };
+        let earlier = d.create_for(earlier, &sarah, by()).await.unwrap();
+        d.change(earlier.id, |r, _| r.state = SessionState::Idle);
+        let state = || d.record(earlier.id).unwrap().state;
+
+        let hold = |login: Uuid, holds: Vec<_>| {
+            let mut st = d.0.state.lock();
+            st.standing.entry(Some(login)).or_default().model_holds = holds;
+        };
+        hold(work, vec![held_for_fable()]);
+        assert_eq!(
+            d.plan_start_held(Engine::Claude, None),
+            None,
+            "one has room"
+        );
+        hold(personal, vec![held_for_fable()]);
+        let start = Start {
+            ticket: ticket.ticket.id,
+            engine: Engine::Claude,
+            folder,
+            view: None,
+            worktree: true,
+            repo: None,
+        };
+        let refused = d.plan_start(&p.summary.plan, &start, &sarah, &by()).await;
+        let refused = refused.unwrap_err();
+        let crate::StartRefused::Held(held) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            held.why.contains("Work") && held.why.contains("Personal"),
+            "{held:?}"
+        );
+        assert!(held.sure && held.due.is_some(), "{held:?}");
+        assert_eq!(state(), SessionState::Idle, "still running");
+
+        hold(personal, Vec::new());
+        assert_eq!(d.plan_start_held(Engine::Claude, None), None);
+        let started = d.plan_start(&p.summary.plan, &start, &sarah, &by()).await;
+        let started = d.view(started.unwrap().id).unwrap();
+        assert_eq!(started.account.map(|a| a.id), Some(personal));
+        assert_eq!(state(), SessionState::Stopped, "gave way");
+    })
+    .await;
+}
+
 /// Work handed to this computer, as a machine, starts on its own sign-in: not
 /// while that is held, as nobody is asked here.
 #[tokio::test]

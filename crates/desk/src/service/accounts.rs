@@ -23,6 +23,7 @@ use crate::engine_accounts::{
     NewAccount, SignInAgain, SignInState, SignInView, SwitchWhen,
 };
 use crate::model::{DeskEvent, SessionRecord, SessionState, SessionView, View};
+use crate::plan::HeldStart;
 use crate::pty::{Pty, Spawn};
 use crate::runs_on::RunsOn;
 
@@ -695,18 +696,103 @@ impl Desk {
         let Some((on, hold)) = held else {
             return refused;
         };
-        let family = model_limit::family_name(&hold.model);
+        DeskError::AtLimit(format!(
+            "{}. Nothing was started. What runs on {} there may use extra usage, which is charged",
+            Self::held_till(&st, &on, &hold),
+            model_limit::family_name(&hold.model),
+        ))
+    }
+
+    /// "This computer's sign-in is held for Fable until 12 Nov 09:00 UTC":
+    /// what `on` is held for as `hold` says, and until when, with its date
+    /// and in UTC.
+    fn held_till(st: &super::State, on: &On, hold: &ModelHold) -> String {
         let end = hold.bars_until().format("%-d %b %H:%M UTC");
         let until = match hold.said {
             true => format!(" until {end}"),
             false => format!("; no end time was given, at the latest {end}"),
         };
-        DeskError::AtLimit(format!(
-            "{} {} held for {family}{until}. Nothing was started. What runs on {family} there \
-             may use extra usage, which is charged",
-            super::failover::opening(&Self::called_on(&st, &on)),
+        format!(
+            "{} {} held for {}{until}",
+            opening(&Self::called_on(st, on)),
             on.is(),
-        ))
+            model_limit::family_name(&hold.model),
+        )
+    }
+
+    /// Whether a boss's start of `engine` on `model` naming no login would be
+    /// refused now with a held login among the reasons: what a plan's ticket
+    /// waits on. None where one has room, or none of them is held.
+    pub fn plan_start_held(&self, engine: Engine, model: Option<&str>) -> Option<HeldStart> {
+        if engine != Engine::Claude {
+            return None;
+        }
+        let runs = RunsOn::starting(model.map(str::trim).filter(|m| !m.is_empty()));
+        // What it would launch on in place of the CLI's own sign-in.
+        let instead: Vec<Option<Uuid>> = match self.own_is_out(engine) {
+            true => (self.instead_accounts(engine).into_iter())
+                .map(|a| Some(a.id))
+                .collect(),
+            false => Vec::new(),
+        };
+        let st = self.0.state.lock();
+        // With no accounts kept here it runs on the CLI's own sign-in, which
+        // only a hold keeps it off.
+        if self.0.opts.account_keys.is_none() {
+            let (on, hold) = Self::held_on_login(&st, None, runs)?;
+            return Some(HeldStart {
+                why: Self::held_till(&st, &on, &hold),
+                due: hold.said.then_some(hold.until),
+                sure: hold.said,
+            });
+        }
+        let now = Utc::now();
+        let mut sides = Self::start_sides(&st, engine).1;
+        // A login the provider turned away is passed over as one is chosen,
+        // but not as a launch takes one in place of the CLI's sign-in.
+        let mut passes_over = true;
+        if !instead.is_empty() && sides.contains(&None) {
+            passes_over = !Self::starts_on(&st, None, runs);
+            sides = instead;
+        }
+        let (mut held, mut sure) = (false, true);
+        let mut due: Option<chrono::DateTime<Utc>> = None;
+        for side in &sides {
+            let hold = Self::model_barred(&st, *side, runs);
+            let full = Self::full_now(&st, *side);
+            let away = side.and_then(|id| st.refused.get(&id).map(|r| r.recheck_at));
+            let away = away.filter(|at| passes_over && *at > now);
+            held |= hold.is_some();
+            sure &= full.is_none() && away.is_none();
+            // Free once all that keeps it off is over.
+            let ends: Vec<Option<chrono::DateTime<Utc>>> = [
+                hold.map(|h| h.said.then_some(h.until)),
+                full,
+                away.map(Some),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if ends.is_empty() {
+                return None;
+            }
+            match ends.into_iter().collect::<Option<Vec<_>>>() {
+                Some(ends) => due = due.into_iter().chain(ends.into_iter().max()).min(),
+                None => sure = false,
+            }
+        }
+        held.then(|| HeldStart {
+            why: Self::all_full(&st, engine, &sides, runs).to_string(),
+            due,
+            sure,
+        })
+    }
+
+    /// Reads this computer's sign-in where a start of `engine` by `by` would
+    /// first: before a held login is taken to be the one it runs on.
+    pub async fn read_before_start(&self, engine: Engine, by: &By) {
+        let by = by.clone().in_desks_words();
+        self.own_read_first(Some(&by), engine, None).await;
     }
 
     /// The login a start naming `named` is sure to run on: where this hub
@@ -1275,23 +1361,10 @@ impl Desk {
         engine: Engine,
         runs: RunsOn,
     ) -> Result<Option<(Uuid, AccountToken)>, DeskError> {
-        if engine::caps(engine, View::Terminal).accounts != AccountsVia::Token
-            || self.0.opts.account_keys.is_none()
-        {
-            return Ok(None);
-        }
-        let mut ordered: Vec<Account> = {
-            let st = self.0.state.lock();
-            st.accounts
-                .iter()
-                .filter(|a| a.engine == engine)
-                .cloned()
-                .collect()
-        };
+        let ordered = self.instead_accounts(engine);
         if ordered.is_empty() || self.own_sign_in_works(engine).await {
             return Ok(None);
         }
-        ordered.sort_by_key(|a| !a.is_default);
         // One known to be full, or held for a model it may run on, is passed
         // over for the next with room.
         let (room, full): (Vec<Account>, Vec<Account>) = {
@@ -1318,6 +1391,33 @@ impl Desk {
         )))
     }
 
+    /// The accounts a session of `engine` on no account may run on where the
+    /// CLI has no sign-in of its own ([`Self::own_is_out`]), in the order they
+    /// are taken: the default first, then oldest first.
+    fn instead_accounts(&self, engine: Engine) -> Vec<Account> {
+        if engine::caps(engine, View::Terminal).accounts != AccountsVia::Token
+            || self.0.opts.account_keys.is_none()
+        {
+            return Vec::new();
+        }
+        let mut ordered: Vec<Account> = {
+            let st = self.0.state.lock();
+            st.accounts
+                .iter()
+                .filter(|a| a.engine == engine)
+                .cloned()
+                .collect()
+        };
+        ordered.sort_by_key(|a| !a.is_default);
+        ordered
+    }
+
+    /// Whether `engine`'s CLI said, as last read, that it isn't signed in on
+    /// this computer.
+    fn own_is_out(&self, engine: Engine) -> bool {
+        self.engine_read(engine) == Some(engine::SignIn::Out)
+    }
+
     /// Whether `engine`'s CLI may be signed in on this computer by itself:
     /// false only once it says it isn't. A "logged out" read before is read
     /// again (a login since is honoured at once), as is one never read; one
@@ -1331,7 +1431,7 @@ impl Desk {
         self.read_engine_since(engine, self.read_asked(), super::Since::Ended)
             .await;
         self.spend_signed_in();
-        self.engine_read(engine) != Some(engine::SignIn::Out)
+        !self.own_is_out(engine)
     }
 
     /// `a`'s token from the store, off the runtime's threads and never under

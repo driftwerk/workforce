@@ -224,6 +224,10 @@ pub enum StartRefused {
     /// anything else that keeps it from starting until someone acts.
     #[error("{0}")]
     Failed(DeskError),
+    /// It waits on a held login: nothing was stopped or made for it, and
+    /// nothing failed.
+    #[error("{}", .0.why)]
+    Held(plan::HeldStart),
     /// It waits on something under way that it needs, its repository being
     /// cloned: it starts once that is done, and nothing failed.
     #[error("{0}")]
@@ -241,6 +245,7 @@ impl From<StartRefused> for DeskError {
         match e {
             StartRefused::Failed(e) => e,
             StartRefused::Skipped(why) | StartRefused::Waits(why) => Self::Conflict(why),
+            StartRefused::Held(held) => Self::Conflict(held.why),
         }
     }
 }
@@ -3753,8 +3758,7 @@ impl Desk {
                         note: None,
                     };
                     (started, Some(v))
-                })
-                .map_err(StartRefused::from),
+                }),
             Some(m) => match self
                 .plan_spawn_on(&m, p, &t, session, since, retry, runs, worktree, boss, by)
                 .await
@@ -4086,13 +4090,13 @@ impl Desk {
         worktree: bool,
         boss: &Party,
         by: &By,
-    ) -> Result<SessionView, DeskError> {
+    ) -> Result<SessionView, StartRefused> {
         let key = self.key_of(t).await?;
         let needs = self.need_keys(t).await?;
         let (Some(engine), Some(folder)) = (runs.engine, runs.folder.clone()) else {
-            return Err(DeskError::Invalid(format!(
+            return Err(StartRefused::Failed(DeskError::Invalid(format!(
                 "{key} doesn't say where its session runs."
-            )));
+            ))));
         };
         // Its own worktree, when another of the plan's tickets works in the
         // same folder and it is a repository: made once, and started in
@@ -4102,6 +4106,11 @@ impl Desk {
         // A boss that acts fully goes around a folder held by something
         // else, never waiting on it.
         let beside = self.acts_fully(&boss.id);
+        // Before anything is stopped for it: on a held login it isn't started.
+        self.read_before_start(engine, by).await;
+        if let Some(held) = self.plan_start_held(engine, runs.model.as_deref()) {
+            return Err(StartRefused::Held(held));
+        }
         // Its session from an earlier start, resting there since it was
         // moved back to To do, gives way.
         if let Some(b) = &branch {
@@ -4141,7 +4150,7 @@ impl Desk {
             outside: self.carried_by(by).or(self.ticket_carries(t).await),
             ..by.clone().in_desks_words()
         };
-        self.create_for_as(session, new, boss, by).await
+        Ok(self.create_for_as(session, new, boss, by).await?)
     }
 
     /// Gives `t` to the session started for it, as it is now: the person's

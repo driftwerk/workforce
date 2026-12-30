@@ -3465,3 +3465,91 @@ async fn a_plans_ticket_done_as_a_machines_session_is_given_it_stays_done() {
 async fn a_plans_ticket_dropped_as_a_machines_session_is_given_it_stays_dropped() {
     stays_as_a_machines_session_is_given_it(TicketState::Dropped).await;
 }
+
+/// A plan's ticket that can't start on a held login stops nothing: its boss's
+/// earlier session of it, resting in its worktree, keeps running until the
+/// ticket does start.
+#[tokio::test]
+async fn a_start_a_held_login_keeps_back_leaves_the_resting_session_running() {
+    use workforce_common::model_limit::ModelHold;
+    with_test_pool(build_pool, |pool| async move {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        crate::worktree::test_repo(repo.path()).await;
+        // Its CLI is signed in, and says so at once.
+        let cli = home.path().join("signed-in-claude");
+        workforce_common::executable::write(
+            &cli,
+            "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.300 (Claude Code)'; exit 0;; \
+             auth) echo '{\"loggedIn\":true,\"authMethod\":\"api_key\"}'; exit 0;; esac\n\
+             exec sleep 600\n",
+        )
+        .unwrap();
+        let mut o = super::super::tests::options(home.path());
+        o.programs = crate::testing::programs(cli.clone(), cli);
+        let d = super::super::tests::desk_on(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let p = d
+            .propose_plan(
+                new_plan(repo.path(), &[("Fix the login race", &[])]),
+                &sarah(),
+                &by_sarah(),
+            )
+            .await
+            .unwrap();
+        let id = p.summary.plan.id;
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let p = d.plan(id).await.unwrap();
+        let ticket = &p.tickets[0].ticket;
+        let key = ticket.key.clone().unwrap();
+        let folder = repo.path().to_string_lossy().into_owned();
+        let earlier: NewSession = serde_json::from_value(serde_json::json!({
+            "engine": "claude", "name": &key, "cwd": &folder, "goal": "Fix it",
+            "worktree": branch_for(&key),
+        }))
+        .unwrap();
+        let earlier = d.create_for(earlier, &sarah(), by_sarah()).await.unwrap();
+        d.change(earlier.id, |r, _| {
+            r.state = crate::model::SessionState::Idle;
+        });
+        let state = || d.record(earlier.id).unwrap().state;
+
+        let now = chrono::Utc::now();
+        let hold = |until| ModelHold {
+            model: "fable".into(),
+            window: None,
+            until,
+            said: true,
+            at: now,
+            over_at: None,
+        };
+        d.hold_own_sign_in(hold(now + chrono::Duration::days(2)));
+        let start = plan::Start {
+            ticket: ticket.ticket.id,
+            engine: Engine::Claude,
+            folder,
+            view: None,
+            worktree: true,
+            repo: None,
+        };
+        let refused = d
+            .plan_start(&p.summary.plan, &start, &sarah(), &by_sarah())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, StartRefused::Held(held) if held.why.contains("held for Fable until")),
+            "{refused:?}"
+        );
+        assert_eq!(state(), crate::model::SessionState::Idle, "still running");
+        let back = d.ticket(start.ticket).await.unwrap().ticket;
+        assert_eq!(back.state, TicketState::Todo);
+
+        d.hold_own_sign_in(hold(now - chrono::Duration::minutes(1)));
+        let started = d
+            .plan_start(&p.summary.plan, &start, &sarah(), &by_sarah())
+            .await
+            .unwrap();
+        assert_ne!(started.id, earlier.id);
+        assert_eq!(state(), crate::model::SessionState::Stopped, "gave way");
+    })
+    .await;
+}
