@@ -2110,6 +2110,7 @@ impl Desk {
                     .into(),
             ));
         }
+        self.hear_model(id, Some(to)).await;
         // Never onto a login that can't serve: probed first. Staying on its
         // own, its sign-in is still read.
         let mut kept = None;
@@ -2299,6 +2300,7 @@ impl Desk {
                     return Err(e);
                 }
             }
+            self.hear_model(id, Some(to)).await;
             let from = r.account;
             // Why Desk moved it, when it did: told as it goes on.
             let landing = {

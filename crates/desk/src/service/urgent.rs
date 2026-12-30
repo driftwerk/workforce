@@ -570,6 +570,7 @@ impl Desk {
         if !m.waits() || self.line_overtaken(&m).await {
             return Ok(Took::Gone);
         }
+        self.hear_model(id, None).await;
         let view = self.view(id)?;
         if self.waited_on(&m) || self.line_gate(&view, &m).is_some() {
             return Ok(Took::Back);

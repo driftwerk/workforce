@@ -286,7 +286,10 @@ impl DeskTool {
                 let i: PromptInput = parse(input)?;
                 let typed = match caller(&self.agent) {
                     Some(by) => d.prompt_for(i.session_id, &i.prompt, by).await,
-                    None => d.prompt(i.session_id, &i.prompt, None),
+                    None => {
+                        d.hear_model(i.session_id, None).await;
+                        d.prompt(i.session_id, &i.prompt, None)
+                    }
                 };
                 out(typed?)
             }

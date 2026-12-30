@@ -809,7 +809,10 @@ impl Desk {
             .await?;
         let search = self.has_tools(c.target);
         let may_charge = match &c.back {
-            Some(s) => self.back_may_charge(s),
+            Some(s) => {
+                self.hear_model(s.id, None).await;
+                self.back_may_charge(s)
+            }
             None => self.handoff_may_charge(id, c.target, c.ask.account),
         };
         let back = match &c.back {
@@ -871,6 +874,7 @@ impl Desk {
         let c = self.handoff_checked(id, ask).await?;
         // Before its brief is written or a worktree made for it.
         if let Some(s) = &c.back {
+            self.hear_model(s.id, None).await;
             let yes = c.ask.may_cost && by.party.kind == crate::crew::PartyKind::You;
             self.may_hand_back(s, yes)?;
         } else {
@@ -1076,6 +1080,7 @@ impl Desk {
         by: &By,
     ) -> Result<SessionView, DeskError> {
         // Held since it was checked: only a yes that was given goes on.
+        self.hear_model(back.id, None).await;
         self.may_hand_back(back, c.ask.may_cost)?;
         let was: Option<KeptLineage> = self.0.store.lineage_row(back.id).await?;
         self.still_in_group(c, &[c.r.id, back.id])?;

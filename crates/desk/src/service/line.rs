@@ -2431,6 +2431,9 @@ impl Desk {
 
     async fn line_next_now(&self, caller: Uuid) -> Result<Option<Value>, LineError> {
         let inbox = self.0.store.line_inbox(&caller.to_string()).await?;
+        if !inbox.is_empty() {
+            self.hear_model(caller, None).await;
+        }
         let at = self.line_at(self.view(caller)?, &inbox);
         let mut kept = HashMap::new();
         let mut next = None;
@@ -2823,6 +2826,7 @@ impl Desk {
             self.0.state.lock().lines.pending.remove(&id);
             return Ok(());
         }
+        self.hear_model(id, None).await;
         let at = self.line_at(view, &inbox);
         let mut typed_in = false;
         for mut m in inbox {

@@ -4887,6 +4887,7 @@ impl Desk {
         let ending = lock.lock().await;
         let r = self.load(id).await?;
         self.read_last_model(id).await;
+        self.hear_model(id, None).await;
         if prompt.is_some() {
             self.held_model_refuses_start(id, by.as_ref().or(carrier))?;
         }
@@ -5223,6 +5224,7 @@ impl Desk {
         // A session Desk's breaker holds goes on only by the person.
         self.breaker_refuses_prompt(id, Some(&by))?;
         if prompt.is_some() {
+            self.hear_model(id, None).await;
             self.held_model_refuses_start(id, Some(&by))?;
         }
         self.person_resumes(id, Some(&by)).await;
@@ -5855,6 +5857,7 @@ impl Desk {
             .await
             .map_err(DeskError::Internal)?;
         let typed = crate::line::typed(mark, &by.party, by.hop, text);
+        self.hear_model(id, None).await;
         self.prompt_typed(id, &typed, text, Some(by))
     }
 
@@ -6133,7 +6136,8 @@ impl Desk {
     /// hook answers the same call `allow` from then on, which runs it
     /// without the classifier. The person's alone to do. Refused, and still
     /// theirs to allow later, while its login is held for its model.
-    pub fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+    pub async fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        self.hear_model(id, None).await;
         let r = self.record(id)?;
         let offered = r.state == SessionState::Asking
             && (r.asked.as_ref())
@@ -9259,6 +9263,45 @@ impl Desk {
                 .flatten();
         // One heard meanwhile stands: it is newer.
         if let Some(tail) = read.filter(|_| unheard(self)) {
+            self.model_heard(id, tail.model);
+        }
+    }
+
+    /// Reads again which model session `id` last ran on, while the login it
+    /// runs on, or `to` it would, is held for one: asked just before a turn
+    /// there is let start. A `/model` typed between turns is said by its
+    /// transcript alone, and after a start nothing was heard yet.
+    pub async fn hear_model(&self, id: Uuid, to: Option<Option<Uuid>>) {
+        let (path, before) = {
+            let st = self.0.state.lock();
+            let Some(r) = st.records.get(&id).filter(|r| r.engine == Engine::Claude) else {
+                return;
+            };
+            let now = Utc::now();
+            let sides = [
+                Self::side_of_session(&st, id),
+                Some(Self::canonical(&st, r.account)),
+                to.map(|to| Self::canonical(&st, to)),
+            ];
+            let held = sides.into_iter().flatten().any(|side| {
+                Self::standing_of(&st, side)
+                    .model_bars(now)
+                    .next()
+                    .is_some()
+            });
+            let Some(path) = r.transcript.clone().filter(|_| held) else {
+                return;
+            };
+            (path, st.last_models.get(&id).copied())
+        };
+        let read =
+            tokio::task::spawn_blocking(move || transcript::read_tail(Path::new(&path)).ok())
+                .await
+                .ok()
+                .flatten();
+        // One heard meanwhile stands: it is newer.
+        let stands = self.0.state.lock().last_models.get(&id).copied() != before;
+        if let Some(tail) = read.filter(|_| !stands) {
             self.model_heard(id, tail.model);
         }
     }
@@ -14279,8 +14322,8 @@ mod tests {
             assert_eq!(item.state, crew::ItemState::NeedsYou);
 
             // Allowed and continued: the same call runs without asking from then on.
-            d.allow_asked(s.id, Some(By::you())).unwrap();
-            assert!(d.allow_asked(s.id, None).is_err(), "allowed once");
+            d.allow_asked(s.id, Some(By::you())).await.unwrap();
+            assert!(d.allow_asked(s.id, None).await.is_err(), "allowed once");
             post(&d, s.id, json!({"hook_event_name": "UserPromptSubmit", "prompt": "I allowed it, run it again"})).await;
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Working, None), "the prompt answered it");
@@ -14294,7 +14337,7 @@ mod tests {
                 json!({}),
                 "only the call allowed"
             );
-            assert!(d.allow_asked(s.id, None).is_err(), "nothing asked now");
+            assert!(d.allow_asked(s.id, None).await.is_err(), "nothing asked now");
         })
         .await;
     }
@@ -14319,7 +14362,7 @@ mod tests {
             assert_eq!(v.state, SessionState::Asking);
             let denied = v.asked.unwrap().denied.unwrap();
             assert!(!denied.allowable, "only the person can get past a safety check");
-            assert!(d.allow_asked(s.id, None).is_err());
+            assert!(d.allow_asked(s.id, None).await.is_err());
             d.dismiss_asked(s.id, Some(By::you())).unwrap();
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));

@@ -4599,6 +4599,96 @@ async fn only_the_persons_words_go_into_a_session_on_a_login_held_for_its_model(
     .await;
 }
 
+/// What a transcript says of the model its session runs on: a reply from
+/// `model`, or a `/model` typed after it.
+fn replied_on(model: &str) -> String {
+    serde_json::json!({ "type": "assistant", "message": {
+        "model": model, "content": [{ "type": "text", "text": "Done." }] } })
+    .to_string()
+}
+
+fn changed_model() -> String {
+    serde_json::json!({ "type": "user", "message": {
+        "role": "user", "content": "<command-name>/model</command-name>" } })
+    .to_string()
+}
+
+/// A `/model` typed between turns, and a model not read yet after a restart
+/// of the hub, are read from the transcript before what waits goes in, and
+/// before a move lands.
+#[tokio::test]
+async fn the_model_is_read_again_before_a_turn_starts_on_a_login_held_for_one() {
+    use crate::line::{Send, Target, Wait, When};
+    use crate::transcript::LastModel;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, next, [a, b, opus]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let says = |id: Uuid, lines: &[String]| {
+            let path = dir.path().join(format!("{id}.jsonl"));
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            d.change(id, |r, _| {
+                r.transcript = Some(path.to_string_lossy().into_owned())
+            });
+        };
+        let opus_reply = replied_on("claude-opus-5-6");
+        // No record of a model: only its transcript says.
+        d.change(a, |r, _| r.model = None);
+        says(a, &[replied_on("claude-fable-5-2")]);
+        says(opus, &[opus_reply.clone(), changed_model()]);
+        d.model_heard(opus, LastModel::On("opus"));
+        assert!(d.hub_model_held(work, held_for_fable()));
+
+        // As right after a restart: a message waits, no model was heard.
+        d.0.state.lock().last_models.remove(&a);
+        let tell = Send::Tell {
+            to: Target::Session(a),
+            text: "carry on".into(),
+            when: When::Queue,
+        };
+        let boss = By::manager("desk", "Desk", "It should go on.");
+        let sent = d
+            .line_send(super::line::Sender::Overseer(boss), tell)
+            .await
+            .unwrap();
+        d.line_pump(a).await;
+        let kept = d.0.store.line_message(sent.id).await.unwrap().unwrap();
+        assert!(kept.waits(), "{kept:?}");
+        let view = d.view(a).unwrap();
+        assert_eq!(d.line_gate(&view, &kept), Some(Wait::HeldModel));
+        let heard = d.0.state.lock().last_models.get(&a).copied();
+        assert_eq!(heard, Some(LastModel::On("fable")));
+
+        // Changed since its last reply: no longer known to be on Opus.
+        d.hear_model(opus, None).await;
+        let heard = d.0.state.lock().last_models.get(&opus).copied();
+        assert_eq!(heard, Some(LastModel::Changed));
+
+        // Nor is one moved onto a login held for what it may now run on.
+        assert!(d.hub_model_held(next, held_for_fable()));
+        d.change(b, |r, _| r.model = None);
+        says(b, &[opus_reply, changed_model()]);
+        d.model_heard(b, LastModel::On("opus"));
+        let moved = d.switch_account(b, Some(next), Some(By::you())).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert_eq!(login_of(&d, b), Some(work));
+
+        // With no hold nothing is read again.
+        d.model_heard(opus, LastModel::On("opus"));
+        work_standing_mut(&d, work, |s| s.model_holds.clear());
+        d.hear_model(opus, None).await;
+        let heard = d.0.state.lock().last_models.get(&opus).copied();
+        assert_eq!(heard, Some(LastModel::On("opus")));
+    })
+    .await;
+}
+
 /// The person's click to allow a refused tool has Desk type words that start
 /// a turn: refused on a login held for the session's model, and kept to be
 /// clicked again. With no hold, or on another model, it goes in.
@@ -4630,7 +4720,7 @@ async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() 
 
         // No hold.
         asks(a);
-        click(a).unwrap();
+        click(a).await.unwrap();
         assert_eq!(allowed(a), 1);
         d.0.state.lock().live.get_mut(&a).unwrap().allowed.clear();
 
@@ -4638,7 +4728,7 @@ async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() 
         settled(&d).await;
         asks(a);
         for _ in 0..2 {
-            let refused = click(a).unwrap_err().to_string();
+            let refused = click(a).await.unwrap_err().to_string();
             for said in [
                 "Work is held for Fable until ",
                 Desk::MAY_CHARGE,
@@ -4657,20 +4747,20 @@ async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() 
 
         // Known to run another model, by its record or by its last reply.
         asks(opus);
-        click(opus).unwrap();
+        click(opus).await.unwrap();
         assert_eq!(allowed(opus), 1);
         asks(b);
         d.model_heard(b, LastModel::Changed);
-        assert!(click(b).is_err(), "not known counts as held");
+        assert!(click(b).await.is_err(), "not known counts as held");
         d.model_heard(b, LastModel::On("opus"));
-        click(b).unwrap();
+        click(b).await.unwrap();
 
         // The person tries the held model: the same click goes in.
         let yes = MayCost::PersonSaidYes;
         d.switch_account_as(a, Some(work), Some(By::you()), yes)
             .await
             .unwrap();
-        click(a).unwrap();
+        click(a).await.unwrap();
         assert_eq!(allowed(a), 1);
     })
     .await;

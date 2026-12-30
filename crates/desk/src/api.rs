@@ -1244,6 +1244,7 @@ async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid
     }
     s.desk
         .allow_asked(id, Some(By::you()))
+        .await
         .map(Json)
         .into_response()
 }
