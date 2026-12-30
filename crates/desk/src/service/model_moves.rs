@@ -635,8 +635,10 @@ impl Desk {
             None => again("the same account".into()),
             Some(_) if Self::own_account(st) == side => again(format!("the account {name} is")),
             Some(_) => format!(
-                "remove {name} in Settings and add it again. Its sessions then move to another \
-                 login, where a turn may be charged as extra usage"
+                "sign in to {name} again in Settings. What waits then goes in, and if the hold \
+                 was right it may be charged as extra usage. If the app doesn't offer that, \
+                 remove {name} there and add it again: its sessions then move to another login, \
+                 where a turn may be charged as extra usage"
             ),
         };
         format!("If the hold is wrong, you can end it: {how}.")

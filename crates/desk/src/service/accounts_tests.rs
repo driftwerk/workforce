@@ -4429,7 +4429,9 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
         for says in [
             "Messages from Desk, bosses and agents to these sessions wait until the hold ends.",
             "Your own words still go in, but a turn there may be charged",
-            "remove Work in Settings and add it again",
+            "you can end it: sign in to Work again in Settings. What waits then goes in, and if \
+             the hold was right it may be charged",
+            "If the app doesn't offer that, remove Work there and add it again",
         ] {
             assert!(said[0].contains(says), "{says}: {said:?}");
         }
