@@ -506,8 +506,6 @@ async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
     .await;
 }
 
-/// The person's accept of a card allowing a devbox session's request sends
-/// the jobs kept here too, as the boss's own allow does.
 /// Desk alone says on a card that a turn may be charged: a message to a
 /// machine's session that says it makes no card, and its boss reads why.
 #[tokio::test(flavor = "multi_thread")]
@@ -534,6 +532,8 @@ async fn a_machine_card_whose_message_warns_as_desk_does_isnt_made() {
     .await;
 }
 
+/// The person's accept of a card allowing a devbox session's request sends
+/// the jobs kept here too, as the boss's own allow does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_card_allowing_a_devbox_sessions_request_carries_the_jobs_kept_here() {
     with_stores(|pool, store| async move {
