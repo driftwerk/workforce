@@ -37,7 +37,7 @@ The table joins the records moved and erased with a person (`identity_lifecycle`
 
 1. The only code that sends a job is the tool call that wrote its row. The driver has no way to submit: it is given a client that can only read.
 2. A timeout, dropped connection, server error or unreadable answer makes the job `unknown`. So does a `submitting` row whose lease ended, which is what a hub that died mid-request leaves. The lease is longer than the request may take.
-3. While a job is `submitting`, `submitted` or `unknown`, the same request from the same person on the same account is refused, by a unique index, and nothing the agent can pass gets past that. The refusal says when it was sent. An `unknown` row stops blocking after a day. Letting the person approve a repeat is separate work.
+3. While a job is `submitting`, `submitted` or `unknown`, the same request from the same person on the same account is refused, by a unique index. Requests are the same when they send the same: the model and the whole body, images included. Anything sent otherwise is a new request. The refusal says when it was sent. An `unknown` row stops blocking after a day. Letting the person approve a repeat is separate work.
    Seedance uses this row alone, not the `paid_requests` record the other connectors use. Two guards would disagree once a turn stopped.
 4. A lost job can't be found again with certainty: the provider's list has no reference of ours, and its `safety_identifier` must stay the same for a person. So we say what is known and don't guess.
 5. `duration` is always sent, because leaving it out can let the model choose the length, and so the price.
@@ -67,7 +67,7 @@ All against a fake provider that counts requests; the store ones on real Postgre
 | | Two drivers run at once and post one message. One whose lease ended changes nothing. |
 | Never pays twice | A timeout, a dropped connection, a 500 and an unreadable answer each end `unknown` with one submission, however long the driver then runs. |
 | | A `submitting` row with an ended lease becomes `unknown` with no request sent. |
-| | The same request again is refused on a second instance, whatever arguments are added. |
+| | The same request again is refused on a second instance, however it is asked for. |
 | | A turn stopped after the job was submitted leaves nothing else blocking or paid. |
 | Fails clearly | A failed job posts the provider's words and no file. A 401, 404 or 429 while checking doesn't fail the job. One past its seven days ends, and the person is told. |
 | Accounts and keys | Two accounts run side by side on their own keys. No key or video address is in a row, log, error or answer. |
