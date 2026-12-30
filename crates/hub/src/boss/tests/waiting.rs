@@ -2081,6 +2081,7 @@ async fn words_closed_unheard_have_their_ask_dropped() {
             let ask = ask(store.as_ref(), id).await;
             assert_eq!(ask.state, ItemState::Dropped, "{name}: {ask:?}");
             assert_eq!(ask.evidence.as_deref(), Some(TOLD), "{name}");
+            assert_eq!(ask.done_at, None, "{name}: nothing was done");
         }
         let other = ask(store.as_ref(), other).await;
         assert_eq!(other.state, ItemState::Open, "{name}: {other:?}");
@@ -2101,6 +2102,7 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
         let had = [
             "given",
             "replied",
+            "carried",
             "doing",
             "another's",
             "handed on",
@@ -2122,6 +2124,17 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
                     store.give(main.id, &[seq], "round-1").await.unwrap();
                 }
                 "replied" => store.replied(&[id], Utc::now()).await.unwrap(),
+                "carried" => {
+                    let at = store.now().await.unwrap();
+                    let back = NewNotice {
+                        kind: NoticeKind::CarryOn,
+                        dedupe: "carry_on:1".into(),
+                        ..persons(&main, Uuid::new_v4(), "")
+                    };
+                    assert!(store.carry(id, at).await.unwrap(), "{name}");
+                    let fired = store.fire_carry(id, at, Some(&back)).await;
+                    assert!(fired.unwrap().is_some(), "{name}");
+                }
                 "doing" => {
                     saved(WorkItem {
                         state: ItemState::Doing,
@@ -2169,9 +2182,91 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
     .await;
 }
 
+/// Words closed unheard leave no ask open, whether a round that read them
+/// adds it before or after.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_added_as_its_words_are_closed_is_not_left_open() {
+    on_both(|name, store| async move {
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
+        let child = child.await.unwrap();
+        for (c, after) in [
+            (&main, true),
+            (&main, false),
+            (&child, true),
+            (&child, false),
+        ] {
+            let said = persons(c, Uuid::new_v4(), SAID);
+            let seq = store.record(&said).await.unwrap().unwrap();
+            let read = store.pending(c.id, 10).await.unwrap();
+            assert_eq!(read.len(), 1, "{name}: {read:?}");
+            if !after {
+                asks::track(store.as_ref(), c, &read).await.unwrap();
+            }
+            store.leave(c.id, HANDED_BACK).await.unwrap();
+            store.close_unheard(main.id, &[seq], TOLD).await.unwrap();
+            if after {
+                asks::track(store.as_ref(), c, &read).await.unwrap();
+            }
+            let given = store.give(c.id, &[seq], "round-1").await.unwrap();
+            assert!(given.is_empty(), "{name}, after {after}: {given:?}");
+            let id = asks::ask_id(c.id, &said.dedupe);
+            let left = ask(store.as_ref(), id).await;
+            assert_eq!(left.state, ItemState::Dropped, "{name}, after {after}");
+            let open = store.items(main.id, true).await.unwrap();
+            assert!(open.is_empty(), "{name}, after {after}: {open:?}");
+        }
+    })
+    .await;
+}
+
+/// Closing words unheard waits for an ask of theirs still being added, and
+/// drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_words_waits_for_their_ask_being_added() {
+    on_postgres(|_pool, kept| async move {
+        let store = Arc::clone(&kept.store);
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let said = persons(&main, Uuid::new_v4(), SAID);
+        let seq = store.record(&said).await.unwrap().unwrap();
+        store.leave(main.id, HANDED_BACK).await.unwrap();
+        let own = asks::asked(main.id, main.id, &said, Utc::now()).unwrap();
+
+        let mut adding = kept.rows.get().await.unwrap();
+        let adding = adding.transaction().await.unwrap();
+        let add = "INSERT INTO work_items (id, conversation, kind, title, state, holder, source, \
+                       created_at, updated_at) \
+                   VALUES ($1, $2, 'ask', $3, 'open', 'boss', $4, now(), now())";
+        adding
+            .execute(add, &[&own.id, &main.id, &own.title, &own.source])
+            .await
+            .unwrap();
+        let closing = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.close_unheard(main.id, &[seq], TOLD).await }
+        });
+        let looks = kept.rows.get().await.unwrap();
+        eventually("the closing waits", async || {
+            let waits = "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            let waits: i64 = looks.query_one(waits, &[]).await.unwrap().get(0);
+            (waits > 0).then_some(())
+        })
+        .await;
+        adding.commit().await.unwrap();
+        closing.await.unwrap().unwrap();
+        let left = ask(store.as_ref(), own.id).await;
+        assert_eq!(left.state, ItemState::Dropped, "{left:?}");
+    })
+    .await;
+}
+
 /// The ask of words a child passed to main, over a switch and back: gone
 /// with a line that says nothing was done, kept with one that says
-/// something may have been.
+/// something may have been. Sent again meanwhile, they are heard anew only
+/// when nothing was.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ask_of_words_passed_on_goes_as_their_line_says() {
     for (how, says, state) in [
@@ -2186,7 +2281,8 @@ async fn the_ask_of_words_passed_on_goes_as_their_line_says() {
             let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
             let child = child.await.unwrap();
             let held = [unheard(&hub, &main).await, unheard(&hub, &child).await];
-            let said = persons(&child, Uuid::new_v4(), SAID);
+            let sent = Uuid::new_v4();
+            let said = persons(&child, sent, SAID);
             let seq = store.record(&said).await.unwrap().unwrap();
             if how == "given" {
                 store.give(child.id, &[seq], "round-1").await.unwrap();
@@ -2204,10 +2300,17 @@ async fn the_ask_of_words_passed_on_goes_as_their_line_says() {
             };
             assert_eq!(row(&kept, &copy).await.gives, 0, "{how}");
 
+            let telling = untold(&hub, &main).await;
             write_config(&hub.overseer, CLASSIC);
+            let taken = match how {
+                "unheard" => Resent::As(again_id(sent)),
+                _ => Resent::Had,
+            };
+            assert_eq!(again(&hub, sent).await, taken, "{how}");
             for held in held {
                 held.release().await;
             }
+            telling.release().await;
             assert_eq!(done(&hub, &kept, &copy).await.as_deref(), Some(TOLD));
             assert_eq!(told(&hub, &[SAID, says]), 1, "{how}");
             assert_eq!(told(&hub, &[SAID]), 1, "{how}, and once");

@@ -1843,10 +1843,10 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
-    async fn close_unheard(&self, _main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
         let now = Utc::now();
         let mut rows = self.rows.lock();
-        let mut unheard = Vec::new();
+        let (mut unheard, mut dropped) = (Vec::new(), Vec::new());
         for seq in seqs {
             let open = rows.inbox.get_mut(seq);
             let Some(n) = open.filter(|n| n.state != NoticeState::Done) else {
@@ -1858,6 +1858,15 @@ impl BossStore for MemoryBossStore {
             n.given_turn = None;
             if n.gives == 0 {
                 unheard.extend(asks::ask_of_words(&n.notice));
+                dropped.extend(asks::dropped(main, &n.notice, note, now));
+            }
+        }
+        for ask in dropped {
+            let there = rows.items.values().any(|i| {
+                i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)
+            });
+            if !there {
+                rows.items.insert(ask.id, ask);
             }
         }
         for of in unheard {
@@ -1868,7 +1877,6 @@ impl BossStore for MemoryBossStore {
             if let Some(ask) = rows.items.get_mut(&of.id).filter(|_| drops) {
                 ask.state = ItemState::Dropped;
                 ask.evidence = Some(note.into());
-                ask.done_at = Some(now);
                 ask.carry_at = None;
                 ask.updated_at = now;
             }

@@ -17,6 +17,7 @@ use super::channels::own_key;
 use super::conversation::{running, HANDED_BACK};
 use super::person::{Via, UNKEPT};
 use super::store::{Conversation, Notice, NoticeState};
+use super::work::asks;
 use super::{again_id, is_again, remote};
 use crate::desk_crew::CrewHub;
 use crate::serve::AgentService;
@@ -108,7 +109,9 @@ pub(crate) async fn resent(
             }
         }
         if !told {
-            if n.state != NoticeState::Pending || had {
+            // Its line says so once it is told of, as it does of one a round
+            // had.
+            if n.state != NoticeState::Pending || had || asks::taken_up(store, &n.notice).await? {
                 return Ok(Resent::Had);
             }
             // Given or told of since it was read: what it is now says.

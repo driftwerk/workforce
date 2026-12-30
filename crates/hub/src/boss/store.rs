@@ -1321,7 +1321,9 @@ pub trait BossStore: Send + Sync {
     /// [`close_words`](Self::close_words) of the notices `seqs` in the
     /// family of `main`, one message's that no round had, and with them, in
     /// one step, drops the ask of each while nothing was done on it
-    /// ([`untouched`](crate::boss::work::asks::AskOfWords::untouched)).
+    /// ([`untouched`](crate::boss::work::asks::AskOfWords::untouched)). The
+    /// person's own words with none yet are left a dropped one, so none is
+    /// added after.
     async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows

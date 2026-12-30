@@ -331,10 +331,16 @@ async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()>
     let Some(ask) = asks::asked(left.notice.conversation, root, &left.notice, at) else {
         return Ok(());
     };
+    ask_in(tx, &ask).await
+}
+
+/// Puts `ask`, of the person's words, on its list unless it is there. One
+/// that another transaction is adding is waited for.
+async fn ask_in(tx: &Transaction<'_>, ask: &WorkItem) -> Result<()> {
     tx.execute(
         "INSERT INTO work_items (id, conversation, kind, title, detail, state, holder, source, \
-             created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+             created_at, updated_at, evidence) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
         &[
             &ask.id,
             &ask.conversation,
@@ -346,6 +352,7 @@ async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()>
             &ask.source,
             &ask.created_at,
             &ask.updated_at,
+            &ask.evidence,
         ],
     )
     .await?;
@@ -2249,6 +2256,13 @@ impl BossStore for PostgresBossStore {
             .iter()
             .map(notice_of)
             .collect::<Result<Vec<_>>>()?;
+        // First, so one a round is adding is there for the update.
+        for n in closed.iter().filter(|n| n.gives == 0) {
+            let at = n.done_at.unwrap_or(n.recorded_at);
+            if let Some(ask) = asks::dropped(main, &n.notice, note, at) {
+                ask_in(&tx, &ask).await?;
+            }
+        }
         let unheard: Vec<asks::AskOfWords> = closed
             .iter()
             .filter(|n| n.gives == 0)
@@ -2259,10 +2273,11 @@ impl BossStore for PostgresBossStore {
         for of in unheard {
             // As `AskOfWords::untouched` says.
             tx.execute(
-                "UPDATE work_items w SET state = 'dropped', evidence = $2, done_at = now(), \
-                     carry_at = NULL, updated_at = now() \
+                "UPDATE work_items w SET state = 'dropped', evidence = $2, carry_at = NULL, \
+                     updated_at = now() \
                  WHERE w.id = $1 AND w.state = 'open' AND w.holder = 'boss' \
-                   AND w.replied_at IS NULL AND (w.held_by IS NULL OR w.held_by = $3) \
+                   AND w.replied_at IS NULL AND w.carries = 0 \
+                   AND (w.held_by IS NULL OR w.held_by = $3) \
                    AND NOT EXISTS (SELECT 1 FROM work_items u \
                        WHERE u.conversation = w.conversation AND u.parent = w.id)",
                 &[&of.id, &note, &of.waits_for],

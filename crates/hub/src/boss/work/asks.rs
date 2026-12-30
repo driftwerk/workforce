@@ -76,8 +76,9 @@ pub(crate) fn ask_of_words(notice: &NewNotice) -> Option<AskOfWords> {
 
 impl AskOfWords {
     /// Whether nothing was done on `ask`, this one, among its family's
-    /// `items`: it is open, the boss's, never replied to, handed to nobody
-    /// but who its words wait for, and nothing is under it.
+    /// `items`: it is open, the boss's, never replied to nor brought back to
+    /// carry on, handed to nobody but who its words wait for, and nothing is
+    /// under it.
     pub(crate) fn untouched<'a>(
         self,
         ask: &WorkItem,
@@ -86,9 +87,27 @@ impl AskOfWords {
         ask.state == ItemState::Open
             && ask.holder == Holder::Boss
             && ask.replied_at.is_none()
+            && ask.carries == 0
             && (ask.held_by.is_none() || ask.held_by == self.waits_for)
             && !items.any(|i| i.parent == Some(self.id))
     }
+}
+
+/// The ask of `notice`, the person's words to a conversation of the family
+/// whose main is `root`, as closing them with `note` at `now` leaves it when
+/// they have none yet: dropped, so a round that read them before makes none.
+/// It says no time it was done at, as nothing was.
+pub(crate) fn dropped(
+    root: Uuid,
+    notice: &NewNotice,
+    note: &str,
+    now: DateTime<Utc>,
+) -> Option<WorkItem> {
+    asked(notice.conversation, root, notice, now).map(|ask| WorkItem {
+        state: ItemState::Dropped,
+        evidence: Some(note.into()),
+        ..ask
+    })
 }
 
 /// Whether anything was done on the ask of the words `notice` is of
