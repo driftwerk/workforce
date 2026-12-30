@@ -6869,7 +6869,7 @@ impl Desk {
                         .await;
                 }
                 self.claude_ended(r.id);
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };

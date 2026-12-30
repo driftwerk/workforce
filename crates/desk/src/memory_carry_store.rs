@@ -35,8 +35,8 @@ impl DeskStore {
     /// session but those in `skip` has any. An exchange too large to carry
     /// alone is noted as carried, and never carried.
     pub async fn to_carry(&self, skip: &[Uuid]) -> Result<Option<ToCarry>> {
-        let client = self.pool().get().await?;
         loop {
+            let client = self.pool().get().await?;
             let Some(row) = client
                 .query_opt(
                     "SELECT session FROM memory_exchanges \
@@ -64,6 +64,8 @@ impl DeskStore {
                 )
                 .await
                 .context("reading exchanges to carry")?;
+            // Not held while one too large is noted as carried on another.
+            drop(client);
             let Some(first) = rows.first() else {
                 continue;
             };

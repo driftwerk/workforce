@@ -49,6 +49,9 @@ pub const CONNECTORS: &[&str] = &[
     "metabase",
     "freeagent",
     "bank",
+    "elevenlabs",
+    "fish_audio",
+    "seedream",
 ];
 
 /// The connectors that read a person's own private life (their bank): only
@@ -70,6 +73,9 @@ pub const INSTANCE_PREFIXES: &[(&str, &str)] = &[
     ("metabase", "skills/metabase/instances/"),
     ("bank", "skills/bank/workspaces/"),
     ("freeagent", "skills/freeagent/workspaces/"),
+    ("elevenlabs", "skills/elevenlabs/workspaces/"),
+    ("fish_audio", "skills/fish_audio/workspaces/"),
+    ("seedream", "skills/seedream/workspaces/"),
 ];
 
 /// The connectors whose tools resolve one instance per call
@@ -87,6 +93,9 @@ pub const READ_ONLY_EACH: &[&str] = &[
     "metabase",
     "freeagent",
     "bank",
+    "elevenlabs",
+    "fish_audio",
+    "seedream",
 ];
 
 /// The connectors whose connections only read until `writable` names them:
