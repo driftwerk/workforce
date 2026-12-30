@@ -269,6 +269,7 @@ async fn until(
         if next["type"] == kind {
             return next;
         }
+        assert_ne!(next["type"], "error", "waiting for {kind}: {next}");
     }
 }
 
@@ -664,6 +665,27 @@ async fn the_reported_conversation(
         until(&mut socket, "turn_end").await;
     }
     (reads(state, alice).await, [a, b, c], bobs)
+}
+
+/// An image sent as soon as the reply before it is said to have ended, and
+/// before that turn has let the conversation go, is kept and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_sent_just_as_a_reply_ends_is_kept_and_answered() {
+    // A turn's end runs this before it lets go.
+    workforce_hub_core::hub_core::live_turns::on_turn_end(Box::new(|_| {
+        std::thread::sleep(Duration::from_millis(300))
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "Seen.", Duration::ZERO).await;
+    let (state, [(_, alice), (_, bob)]) = gateway(&scout);
+    store();
+    let (page, [_, _, c], _) = the_reported_conversation(&state, &alice, &bob).await;
+    let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["two of these", "Seen.", "", "Seen.", "more chat", "Seen."]
+    );
+    assert_eq!(page.messages[2].attachments[0].artifact_id, c);
 }
 
 /// The DM with scout, as the person `token` signs in reads it.
