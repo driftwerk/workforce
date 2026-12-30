@@ -2948,28 +2948,11 @@ impl Desk {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
             let raw = Self::raw_running(st, id);
-            // What Claude Code said; else what the words name, if not the
-            // plan's own window.
-            let in_words = view
-                .failure
-                .is_none()
-                .then(|| {
-                    transitions.iter().find_map(|t| match t {
-                        Transition::Finished { reply } => {
-                            Some(crate::limit::LimitHit::in_words(reply))
-                        }
-                        _ => None,
-                    })
-                })
-                .flatten();
             Self::mark_hit(
                 st,
                 id,
                 &raw,
-                view.failure
-                    .as_ref()
-                    .and_then(|f| f.limit())
-                    .or(in_words.as_ref()),
+                view.failure.as_ref().and_then(|f| f.limit()),
                 Utc::now(),
             );
             let desk = self.clone();
@@ -8580,10 +8563,7 @@ impl Desk {
         let said_whole = said.clone().filter(|_| unsure);
         // It ended well: a call on its sign-in succeeded, so a stop on that
         // sign-in from before is over.
-        let ended_well = !failed
-            && said
-                .as_deref()
-                .is_none_or(|s| !crate::limit::says_plan_limit(s));
+        let ended_well = !failed;
         let reader = unsure.then(|| self.reader()).flatten();
         let running = self.running_now(id).await;
         let found = self.0.state.lock().sight.get(&id).map(|s| s.found.clone());
