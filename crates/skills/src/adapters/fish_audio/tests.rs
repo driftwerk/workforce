@@ -115,6 +115,38 @@ async fn a_model_released_after_the_list_was_read_is_found() {
     assert!(made.success, "{:?}", made.error);
 }
 
+/// It may be billed as another once it is retired. The agent hears of it in
+/// this connector's words, and not in the provider's.
+#[tokio::test]
+async fn a_deprecated_model_is_said_to_be() {
+    let server = MockServer::start().await;
+    let model = |id: &str, description: &str| {
+        json!({
+            "id": format!("fish-audio/{id}"), "description": description,
+            "architecture": { "output_modalities": ["speech"] },
+        })
+    };
+    let data = json!([
+        model(
+            "s1",
+            "Deprecated, retiring soon; billed as another after that."
+        ),
+        model("s2-free", "Deprecated: served with another."),
+        model("s3", "The newest. Replaces the Deprecated ones."),
+    ]);
+    Mock::given(path("/compat/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })))
+        .mount(&server)
+        .await;
+    let listed = call(&skill(&server), "fish_audio.models", json!({})).await;
+    let models = &listed.output["models"];
+    assert_eq!(models[0]["note"], "Deprecated by Fish Audio");
+    assert_eq!(models[1]["note"], "Deprecated by Fish Audio");
+    assert!(models[2].get("note").is_none(), "{models}");
+    let said = listed.output.to_string();
+    assert!(!said.contains("billed as another"), "{said}");
+}
+
 /// It would be billed as another one, so a list read earlier won't do.
 #[tokio::test]
 async fn a_model_retired_since_the_list_was_read_is_not_sent() {

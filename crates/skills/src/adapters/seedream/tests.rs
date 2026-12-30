@@ -187,7 +187,7 @@ async fn only_seedreams_image_models_are_listed() {
         .map(|m| m["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["seedream-9", "seedream-1", "bare-seedream-8"]);
-    assert!(listed["models"][1]["about"]
+    assert!(listed["models"][1]["note"]
         .as_str()
         .unwrap()
         .contains("retired"));

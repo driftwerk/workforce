@@ -21,6 +21,7 @@ use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
 use super::ledger::{self, Begun, Ledger};
+use super::models;
 use super::order::Order;
 use super::stage::{self, Media, Staged};
 use crate::adapters::utils::{
@@ -142,19 +143,46 @@ fn specs(connector: &'static Connector) -> Vec<Spec> {
     std::iter::once(models).chain((connector.specs)()).collect()
 }
 
-/// The account's live models and its defaults.
+/// The account's live models and its defaults, as an agent is told them:
+/// without the provider's names and descriptions, whose words would put the
+/// rest of its turn under the outside-content guard.
 pub async fn models_answer(access: &Access, refresh: bool) -> Result<Value> {
     let listed = access.models(refresh).await?;
-    let mut out = serde_json::to_value(&listed)?;
+    let from = access.service.id;
+    let models: Vec<Value> = listed
+        .models
+        .iter()
+        .map(|m| {
+            let mut model = json!({ "id": models::told(&m.id, from), "makes": m.makes });
+            if let Some(note) = m.note {
+                model["note"] = json!(note);
+            }
+            model
+        })
+        .collect();
     let chosen: Map<String, Value> = access
         .service
         .makes
         .iter()
-        .map(|(makes, _)| (makes.to_string(), json!(access.default_model(makes))))
+        .map(|(makes, _)| {
+            let id = access.default_model(makes);
+            (
+                makes.to_string(),
+                json!(id.map(|id| models::told(id, from))),
+            )
+        })
         .collect();
-    out["defaults"] = Value::Object(chosen);
-    // It may quote the provider.
-    wrap_fields_in_place(&mut out, &["stale"], access.service.id);
+    let mut out = json!({
+        "models": models, "defaults": chosen, "read_at": listed.read_at,
+    });
+    if !listed.notes.is_empty() {
+        out["notes"] = json!(listed.notes);
+    }
+    if let Some(why) = &listed.stale {
+        out["stale"] = json!(why);
+        // It may quote the provider.
+        wrap_fields_in_place(&mut out, &["stale"], from);
+    }
     Ok(out)
 }
 

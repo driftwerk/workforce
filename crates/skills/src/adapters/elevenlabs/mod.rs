@@ -11,7 +11,7 @@ use eyre::{bail, Result};
 use futures::FutureExt;
 use reqwest::header::HeaderMap;
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
@@ -138,6 +138,7 @@ fn speech_model(m: &Value) -> Option<Model> {
         id: id.to_string(),
         name: m["name"].as_str().unwrap_or(id).to_string(),
         about: m["description"].as_str().map(str::to_string),
+        note: None,
         makes: vec!["speech".to_string()],
     })
 }
@@ -158,8 +159,9 @@ async fn described(access: &Access) -> Result<Read> {
                 .map(move |id| Model {
                     id: id.to_string(),
                     name: id.to_string(),
-                    about: (schema["x-fern-enum"][id]["deprecated"] == true)
-                        .then(|| "Deprecated by ElevenLabs".to_string()),
+                    about: None,
+                    note: (schema["x-fern-enum"][id]["deprecated"] == true)
+                        .then_some("Deprecated by ElevenLabs"),
                     makes: vec![makes.to_string()],
                 })
         })
@@ -298,8 +300,11 @@ async fn send(order: Order, input: Value) -> Result<Value> {
     Ok(out)
 }
 
-fn cost(headers: &HeaderMap) -> Option<&str> {
-    headers.get("character-cost")?.to_str().ok()
+/// The credits a request took. Only a number is taken for them, as whatever
+/// else the header held would reach the agent as this connector's word.
+fn cost(headers: &HeaderMap) -> Option<Number> {
+    let said = headers.get("character-cost")?.to_str().ok()?;
+    said.trim().parse().ok()
 }
 
 // The usual values below are the `default`s of ElevenLabs' published API

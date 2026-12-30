@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use parking_lot::Mutex;
 use serde::Serialize;
+use workforce_agent::security::external_content::wrap_external_content;
 
 /// How long a list is used before it is read again.
 const FRESH: Duration = Duration::from_secs(3600);
@@ -24,8 +25,12 @@ pub struct Model {
     /// What a request names it by.
     pub id: String,
     pub name: String,
+    /// The provider's description of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// What this connector says of it, in its own words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
     /// What it makes, in the connector's own words: `speech`, `music`.
     pub makes: Vec<String>,
 }
@@ -33,6 +38,21 @@ pub struct Model {
 impl Model {
     pub fn makes(&self, what: &str) -> bool {
         self.makes.iter().any(|m| m == what)
+    }
+}
+
+/// A model's `id` as an agent is told it. One made only of what model ids
+/// are made of is given as it is; any other could be read as words, and is
+/// fenced as text from `provider`. A fence puts the rest of the turn under
+/// the outside-content guard, so an ordinary id must do without.
+pub fn told(id: &str, provider: &str) -> String {
+    let plain = id.len() <= 100
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    match plain {
+        true => id.to_string(),
+        false => wrap_external_content(id, provider).wrapped_content,
     }
 }
 
@@ -142,6 +162,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             about: None,
+            note: None,
             makes: vec!["speech".into()],
         }
     }

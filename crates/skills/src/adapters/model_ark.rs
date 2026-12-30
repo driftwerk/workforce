@@ -67,8 +67,9 @@ fn model(m: &Value, family: &Family) -> Option<Model> {
     Some(Model {
         id: id.to_string(),
         name: word("name").unwrap_or(id).to_string(),
-        about: (word("status") == Some("Retiring"))
-            .then(|| "Being retired: it works now and will stop".to_string()),
+        about: None,
+        note: (word("status") == Some("Retiring"))
+            .then_some("Being retired: it works now and will stop"),
         makes: vec![family.makes.to_string()],
     })
 }

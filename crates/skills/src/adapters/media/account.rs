@@ -14,13 +14,12 @@ use eyre::{eyre, Result};
 use futures::future::BoxFuture;
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
-use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::RateLimitedError;
 use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::download::Downloader;
-use super::models::{Catalogue, Listed, Read};
+use super::models::{told, Catalogue, Listed, Read};
 use super::stage::Media;
 use super::{scrub, Kind};
 use crate::adapters::auth::{companion_for, field_paths, resolve_credential};
@@ -375,18 +374,17 @@ impl Access {
         }
     }
 
-    /// The models `listed` that make `makes`, as an agent may read them: the
-    /// provider named them, so they are fenced as anything from outside is.
+    /// The models `listed` that make `makes`, as an agent is told them.
     fn ids(&self, listed: &Listed, makes: &str) -> String {
-        let ids: Vec<&str> = listed
+        let ids: Vec<String> = listed
             .models
             .iter()
             .filter(|m| m.makes(makes))
-            .map(|m| m.id.as_str())
+            .map(|m| told(&m.id, self.service.id))
             .collect();
         match ids.is_empty() {
             true => format!("none listed ({}).", listed.notes.join(" ")),
-            false => wrap_external_content(&ids.join(", "), self.service.id).wrapped_content,
+            false => format!("{}.", ids.join(", ")),
         }
     }
 
