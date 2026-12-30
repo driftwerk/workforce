@@ -301,7 +301,7 @@ async fn a_stall_only_the_person_can_settle_is_their_item_until_answered() {
         .await;
         assert_eq!(reminded.state, OpenState::Open);
         // Answered from its card: to the session, and closed in one line.
-        crew.answer_wait(&open, "Take the 60 minute window tonight", None)
+        crew.answer_wait(&open, "Take the 60 minute window tonight")
             .await
             .unwrap();
         let closed = d.store().open_item(id).await.unwrap().unwrap();
@@ -334,7 +334,7 @@ async fn an_answer_that_cant_go_leaves_its_waiting_item_open() {
         let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
             panic!("a new item");
         };
-        let refused = crew.answer_wait(&open, "Tonight", None).await.unwrap_err();
+        let refused = crew.answer_wait(&open, "Tonight").await.unwrap_err();
         assert_eq!(refused, "Its session is gone.");
         let again = d.store().open_item(open.id).await.unwrap().unwrap();
         assert_eq!(again.state, OpenState::Open);
@@ -344,7 +344,7 @@ async fn an_answer_that_cant_go_leaves_its_waiting_item_open() {
             .item_close(open.id, ClosedBy::Person, "You answered: Tonight")
             .await
             .unwrap();
-        let refused = crew.answer_wait(&open, "Tomorrow", None).await.unwrap_err();
+        let refused = crew.answer_wait(&open, "Tomorrow").await.unwrap_err();
         assert_eq!(refused, "It is closed already.");
     })
     .await;
