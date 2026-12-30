@@ -4439,6 +4439,20 @@ mod setups {
         assert_eq!(kept(&h), before);
     }
 
+    /// The person is told to choose it by the name Slack's page shows, not
+    /// by their own for it.
+    #[tokio::test]
+    async fn settings_names_the_slack_workspace_to_choose_as_slack_does() {
+        let (h, _s) = setups().await;
+        keep_workspace(&h, "harbor", "Day job", "Harbor", OPEN_APP);
+        let before = kept(&h);
+        let said = adds(&h, Some("Day job"), OPEN_APP, "acme")
+            .await
+            .unwrap_err();
+        assert!(said.contains("choose the \"Harbor\" workspace"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
     /// Ben, who isn't loaded: only what his vault keeps can be read.
     fn unload_ben(h: &Hub) {
         h.crew.agents.lock().unwrap().retain(|a| a.id != "ben");
@@ -5825,7 +5839,13 @@ mod setups {
         forgets(&h, "harbor", "client_secret");
         let view = to_approve(&s, &allan, "Harbor", ACME_APP_2).await.unwrap();
         let elsewhere = approves(&h, &view, &as_acme).await.unwrap_err();
-        for said in [another, already, picked, elsewhere] {
+        // One that kept no id, where another connection is that workspace.
+        keep_workspace(&h, "old", "Old", raw, OPEN_APP);
+        forgets(&h, "old", "team_id");
+        let again = h.c.approve_again(SARAH, "slack", "all~~old").await.unwrap();
+        let twice = finishes(&h, &again, &as_acme).await.unwrap_err();
+        assert!(twice.contains(", not \"Old\""), "{twice}");
+        for said in [another, already, picked, elsewhere, twice] {
             assert!(said.contains(shown), "{said}");
             assert!(!said.contains('\n'), "{said}");
         }
@@ -5906,6 +5926,25 @@ mod setups {
             .await
             .unwrap();
         assert!(approves_on(&again, ACME_APP));
+    }
+
+    /// A workspace kept where one was removed never answers to that one's
+    /// earlier name, which a Desk that didn't know of it left there.
+    #[tokio::test]
+    async fn a_new_slack_workspace_takes_no_removed_ones_earlier_name() {
+        let (h, s) = setups().await;
+        let left = mine("skills/slack/workspaces/default/team_before");
+        h.global.set(&left, "Acme").unwrap();
+        adds(&h, Some("Harbor"), HARBOR_APP, "harbor")
+            .await
+            .unwrap();
+        assert_eq!(slack_kept(&h, "default", "team").as_deref(), Some("Harbor"));
+        assert_eq!(slack_kept(&h, "default", "team_before"), None);
+        let view = sets_up(&s, &caller("allan"), "Acme", Which::ByName)
+            .await
+            .unwrap();
+        assert!(!approves_on(&view, HARBOR_APP));
+        assert_eq!(view.steps.len(), 6, "it is a new one");
     }
 
     /// Where a name may be a connected workspace's, or is several's, the

@@ -870,9 +870,17 @@ impl App {
     /// The words for approving connection `name` again as an account that
     /// is connection `other` already.
     fn elsewhere(&self, account: &str, other: &str, name: &str) -> String {
-        format!(
-            "That's {account}, which is connected already as '{other}', not '{name}'. Sign in as the account '{name}' was, then approve."
-        )
+        match self.kind {
+            Kind::Google | Kind::FreeAgent => format!(
+                "That's {account}, which is connected already as '{other}', not '{name}'. Sign in as the account '{name}' was, then approve."
+            ),
+            Kind::Slack => {
+                let (account, other, name) = (quoted(account), quoted(other), quoted(name));
+                format!(
+                    "That's {account}, which is connected already as {other}, not {name}. Sign in as the account {name} was, then approve."
+                )
+            }
+        }
     }
 
     /// The words for a new connection's app that opened a workspace
@@ -1177,15 +1185,6 @@ impl Connections {
             .and_then(|_| vault.sync());
         if let Err(e) = kept {
             warn!(connector = c.id, error = %format!("{e:#}"), "a workspace's new name wasn't kept");
-            return;
-        }
-        // Another hub may have removed the connection since it was read: its
-        // name doesn't stay behind.
-        if vault.get(&at(c.primary_sub)).is_none() {
-            let gone = [&team_at, &before_at].map(|path| VaultOp::Delete { path });
-            if let Err(e) = vault.apply(&gone, VaultActor::User(person)) {
-                warn!(connector = c.id, error = %format!("{e:#}"), "a removed workspace's name stayed");
-            }
         }
     }
 
@@ -1941,9 +1940,13 @@ impl Connections {
             .chain(label.as_deref().map(|l| (catalog::LABEL, l)))
             .map(|(sub, v)| (at(sub), v))
             .collect();
+        // A connection removed by a Desk that didn't keep an earlier name
+        // left its own at this key: it is no name of this one's.
+        let left = at(TEAM_BEFORE);
         let ops: Vec<VaultOp<'_>> = values
             .iter()
             .map(|(path, value)| VaultOp::Set { path, value })
+            .chain((!again && app.per_connection()).then_some(VaultOp::Delete { path: &left }))
             .collect();
         #[cfg(test)]
         self.hold_before_save().await;
