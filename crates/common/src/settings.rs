@@ -10378,6 +10378,8 @@ pub const DEFAULT_CHAT_EXPOSED_TOOLS: &[&str] = &[
     "notes",
     "postmark.*",
     "sendgrid.*",
+    "elevenlabs.*",
+    "fish_audio.*",
     "hubspot.*",
     "notion.*",
     "browser.*",

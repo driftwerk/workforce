@@ -1093,6 +1093,8 @@ fn namespaces_classify_tools_by_prefix() {
         "freeagent",
         "postmark",
         "sendgrid",
+        "elevenlabs",
+        "fish_audio",
         "hubspot",
         "notion",
         "browser",

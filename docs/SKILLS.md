@@ -481,6 +481,38 @@ Per-user keys: each user saves their own key (and optionally their own From) fro
 
 See [`crates/skills/src/adapters/sendgrid/SKILL.md`](../crates/skills/src/adapters/sendgrid/SKILL.md) for the full tool catalogue and gotchas.
 
+#### ElevenLabs and Fish Audio
+
+Make audio on your own accounts. The finished file is saved as an artifact and posted to the chat, and `compose_video` can use it.
+
+| | ElevenLabs | Fish Audio |
+|---|---|---|
+| Skill name | `elevenlabs` | `fish_audio` |
+| Makes | `elevenlabs.speech`, `elevenlabs.sound_effect`, `elevenlabs.music` | `fish_audio.speech` |
+| Reads | `elevenlabs.workspaces`, `elevenlabs.models`, `elevenlabs.voices` | `fish_audio.workspaces`, `fish_audio.models`, `fish_audio.voices` |
+| Required credential | `skills/elevenlabs/workspaces/<name>/api_key` | `skills/fish_audio/workspaces/<name>/api_key` |
+| Default models | `speech_model`, `sound_effects_model`, `music_model` beside the key | `speech_model` beside the key |
+| Optional | `region`: `us`, `eu`, `in` or `sg`, for a data-residency account | |
+| Default policy | `allow` | `allow` |
+
+**Accounts.** Each has a name, and a call picks one with `workspace`. Add them in **My Settings**, or on Desk in **Settings > Connections**; the key is checked with a call that costs nothing before it is kept. With several, `skills/<skill>/default_workspace` (shared tiers only) names the one a call that doesn't say uses.
+
+**Models.** The lists are read live and kept for an hour; `refresh` reads them again. Choose a default for each account in the same settings, or pass `model` on one call. With neither, nothing is made and the call answers with the models there are. ElevenLabs offers no list of its sound-effect and music models, so those are read from its published API description. Fish Audio bills a model id it doesn't know as another model, so only ids on its list are sent, and the list is read again before each request. An agent is given the ids and what each makes, without the provider's names and descriptions. ElevenLabs' sound-effect and music models and Fish Audio's models also carry a note when the provider marks them deprecated; ElevenLabs' speech models carry none.
+
+**Approval.** After an agent lists voices, a paid call in the same turn needs the person's yes, and is refused where nobody can be asked: other people named those voices, so the list counts as outside content. The same goes for anything else that quotes the provider, such as its reason for refusing a request. Listing models does this only when a model's id is over 100 characters or has any other than letters, digits, `-`, `_` and `.`, and when a refresh fails and the earlier list is given with the reason. A turn whose operator named the tool isn't held.
+
+A key kept under no name (`skills/<skill>/api_key`) is used only when there are no named accounts, as an account called `default`. Unlike other connectors, a person's own unnamed key never stands in for a shared named account, so the account a result names is the one charged.
+
+**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent, when it can be asked for again, and to look at the account's usage page first. One that ended, with a file or a refusal, can be made again, and is charged for again.
+
+The same request is one that sends the same: the same account, region, address, model and body, for the same person through the same agent, however it was asked for. A value the provider publishes as its default is the same as leaving it out, and extra spaces or tabs, beside a line break too, make no difference. An account is told by its name and region, so a new key under the same name is the same account. Anything sent otherwise is a new request and is charged for again: other words or line breaks, another setting or model, a voice's settings on ElevenLabs (left out, they are the ones stored with the voice), or the usual format of a music model whose format ElevenLabs doesn't publish. So is the same thing asked for by another person, through another agent, or on another account name with the same key. An argument of the wrong type is refused, whatever `[tools.validation]` says.
+
+With Postgres the record covers every hub instance; in files, the hubs that share the data folder.
+
+Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music asked for where the caller gives up in under 15 minutes, such as a Codex coding round.
+
+The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
+
 ## External Skills
 
 External skills are directory-based packages containing a `SKILL.md` file. They can be installed from git repositories or local paths, and provide agent instructions and tool declarations.
