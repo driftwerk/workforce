@@ -162,6 +162,17 @@ async fn done(hub: &Hub, kept: &Kept, notice: &NewNotice) -> Option<String> {
     note
 }
 
+/// Sweeps of `hubs` at once, each in a task of its own as a hub's is.
+async fn swept_together<const N: usize>(hubs: [&Hub; N]) {
+    let sweeps = hubs.map(|hub| {
+        let hands = HubHands::new(&hub.crew, hub.bosses.clone());
+        tokio::spawn(async move { hands.ready().await })
+    });
+    for sweep in sweeps {
+        sweep.await.unwrap();
+    }
+}
+
 /// What the person's message `id` is taken as, sent again.
 async fn again(hub: &Hub, id: Uuid) -> Resent {
     resent(&hub.overseer, PERSON, id).await.unwrap()
@@ -887,7 +898,7 @@ async fn a_message_sent_again_to_two_hubs_runs_once() {
             // And once more to each, one after the other.
             first.send(id, SAID).await;
             second.send(id, SAID).await;
-            tokio::join!(one.ready(), two.ready());
+            swept_together([one, two]).await;
             let rounds = rounds_on(one, SAID).await + rounds_on(two, SAID).await;
             assert_eq!(rounds, 1, "switched back: {back}");
             assert_eq!(told(one, &[SAID]), 0);
@@ -1549,12 +1560,12 @@ async fn two_hubs_keep_one_line() {
         held.release().await;
 
         eventually("done", async || {
-            tokio::join!(one.ready(), two.ready(), one.ready());
+            swept_together([one, two, one]).await;
             let row = row(&kept, &notice).await;
             (row.state == NoticeState::Done).then_some(())
         })
         .await;
-        tokio::join!(two.ready(), one.ready(), two.ready());
+        swept_together([two, one, two]).await;
         assert_eq!(told(one, &[SAID, NOT_HAD]), 1);
         assert_eq!(told(one, &[SAID]), 1);
         for hub in [one, two] {
