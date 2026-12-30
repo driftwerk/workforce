@@ -138,6 +138,7 @@ fn speech_model(m: &Value) -> Option<Model> {
         id: id.to_string(),
         name: m["name"].as_str().unwrap_or(id).to_string(),
         about: m["description"].as_str().map(str::to_string),
+        note: None,
         makes: vec!["speech".to_string()],
     })
 }
@@ -158,8 +159,9 @@ async fn described(access: &Access) -> Result<Read> {
                 .map(move |id| Model {
                     id: id.to_string(),
                     name: id.to_string(),
-                    about: (schema["x-fern-enum"][id]["deprecated"] == true)
-                        .then(|| "Deprecated by ElevenLabs".to_string()),
+                    about: None,
+                    note: (schema["x-fern-enum"][id]["deprecated"] == true)
+                        .then_some("Deprecated by ElevenLabs"),
                     makes: vec![makes.to_string()],
                 })
         })

@@ -71,6 +71,7 @@ async fn list(access: &Access) -> Result<Read> {
                 id: id.to_string(),
                 name: m["name"].as_str().unwrap_or(id).to_string(),
                 about: m["description"].as_str().map(str::to_string),
+                note: None,
                 makes: vec!["speech".to_string()],
             })
         })
