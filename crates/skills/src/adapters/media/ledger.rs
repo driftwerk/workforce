@@ -8,7 +8,7 @@
 //! that costs money is sent.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ pub enum Begun {
 #[async_trait]
 pub trait Ledger: Send + Sync {
     /// Writes down that the request `print` is about to be sent, unless the
-    /// same one is down already. Nothing gets past that.
+    /// same one is down already.
     async fn begin(&self, print: &str) -> Result<Begun>;
 
     /// Lets go of the request `mark` stands for: its outcome is known.
@@ -67,14 +67,26 @@ pub fn ledger() -> Result<Arc<dyn Ledger>> {
 /// still holds its request back.
 pub struct OnDisk {
     dir: PathBuf,
+    /// The folder of those it is in that is there already.
+    under: PathBuf,
     turn: Mutex<()>,
 }
 
 impl OnDisk {
     pub fn at(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
         Self {
-            dir: dir.into(),
+            under: there(&dir),
+            dir,
             turn: Mutex::new(()),
+        }
+    }
+
+    /// The one of a hub that keeps its data in `data`.
+    pub fn of_hub(data: &Path) -> Self {
+        Self {
+            under: data.to_path_buf(),
+            ..Self::at(data.join("media/paid-requests"))
         }
     }
 
@@ -91,13 +103,19 @@ impl OnDisk {
         Ok(())
     }
 
-    /// The names in the folder, on the disk itself.
+    /// The folder and those it is in, up to the one that is there already,
+    /// each holding the name of the one before.
+    fn folders(&self) -> impl Iterator<Item = &Path> {
+        self.dir
+            .ancestors()
+            .take_while(|dir| dir.starts_with(&self.under))
+            .filter(|dir| !dir.as_os_str().is_empty())
+    }
+
+    /// The names in those folders, on the disk itself.
     fn sync(&self) -> Result<()> {
         #[cfg(unix)]
-        for dir in [Some(self.dir.as_path()), self.dir.parent()]
-            .into_iter()
-            .flatten()
-        {
+        for dir in self.folders() {
             std::fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
@@ -128,6 +146,12 @@ impl OnDisk {
         }
         Ok(Begun::Ours(mark))
     }
+}
+
+/// The nearest folder to `dir`, or itself, that is there now.
+fn there(dir: &Path) -> PathBuf {
+    let there = dir.ancestors().find(|d| d.is_dir());
+    there.unwrap_or(Path::new("")).to_path_buf()
 }
 
 #[async_trait]
@@ -238,6 +262,21 @@ mod tests {
             .unwrap();
         file.set_modified(old).unwrap();
         ours(restarted.begin("p").await);
+    }
+
+    /// Every folder that gained a name is put on the disk itself, the one
+    /// that was there before included; a power cut can't be tried here.
+    #[test]
+    fn a_new_folders_own_name_is_kept_too() {
+        let data = tempfile::tempdir().unwrap();
+        let ledger = OnDisk::of_hub(data.path());
+        let media = data.path().join("media");
+        let dir = media.join("paid-requests");
+        let all = [dir.as_path(), media.as_path(), data.path()];
+        assert!(ledger.folders().eq(all));
+        // And again after a restart that came before they were.
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(OnDisk::of_hub(data.path()).folders().eq(all));
     }
 
     #[tokio::test]

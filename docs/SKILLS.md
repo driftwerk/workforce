@@ -501,7 +501,13 @@ Make audio on your own accounts. The finished file is saved as an artifact and p
 
 A key kept under no name (`skills/<skill>/api_key`) is used only when there are no named accounts, as an account called `default`. Unlike other connectors, a person's own unnamed key never stands in for a shared named account, so the account a result names is the one charged.
 
-**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent, when it can be asked for again, and to look at the provider's own usage page first; nothing the agent can pass gets past that. Spelling out a value it would use anyway is the same request; other words or settings make a new one. One that ended, with a file or a refusal, can be made again. Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music (15 minutes) or a set of Seedream images (10 minutes) asked for where the caller gives up sooner, such as a Codex coding round.
+**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent, when it can be asked for again, and to look at the account's usage page first. One that ended, with a file or a refusal, can be made again.
+
+The same request is one that sends the same: the same account, address, model and body, for the same person through the same agent, however it was asked for. A value the provider publishes as its default is the same as leaving it out, and extra spaces make no difference. Anything sent otherwise is a new request and is charged for again: other words or line breaks, another setting or model, a voice's settings on ElevenLabs (left out, they are the ones stored with the voice), or the usual format of a music model whose format ElevenLabs doesn't publish. So is the same thing asked for by another person, through another agent, or on another account name with the same key. An argument of the wrong type is refused, whatever `[tools.validation]` says.
+
+With Postgres the record covers every hub instance; in files, the hubs that share the data folder.
+
+Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music (15 minutes) or a set of Seedream images (10 minutes) asked for where the caller gives up sooner, such as a Codex coding round.
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 
@@ -521,7 +527,7 @@ Make video with ByteDance's Seedance, on your own accounts: from words, from the
 
 A video takes minutes, so it is a job. It arrives in the conversation by itself, and goes on when the turn is stopped or the hub restarts. Jobs are kept in Postgres; a hub without it starts none. One made with `deliver: false` isn't shown: `seedance.status` gives its artifact id, for `compose_video` and the other video tools.
 
-A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day, naming the job, when it can be asked for again, and to look at the account's usage page first; nothing the agent can pass gets past that. A finished video is brought in at up to 256 MB. One that can't be, or that can't be reached before ByteDance lets it go (a day after it is made), is reported as made and probably charged for.
+A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day, naming the job, when it can be asked for again, and to look at the account's usage page first. What counts as the same is as for ElevenLabs above, images by what they are. A finished video is brought in at up to 256 MB. One that can't be, or that can't be reached before ByteDance lets it go (a day after it is made), is reported as made and probably charged for.
 
 Seedance uses the same kind of key as Seedream below. Activate each model in the console first; the 2.x models also need a balance or plan there. Working from an existing video, which Seedance only takes by public address, isn't offered.
 

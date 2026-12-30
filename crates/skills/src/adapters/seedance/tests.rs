@@ -27,7 +27,7 @@ const TWO: &str = "fake-ark-key-two";
 /// What was written down, in order.
 #[derive(Debug, Clone, PartialEq)]
 enum Wrote {
-    Begun(NewJob),
+    Begun(Box<NewJob>),
     Accepted(String),
     Unsent {
         failed: bool,
@@ -54,7 +54,7 @@ impl Jobs for Kept {
             let (id, sent) = (Uuid::nil(), chrono::Utc::now());
             return Ok(Down::Before { id, sent });
         }
-        wrote.push(Wrote::Begun(job.clone()));
+        wrote.push(Wrote::Begun(Box::new(job.clone())));
         Ok(Down::Ours(Begun {
             id: Uuid::new_v4(),
             token: Uuid::new_v4(),
@@ -572,6 +572,52 @@ async fn nothing_is_sent_when_the_turns_own_record_is_away() {
         f.wrote().pop(),
         Some(Wrote::Unsent { failed: true, .. })
     ));
+}
+
+/// Whatever is sent otherwise is another request, and what it would pass
+/// over unseen is refused.
+#[tokio::test]
+async fn a_request_is_told_from_others_by_what_is_sent() {
+    let f = Fake::new().await;
+    f.answers(ResponseTemplate::new(500), 6).await;
+    let with = |key: &str, value: Value| {
+        let mut input = ask();
+        input[key] = value;
+        input
+    };
+    let photo = |end: &str| {
+        let media = Media {
+            bytes: [PNG, end.as_bytes()].concat(),
+            mime: "image/png",
+        };
+        stage("x.photo", "photo", media).unwrap().id
+    };
+    let [a, same, b] = f
+        .as_robin(async { [photo("a"), photo("a"), photo("b")] })
+        .await;
+    let from = |id: &str| with("first_frame", json!(id));
+    for (input, sent) in [
+        (ask(), true),
+        (with("seconds", json!(USUAL_SECONDS + 1)), true),
+        (with("prompt", json!("A red kite\nover hills")), true),
+        (with("audio", json!(false)), true),
+        (from(a.as_str()), true),
+        // Compared by what it is, and not by the id it goes by here.
+        (from(same.as_str()), false),
+        (from(b.as_str()), true),
+    ] {
+        let said = error(&f.call("seedance.video", input.clone()).await);
+        assert_eq!(said.contains("wasn't sent again"), !sent, "{input}: {said}");
+    }
+    for (key, value) in [
+        ("seconds", json!("5")),
+        ("audio", json!("true")),
+        ("watermark", json!("true")),
+        ("deliver", json!("false")),
+    ] {
+        let refused = error(&f.call("seedance.video", with(key, value)).await);
+        assert!(refused.contains("nothing was sent"), "{key}: {refused}");
+    }
 }
 
 /// Asked for in other ways, it is sent and charged for alike.

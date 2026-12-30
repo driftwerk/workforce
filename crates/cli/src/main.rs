@@ -4517,7 +4517,10 @@ rules:
                     workforce_hub::background::supervise_scheduler(registry, cancel).await;
                 });
             }
-            workforce_hub::media_follow::start(Arc::downgrade(&registry), background_cancel.clone());
+            workforce_hub::media_follow::start(
+                Arc::downgrade(&registry),
+                background_cancel.clone(),
+            );
 
             // Inject agent registry into all workflow runtimes for per-step agent routing.
             // MCP tools are only served when the `[mcp]` section has `enabled = true`;

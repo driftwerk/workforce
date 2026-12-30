@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
+use super::media::order::Order;
 use super::media::tools::{finish, given, needed, object, text, Connector, Does, Spec};
 use super::media::{speech_fits, Kind};
 use super::utils::wrap_fields_in_place;
@@ -70,6 +71,8 @@ const SPEECH_PATIENCE: Duration = Duration::from_secs(300);
 /// Music is one held-open request, up to ten minutes of it.
 const MUSIC_PATIENCE: Duration = Duration::from_secs(900);
 
+/// The format of speech and sound effects where none is named.
+const USUAL_FORMAT: &str = "mp3_44100_128";
 const FORMAT: &str = "ElevenLabs' own name for an mp3 or wav format, e.g. mp3_44100_192 or \
                       wav_48000 (the larger ones need a larger plan). Omit for the usual mp3.";
 
@@ -210,12 +213,11 @@ fn specs() -> Vec<Spec> {
                     "text": { "type": "string", "description": "What to say" },
                     "voice_id": { "type": "string", "description": "From elevenlabs.voices" },
                     "language_code": { "type": "string", "description": "e.g. en, fr" },
-                    // No default for these three: left out, they are the voice's own.
                     "stability": { "type": "number", "minimum": 0, "maximum": 1 },
                     "similarity_boost": { "type": "number", "minimum": 0, "maximum": 1 },
                     "style": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "speed": { "type": "number", "default": 1, "description": "1 is normal" },
-                    "output_format": { "type": "string", "default": "mp3_44100_128", "description": FORMAT },
+                    "speed": { "type": "number", "description": "1 is normal; left out, it is the voice's own" },
+                    "output_format": { "type": "string", "description": FORMAT },
                 }),
                 &["text", "voice_id"],
             ),
@@ -229,9 +231,9 @@ fn specs() -> Vec<Spec> {
                 json!({
                     "text": { "type": "string", "description": "The sound" },
                     "duration_seconds": { "type": "number", "minimum": 0.5, "maximum": 30, "description": "Omit to let ElevenLabs choose" },
-                    "prompt_influence": { "type": "number", "default": 0.3, "minimum": 0, "maximum": 1, "description": "How closely to follow the words" },
-                    "loop": { "type": "boolean", "default": false, "description": "Make it loop without a seam" },
-                    "output_format": { "type": "string", "default": "mp3_44100_128", "description": FORMAT },
+                    "prompt_influence": { "type": "number", "minimum": 0, "maximum": 1, "description": "How closely to follow the words" },
+                    "loop": { "type": "boolean", "description": "Make it loop without a seam" },
+                    "output_format": { "type": "string", "description": FORMAT },
                 }),
                 &["text"],
             ),
@@ -246,7 +248,7 @@ fn specs() -> Vec<Spec> {
                 json!({
                     "prompt": { "type": "string", "maxLength": 4100, "description": "Style, mood, instruments, structure, lyrics" },
                     "length_seconds": { "type": "number", "minimum": 3, "maximum": 600, "description": "Omit to let ElevenLabs choose" },
-                    "force_instrumental": { "type": "boolean", "default": false, "description": "No singing" },
+                    "force_instrumental": { "type": "boolean", "description": "No singing" },
                     "output_format": { "type": "string", "description": "ElevenLabs' own name for an mp3 format, e.g. mp3_48000_320. Omit for the usual one." },
                 }),
                 &["prompt"],
@@ -273,7 +275,7 @@ fn format<'a>(input: &'a Value, kinds: &[&str]) -> Result<Option<&'a str>> {
 /// How many bytes a second of `format` takes, from its name: `wav_48000` is
 /// samples a second, two bytes each, and `mp3_44100_192` ends in kilobits.
 fn bytes_a_second(format: Option<&str>) -> u64 {
-    let mut parts = format.unwrap_or("mp3_44100_128").split('_');
+    let mut parts = format.unwrap_or(USUAL_FORMAT).split('_');
     let kind = parts.next();
     let last = parts.next_back().and_then(|n| n.parse::<u64>().ok());
     match kind {
@@ -282,25 +284,14 @@ fn bytes_a_second(format: Option<&str>) -> u64 {
     }
 }
 
-/// Sends what makes a file and keeps it, with what ElevenLabs says it cost.
-async fn make(
-    access: &Access,
-    tool: &str,
-    path: &str,
-    (model, body): (String, Value),
-    (input, asked): (&Value, &str),
-    (kinds, patience): (&[&str], Duration),
-) -> Result<Value> {
-    let format: Vec<(&str, &str)> = format(input, kinds)?
-        .map(|f| ("output_format", f))
-        .into_iter()
-        .collect();
-    let request = access
-        .request(Method::POST, path)
-        .query(&format)
-        .json(&body);
-    let (media, headers) = access.make_file(request, patience, Kind::Audio).await?;
-    let mut out = finish(access, tool, &model, input, asked, media)?;
+/// Sends an order and keeps the file it gives, with what ElevenLabs says it
+/// cost.
+async fn send(order: Order, input: Value) -> Result<Value> {
+    let (media, headers) = order
+        .access
+        .make_file(order.request(), order.patience, Kind::Audio)
+        .await?;
+    let mut out = finish(&order, &input, media)?;
     if let Some(credits) = cost(&headers) {
         out["credits"] = json!(credits);
     }
@@ -311,7 +302,12 @@ fn cost(headers: &HeaderMap) -> Option<&str> {
     headers.get("character-cost")?.to_str().ok()
 }
 
-async fn speech(access: Access, input: Value) -> Result<Value> {
+// The usual values below are the `default`s of ElevenLabs' published API
+// description, https://api.elevenlabs.io/openapi.json. A voice's settings
+// have some there too, `speed` among them, but left out they are the ones
+// stored with the voice, so none is taken for usual.
+
+async fn speech(access: Access, input: Value) -> Result<Order> {
     let said = needed(&input, "text")?.to_string();
     let voice = needed(&input, "voice_id")?;
     if !voice.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -328,18 +324,21 @@ async fn speech(access: Access, input: Value) -> Result<Value> {
     if !voice.is_empty() {
         body.insert("voice_settings".into(), Value::Object(voice));
     }
-    make(
-        &access,
-        "elevenlabs.speech",
-        &path,
-        (model, Value::Object(body)),
-        (&input, &said),
-        (&["mp3_", "wav_"], SPEECH_PATIENCE),
-    )
-    .await
+    Ok(Order {
+        access,
+        tool: "elevenlabs.speech",
+        model,
+        path,
+        query: given(&input, &["output_format"]),
+        body,
+        usual: json!({ "query": { "output_format": USUAL_FORMAT } }),
+        patience: SPEECH_PATIENCE,
+        asked: said,
+        send: |order, input| send(order, input).boxed(),
+    })
 }
 
-async fn sound_effect(access: Access, input: Value) -> Result<Value> {
+async fn sound_effect(access: Access, input: Value) -> Result<Order> {
     let sound = needed(&input, "text")?.to_string();
     format(&input, &["mp3_", "wav_"])?;
     let model = access
@@ -350,18 +349,24 @@ async fn sound_effect(access: Access, input: Value) -> Result<Value> {
         &["text", "duration_seconds", "prompt_influence", "loop"],
     );
     body.insert("model_id".into(), json!(model));
-    make(
-        &access,
-        "elevenlabs.sound_effect",
-        "/v1/sound-generation",
-        (model, Value::Object(body)),
-        (&input, &sound),
-        (&["mp3_", "wav_"], SPEECH_PATIENCE),
-    )
-    .await
+    Ok(Order {
+        access,
+        tool: "elevenlabs.sound_effect",
+        model,
+        path: "/v1/sound-generation".into(),
+        query: given(&input, &["output_format"]),
+        body,
+        usual: json!({
+            "query": { "output_format": USUAL_FORMAT },
+            "body": { "prompt_influence": 0.3, "loop": false },
+        }),
+        patience: SPEECH_PATIENCE,
+        asked: sound,
+        send: |order, input| send(order, input).boxed(),
+    })
 }
 
-async fn music(access: Access, input: Value) -> Result<Value> {
+async fn music(access: Access, input: Value) -> Result<Order> {
     let prompt = needed(&input, "prompt")?.to_string();
     format(&input, &["mp3_"])?;
     let model = access.choose("music", text(&input, "model")).await?;
@@ -373,15 +378,32 @@ async fn music(access: Access, input: Value) -> Result<Value> {
             json!((seconds * 1000.0).round() as u64),
         );
     }
-    make(
-        &access,
-        "elevenlabs.music",
-        "/v1/music",
-        (model, Value::Object(body)),
-        (&input, &prompt),
-        (&["mp3_"], MUSIC_PATIENCE),
-    )
-    .await
+    let mut usual = json!({ "body": { "force_instrumental": false } });
+    if let Some(format) = usual_music_format(&model) {
+        usual["query"] = json!({ "output_format": format });
+    }
+    Ok(Order {
+        access,
+        tool: "elevenlabs.music",
+        model,
+        path: "/v1/music".into(),
+        query: given(&input, &["output_format"]),
+        body,
+        usual,
+        patience: MUSIC_PATIENCE,
+        asked: prompt,
+        send: |order, input| send(order, input).boxed(),
+    })
+}
+
+/// The format ElevenLabs says it picks for music by `model` when none is
+/// named; `None` for a model its description doesn't settle that for.
+fn usual_music_format(model: &str) -> Option<&'static str> {
+    match model {
+        "music_v1" => Some("mp3_44100_128"),
+        "music_v2" => Some("mp3_48000_192"),
+        _ => None,
+    }
 }
 
 async fn voices(access: Access, input: Value) -> Result<Value> {

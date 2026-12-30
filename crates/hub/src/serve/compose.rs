@@ -2129,14 +2129,7 @@ impl Setup {
         crate::agent_talks::install(config).await;
         #[cfg(feature = "postgres")]
         crate::email_journal::install(config).await;
-        #[cfg(feature = "postgres")]
-        crate::media_store::install(config).await;
-        // With no database the paid media requests are kept in files.
-        {
-            use workforce_skills::adapters::media::ledger;
-            let dir = std::path::Path::new(&config.hub.data_dir).join("media/paid-requests");
-            ledger::install(Arc::new(ledger::OnDisk::at(dir)));
-        }
+        crate::media_requests::install(config).await;
         workforce_agent::security::monitor::know(crate::monitor::scope::knowledge());
         let effective_memory = resolved_at_build.memory.clone();
 

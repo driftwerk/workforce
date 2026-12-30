@@ -241,6 +241,7 @@ pub use hub_core::memory;
 pub mod media_follow;
 #[cfg(feature = "postgres")]
 pub mod media_jobs;
+pub mod media_requests;
 #[cfg(feature = "postgres")]
 pub mod media_store;
 pub mod memory_cc;

@@ -1,6 +1,6 @@
 //! What the hub keeps of the media connectors' work (schema `media`): the
 //! paid requests whose outcome isn't known, so that no instance sends one
-//! again by accident ([`ledger`]). Its jobs are in [`crate::media_jobs`].
+//! again by accident ([`Ledger`]). Its jobs are in [`crate::media_jobs`].
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use workforce_common::settings::WorkforceConfig;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
-use workforce_skills::adapters::media::ledger::{self, Begun, Ledger, REMEMBERED};
+use workforce_skills::adapters::media::ledger::{Begun, Ledger, REMEMBERED};
 
 // Own directory, never a subdir of another embed root: refinery's
 // embed_migrations is recursive.
@@ -101,42 +101,34 @@ impl Ledger for PgMediaStore {
 
 static INSTALLED: std::sync::OnceLock<Arc<PgMediaStore>> = std::sync::OnceLock::new();
 
-/// The hub's store, once [`install`] opened it.
+/// The hub's store, once [`open`] opened it.
 pub fn installed() -> Option<Arc<PgMediaStore>> {
     INSTALLED.get().cloned()
 }
 
-/// Opens the store once when the hub has Postgres, and hands it to the
-/// media tools. When it can't be opened they are given one that refuses, as
-/// a request that couldn't be written down is not sent. A hub with no
-/// Postgres keeps them in files ([`ledger::OnDisk`]).
-pub async fn install(config: &WorkforceConfig) {
-    static OPENED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    OPENED
-        .get_or_init(|| async {
-            let Some(pg) = config.postgres.as_ref().filter(|p| p.enabled) else {
-                return;
-            };
-            let opened = match PgMediaStore::build_pool(pg) {
-                Ok(pool) => PgMediaStore::with_pool(pool).await,
-                Err(e) => Err(e.into()),
-            };
-            match opened {
-                Ok(store) => {
-                    let store = Arc::new(store);
-                    let _ = INSTALLED.set(Arc::clone(&store));
-                    ledger::install(store);
-                }
-                Err(e) => {
-                    warn!(
-                        error = %format!("{e:#}"),
-                        "media store unavailable; the media connectors make nothing until the hub restarts with it"
-                    );
-                    ledger::install(Arc::new(Closed));
-                }
-            }
-        })
-        .await;
+/// The hub's store when it has Postgres. When it can't be opened, one that
+/// refuses: a request that couldn't be written down is not sent.
+pub async fn open(config: &WorkforceConfig) -> Option<Arc<dyn Ledger>> {
+    let pg = config.postgres.as_ref().filter(|p| p.enabled)?;
+    let opened = match PgMediaStore::build_pool(pg) {
+        Ok(pool) => PgMediaStore::with_pool(pool).await,
+        Err(e) => Err(e.into()),
+    };
+    let store: Arc<dyn Ledger> = match opened {
+        Ok(store) => {
+            let store = Arc::new(store);
+            let _ = INSTALLED.set(Arc::clone(&store));
+            store
+        }
+        Err(e) => {
+            warn!(
+                error = %format!("{e:#}"),
+                "media store unavailable; the media connectors make nothing until the hub restarts with it"
+            );
+            Arc::new(Closed)
+        }
+    };
+    Some(store)
 }
 
 struct Closed;
@@ -270,6 +262,47 @@ mod tests {
         assert!(failed(&told).contains("'studio'"));
 
         refused_since(&hub, input).await;
+        assert_eq!(paid(&provider).await, 1);
+    }
+
+    /// The hub goes down once the music is kept and let go of, before the
+    /// turn's record has the call's result.
+    #[tokio::test]
+    async fn a_file_made_just_before_a_restart_is_told_of_and_not_asked_for_again() {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/music"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"ID3\x04sound"[..]))
+            .mount(&provider)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(OnDisk::at(dir.path().join("paid")));
+        let hub = Hub::starts(dir.path(), &provider, ledger);
+        let mut session = hub
+            .sessions
+            .get_or_create("c", "robin", "composer")
+            .unwrap();
+        session.add_user_message("write me some music", None);
+        hub.sessions.save(&session).unwrap();
+        let (journal, _) = SessionJournal::open(Arc::clone(&hub.sessions), &mut session, None);
+        let input = json!({ "workspace": "studio", "prompt": "slow piano" });
+        let journal: Arc<dyn TurnJournal> = journal;
+        let call = ToolCall::new(Some(journal), input.clone());
+        let made = hub.run(call.scope(hub.music.execute(input))).await.unwrap();
+        assert!(made.success, "{:?}", made.error);
+        let id = made.output["files"][0]["artifact_id"].as_str().unwrap();
+
+        let mut session = hub.sessions.get(&session.id).unwrap().expect("kept");
+        let (_, left) = SessionJournal::open(Arc::clone(&hub.sessions), &mut session, None);
+        assert_eq!(left.len(), 1, "the resumed turn is shown the call");
+        let collected = hub.music.collect(
+            left[0].input.clone(),
+            left[0].plan.clone(),
+            left[0].checkpoint.clone(),
+        );
+        let told = hub.run(collected).await.unwrap();
+        assert!(failed(&told).contains(id), "{told:?}");
+        assert!(failed(&told).contains("charged for again"), "{told:?}");
         assert_eq!(paid(&provider).await, 1);
     }
 

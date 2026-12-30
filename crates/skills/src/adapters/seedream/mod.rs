@@ -6,11 +6,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use eyre::{bail, Result};
 use futures::FutureExt;
-use reqwest::Method;
 use serde_json::{json, Value};
 use workforce_agent::security::external_content::wrap_external_content;
 
 use super::media::account::{Access, Service, Trouble};
+use super::media::order::Order;
 use super::media::stage::Media;
 use super::media::tools::{finish_all, given, needed, object, text, Connector, Does, Spec};
 use super::media::Kind;
@@ -86,7 +86,7 @@ fn specs() -> Vec<Spec> {
     }]
 }
 
-async fn image(access: Access, input: Value) -> Result<Value> {
+async fn image(access: Access, input: Value) -> Result<Order> {
     let prompt = needed(&input, "prompt")?.to_string();
     let ids = model_ark::ids(&input["images"])?;
     if ids.len() > MAX_INPUTS {
@@ -123,17 +123,31 @@ async fn image(access: Access, input: Value) -> Result<Value> {
             json!({ "max_images": set.min(MAX_SET) }),
         );
     }
-    let request = access
-        .request(Method::POST, "/images/generations")
-        .json(&body);
     let patience = if set.is_some() {
         SET_PATIENCE
     } else {
         PATIENCE
     };
-    let answer = access.make_json(request, patience).await?;
-    let (made, failed) = files(&access, &answer).await?;
-    let mut out = finish_all(&access, "seedream.image", &model, &input, &prompt, made)?;
+    Ok(Order {
+        access,
+        tool: "seedream.image",
+        model,
+        path: "/images/generations".into(),
+        query: Default::default(),
+        body,
+        // How many and the watermark are always as asked in the body.
+        usual: Value::Null,
+        patience,
+        asked: prompt,
+        send: |order, input| send(order, input).boxed(),
+    })
+}
+
+async fn send(order: Order, input: Value) -> Result<Value> {
+    let access = &order.access;
+    let answer = access.make_json(order.request(), order.patience).await?;
+    let (made, failed) = files(access, &answer).await?;
+    let mut out = finish_all(&order, &input, made)?;
     if !failed.is_empty() {
         // The provider's words, some of them.
         let fenced = |why: &String| wrap_external_content(why, SERVICE.id).wrapped_content;

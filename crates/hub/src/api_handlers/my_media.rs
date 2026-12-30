@@ -183,33 +183,21 @@ impl Mine<'_> {
         })?;
 
         // The key and its region in one write, so neither is ever kept
-        // without the other. Neither replaces one that is there: another
-        // request may have kept an account of this name meanwhile.
+        // without the other. Another request may have kept an account of
+        // this name meanwhile, and then neither is written.
         let region_at = self.at(service, name, "region");
-        let mut ops = vec![VaultOp::Insert {
+        let mut ops = vec![VaultOp::Claim {
             path: &key_at,
             value: key,
         }];
         if service.hosts.len() > 1 {
-            ops.push(VaultOp::Insert {
+            ops.push(VaultOp::Set {
                 path: &region_at,
                 value: access.region(),
             });
         }
-        let held = self.write(&ops)?;
-        if held[0] {
+        if self.write(&ops)?[0] {
             return Err(taken());
-        }
-        if held[1..].contains(&true) {
-            // A region left there without a key. The name is ours now.
-            let set = [VaultOp::Set {
-                path: &region_at,
-                value: access.region(),
-            }];
-            if let Err(e) = self.write(&set) {
-                self.remove(id, name)?;
-                return Err(e);
-            }
         }
         Ok(Added {
             name: name.to_string(),
@@ -513,6 +501,37 @@ mod tests {
         ann.remove("elevenlabs", "studio").unwrap();
         ann.add("elevenlabs", &abroad).await.unwrap();
         assert_eq!(at("region").as_deref(), Some("eu"));
+    }
+
+    /// Another request keeps an account of the name while the provider is
+    /// still being asked about this one's key.
+    #[tokio::test]
+    async fn an_account_kept_meanwhile_is_left_as_it_is() {
+        let f = Fake::new().await;
+        let slow = ResponseTemplate::new(200)
+            .set_delay(std::time::Duration::from_millis(500))
+            .set_body_json(json!({ "tier": "pro" }));
+        Mock::given(path("/v1/user/subscription"))
+            .respond_with(slow)
+            .mount(&f.server)
+            .await;
+        let ann = f.of("ann");
+        let abroad = AddAccount {
+            region: Some("eu".into()),
+            ..new("studio", TWO)
+        };
+        let at = "users/ann/skills/elevenlabs/workspaces/studio";
+        let other = async {
+            while f.server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            f.vault.set(&format!("{at}/api_key"), ONE).unwrap();
+        };
+        let (added, ()) = tokio::join!(ann.add("elevenlabs", &abroad), other);
+        assert_eq!(added.unwrap_err().0, StatusCode::CONFLICT);
+        let kept = |field: &str| f.vault.get(&format!("{at}/{field}"));
+        assert_eq!(kept("api_key").as_deref(), Some(ONE));
+        assert_eq!(kept("region"), None, "the refused one's");
     }
 
     #[tokio::test]
