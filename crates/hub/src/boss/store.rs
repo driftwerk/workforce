@@ -1318,6 +1318,11 @@ pub trait BossStore: Send + Sync {
     /// Leaves the notice `seq` done with `note`, and no turn's any more, so
     /// nothing gives it again: whether it wasn't done yet.
     async fn close_words(&self, seq: i64, note: &str) -> Result<bool>;
+    /// [`close_words`](Self::close_words) of the notices `seqs` in the
+    /// family of `main`, one message's that no round had, and with them, in
+    /// one step, drops the ask of each while nothing was done on it
+    /// ([`untouched`](crate::boss::work::asks::AskOfWords::untouched)).
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
     /// settled, before `before`, and the charges made before it that went

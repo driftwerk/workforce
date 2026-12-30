@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use eyre::Result;
 use uuid::Uuid;
-use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
+use workforce_agent::security::external_content::{in_last_fence, unfenced};
 use workforce_common::channels::desk::DeskMark;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{
@@ -38,6 +38,7 @@ use crate::boss::person::Via;
 use crate::boss::resent::{turn_has, RESENT, TOLD};
 use crate::boss::store::{Conversation, Notice, NoticeState, LEFT};
 use crate::boss::turns_claim::TurnsClaim;
+use crate::boss::work::asks;
 use crate::boss::{dm, slack, Bosses};
 use crate::desk_surface::message_in_chain;
 use crate::serve::AgentService;
@@ -282,7 +283,11 @@ impl CrewHub {
         let Some(last) = now.last() else {
             return Ok(());
         };
-        let note = self.word_became(bosses, service, main, &now, last).await?;
+        let (note, had) = self.word_became(bosses, service, main, &now, last).await?;
+        if !had {
+            let seqs: Vec<i64> = now.iter().map(|n| n.seq).collect();
+            return store.close_unheard(main.id, &seqs, note).await;
+        }
         // The last says what became of the rest until they are closed too.
         for n in &now {
             store.close_words(n.seq, note).await?;
@@ -292,7 +297,7 @@ impl CrewHub {
 
     /// Tells the person what became of the message whose `versions` still
     /// stand, `last` the newest, unless there is nothing to say: the note it
-    /// is closed with.
+    /// is closed with, and whether a round had it or its ask was taken up.
     async fn word_became(
         &self,
         bosses: &Bosses,
@@ -300,7 +305,7 @@ impl CrewHub {
         main: &Conversation,
         versions: &[Notice],
         last: &Notice,
-    ) -> Result<&'static str> {
+    ) -> Result<(&'static str, bool)> {
         let (store, c) = (bosses.store.as_ref(), last.notice.conversation);
         let key = own_key(&last.notice.dedupe);
         // A child's copy starts as never given: its own row says.
@@ -309,16 +314,18 @@ impl CrewHub {
             Some(child) => store.noticed(child, key).await?,
             None => None,
         };
-        let had = versions.iter().chain(&first).any(|n| n.gives > 0);
+        let mut had = versions.iter().chain(&first).any(|n| n.gives > 0);
+        for n in versions {
+            had = had || asks::taken_up(store, &n.notice).await?;
+        }
         if let Some(item) = answered_item(key) {
-            return self
-                .answer_told(bosses, service, main, last, item, had)
-                .await;
+            let told = self.answer_told(bosses, service, main, last, item, had);
+            return Ok((told.await?, had));
         }
         if let Some(message) = slack_message(last) {
             let since = store.person_words(c, store.now().await?).await?;
             if since.iter().any(|n| slack_message(n) == Some(message)) {
-                return Ok(EDITED);
+                return Ok((EDITED, had));
             }
             if last.notice.text == slack::DELETED {
                 let sent = store.noticed(c, message).await?;
@@ -327,25 +334,26 @@ impl CrewHub {
                     n.state == NoticeState::Done && n.note.is_none_or(|note| note == LEFT)
                 });
                 if !had && !read {
-                    return Ok(DELETED);
+                    return Ok((DELETED, had));
                 }
                 self.told_once(bosses, service, main, last, DELETED_READ.into())
                     .await?;
-                return Ok(TOLD);
+                return Ok((TOLD, true));
             }
         } else if self.sent_again(bosses, service, main, key, had).await? {
-            return Ok(RESENT);
+            return Ok((RESENT, had));
         }
         let words = match (child, &first) {
             (_, Some(first)) => unfenced(&first.notice.text),
+            // What main is told beside them isn't theirs.
             (Some(_), None) => {
-                unfenced_from_last(&last.notice.text).unwrap_or_else(|| unfenced(&last.notice.text))
+                in_last_fence(&last.notice.text).unwrap_or_else(|| unfenced(&last.notice.text))
             }
             (None, None) => unfenced(&last.notice.text),
         };
         self.told_once(bosses, service, main, last, said_of(had, &words))
             .await?;
-        Ok(TOLD)
+        Ok((TOLD, had))
     }
 
     /// [`Self::word_became`], of the person's answer `n` to `item`, which a

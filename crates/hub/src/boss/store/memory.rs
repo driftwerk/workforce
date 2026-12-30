@@ -1843,6 +1843,39 @@ impl BossStore for MemoryBossStore {
             .is_some())
     }
 
+    async fn close_unheard(&self, _main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let mut unheard = Vec::new();
+        for seq in seqs {
+            let open = rows.inbox.get_mut(seq);
+            let Some(n) = open.filter(|n| n.state != NoticeState::Done) else {
+                continue;
+            };
+            n.state = NoticeState::Done;
+            n.done_at = Some(now);
+            n.note = Some(note.into());
+            n.given_turn = None;
+            if n.gives == 0 {
+                unheard.extend(asks::ask_of_words(&n.notice));
+            }
+        }
+        for of in unheard {
+            let items = &rows.items;
+            let drops = items
+                .get(&of.id)
+                .is_some_and(|ask| of.untouched(ask, items.values()));
+            if let Some(ask) = rows.items.get_mut(&of.id).filter(|_| drops) {
+                ask.state = ItemState::Dropped;
+                ask.evidence = Some(note.into());
+                ask.done_at = Some(now);
+                ask.carry_at = None;
+                ask.updated_at = now;
+            }
+        }
+        Ok(())
+    }
+
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut rows = self.rows.lock();
         let had = rows.inbox.len() + rows.watches.len() + rows.roundups.len() + rows.held.len();

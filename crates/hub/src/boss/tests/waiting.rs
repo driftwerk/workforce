@@ -3,13 +3,19 @@
 
 use super::*;
 use crate::boss::again_id;
-use crate::boss::channels::{answered_key, answered_key_undated, retire};
+use crate::boss::channels::{
+    answered_key, answered_key_undated, event_of, retire, wrote_to_main, Event,
+};
 use crate::boss::conversation::{switched_off, HANDED_BACK};
+use crate::boss::helpers::{ended, failed, on_row};
 use crate::boss::person::{Via, UNKEPT};
 use crate::boss::resent::{resent, Resent, RESENT, TOLD};
 use crate::boss::runner::OWN_AGAIN_HEAD;
-use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy, Unanswered, LEFT};
+use crate::boss::store::{
+    Holder, ItemKind, MemoryBossStore, Notice, NoticeState, PauseWhy, Unanswered, LEFT,
+};
 use crate::boss::turns_claim::TurnsClaim;
+use crate::boss::work::asks;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::turn_loop::kept_if::{kept_if, Look};
 use crate::turn_loop::next_turn::{answer_left, NextTurn};
@@ -1966,6 +1972,371 @@ async fn a_switch_marks_the_persons_words_and_closes_the_rest() {
             assert!(store.close_words(n.seq, TOLD).await.unwrap(), "{name}");
         }
         assert!(store.words_left(main.id).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// The ask `id`, as the store has it.
+async fn ask(store: &dyn BossStore, id: Uuid) -> WorkItem {
+    store.item(id).await.unwrap().expect("on the work list")
+}
+
+/// The person's `text`, sent as `id` in the thread on the row `row-1` of
+/// `main`'s DM, given the helper there, whose turns are held.
+async fn in_a_thread(
+    hub: &Hub,
+    main: &Conversation,
+    id: Uuid,
+    text: &str,
+) -> (Conversation, NewNotice, TurnsClaim) {
+    let sessions = hub.overseer.sessions.as_ref();
+    let thread = workforce_common::channels::desk::dm_thread_channel("row-1");
+    let thread = sessions.get_or_create(&thread, PERSON, BOSS).unwrap();
+    sessions.save(&thread).unwrap();
+    let thread: Uuid = thread.id.parse().unwrap();
+    let held = eventually("the thread's turns held off", async || {
+        TurnsClaim::take(&hub.bosses, &hub.overseer.sessions, thread).unwrap()
+    })
+    .await;
+    let heard = NewNotice {
+        conversation: thread,
+        dedupe: Via::Thread("row-1").dedupe(&id.to_string()),
+        ..persons(main, id, text)
+    };
+    // As the person's words are kept there before a round has them.
+    let mut shown = SessionMessage::user(text, Some(&id.to_string()), None, None);
+    shown.desk = Some(DeskMark {
+        noticed: true,
+        ..DeskMark::default()
+    });
+    let at = (thread, "row-1");
+    let given = on_row(
+        &hub.bosses,
+        sessions,
+        main,
+        at,
+        (&heard, &shown),
+        chrono_tz::UTC,
+    );
+    let (helper, _) = given.await.unwrap().expect("a helper there");
+    assert_eq!(helper.id, thread);
+    (helper, heard, held)
+}
+
+/// Switches the boss back, until its conversation runs again, and checks
+/// that no round is about [`SAID`].
+async fn switched_back(hub: &Hub, kept: &Kept, main: &Conversation) {
+    write_config(&hub.overseer, &conversing(""));
+    eventually("running again", async || {
+        hub.ready().await;
+        let c = kept.store.conversation(main.id).await.unwrap().unwrap();
+        c.pause.is_none().then_some(())
+    })
+    .await;
+    hub.bosses.bus.kick(main.id).await;
+    hub.ready().await;
+    assert_eq!(rounds_on(hub, SAID).await, 0);
+}
+
+/// Words closed unheard have their ask dropped with them, those a child
+/// passed to main too, and other words' asks are left as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_closed_unheard_have_their_ask_dropped() {
+    on_both(|name, store| async move {
+        let bosses = Bosses::local(Arc::clone(&store));
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
+        let child = child.await.unwrap();
+        let passed = persons(&child, Uuid::new_v4(), SAID);
+        store.record(&passed).await.unwrap().unwrap();
+        retire(&bosses, main.id).await.unwrap();
+        let mut asked = Vec::new();
+        for text in [FIRST, LATER] {
+            let own = persons(&main, Uuid::new_v4(), text);
+            store.record(&own).await.unwrap().unwrap();
+            let row = store.noticed(main.id, &own.dedupe).await.unwrap().unwrap();
+            asks::track(store.as_ref(), &main, &[row]).await.unwrap();
+            asked.push(asks::ask_id(main.id, &own.dedupe));
+        }
+        let (own, other) = (asked[0], asked[1]);
+        let passed = asks::ask_id(child.id, &passed.dedupe);
+        for id in [passed, own, other] {
+            assert_eq!(ask(store.as_ref(), id).await.state, ItemState::Open);
+        }
+
+        let now = store.conversation(main.id).await.unwrap().unwrap();
+        switched_off(&bosses, &now, false).await.unwrap();
+        let left = store.words_left(main.id).await.unwrap();
+        assert_eq!(left.len(), 3, "{name}: {left:?}");
+        let closed: Vec<i64> = left
+            .iter()
+            .filter(|n| !n.notice.text.contains(LATER))
+            .map(|n| n.seq)
+            .collect();
+        assert_eq!(closed.len(), 2, "{name}: {left:?}");
+        store.close_unheard(main.id, &closed, TOLD).await.unwrap();
+
+        for id in [passed, own] {
+            let ask = ask(store.as_ref(), id).await;
+            assert_eq!(ask.state, ItemState::Dropped, "{name}: {ask:?}");
+            assert_eq!(ask.evidence.as_deref(), Some(TOLD), "{name}");
+        }
+        let other = ask(store.as_ref(), other).await;
+        assert_eq!(other.state, ItemState::Open, "{name}: {other:?}");
+        let left = store.words_left(main.id).await.unwrap();
+        assert_eq!(left.len(), 1, "{name}: {left:?}");
+    })
+    .await;
+}
+
+/// An ask that was taken up, or whose words a round had, stays as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_taken_up_stays_as_its_words_are_closed() {
+    on_both(|name, store| async move {
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
+        let child = child.await.unwrap();
+        let had = [
+            "given",
+            "replied",
+            "doing",
+            "another's",
+            "handed on",
+            "under it",
+        ];
+        for how in had.into_iter().chain(["untouched"]) {
+            let said = persons(&main, Uuid::new_v4(), how);
+            let seq = store.record(&said).await.unwrap().unwrap();
+            let row = store.noticed(main.id, &said.dedupe).await.unwrap().unwrap();
+            asks::track(store.as_ref(), &main, &[row]).await.unwrap();
+            let id = asks::ask_id(main.id, &said.dedupe);
+            let open = ask(store.as_ref(), id).await;
+            let saved = |item: WorkItem| {
+                let store = Arc::clone(&store);
+                async move { store.save_item(&item).await.unwrap().unwrap() }
+            };
+            match how {
+                "given" => {
+                    store.give(main.id, &[seq], "round-1").await.unwrap();
+                }
+                "replied" => store.replied(&[id], Utc::now()).await.unwrap(),
+                "doing" => {
+                    saved(WorkItem {
+                        state: ItemState::Doing,
+                        ..open
+                    })
+                    .await;
+                }
+                "another's" => {
+                    saved(WorkItem {
+                        holder: Holder::Session(Uuid::new_v4()),
+                        ..open
+                    })
+                    .await;
+                }
+                "handed on" => {
+                    assert!(store.hand(id, child.id).await.unwrap(), "{name}");
+                }
+                "under it" => {
+                    let part = WorkItem {
+                        id: Uuid::new_v4(),
+                        parent: Some(id),
+                        kind: ItemKind::Task,
+                        source: None,
+                        ..open
+                    };
+                    store.add_item(&part).await.unwrap();
+                }
+                _ => {}
+            }
+            let before = ask(store.as_ref(), id).await;
+            store.leave(main.id, HANDED_BACK).await.unwrap();
+            store.close_unheard(main.id, &[seq], TOLD).await.unwrap();
+            let row = store.noticed(main.id, &said.dedupe).await.unwrap().unwrap();
+            assert_eq!(row.state, NoticeState::Done, "{name}, {how}");
+            let now = ask(store.as_ref(), id).await;
+            match how {
+                "untouched" => assert_eq!(now.state, ItemState::Dropped, "{name}"),
+                _ => assert_eq!(now, before, "{name}, {how}"),
+            }
+            let taken = asks::taken_up(store.as_ref(), &said).await.unwrap();
+            let of_ask = !["given", "untouched"].contains(&how);
+            assert_eq!(taken, of_ask, "{name}, {how}");
+        }
+    })
+    .await;
+}
+
+/// The ask of words a child passed to main, over a switch and back: gone
+/// with a line that says nothing was done, kept with one that says
+/// something may have been.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ask_of_words_passed_on_goes_as_their_line_says() {
+    for (how, says, state) in [
+        ("unheard", NOT_HAD, ItemState::Dropped),
+        ("given", MAYBE, ItemState::Open),
+        ("replied", MAYBE, ItemState::Open),
+    ] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, main) = started(dir.path(), pool, &kept).await;
+            let store = &kept.store;
+            let child = store.ensure_child(Uuid::new_v4(), &main, None, "row-1");
+            let child = child.await.unwrap();
+            let held = [unheard(&hub, &main).await, unheard(&hub, &child).await];
+            let said = persons(&child, Uuid::new_v4(), SAID);
+            let seq = store.record(&said).await.unwrap().unwrap();
+            if how == "given" {
+                store.give(child.id, &[seq], "round-1").await.unwrap();
+                store.release(child.id, None).await.unwrap();
+            }
+            retire(&hub.bosses, main.id).await.unwrap();
+            let id = asks::ask_id(child.id, &said.dedupe);
+            assert_eq!(ask(store.as_ref(), id).await.state, ItemState::Open);
+            if how == "replied" {
+                store.replied(&[id], Utc::now()).await.unwrap();
+            }
+            let copy = NewNotice {
+                dedupe: format!("channel:{}:wrote:{}", child.id, said.dedupe),
+                ..persons(&main, Uuid::new_v4(), SAID)
+            };
+            assert_eq!(row(&kept, &copy).await.gives, 0, "{how}");
+
+            write_config(&hub.overseer, CLASSIC);
+            for held in held {
+                held.release().await;
+            }
+            assert_eq!(done(&hub, &kept, &copy).await.as_deref(), Some(TOLD));
+            assert_eq!(told(&hub, &[SAID, says]), 1, "{how}");
+            assert_eq!(told(&hub, &[SAID]), 1, "{how}, and once");
+            assert_eq!(ask(store.as_ref(), id).await.state, state, "{how}");
+            switched_back(&hub, &kept, &main).await;
+            assert_eq!(ask(store.as_ref(), id).await.state, state, "{how}, back");
+        })
+        .await;
+    }
+}
+
+/// The ask a helper is started on for words in a thread goes with them when
+/// no round had them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ask_of_words_in_a_thread_goes_with_them() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main) = started(dir.path(), pool, &kept).await;
+        let (helper, said, held) = in_a_thread(&hub, &main, Uuid::new_v4(), SAID).await;
+        let id = asks::ask_id(helper.id, &said.dedupe);
+        let open = ask(kept.store.as_ref(), id).await;
+        assert_eq!(
+            (open.state, open.held_by),
+            (ItemState::Open, Some(helper.id))
+        );
+
+        write_config(&hub.overseer, CLASSIC);
+        held.release().await;
+        assert_eq!(done(&hub, &kept, &said).await.as_deref(), Some(TOLD));
+        assert_eq!(told(&hub, &[SAID, NOT_HAD]), 1);
+        let gone = ask(kept.store.as_ref(), id).await;
+        assert_eq!(gone.state, ItemState::Dropped, "{gone:?}");
+        switched_back(&hub, &kept, &main).await;
+        let open = kept.store.items(main.id, true).await.unwrap();
+        assert!(!open.iter().any(asks::is_ask), "{open:?}");
+    })
+    .await;
+}
+
+/// The line about words sent to a helper that had ended is of their words
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_about_words_to_an_ended_helper_is_of_them_alone() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main) = started(dir.path(), pool, &kept).await;
+        let mains = unheard(&hub, &main).await;
+        let (helper, _, held) = in_a_thread(&hub, &main, Uuid::new_v4(), FIRST).await;
+        assert!(ended(&hub.bosses, &helper).await.unwrap());
+        let helper = kept.store.conversation(helper.id).await.unwrap().unwrap();
+        let id = Uuid::new_v4();
+        let said = NewNotice {
+            dedupe: Via::Thread("row-1").dedupe(&id.to_string()),
+            ..persons(&helper, id, SAID)
+        };
+        wrote_to_main(&hub.bosses, &helper, &said, SAID)
+            .await
+            .unwrap();
+        let copy = NewNotice {
+            dedupe: format!("channel:{}:wrote:{}", helper.id, said.dedupe),
+            ..persons(&main, id, SAID)
+        };
+        let beside = "on your work list";
+        assert!(row(&kept, &copy).await.notice.text.contains(beside));
+        let there = kept.store.noticed(helper.id, &said.dedupe).await.unwrap();
+        assert!(there.is_none(), "no row of the helper's");
+
+        write_config(&hub.overseer, CLASSIC);
+        for held in [mains, held] {
+            held.release().await;
+        }
+        assert_eq!(done(&hub, &kept, &copy).await.as_deref(), Some(TOLD));
+        assert_eq!(told(&hub, &[SAID, NOT_HAD]), 1);
+        assert_eq!(told(&hub, &[beside]), 0);
+        let lines = dm(&hub).messages;
+        let line = lines
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant && m.content.contains(SAID));
+        assert!(line.unwrap().content.ends_with(SAID), "{line:?}");
+    })
+    .await;
+}
+
+/// A helper whose turn fails once its words are marked ends as one whose
+/// request is done: main is told so, and the ask stays closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_helpers_closed_ask_stays_closed_once_its_words_are_marked() {
+    on_both(|name, store| async move {
+        let bosses = Bosses::local(Arc::clone(&store));
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let id = Uuid::new_v4();
+        let said = NewNotice {
+            conversation: id,
+            ..persons(&main, Uuid::new_v4(), SAID)
+        };
+        let own = asks::asked(id, main.id, &said, Utc::now()).unwrap();
+        let own = store.add_item(&own).await.unwrap();
+        store
+            .ensure_helper(id, &main, own.id, "row-1")
+            .await
+            .unwrap();
+        let started = store.start_helper(id, 0, own.id, std::slice::from_ref(&said));
+        let helper = started.await.unwrap().unwrap();
+        let seq = store.noticed(id, &said.dedupe).await.unwrap().unwrap().seq;
+        store.give(id, &[seq], "round-1").await.unwrap();
+        let closed = WorkItem {
+            state: ItemState::Done,
+            evidence: Some("PR 12 merged".into()),
+            done_at: Some(Utc::now()),
+            ..ask(store.as_ref(), own.id).await
+        };
+        store.save_item(&closed).await.unwrap().unwrap();
+
+        let now = store.conversation(main.id).await.unwrap().unwrap();
+        switched_off(&bosses, &now, false).await.unwrap();
+        failed(&bosses, &helper, "its model failed").await.unwrap();
+
+        let told = store.pending(main.id, 10).await.unwrap();
+        let told: Vec<_> = told
+            .iter()
+            .filter_map(|n| event_of(&n.notice.dedupe))
+            .map(|event| event.as_str())
+            .collect();
+        assert_eq!(told, [Event::Answered.as_str()], "{name}");
+        let now = ask(store.as_ref(), own.id).await;
+        assert_eq!(now.state, ItemState::Done, "{name}: {now:?}");
+        let left = store.words_left(main.id).await.unwrap();
+        assert_eq!(left.len(), 1, "{name}: {left:?}");
     })
     .await;
 }

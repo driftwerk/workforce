@@ -397,12 +397,13 @@ async fn settled_in(
     Ok(settled.into_iter().map(|ask| ask.id).collect())
 }
 
-/// Leaves every notice of `id`'s not done and not [`LEFT`] done with `note`,
-/// recording first, oldest first, each one `told` words for its main, from the phone
-/// it came from, the person's words an ask of main's ([`asked_in`]), but
-/// for those no longer owed ([`settled_in`]): whether any was. Under the
-/// family's [`hands_locked`] the caller holds, as a turn there puts the
-/// same asks on the list under it.
+/// Leaves every notice of `id`'s not done and not
+/// [`LEFT`](super::LEFT) done with `note`, recording first, oldest first,
+/// each one `told` words for its main, from the phone it came from, the
+/// person's words an ask of main's ([`asked_in`]), but for those no longer
+/// owed ([`settled_in`]): whether any was. Under the family's
+/// [`hands_locked`] the caller holds, as a turn there puts the same asks on
+/// the list under it.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -2230,6 +2231,46 @@ impl BossStore for PostgresBossStore {
             )
             .await?
             == 1)
+    }
+
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        hands_locked(&tx, main).await?;
+        let closed = tx
+            .query(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $2, given_turn = NULL \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE seq = ANY($1) AND state <> 'done' \
+                     ORDER BY seq FOR NO KEY UPDATE) \
+                 RETURNING *",
+                &[&seqs, &note],
+            )
+            .await?
+            .iter()
+            .map(notice_of)
+            .collect::<Result<Vec<_>>>()?;
+        let unheard: Vec<asks::AskOfWords> = closed
+            .iter()
+            .filter(|n| n.gives == 0)
+            .filter_map(|n| asks::ask_of_words(&n.notice))
+            .collect();
+        let ids: Vec<Uuid> = unheard.iter().map(|of| of.id).collect();
+        tx.query(ITEMS_LOCKED, &[&ids]).await?;
+        for of in unheard {
+            // As `AskOfWords::untouched` says.
+            tx.execute(
+                "UPDATE work_items w SET state = 'dropped', evidence = $2, done_at = now(), \
+                     carry_at = NULL, updated_at = now() \
+                 WHERE w.id = $1 AND w.state = 'open' AND w.holder = 'boss' \
+                   AND w.replied_at IS NULL AND (w.held_by IS NULL OR w.held_by = $3) \
+                   AND NOT EXISTS (SELECT 1 FROM work_items u \
+                       WHERE u.conversation = w.conversation AND u.parent = w.id)",
+                &[&of.id, &note, &of.waits_for],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {

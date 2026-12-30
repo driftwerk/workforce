@@ -811,6 +811,24 @@ pub fn unfenced_from_last(text: &str) -> Option<String> {
         .map(|(at, _)| unfenced(&text[at..]))
 }
 
+/// What the last fence in `text` holds, as [`unfenced`] shows it: what
+/// comes before that fence and after it left out. `None` when no fence is
+/// in it.
+pub fn in_last_fence(text: &str) -> Option<String> {
+    let (at, _) = text
+        .rmatch_indices("<<<")
+        .find(|(at, _)| matches!(marker(&text[at + 3..]), Some((true, _))))?;
+    let fence = &text[at..];
+    let end = fence
+        .match_indices("<<<")
+        .find_map(|(at, _)| match marker(&fence[at + 3..]) {
+            Some((false, after)) => Some(fence.len() - after.len()),
+            _ => None,
+        })
+        .unwrap_or(fence.len());
+    Some(unfenced(&fence[..end]))
+}
+
 /// What follows `<<<` in `piece`, when it is a fence's marker: whether it
 /// opens the fence, and what comes after it.
 fn marker(piece: &str) -> Option<(bool, &str)> {
@@ -1112,6 +1130,20 @@ mod tests {
             "a forged marker inside a fence is what it holds"
         );
         assert_eq!(unfenced_from_last("a <<<note>>> of its own"), None);
+    }
+
+    #[test]
+    fn what_the_last_fence_holds_leaves_out_what_is_around_it() {
+        let around = format!(
+            "On {}\nthey said: {}\nAnd a <<<note>>> more.",
+            wrap_own_content("Shall I deploy it?", "the DM").wrapped_content,
+            wrap_own_content("Yes, deploy it.\nThen tell me.", "the person").wrapped_content,
+        );
+        assert_eq!(
+            in_last_fence(&around).as_deref(),
+            Some("Yes, deploy it.\nThen tell me.")
+        );
+        assert_eq!(in_last_fence("a <<<note>>> of its own"), None);
     }
 
     #[test]
