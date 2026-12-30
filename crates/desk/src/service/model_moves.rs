@@ -298,7 +298,12 @@ impl Desk {
         if models.is_empty() {
             return false;
         }
-        // Each credential of the login keeps what was heard on it.
+        Self::end_held_models(st, side, &models, now);
+        true
+    }
+
+    /// The credentials of login `side`: each keeps what was heard on it.
+    fn raws_of(st: &State, side: Option<Uuid>) -> Vec<Raw> {
         let mut raws = vec![Self::raw_of(st, side)];
         raws.extend(
             st.own_standing
@@ -306,10 +311,16 @@ impl Desk {
                 .map(|key| Raw::Own(key.clone()))
                 .filter(|raw| Self::side_of_raw(st, raw) == Some(side)),
         );
-        for raw in raws {
+        raws
+    }
+
+    /// What login `side` is held for of `models` is over since `at`. Kept as
+    /// over, so an older copy of it doesn't bring it back.
+    fn end_held_models(st: &mut State, side: Option<Uuid>, models: &[String], at: DateTime<Utc>) {
+        for raw in Self::raws_of(st, side) {
             for hold in &mut Self::standing_mut(st, &raw).model_holds {
                 if models.contains(&hold.model) && hold.over_at.is_none() {
-                    hold.over_at = Some(now);
+                    hold.over_at = Some(at);
                 }
             }
         }
@@ -317,7 +328,26 @@ impl Desk {
         let ended: Vec<String> = models.iter().map(|m| Self::held_of(side, m)).collect();
         st.held_told
             .retain(|key, _| !ended.iter().any(|of| key.starts_with(of.as_str())));
-        true
+    }
+
+    /// This computer's Claude Code was signed in again at `at`: what its
+    /// login was refused for of one model before then is over, one only read
+    /// of later too. Its plan's own stop isn't. Whether that ended any.
+    pub(super) fn own_holds_end(st: &mut State, at: DateTime<Utc>) -> bool {
+        let now = Utc::now();
+        let at = at.min(now);
+        let side = Self::canonical(st, None);
+        let models: Vec<String> = Self::standing_of(st, side)
+            .model_bars(now)
+            .filter(|h| h.at < at)
+            .map(|h| h.model.clone())
+            .collect();
+        Self::end_held_models(st, side, &models, at);
+        for raw in Self::raws_of(st, side) {
+            let standing = Self::standing_mut(st, &raw);
+            standing.model_holds_from = standing.model_holds_from.max(Some(at));
+        }
+        !models.is_empty()
     }
 
     /// Every session on a model its login is held for that a move would take,

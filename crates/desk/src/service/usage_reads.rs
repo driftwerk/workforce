@@ -223,14 +223,24 @@ impl Desk {
     /// as who it was: what a call on it before then taught nothing of or
     /// failed at holds back no read or move now, so its plan is read again as
     /// it falls due, no sooner. A stop on its limit stands: it may be the
-    /// same plan.
+    /// same plan. What it was held for of one model is over: a hold that is
+    /// wrong ends so, and one that isn't is made again by the next refusal.
     pub(super) fn own_signed_in_again(&self, at: DateTime<Utc>) {
-        let mut st = self.0.state.lock();
-        let raw = Self::raw_of(&st, None);
-        if st.told_nothing.get(&raw).is_some_and(|u| u.at <= at) {
-            st.told_nothing.remove(&raw);
+        let ended = {
+            let mut st = self.0.state.lock();
+            let raw = Self::raw_of(&st, None);
+            if st.told_nothing.get(&raw).is_some_and(|u| u.at <= at) {
+                st.told_nothing.remove(&raw);
+            }
+            st.unchecked.remove(&None);
+            Self::own_holds_end(&mut st, at)
+        };
+        self.keep_standing();
+        if ended {
+            tracing::info!("this computer's Claude Code was signed in again: its login is no longer held for one model");
+            self.announce_accounts();
+            self.models_changed();
         }
-        st.unchecked.remove(&None);
     }
 
     /// Reads every login's plan now (of `kind` alone when given), as the

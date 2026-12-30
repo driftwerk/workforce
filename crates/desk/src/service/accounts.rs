@@ -858,7 +858,7 @@ impl Desk {
     /// Which models an account is held for changed: kept across restarts,
     /// and where sessions may move is asked again. Told from wherever a
     /// login is resolved, which may have no runtime.
-    fn models_changed(&self) {
+    pub(super) fn models_changed(&self) {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let desk = self.clone();
             rt.spawn(async move { desk.accounts_moved().await });
@@ -1418,7 +1418,7 @@ impl Desk {
                     .await
                     .map_err(DeskError::Invalid)?;
                 let account = self
-                    .keep_account(keys, new.engine, name, new.make_default, &token)
+                    .keep_account(keys, new.engine, name, new.make_default, &token, false)
                     .await?;
                 let view = self
                     .accounts()
@@ -1555,6 +1555,10 @@ impl Desk {
 
     /// Keeps a checked token and its account, the token first: an account
     /// is never listed without its sign-in.
+    ///
+    /// `signed_in`: the sign-in was made here just now, so what another
+    /// computer passes on from before it is over. A token given whole may be
+    /// a copy of an older sign-in, whose limits stand.
     async fn keep_account(
         &self,
         keys: Arc<dyn accounts::Keys>,
@@ -1562,6 +1566,7 @@ impl Desk {
         name: String,
         make_default: bool,
         token: &AccountToken,
+        signed_in: bool,
     ) -> Result<Account, DeskError> {
         let account = Account {
             id: Uuid::new_v4(),
@@ -1590,7 +1595,12 @@ impl Desk {
             }
             st.accounts.push(account.clone());
             st.signed_in_accounts.insert(account.id);
+            if signed_in {
+                let raw = super::identities::Raw::Account(account.id);
+                Self::standing_mut(&mut st, &raw).signed_in_at = Some(Utc::now());
+            }
         }
+        self.keep_standing();
         self.announce_accounts();
         self.read_usage_soon(account.id);
         tracing::info!(account = %account.id, engine = engine.as_str(), "engine account added");
@@ -1758,8 +1768,15 @@ impl Desk {
                                         self.renew_account(keys, account, &token).await
                                     }
                                     None => {
-                                        self.keep_account(keys, engine, name, make_default, &token)
-                                            .await
+                                        self.keep_account(
+                                            keys,
+                                            engine,
+                                            name,
+                                            make_default,
+                                            &token,
+                                            true,
+                                        )
+                                        .await
                                     }
                                 }
                             }

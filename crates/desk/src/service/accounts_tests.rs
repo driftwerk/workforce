@@ -414,6 +414,11 @@ async fn signing_in_reads_the_page_takes_the_code_and_keeps_the_token_it_prints(
         let views = d.accounts();
         assert_eq!(views.len(), 1);
         assert!(views[0].is_default && views[0].name == "Personal");
+        let signed_in_at = |id| work_standing(&d, id).signed_in_at;
+        assert!(signed_in_at(account).is_some());
+        // A token given whole may be a copy of an older sign-in.
+        let pasted = paste(&d, "Work", GOOD, false).await;
+        assert_eq!(signed_in_at(pasted), None);
         while let Ok(e) = events.try_recv() {
             assert!(!serde_json::to_string(&e).unwrap().contains(token));
         }
@@ -5018,6 +5023,89 @@ async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
         let done = d.handoff(b, &ask, By::you()).await.unwrap();
         assert_eq!(done.session.account.map(|x| x.id), Some(next));
         assert_eq!(warnings(&mut events).len(), 1);
+    })
+    .await;
+}
+
+/// A new sign-in of this computer's Claude Code ends what its login is held
+/// for of one model, for good, and leaves its plan's own stop. A new refusal
+/// holds it again.
+#[tokio::test]
+async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_plans_stop() {
+    use crate::limit::LimitHit;
+    use workforce_common::model_limit::ModelNotice;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool.clone(), dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        let own = d
+            .create(session(dir.path(), Some(None)), None)
+            .await
+            .unwrap()
+            .id;
+        started(dir.path(), own, 0).await;
+        d.change(own, |r, _| {
+            r.state = SessionState::Idle;
+            r.model = Some("fable".into());
+        });
+        let held = |d: &Desk| -> Vec<String> {
+            let standing = Desk::standing_of(&d.0.state.lock(), None);
+            let now = chrono::Utc::now();
+            standing.model_bars(now).map(|h| h.model.clone()).collect()
+        };
+        let mut events = d.events();
+        let before = chrono::Utc::now();
+        stops_on_fable(&d, own).await;
+        settled(&d).await;
+        assert_eq!(held(&d), ["fable"]);
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("type /login in one of"), "{said:?}");
+        let raw = Desk::raw_of(&d.0.state.lock(), None);
+        {
+            let mut st = d.0.state.lock();
+            let standing = Desk::standing_mut(&mut st, &raw);
+            standing.hit_at = Some(before);
+            standing.hit_until = Some(before + chrono::Duration::hours(2));
+        }
+
+        d.signed_in_inside(Uuid::new_v4()).await;
+        assert!(held(&d).is_empty());
+        // Refusals from before it, told again or only read now.
+        let resets = Some(before + chrono::Duration::days(2));
+        for model in ["fable", "opus"] {
+            let old = LimitHit {
+                at: Some(before),
+                model: Some(ModelNotice::Limit(model)),
+                ..fable_stop(resets)
+            };
+            Desk::mark_session_hit(&mut d.0.state.lock(), own, &raw, Some(&old));
+        }
+        assert!(held(&d).is_empty());
+        let full = |d: &Desk| {
+            let standing = Desk::standing_of(&d.0.state.lock(), None);
+            standing.full(chrono::Utc::now()).is_some()
+        };
+        assert!(full(&d), "the plan's own stop stands");
+
+        // As the next start of the hub reads it.
+        let kept = super::accounts::KeptStanding::of(&d.0.state.lock());
+        let kept: super::accounts::KeptStanding =
+            serde_json::from_value(serde_json::to_value(&kept).unwrap()).unwrap();
+        let (_, back, ..) = kept.into_state();
+        let back = &back[&gmail().key];
+        assert_eq!(back.model_bars(chrono::Utc::now()).count(), 0);
+        assert!(back.full(chrono::Utc::now()).is_some());
+
+        // Refused again since: held again. Signed out, then in, ends it too.
+        stops_on_fable(&d, own).await;
+        assert_eq!(held(&d), ["fable"]);
+        for said in ["out", "gmail"] {
+            std::fs::write(dir.path().join("signed-out"), said).unwrap();
+            d.read_engine_now(Engine::Claude).await;
+        }
+        assert!(held(&d).is_empty());
+        assert!(full(&d));
     })
     .await;
 }

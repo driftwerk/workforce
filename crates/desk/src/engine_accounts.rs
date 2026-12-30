@@ -743,6 +743,11 @@ pub struct Standing {
     /// When the account was last signed in (again): a stop or a reading
     /// from before it was another sign-in's, perhaps another account's.
     pub signed_in_at: Option<DateTime<Utc>>,
+    /// When this computer's Claude Code was last signed in (again) as the
+    /// account: a refusal for one model from before it is over. The plan's
+    /// own stop isn't, as it may be the same plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_holds_from: Option<DateTime<Utc>>,
     /// When a call on the account last succeeded (a session's turn, the
     /// hub's own call): a stop from before it is over.
     pub ok_at: Option<DateTime<Utc>>,
@@ -846,6 +851,7 @@ impl Standing {
     fn take_holds(&mut self, other: &Standing) {
         self.started_at = self.started_at.max(other.started_at);
         self.signed_in_at = self.signed_in_at.max(other.signed_in_at);
+        self.model_holds_from = self.model_holds_from.max(other.model_holds_from);
         self.ok_at = self.ok_at.max(other.ok_at);
         if other.passed_over.map(|p| p.at) > self.passed_over.map(|p| p.at) {
             self.passed_over = other.passed_over;
@@ -857,12 +863,18 @@ impl Standing {
         }
     }
 
+    /// Whether `hold` was heard since the last sign-in.
+    fn heard_since_sign_in(&self, hold: &ModelHold) -> bool {
+        let since = self.signed_in_at.max(self.model_holds_from);
+        since.is_none_or(|s| hold.at >= s)
+    }
+
     /// The models the account is held for at `now`, refused since its last
     /// sign-in. A call on another model that served ends none.
     pub fn held_models(&self, now: DateTime<Utc>) -> Vec<ModelHold> {
         self.model_holds
             .iter()
-            .filter(|h| h.live(now) && self.signed_in_at.is_none_or(|s| h.at >= s))
+            .filter(|h| h.live(now) && self.heard_since_sign_in(h))
             .cloned()
             .collect()
     }
@@ -873,9 +885,9 @@ impl Standing {
     /// person's choice to try it: a call on another that served, and room in
     /// the plan's own windows, say nothing of it.
     pub fn model_bars(&self, now: DateTime<Utc>) -> impl Iterator<Item = &ModelHold> {
-        self.model_holds.iter().filter(move |h| {
-            h.bars(now - usage::RESET_GRACE) && self.signed_in_at.is_none_or(|s| h.at >= s)
-        })
+        self.model_holds
+            .iter()
+            .filter(move |h| h.bars(now - usage::RESET_GRACE) && self.heard_since_sign_in(h))
     }
 
     /// The hold that keeps what runs on `runs` off the account `now`, the
@@ -1288,6 +1300,7 @@ impl Standing {
         s.passed_over = refused(s.passed_over);
         s.started_at = shift(s.started_at);
         s.signed_in_at = shift(s.signed_in_at);
+        s.model_holds_from = shift(s.model_holds_from);
         s.ok_at = shift(s.ok_at);
         // What is charged there is read here, or isn't known.
         s.extra_usage = None;
@@ -1309,6 +1322,10 @@ impl Standing {
         // Never later than now here: a sign-in or success "from the future"
         // would hide a refusal heard here since.
         s.signed_in_at = s.signed_in_at.filter(|t| *t <= soon).map(|t| t.min(now));
+        s.model_holds_from = s
+            .model_holds_from
+            .filter(|t| *t <= soon)
+            .map(|t| t.min(now));
         s.ok_at = s.ok_at.filter(|t| *t <= soon).map(|t| t.min(now));
         if s.read_at.is_some_and(|t| t > soon) || s.hit_at.is_some_and(|t| t > soon) {
             return None;
@@ -2739,6 +2756,26 @@ mod tests {
         s.signed_in_at = Some(at(160));
         assert!(!barred(&s, 200));
         assert!(s.held_models(at(200)).is_empty());
+        // So does one of this computer's Claude Code, which leaves the plan's
+        // stop, and a refusal from before it that is heard later says nothing.
+        let mut own = plan_with(None);
+        own.hit_at = Some(at(110));
+        own.hit_until = Some(at(5_000));
+        own.model_holds = vec![fable_hold(at(110), at(5_000))];
+        own.model_holds_from = Some(at(160));
+        assert!(!barred(&own, 200));
+        assert!(own.held_models(at(200)).is_empty());
+        assert!(own.full(at(200)).is_some());
+        let late = Standing {
+            model_holds: vec![fable_hold(at(159), at(5_000))],
+            ..Default::default()
+        };
+        assert!(!barred(&own.clone().merged(&late), 200));
+        let since = Standing {
+            model_holds: vec![fable_hold(at(161), at(5_000))],
+            ..Default::default()
+        };
+        assert!(barred(&own.merged(&since), 200));
         // Until a day no provider said: held, and no reset is told.
         let unsaid = Standing {
             model_holds: vec![ModelHold {
