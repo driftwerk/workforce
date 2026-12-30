@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use parking_lot::{Condvar, Mutex};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
+use workforce_common::open_files;
 
 use crate::vt::Term;
 
@@ -994,6 +995,75 @@ impl Shell {
     }
 }
 
+/// Starts `spec` as the leader of a session of its own on the terminal
+/// `tty`, with only the environment asked for (and `SHELL`, the account's
+/// when it isn't) and nothing of this process's open.
+///
+/// Much as portable-pty's own `spawn_command` does, which can't be given what
+/// [`open_files::restore_in`] needs: a program inherits the raised limit of
+/// the hub or holder that starts it unless it is given the original back.
+fn start_on(tty: &Path, spec: &Spawn) -> std::io::Result<std::process::Child> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(tty)?;
+    let mut asked = CommandBuilder::new(&spec.program);
+    asked.env_clear();
+    for (k, v) in &spec.env {
+        asked.env(k, v);
+    }
+    let home = || spec.env.get("HOME").map_or("/".into(), PathBuf::from);
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(match spec.cwd.is_dir() {
+            true => spec.cwd.clone(),
+            false => home(),
+        })
+        .env_clear()
+        .env("SHELL", asked.get_shell())
+        .envs(&spec.env)
+        .stdin(tty.try_clone()?)
+        .stdout(tty.try_clone()?)
+        .stderr(tty);
+    // Looked up here, since a look allocates.
+    let highest = open_files::highest();
+    // SAFETY: what portable-pty's own child does before its program, but
+    // for how the rest is closed: marked to close as the program starts, so
+    // that std can still say why one didn't, and by system calls alone.
+    unsafe {
+        cmd.pre_exec(move || {
+            for signal in [
+                libc::SIGCHLD,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGALRM,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            // Its type differs from one system to the next.
+            #[allow(clippy::unnecessary_cast)]
+            let take = libc::TIOCSCTTY as _;
+            if libc::setsid() == -1 || libc::ioctl(0, take, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            open_files::close_on_exec(highest);
+            Ok(())
+        });
+    }
+    // After the above, which marks what is open below the raised limit.
+    open_files::restore_in(&mut cmd);
+    cmd.spawn()
+}
+
 /// The master of a terminal's PTY and its writer's queue: closed, the writer
 /// with them, soon after its process is reaped (once its output is in, or
 /// two seconds on), however long the [`Pty`] is kept.
@@ -1014,8 +1084,6 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    /// Its shell inherits this process's open files limit, raised or not:
-    /// portable-pty has no hook to give it back (`open_files::restore_in`).
     pub(crate) fn spawn(
         spec: &Spawn,
         cols: u16,
@@ -1028,19 +1096,16 @@ impl Local {
         let pair = native_pty_system()
             .openpty(size(cols, rows))
             .map_err(failed("opening a pseudo-terminal"))?;
-        let mut cmd = CommandBuilder::new(&spec.program);
-        cmd.args(&spec.args);
-        cmd.cwd(&spec.cwd);
-        cmd.env_clear();
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(failed(&format!("starting {}", spec.program.display())))?;
+        let tty = pair
+            .master
+            .tty_name()
+            .ok_or_else(|| eyre::eyre!("a pseudo-terminal has no name"))?;
+        let mut child = start_on(&tty, spec)
+            .with_context(|| format!("starting {}", spec.program.display()))
+            .map_err(|e| eyre::eyre!("{e:#}"))?;
+        // Only once the child has it: a Mac's terminal ends with its last user.
         drop(pair.slave);
-        let pid = child.process_id();
+        let pid = Some(child.id());
         let shell = Arc::new(Shell {
             pid: pid
                 .and_then(|p| libc::pid_t::try_from(p).ok())
@@ -1105,7 +1170,8 @@ impl Local {
                     let code = child
                         .wait()
                         .ok()
-                        .map(|s: portable_pty::ExitStatus| s.exit_code());
+                        // 1 when a signal ended it.
+                        .map(|s| s.code().and_then(|c| u32::try_from(c).ok()).unwrap_or(1));
                     *ended.reaped.lock() = Some(Instant::now());
                     code
                 };
@@ -1246,9 +1312,10 @@ pub fn shown_end(text: &str, lines: usize) -> String {
     plain[from..].to_string()
 }
 
-/// portable-pty reports `anyhow` errors; carry their text into eyre.
+/// portable-pty reports `anyhow` errors; carry their text into eyre, with
+/// what is under it: one of a handle it couldn't copy says why only there.
 fn failed<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> eyre::Report + '_ {
-    move |e| eyre::eyre!("{what}: {e}")
+    move |e| eyre::eyre!("{what}: {e:#}")
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -1395,6 +1462,110 @@ pub(crate) mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// The tests' allocator: the system's, but a child of the process
+    /// [`WATCHED`] that allocates or frees between its fork and its program
+    /// ends there, with [`ALLOCATED`].
+    struct Watching;
+
+    /// 0 watches none.
+    static WATCHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const ALLOCATED: u8 = 97;
+
+    #[global_allocator]
+    static ALLOCATOR: Watching = Watching;
+
+    impl Watching {
+        fn look() {
+            let watched = WATCHED.load(Ordering::Relaxed);
+            if watched != 0 && watched != std::process::id() {
+                // SAFETY: ends this child at once, running nothing more.
+                unsafe { libc::_exit(ALLOCATED.into()) };
+            }
+        }
+    }
+
+    // SAFETY: the system's allocator, asked as it is.
+    unsafe impl std::alloc::GlobalAlloc for Watching {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            Self::look();
+            std::alloc::System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            Self::look();
+            std::alloc::System.dealloc(at, layout);
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            Self::look();
+            std::alloc::System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, at: *mut u8, was: std::alloc::Layout, size: usize) -> *mut u8 {
+            Self::look();
+            std::alloc::System.realloc(at, was, size)
+        }
+    }
+
+    /// A lock another thread held at the fork stays held in the child, and on
+    /// a Mac meeting the allocator's gets it killed, its start said to have
+    /// worked (DW-1335).
+    #[tokio::test]
+    async fn a_program_starts_with_nothing_allocated_after_the_fork() {
+        WATCHED.store(std::process::id(), Ordering::Relaxed);
+        let started = Pty::spawn(&sh("exit 3"), 80, 24, 10);
+        WATCHED.store(0, Ordering::Relaxed);
+        let (_pty, exit) = started.unwrap();
+        let code = tokio::time::timeout(WITHIN, exit).await.unwrap().unwrap();
+        assert_eq!(code, Some(3), "{ALLOCATED} is a child that allocated");
+    }
+
+    /// The last one's exec is what fails, which only the child can tell.
+    #[tokio::test]
+    async fn a_program_that_cant_start_is_told_as_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, first: &str, mode: u32| {
+            let at = dir.path().join(name);
+            std::fs::write(&at, first).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+            at
+        };
+        for program in [
+            PathBuf::from("/no/such/program"),
+            PathBuf::from("no-such-program"),
+            script("not-executable", "#!/bin/sh\n", 0o644),
+            script("no-interpreter", "#!/no/such/interpreter\n", 0o755),
+        ] {
+            let spec = Spawn {
+                program: program.clone(),
+                ..sh("")
+            };
+            let told = Pty::spawn(&spec, 80, 24, 10).err();
+            assert!(told.is_some(), "{} started", program.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_has_none_of_what_its_starter_left_open() {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // Open to whatever this process runs, unless it is marked.
+        // SAFETY: a number of this test's own.
+        let left = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(left >= 100);
+        let look = format!("[ -e /dev/fd/{left} ]");
+        let plain = std::process::Command::new("/bin/sh")
+            .args(["-c", &look])
+            .status()
+            .unwrap();
+        assert!(plain.success(), "the look itself can't see it");
+        let (_pty, exit) = Pty::spawn(&sh(&look), 80, 24, 10).unwrap();
+        let code = tokio::time::timeout(WITHIN, exit).await.unwrap().unwrap();
+        unsafe { libc::close(left) };
+        assert_eq!(code, Some(1), "it has {left} open");
     }
 
     #[tokio::test]
