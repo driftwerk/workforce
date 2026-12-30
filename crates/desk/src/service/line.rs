@@ -2430,7 +2430,7 @@ impl Desk {
     }
 
     /// Whether anything waits on session `id`'s line.
-    pub(super) fn line_waits(st: &super::State, id: Uuid) -> bool {
+    pub(super) fn line_has_waiting(st: &super::State, id: Uuid) -> bool {
         st.lines.pending.contains(&id)
     }
 

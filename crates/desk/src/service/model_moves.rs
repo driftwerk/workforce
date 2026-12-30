@@ -352,7 +352,7 @@ impl Desk {
                     let runs = Self::runs_on(st, *id);
                     st.live.contains_key(id)
                         && st.held_waits.contains(id)
-                        && Self::line_waits(st, *id)
+                        && Self::line_has_waiting(st, *id)
                         && !runs.on(&hold.model)
                         && !runs.now_on_another(&hold.model)
                 });
