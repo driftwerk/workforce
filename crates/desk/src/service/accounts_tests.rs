@@ -4819,6 +4819,128 @@ async fn words_wait_for_a_session_whose_model_isnt_known_on_a_held_login() {
     .await;
 }
 
+/// Session `id`, last heard on Opus, on its login `work` held for Fable, with
+/// what a restart stopped still to be told. Its model was changed since: only
+/// its transcript, in `dir`, says so.
+fn kept_note_after_a_change(d: &Desk, dir: &Path, work: Uuid, id: Uuid) {
+    use crate::background::CutOff;
+    use crate::transcript::LastModel;
+    transcript_says(
+        d,
+        dir,
+        id,
+        &[replied_on("claude-opus-5-6"), changed_model()],
+    );
+    d.change(id, |r, _| r.model = None);
+    d.model_heard(id, LastModel::On("opus"));
+    assert!(d.hub_model_held(work, held_for_fable()));
+    let cut = CutOff {
+        ids: Default::default(),
+        named: Vec::new(),
+        count: 1,
+        at: None,
+    };
+    d.0.state.lock().cut_off.insert(id, cut);
+}
+
+/// Session `id`'s transcript, in `dir`, holds `lines`.
+fn transcript_says(d: &Desk, dir: &Path, id: Uuid, lines: &[String]) {
+    let path = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    d.change(id, |r, _| {
+        r.transcript = Some(path.to_string_lossy().into_owned())
+    });
+}
+
+/// The note [`kept_note_after_a_change`] left for `id` was kept back, its
+/// model read again first; it goes in once a reply from Opus is there.
+async fn note_waits_for_a_reply_on_another_model(d: &Desk, dir: &Path, id: Uuid) {
+    use crate::transcript::LastModel;
+    let heard = || d.0.state.lock().last_models.get(&id).copied();
+    let kept = || d.0.state.lock().cut_off.contains_key(&id);
+    for _ in 0..200 {
+        if heard() == Some(LastModel::Changed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(heard(), Some(LastModel::Changed), "read again");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(kept(), "it may run on the held model now");
+    assert_eq!(d.view(id).unwrap().restarted, None);
+
+    transcript_says(
+        d,
+        dir,
+        id,
+        &[changed_model(), replied_on("claude-opus-5-6")],
+    );
+    d.tell_kept_cut_off(id);
+    for _ in 0..200 {
+        if d.view(id).unwrap().restarted.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!kept(), "known to run another model");
+    assert_eq!(d.view(id).unwrap().restarted.map(|r| r.stopped), Some(1));
+}
+
+/// Continue after a pause by the breaker: a `/model` typed meanwhile is read
+/// before what a restart had stopped is told.
+#[tokio::test]
+async fn the_model_is_read_again_before_a_kept_note_after_the_breakers_continue() {
+    use workforce_common::model_limit::ExtraUsage;
+    use workforce_core::budget::BudgetScope;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [_, _, id]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let budget = super::breaker_tests::budget(BudgetScope::Session(id), 1.0);
+        d.put_budget(budget, By::you()).await.unwrap();
+        super::breaker_tests::spent(&d, id, 1.2).await;
+        d.breaker_spend(Some(vec![id])).await;
+        assert!(d.session_held(id).is_some());
+
+        kept_note_after_a_change(&d, dir.path(), work, id);
+        d.breaker_continue(&super::session_subject(id), By::you())
+            .unwrap();
+        note_waits_for_a_reply_on_another_model(&d, dir.path(), id).await;
+    })
+    .await;
+}
+
+/// The same once what the session asked is dismissed.
+#[tokio::test]
+async fn the_model_is_read_again_before_a_kept_note_after_an_ask_is_dismissed() {
+    use crate::asking::Asked;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [_, _, id]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        d.change(id, |r, _| {
+            r.state = SessionState::Asking;
+            r.asked = Some(Asked::read_by_model("Shall I go on?"));
+        });
+
+        kept_note_after_a_change(&d, dir.path(), work, id);
+        d.dismiss_asked(id, Some(By::you())).unwrap();
+        note_waits_for_a_reply_on_another_model(&d, dir.path(), id).await;
+    })
+    .await;
+}
+
 /// What waits for a hold goes in as the hold ends, or as its session is heard
 /// on another model: not at the line's next look, half a minute on.
 #[tokio::test]

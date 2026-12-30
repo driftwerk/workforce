@@ -8899,8 +8899,22 @@ impl Desk {
 
     /// What a restart of `id` stopped and couldn't tell it first (a hold of
     /// its breaker, a slash command typed first): told now, between turns,
-    /// once nothing holds it.
+    /// once nothing holds it. It starts a turn: while its login is held for
+    /// a model, which one it runs on is read again first.
     fn tell_kept_cut_off(&self, id: Uuid) {
+        let kept = self.0.state.lock().cut_off.contains_key(&id);
+        if !kept || self.model_to_read(id, None).is_none() {
+            return self.tell_cut_off_now(id);
+        }
+        let desk = self.clone();
+        tokio::spawn(async move {
+            desk.hear_model(id, None).await;
+            desk.tell_cut_off_now(id);
+        });
+    }
+
+    /// [`Self::tell_kept_cut_off`], going by the model last heard.
+    fn tell_cut_off_now(&self, id: Uuid) {
         let cut = {
             let mut st = self.0.state.lock();
             // Between turns, asking no one (nor being read for whether it
@@ -9286,27 +9300,8 @@ impl Desk {
     /// there is let start. A `/model` typed between turns is said by its
     /// transcript alone, and after a start nothing was heard yet.
     pub async fn hear_model(&self, id: Uuid, to: Option<Option<Uuid>>) {
-        let (path, before) = {
-            let st = self.0.state.lock();
-            let Some(r) = st.records.get(&id).filter(|r| r.engine == Engine::Claude) else {
-                return;
-            };
-            let now = Utc::now();
-            let sides = [
-                Self::side_of_session(&st, id),
-                Some(Self::canonical(&st, r.account)),
-                to.map(|to| Self::canonical(&st, to)),
-            ];
-            let held = sides.into_iter().flatten().any(|side| {
-                Self::standing_of(&st, side)
-                    .model_bars(now)
-                    .next()
-                    .is_some()
-            });
-            let Some(path) = r.transcript.clone().filter(|_| held) else {
-                return;
-            };
-            (path, st.last_models.get(&id).copied())
+        let Some((path, before)) = self.model_to_read(id, to) else {
+            return;
         };
         let read =
             tokio::task::spawn_blocking(move || transcript::read_tail(Path::new(&path)).ok())
@@ -9318,6 +9313,31 @@ impl Desk {
         if let Some(tail) = read.filter(|_| !stands) {
             self.model_heard(id, tail.model);
         }
+    }
+
+    /// The transcript [`Self::hear_model`] is to read, and what was last heard
+    /// of the model; none while no login it asks about is held for one.
+    fn model_to_read(
+        &self,
+        id: Uuid,
+        to: Option<Option<Uuid>>,
+    ) -> Option<(String, Option<transcript::LastModel>)> {
+        let st = self.0.state.lock();
+        let r = st.records.get(&id).filter(|r| r.engine == Engine::Claude)?;
+        let now = Utc::now();
+        let sides = [
+            Self::side_of_session(&st, id),
+            Some(Self::canonical(&st, r.account)),
+            to.map(|to| Self::canonical(&st, to)),
+        ];
+        let held = sides.into_iter().flatten().any(|side| {
+            Self::standing_of(&st, side)
+                .model_bars(now)
+                .next()
+                .is_some()
+        });
+        let path = r.transcript.clone().filter(|_| held)?;
+        Some((path, st.last_models.get(&id).copied()))
     }
 
     /// Takes back the stop session `id` marked on its account, when it was
