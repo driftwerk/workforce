@@ -283,7 +283,8 @@ async fn two_hubs(
     let start = async |dir: &tempfile::TempDir, instance: &str| {
         let store: Arc<dyn SessionStore> =
             PostgresSessionStore::with_shared_pool_as(sessions.clone(), BOSS, instance);
-        let hub = Hub::start(dir.path(), pool.clone(), kept, &conversing(""));
+        let oversight = conversing("");
+        let hub = Hub::start(dir.path(), pool.clone(), kept, &oversight);
         crate::session_store_factory::KEPT_IN
             .scope(store, hub)
             .await
@@ -879,7 +880,7 @@ async fn a_turn_on_a_message_sent_again_reads_it_once() {
             let applied = live.apply(&on, copy.into()).await;
             (applied.applied(), live.follow_ups(&on))
         };
-        let ((), (applied, taken)) = tokio::join!(app.send(id, SAID), copied);
+        let (_, (applied, taken)) = tokio::join!(app.send(id, SAID), copied);
         assert!(applied, "it is the turn's");
         assert!(taken.is_empty(), "no follow-up: {taken:?}");
         telling.release().await;
