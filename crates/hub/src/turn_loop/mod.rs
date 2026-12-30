@@ -3620,21 +3620,21 @@ pub(crate) async fn route_plan(
     model: Option<&str>,
 ) -> (
     Option<crate::hub_core::logins::resolve::Login>,
-    Option<chrono::DateTime<chrono::Utc>>,
+    Option<crate::hub_core::logins::resolve::FreesUp>,
 ) {
     let calls = route_calls(service, model).await;
-    let spent_until = calls
+    let spent = calls
         .iter()
         .map(|(kind, model)| {
             service
                 .logins
                 .probe_on(kind.subscription_route()?.kind(), Asks::of(Some(model)))
                 .err()?
-                .cooling_until()
+                .frees_up()
         })
         .collect::<Option<Vec<_>>>()
-        .and_then(|until| until.into_iter().min());
-    (first_login(service, &calls), spent_until)
+        .and_then(|frees| frees.into_iter().min_by_key(|f| f.until));
+    (first_login(service, &calls), spent)
 }
 
 fn first_login(

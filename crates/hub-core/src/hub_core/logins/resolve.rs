@@ -581,14 +581,33 @@ pub struct NoLogin {
     pub misses: Vec<(CredentialTier, Miss)>,
 }
 
+/// When a login at a limit frees up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreesUp {
+    pub until: DateTime<Utc>,
+    /// Whether it may be told as the limit's end: not for a model held with
+    /// no reset said, whose `until` is only when it is tried again.
+    pub told: bool,
+}
+
 impl NoLogin {
     /// The earliest time a login at its limit frees up, for the model asked
     /// about, if one is.
     pub fn cooling_until(&self) -> Option<DateTime<Utc>> {
+        self.frees_up().map(|f| f.until)
+    }
+
+    /// [`Self::cooling_until`], and whether it may be told.
+    pub fn frees_up(&self) -> Option<FreesUp> {
         self.misses
             .iter()
-            .filter_map(|(_, miss)| miss.limited_until())
-            .min()
+            .filter_map(|(_, miss)| {
+                Some(FreesUp {
+                    until: miss.limited_until()?,
+                    told: !matches!(miss, Miss::Held { said: false, .. }),
+                })
+            })
+            .min_by_key(|f| f.until)
     }
 
     /// The earliest time a login passed over for now serves again: one
@@ -2377,8 +2396,14 @@ mod tests {
             .unwrap();
         assert!(!hold.said);
         assert!(hold.until > now + CREDITS_HOLD - chrono::Duration::minutes(1));
-        let miss = at_limit(Some(hold), None).unwrap().to_string();
-        assert!(miss.contains("no reset said"), "{miss}");
+        let miss = at_limit(Some(hold), None).unwrap();
+        assert!(miss.to_string().contains("no reset said"), "{miss}");
+        let none = NoLogin {
+            kind: SubscriptionKind::Claude,
+            payer: Payer::Unset,
+            misses: vec![(CredentialTier::SystemShared, miss)],
+        };
+        assert!(none.frees_up().is_some_and(|f| !f.told));
         // A plan window refused beside it is the plan's.
         let login = own_login();
         let reset = now + chrono::Duration::hours(3);
