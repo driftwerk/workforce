@@ -350,8 +350,7 @@ impl Desk {
         now: DateTime<Utc>,
     ) -> Option<HeldOn> {
         // Asked for every view of a session: most often no login is held.
-        let mut kept = st.standing.values().chain(st.own_standing.values());
-        if kept.all(|s| s.model_holds.is_empty()) {
+        if !Self::any_held(st, now) {
             return None;
         }
         let claude = st.records.get(&id)?.engine == Engine::Claude;
@@ -362,6 +361,12 @@ impl Desk {
         }
         let runs = Self::runs_on(st, id);
         Self::hold_on(st, on, now, |h| !off(runs, &h.model))
+    }
+
+    /// Whether any Claude login Desk knows of is held for a model now.
+    pub(super) fn any_held(st: &State, now: DateTime<Utc>) -> bool {
+        let mut kept = st.standing.values().chain(st.own_standing.values());
+        kept.any(|s| s.model_bars(now).next().is_some())
     }
 
     /// What a view of session `id` says of its login's hold for the model it

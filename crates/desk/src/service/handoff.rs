@@ -870,6 +870,10 @@ impl Desk {
                 "Desk starts the session on the machine: hand it on there from Desk.".into(),
             ));
         }
+        // What it starts with is Desk's words, whoever asked for it.
+        let words = by.clone().in_desks_words();
+        self.own_read_first(Some(&words), Engine::Claude, ask.account.flatten())
+            .await;
         let _one = self.0.handoff.write.lock().await;
         let c = self.handoff_checked(id, ask).await?;
         // Before its brief is written or a worktree made for it.
@@ -1296,7 +1300,10 @@ impl Desk {
             // The handoff was the person's own: so is what it goes on with.
             let typed = match theirs {
                 true => desk.type_asked(id, &text, None),
-                false => desk.type_prompt(id, &text, None),
+                false => {
+                    desk.own_read_first_in(id, None).await;
+                    desk.type_prompt(id, &text, None)
+                }
             };
             if let Err(e) = typed {
                 tracing::info!(session = %id, error = %e, "a handed-off session wasn't given its brief");

@@ -1295,6 +1295,9 @@ const ENGINES_EVERY: Duration = Duration::from_secs(60 * 60);
 /// one model and it isn't known who this computer is signed in as. It only
 /// asks the CLI for its status: no call to a model, so nothing is charged.
 const UNREAD_EVERY: Duration = Duration::from_secs(60);
+/// How lately Claude Code's sign-in was read for a turn to go by it, while a
+/// login is held for one model: several that ask at once share one read.
+const JUST_READ: Duration = Duration::from_secs(5);
 /// How long a CLI may take to say its version or who it is signed in as.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(20);
 /// How long a stopped session's process has after each signal before the
@@ -3323,37 +3326,46 @@ impl Desk {
         self.spend_signed_in();
     }
 
-    /// Words of `by`'s are about to start session `id` on this computer's own
-    /// sign-in (`to`: moved to that login; `None`: on the one its record
-    /// names), on the person's yes to that: it is read again first, unless it
-    /// was in the last [`UNREAD_EVERY`], as another may have been made in
-    /// a terminal since. The person's own words need no yes.
-    pub(super) async fn own_read_for_yes(
-        &self,
-        id: Uuid,
-        to: Option<Option<Uuid>>,
-        by: Option<&By>,
-    ) {
-        if Giver::of(by) == Giver::Person {
-            return;
+    /// Whether this computer's own sign-in is read again before words of
+    /// `by`'s start a turn of `engine` on login `side`: another may have been
+    /// made in a terminal since. Only where that can matter: they aren't the
+    /// person's own, the turn is on that sign-in, and a login is held for a
+    /// model, or a yes to that sign-in is kept.
+    pub(super) fn own_read_due(&self, by: Option<&By>, engine: Engine, side: Option<Uuid>) -> bool {
+        if Giver::of(by) == Giver::Person || engine != Engine::Claude || side.is_some() {
+            return false;
         }
-        let on_yes = {
-            let st = self.0.state.lock();
-            let login = to.or_else(|| st.records.get(&id).map(|r| r.account));
-            login == Some(None)
-                && st
-                    .kept_at_limit
-                    .get(&id)
-                    .is_some_and(|yes| !matches!(yes.of, Some(identities::Raw::Account(_))))
-        };
-        if !on_yes {
+        let st = self.0.state.lock();
+        let own = |yes: &Yes| !matches!(yes.of, Some(identities::Raw::Account(_)));
+        Self::any_held(&st, Utc::now()) || st.kept_at_limit.values().any(own)
+    }
+
+    /// Reads it where that is due ([`Self::own_read_due`]), unless a read has
+    /// just ended, whatever that said. It asks the CLI for its version and
+    /// its status: no call to a model.
+    pub(super) async fn own_read_first(&self, by: Option<&By>, engine: Engine, side: Option<Uuid>) {
+        if !self.own_read_due(by, engine, side) {
             return;
         }
         let now = std::time::Instant::now();
-        let since = now.checked_sub(UNREAD_EVERY).unwrap_or(now);
-        self.read_engine_since(Engine::Claude, since, Since::Began)
+        let since = now.checked_sub(JUST_READ).unwrap_or(now);
+        self.read_engine_since(Engine::Claude, since, Since::Ended)
             .await;
         self.spend_signed_in();
+    }
+
+    /// What a turn in session `id`, as it runs, is on.
+    pub(super) fn turn_on(&self, id: Uuid) -> Option<(Engine, Option<Uuid>)> {
+        let st = self.0.state.lock();
+        let r = st.records.get(&id)?;
+        Some((r.engine, Self::running_on(&st, id)))
+    }
+
+    /// [`Self::own_read_first`], for words typed into session `id`.
+    pub(super) async fn own_read_first_in(&self, id: Uuid, by: Option<&By>) {
+        if let Some((engine, side)) = self.turn_on(id) {
+            self.own_read_first(by, engine, side).await;
+        }
     }
 
     /// Reads `engine` and keeps what it said, unless a read since `asked`
@@ -4419,6 +4431,9 @@ impl Desk {
         };
         let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
+        // Before its login is chosen, where it names none.
+        self.own_read_first(by.as_ref(), new.engine, new.account.flatten())
+            .await;
         let group = new
             .group
             .as_deref()
@@ -4995,7 +5010,9 @@ impl Desk {
         let note = prompt.is_none() && self.0.state.lock().cut_off.contains_key(&id);
         if note || (prompt.is_some() && !decided) {
             let giver = by.as_ref().or(carrier).filter(|_| !note);
-            self.own_read_for_yes(id, None, giver).await;
+            if let Ok(r) = self.record(id) {
+                self.own_read_first(giver, r.engine, r.account).await;
+            }
         }
         // Its run before ends whole first ([`Self::on_exit`]), and it is
         // read after: what that end said is never saved over.
@@ -5337,7 +5354,7 @@ impl Desk {
         prompt: Option<String>,
         by: By,
     ) -> Result<SessionView, DeskError> {
-        self.record(id)?;
+        let r = self.record(id)?;
         self.boss_holds(id, Some(&by))?;
         self.dialog_holds(id, Some(&by))?;
         self.mode_lets(id, Some(&by))?;
@@ -5345,7 +5362,7 @@ impl Desk {
         self.breaker_refuses_prompt(id, Some(&by))?;
         // Decided here alone, while it still runs.
         if prompt.is_some() {
-            self.own_read_for_yes(id, None, Some(&by)).await;
+            self.own_read_first(Some(&by), r.engine, r.account).await;
             self.hear_model(id, None).await;
             self.held_model_refuses_start(id, Some(&by))?;
         }
@@ -5984,6 +6001,7 @@ impl Desk {
             .await
             .map_err(DeskError::Internal)?;
         let typed = crate::line::typed(mark, &by.party, by.hop, text);
+        self.own_read_first_in(id, Some(&by)).await;
         self.hear_model(id, None).await;
         self.prompt_typed(id, &typed, text, Some(by))
     }
@@ -6264,6 +6282,8 @@ impl Desk {
     /// without the classifier. The person's alone to do. Refused, and still
     /// theirs to allow later, while its login is held for its model.
     pub async fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        // Desk's words, on their click.
+        self.own_read_first_in(id, None).await;
         self.hear_model(id, None).await;
         let r = self.record(id)?;
         let offered = r.state == SessionState::Asking
@@ -9018,15 +9038,19 @@ impl Desk {
 
     /// What a restart of `id` stopped and couldn't tell it first (a hold of
     /// its breaker, a slash command typed first): told now, between turns,
-    /// once nothing holds it. It starts a turn: while its login is held for
-    /// a model, which one it runs on is read again first.
+    /// once nothing holds it. It starts a turn: while a login is held for a
+    /// model, who the CLI is signed in as and which model it runs on are read
+    /// again first.
     fn tell_kept_cut_off(&self, id: Uuid) {
         let kept = self.0.state.lock().cut_off.contains_key(&id);
-        if !kept || self.model_to_read(id, None).is_none() {
+        let due = |(engine, side)| self.own_read_due(None, engine, side);
+        let read = self.turn_on(id).is_some_and(due);
+        if !kept || (!read && self.model_to_read(id, None).is_none()) {
             return self.tell_cut_off_now(id);
         }
         let desk = self.clone();
         tokio::spawn(async move {
+            desk.own_read_first_in(id, None).await;
             desk.hear_model(id, None).await;
             desk.tell_cut_off_now(id);
         });

@@ -2371,10 +2371,11 @@ impl Desk {
             }
             // Before its limit is looked at: refused by the start itself, a
             // move that waited would be told to no one.
-            if when == SwitchWhen::NowWithContinue {
-                let words = by.clone().in_desks_words();
-                self.own_read_for_yes(id, Some(to), Some(&words)).await;
-            }
+            let words = match when {
+                SwitchWhen::NowWithContinue => by.clone().in_desks_words(),
+                _ => by.clone(),
+            };
+            self.own_read_first(Some(&words), r.engine, to).await;
             self.hear_model(id, Some(to)).await;
             let from = r.account;
             // Why Desk moved it, when it did: told as it goes on.
