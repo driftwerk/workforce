@@ -11567,10 +11567,15 @@ mod tests {
                 began,
                 "its process started when it did, not when it was taken back"
             );
-            // Once the CLI's sign-in is read (the stand-in CLI never says:
-            // its read gives up after a while).
+            // It counts on the CLI's own sign-in as soon as the login is
+            // found; what it reports is filed once that sign-in is read (the
+            // stand-in CLI never says: its read gives up after a while).
             for _ in 0..1600 {
-                if second.0.state.lock().relogged.contains(&s.id) {
+                let filed = {
+                    let st = second.0.state.lock();
+                    st.relogged.contains(&s.id) && st.scan_pending.is_empty()
+                };
+                if filed {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;

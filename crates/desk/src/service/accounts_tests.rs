@@ -4906,6 +4906,8 @@ async fn the_model_is_read_again_before_a_kept_note_after_the_breakers_continue(
         .await;
         let ago = chrono::Duration::minutes(1);
         let (work, _, [_, _, id]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        // Until a timezone is known, no budget is counted.
+        d.count_budgets_in(chrono_tz::UTC);
         let budget = super::breaker_tests::budget(BudgetScope::Session(id), 1.0);
         d.put_budget(budget, By::you()).await.unwrap();
         super::breaker_tests::spent(&d, id, 1.2).await;

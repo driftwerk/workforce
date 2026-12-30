@@ -435,7 +435,7 @@ mod tests {
             ),
             (
                 "You've reached your Fable limit. Switch to another model to continue.",
-                false,
+                true,
             ),
             ("Your org is out of usage · contact your admin", false),
             ("A wording not seen yet", false),
@@ -503,6 +503,11 @@ mod tests {
             words("rate_limit", "You've hit your Fable limit · resets Tue 4am"),
             Some(Reach::Model("fable"))
         );
+        // Its other wording, which the event alone is enough for too: that
+        // model's, never the plan's, and only as a rate limit.
+        let reached = "You've reached your Fable limit. Switch to another model to continue.";
+        assert_eq!(words("rate_limit", reached), Some(Reach::Model("fable")));
+        assert_eq!(words("unknown", reached), None);
         assert_eq!(
             words("rate_limit", "You've hit your weekly limit"),
             Some(Reach::Plan)

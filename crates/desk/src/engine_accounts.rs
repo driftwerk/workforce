@@ -2906,10 +2906,27 @@ mod tests {
         held.model_holds = vec![fable_hold(at(50), at(5_000))];
         assert_eq!(goes(&held, 101), ByItself::No);
         assert_eq!(held.by_itself("opus", at(101)), ByItself::Moves);
-        let mut full = off.clone();
-        full.hit_at = Some(at(99));
-        full.hit_until = Some(at(5_000));
-        assert_eq!(goes(&full, 101), ByItself::No);
+        for state in [ExtraUsage::Off, ExtraUsage::On, ExtraUsage::Unknown] {
+            // Stopped since the reading that showed room.
+            let mut full = read(state);
+            full.hit_at = Some(at(101));
+            full.hit_until = Some(at(5_000));
+            assert_eq!(goes(&full, 102), ByItself::No, "{state:?}");
+            // Read at its limit.
+            let mut spent = read(state);
+            spent.windows[0].used_percent = 100.0;
+            assert_eq!(goes(&spent, 102), ByItself::No, "{state:?}");
+            // Stopped before a reading with room in every window: that stop
+            // is over, and extra usage alone decides, as with none.
+            let mut over = read(state);
+            over.hit_at = Some(at(99));
+            over.hit_until = Some(at(5_000));
+            let moves = match state {
+                ExtraUsage::Off => ByItself::Moves,
+                ExtraUsage::On | ExtraUsage::Unknown => ByItself::Asks,
+            };
+            assert_eq!(goes(&over, 101), moves, "{state:?}");
+        }
         // Another sign-in's reading says nothing of this one.
         let mut again = off;
         again.signed_in_at = Some(at(101));
