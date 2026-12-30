@@ -221,15 +221,15 @@ impl Desk {
     }
 
     /// The person, told that it may be charged, chose to run a session on
-    /// `login` all the same: what `login` is held for that the session is
-    /// known to run on, as `runs` says, ends now. Refused again, it is held anew. Whether that
-    /// ended any.
+    /// `login` all the same: what `login` is held for that the session,
+    /// started again there, runs on as far as `runs` says ends now. Refused
+    /// again, it is held anew. Whether that ended any.
     pub(super) fn try_held_model(st: &mut State, runs: RunsOn, login: Option<Uuid>) -> bool {
         let now = Utc::now();
         let side = Self::canonical(st, login);
         let models: Vec<String> = Self::standing_of(st, side)
             .model_bars(now)
-            .filter(|h| runs.on(&h.model))
+            .filter(|h| runs.starts_on(&h.model))
             .map(|h| h.model.clone())
             .collect();
         if models.is_empty() {
@@ -301,9 +301,9 @@ impl Desk {
     }
 
     /// Moves the sessions whose login is held for their model, where Desk may
-    /// by itself, and tells the person of the rest. A login whose reading is too old to go by is checked first,
-    /// at most once in as long as a reading stands, and only while Desk is in
-    /// front of the person.
+    /// by itself, and tells the person of the rest. A login whose reading is
+    /// too old to go by is checked first, at most once in as long as a reading
+    /// stands, and only while Desk is in front of the person.
     pub(super) async fn leave_held_models(&self) {
         let mut tried = Vec::new();
         for _ in 0..MOVES_AT_MOST {
@@ -354,7 +354,7 @@ impl Desk {
             let before = st.held_told.clone();
             let stand: BTreeSet<String> = Self::effective_standing(&st)
                 .iter()
-                .flat_map(|(from, s)| s.model_bars(now).map(|h| Self::held_key(*from, h)))
+                .flat_map(|(from, s)| s.model_bars(now).map(move |h| Self::held_key(*from, h)))
                 .collect();
             st.held_told.retain(|key, _| stand.contains(key));
             for stuck in Self::stuck_on_models(&st, now) {

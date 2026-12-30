@@ -4249,11 +4249,11 @@ async fn an_older_apps_move_onto_a_login_held_for_the_sessions_model_is_refused(
 /// Session `id`'s turn ends on its login's limit for Fable.
 async fn stops_on_fable(d: &Desk, id: Uuid) {
     d.change(id, |r, _| r.state = SessionState::Working);
-    let said = "You've hit your Fable limit · resets Tue 4am";
+    let resets = chrono::Utc::now() + chrono::Duration::days(2);
     let stop = crate::claude::Hook::StopFailure {
         transcript: None,
-        reply: Some(said.into()),
-        failure: crate::limit::of_stop_failure("rate_limit", Some(said)),
+        reply: Some("It stopped on its limit for Fable.".into()),
+        failure: crate::limit::TurnFailure::Limit(fable_stop(Some(resets))),
         background: None,
     };
     d.apply_hook(id, stop, None).await;
@@ -4506,7 +4506,8 @@ async fn the_persons_yes_to_a_held_model_ends_its_hold_until_it_is_refused_again
             .await
             .unwrap();
         assert_eq!((held(work), held(next)), (0, 1));
-        assert!(!d.hub_model_held(work, old), "heard before the yes");
+        d.hub_model_held(work, old);
+        assert_eq!(held(work), 0, "heard before the yes");
         // A move there.
         d.switch_account_as(b, Some(next), Some(By::you()), yes)
             .await
