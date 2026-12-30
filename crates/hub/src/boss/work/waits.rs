@@ -1169,7 +1169,7 @@ pub(crate) async fn told(
 /// Those of the requests `turn` heard the work of end that a word of
 /// `c`'s answering `answers`, `about` what it is about, tells of but is
 /// no reply on: when it is main's, those it didn't name among `named` that
-/// a word of it where it named `place` never replies to ([`asks::counts`]),
+/// a word of it where it landed, `place`, never replies to ([`asks::counts`]),
 /// and any that can't be read. Told of their work, they come back for it
 /// to name them.
 async fn uncounted(
@@ -1219,7 +1219,7 @@ fn names_session(about: &str) -> bool {
     session_key(session_said(about)).is_some()
 }
 
-/// Notes on `turn` of `c` that its closing words, `said` where it named
+/// Notes on `turn` of `c` that its closing words, `said` where it landed,
 /// `place`, replied to `to`, the requests it was given
 /// ([`TurnWork::replied`]), none it is no reply on ([`uncounted`]), and
 /// makes what that changes of their work. A guard: `owed` gives main only

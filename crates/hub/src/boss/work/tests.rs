@@ -2057,11 +2057,7 @@ pub(super) async fn work_set_going_for_a_request_come_back_or_helped_holds_it(
         "come back alone, it is that work's"
     );
 
-    let helper = store
-        .ensure_helper(Uuid::new_v4(), &c, ask.id, "row-1")
-        .await
-        .unwrap();
-    assert!(store.hand(ask.id, helper.id).await.unwrap());
+    let helper = helped_with(store.as_ref(), &c, ask.id, "row-1").await;
     let watch = store
         .ensure_watch(Uuid::new_v4(), &c, "watch-row")
         .await
@@ -2186,21 +2182,28 @@ async fn going_for(
     session
 }
 
-/// Hands `ask` of `c` to a helper of its, anchored at `row`.
-async fn helped_with(store: &dyn BossStore, c: &Conversation, ask: Uuid, row: &str) {
+/// The helper of `c`, anchored at `row`, that `ask` is handed to.
+async fn helped_with(
+    store: &dyn BossStore,
+    c: &Conversation,
+    ask: Uuid,
+    row: &str,
+) -> Conversation {
     let helper = store
         .ensure_helper(Uuid::new_v4(), c, ask, row)
         .await
         .unwrap();
     assert!(store.hand(ask, helper.id).await.unwrap());
+    helper
 }
 
-/// Asserts `ask` was told no reply: open, unreplied and owed back.
-async fn owed_back(store: &dyn BossStore, ask: Uuid) {
+/// Asserts `ask`, in the case `case`, was told no reply: open, unreplied
+/// and owed back.
+async fn owed_back(store: &dyn BossStore, ask: Uuid, case: &str) {
     let back = store.item(ask).await.unwrap().unwrap();
     assert!(
         back.state.is_open() && asks::unreplied(&back) && back.carry_at.is_some(),
-        "no reply on it: owed back to be named, {back:?}"
+        "no reply on it: owed back to be named, case {case}: {back:?}"
     );
 }
 
@@ -2243,7 +2246,7 @@ pub(super) async fn main_telling_unnamed_of_work_held_or_left_replies_to_none(
             }
         }
         assert!(settled(store.as_ref(), &heard).await.is_empty(), "case {n}");
-        owed_back(store.as_ref(), ask).await;
+        owed_back(store.as_ref(), ask, &n.to_string()).await;
     }
 }
 
@@ -2294,21 +2297,21 @@ pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: A
     let closing = tells("t:1", session, vec![named.id], None).await;
     assert_eq!(closing, [named.id], "held by a helper and not named");
     assert!(replied(named.id).await);
-    owed_back(store.as_ref(), held.id).await;
+    owed_back(store.as_ref(), held.id, "held").await;
 
     let own = asked(store.as_ref(), &c, "m3", "is the release out?").await;
     let left = left_ask(store.as_ref(), &c, "m4", "and the changelog?").await;
     let session = going_for(&store, &c, "t:2", &[own.id, left.id]).await;
     let closing = tells("t:3", session, vec![own.id], None).await;
     assert_eq!(closing, [own.id], "said to another and not named");
-    owed_back(store.as_ref(), left.id).await;
+    owed_back(store.as_ref(), left.id, "left").await;
 
     let elsewhere = asked_in(store.as_ref(), &c, "thread:p1:m5", "is the deploy done?").await;
     let session = going_for(&store, &c, "t:4", &[elsewhere.id]).await;
     let dm = Some(crate::boss::person::DM);
     let closing = tells("t:5", session, Vec::new(), dm).await;
     assert!(closing.is_empty(), "said in a thread, told in the DM");
-    owed_back(store.as_ref(), elsewhere.id).await;
+    owed_back(store.as_ref(), elsewhere.id, "elsewhere").await;
 
     let helped = asked(store.as_ref(), &c, "m6", "is the backup done?").await;
     let session = going_for(&store, &c, "t:6", &[helped.id]).await;

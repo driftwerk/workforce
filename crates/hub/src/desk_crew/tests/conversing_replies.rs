@@ -1550,7 +1550,8 @@ async fn a_tell_in_the_dm_of_work_for_words_in_a_thread_replies_to_none() {
                 answer: None,
                 about: Some(&about),
             };
-            crew.tell_person(&bound, &at, telling).await.unwrap();
+            let told = crew.tell_person(&bound, &at, telling).await.unwrap();
+            assert_eq!(told[crate::boss::person::LANDED], crate::boss::person::DM);
         })
         .await;
 
