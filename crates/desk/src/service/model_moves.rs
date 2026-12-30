@@ -592,15 +592,17 @@ impl Desk {
     }
 
     /// How the person ends a hold on login `side`, called `name`, that is
-    /// wrong: only what they can do today.
+    /// wrong: only what they can do today, and what a turn may cost then.
     fn hold_way_out(st: &State, side: Option<Uuid>, name: &str) -> String {
+        let again = |who: String| {
+            format!(
+                "type /login in one of these sessions and sign in as {who}. What waits then goes \
+                 in, and if the hold was right it may be charged as extra usage"
+            )
+        };
         let how = match side {
-            None => {
-                "type /login in one of these sessions and sign in as the same account".to_string()
-            }
-            Some(_) if Self::own_account(st) == side => {
-                format!("type /login in one of these sessions and sign in as the account {name} is")
-            }
+            None => again("the same account".into()),
+            Some(_) if Self::own_account(st) == side => again(format!("the account {name} is")),
             Some(_) => format!(
                 "remove {name} in Settings and add it again. Its sessions then move to another \
                  login, where a turn may be charged as extra usage"

@@ -5088,7 +5088,12 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
         assert_eq!(held(&d), ["fable"]);
         let said = told_full(&mut events);
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].contains("type /login in one of"), "{said:?}");
+        for says in [
+            "type /login in one of these sessions",
+            "if the hold was right it may be charged as extra usage",
+        ] {
+            assert!(said[0].contains(says), "{says}: {said:?}");
+        }
         let raw = Desk::raw_of(&d.0.state.lock(), None);
 
         d.signed_in_inside(Uuid::new_v4()).await;
