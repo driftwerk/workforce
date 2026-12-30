@@ -759,9 +759,6 @@ async fn what_a_session_wasnt_told_reaches_its_conversation_boss_or_the_person()
 
         let id = proposed(&b.d, &base, 2).await.summary.plan.id;
         b.d.approve_plan(id, 1, &By::you()).await.unwrap();
-        b.d.pause_plan(id, Paused::Person, &By::you())
-            .await
-            .unwrap();
         clean(Some(id), "Desk's review of acme/web#7 is clean").await;
         eventually("its plan's conversation told", async || {
             let told = plan_notices(&b, "acme/web#7 is clean, and Desk couldn't tell web").await;

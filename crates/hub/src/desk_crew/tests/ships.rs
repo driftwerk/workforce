@@ -1413,7 +1413,9 @@ async fn a_clean_review_that_can_never_be_read_again_is_left_to_its_boss() {
         })
         .await;
 
-        std::fs::remove_dir_all(base.join("web-review")).unwrap();
+        // The worktree Desk made for it to read in, not the folder it was
+        // started from.
+        std::fs::remove_dir_all(&review.cwd).unwrap();
         eventually("its verdict not read five times", async || {
             (crew.plan_watch.lock().tries(review.id) == 5).then_some(())
         })
