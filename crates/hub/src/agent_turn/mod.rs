@@ -46,6 +46,7 @@ use workforce_common::subscription::{Payer, SubscriptionKind, SubscriptionRoute}
 use crate::hub_core::logins::resolve::LoginKey;
 use crate::mcp_gate::RouteResume;
 use crate::serve::{AgentService, SharedReplay};
+use crate::subscription::cooldown::Asks;
 use crate::subscription::CliKind;
 use crate::turn_loop::tools::TurnTools;
 use cli::{CliAttempt, CliTurn};
@@ -319,6 +320,22 @@ impl TurnChain {
     /// The provider kinds the chain's entries run on, each once, in order.
     pub fn kinds(&self) -> &[ProviderKind] {
         &self.kinds
+    }
+
+    /// Each call its routes may make, in order: the kind of provider it runs
+    /// on, and the model it asks for as the route names it.
+    pub fn calls(&self) -> Vec<(ProviderKind, String)> {
+        self.routes
+            .iter()
+            .zip(&self.route_kinds)
+            .flat_map(|(route, kinds)| {
+                let models = match route {
+                    TurnRoute::Runner(raws) => raws.clone(),
+                    TurnRoute::Cli { model, .. } => vec![model.clone()],
+                };
+                kinds.iter().copied().zip(models)
+            })
+            .collect()
     }
 
     /// Whether every route runs on the agent's provider, so the turn runs
@@ -997,8 +1014,10 @@ impl TurnChain {
                             // now, so the route runs again on the payer's next
                             // login of the same plan, when there is one.
                             CliAttempt::Unserved(miss)
-                                if next_login(service, *cli, *personal, &miss, &mut tried)
-                                    .await =>
+                                if next_login(
+                                    service, *cli, model, *personal, &miss, &mut tried,
+                                )
+                                .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "turn route's login can't serve; trying the next login");
                                 spent += started.elapsed();
@@ -1141,14 +1160,15 @@ fn names_a_login(reason: &str) -> bool {
         .contains(SUBSCRIPTION_UNAVAILABLE_MARKER)
 }
 
-/// Whether a CLI route on `cli` that missed on `miss` runs again on the
-/// payer's next login of its plan: it missed for the login it ran on, which
-/// is skipped from then, and the login a call would use now is one the
+/// Whether a CLI route on `cli` and `model` that missed on `miss` runs again
+/// on the payer's next login of its plan: it missed for the login it ran on,
+/// which is skipped from then, and the login a call would use now is one the
 /// route hasn't tried. So it goes through every login the payer has, each
 /// once.
 pub(crate) async fn next_login(
     service: &AgentService,
     cli: CliKind,
+    model: &str,
     personal: bool,
     miss: &RouteMiss,
     tried: &mut HashSet<LoginKey>,
@@ -1157,9 +1177,12 @@ pub(crate) async fn next_login(
         return false;
     };
     tried.insert(missed);
-    personal_if(personal, async { service.logins.probe(cli.login()) })
-        .await
-        .is_ok_and(|next| tried.insert(next.key))
+    let asks = Asks::of(Some(model));
+    personal_if(personal, async {
+        service.logins.probe_on(cli.login(), asks)
+    })
+    .await
+    .is_ok_and(|next| tried.insert(next.key))
 }
 
 /// Whether a runner route produced output: always, with no slice to ask.

@@ -33,7 +33,7 @@ use workforce_common::subscription::{
 
 use super::chatgpt_auth::{AuthJson, RefreshError, REFRESH_HORIZON};
 use super::completion::CliCompletion;
-use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
+use super::cooldown::{Asks, CooldownStore, LimitSignal, LimitStatus};
 use super::limits::{chatgpt_limit, chatgpt_usage_limit};
 use super::logins::AgentLogins;
 use super::resolve::{holding, pool_listing, resolve, Login, NoLogin, Vaults};
@@ -71,21 +71,30 @@ impl CredentialScope {
         }
     }
 
-    /// The login that pays for a `kind` call made now.
-    pub(crate) fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+    /// The login that pays for a `kind` call made now that asks for `asks`.
+    pub(crate) fn resolve_on(
+        &self,
+        kind: SubscriptionKind,
+        asks: Asks,
+    ) -> std::result::Result<Login, NoLogin> {
         match self {
-            Self::Agent(logins) => logins.resolve(kind),
-            Self::System { .. } => self.probe(kind),
+            Self::Agent(logins) => logins.resolve_on(kind, asks),
+            Self::System { .. } => self.probe_on(kind, asks),
         }
     }
 
-    /// The login a `kind` call made now would run on, asked without making
-    /// one: nothing is said of whom it would serve.
+    /// The login some `kind` call made now would run on, whatever its model,
+    /// asked without making one: nothing is said of whom it would serve.
     pub(crate) fn probe(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
+        self.probe_on(kind, Asks::Any)
+    }
+
+    fn probe_on(&self, kind: SubscriptionKind, asks: Asks) -> std::result::Result<Login, NoLogin> {
         match self {
-            Self::Agent(logins) => logins.probe(kind),
+            Self::Agent(logins) => logins.probe_on(kind, asks),
             Self::System { vault, .. } => resolve(
                 kind,
+                asks,
                 &system_vaults(vault),
                 &self.system_payer(),
                 &AgentOwner::Unowned,
@@ -220,7 +229,7 @@ impl PlanLogins {
 
     /// The login that pays for a `kind` call made now, or why none would.
     pub fn resolve(&self, kind: SubscriptionKind) -> std::result::Result<Login, NoLogin> {
-        self.scope.resolve(kind)
+        self.scope.resolve_on(kind, Asks::Unsaid)
     }
 
     /// [`Self::resolve`], asked without making a call ([`CredentialScope::probe`]).

@@ -1166,6 +1166,7 @@ fn result_of(
             .as_deref()
             .and_then(|failure| codex_limit_text(failure, chrono::Utc::now())),
         plan_usage: Vec::new(),
+        report: None,
         job: None,
         answered_follow_ups: Vec::new(),
     }

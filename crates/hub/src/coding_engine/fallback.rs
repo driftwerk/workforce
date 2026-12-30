@@ -322,13 +322,27 @@ impl FallbackEngine {
         link.on.contains(&trigger) && (may_cross || !link.other_provider)
     }
 
-    fn eligible(&self, ctx: &RoundContext<'_>) -> Result<Vec<usize>, Refusal> {
+    /// The entries that can take a round now: `round`, on the model each
+    /// would run it on, or any, when none is known yet.
+    fn eligible(
+        &self,
+        ctx: &RoundContext<'_>,
+        round: Option<&CodingRound>,
+    ) -> Result<Vec<usize>, Refusal> {
+        let lead = self.label();
         let candidates: Vec<Candidate> = self
             .chain
             .iter()
-            .map(|link| Candidate {
+            .enumerate()
+            .map(|(index, link)| Candidate {
                 metered: link.engine.metered(),
-                preflight: link.engine.preflight(ctx),
+                preflight: match round {
+                    Some(round) => {
+                        let placed = placed(round, index, link, lead);
+                        link.engine.preflight_for(ctx, placed.model.as_deref())
+                    }
+                    None => link.engine.preflight(ctx),
+                },
             })
             .collect();
         plan(&candidates, self.allow_metered, |index, trigger| {
@@ -348,7 +362,7 @@ impl CodingEngine for FallbackEngine {
     }
 
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
-        self.eligible(ctx).map(drop)
+        self.eligible(ctx, None).map(drop)
     }
 
     fn limit_reached(&self, text: &str) -> bool {
@@ -376,7 +390,7 @@ impl CodingEngine for FallbackEngine {
         let attempts = match pinned_entry(round, self.chain.len()) {
             Some(entry) => vec![entry?],
             None => self
-                .eligible(ctx)
+                .eligible(ctx, Some(round))
                 .map_err(|refusal| eyre::eyre!(refusal.reason))?,
         };
         let may_cross = self.chain.iter().any(|link| link.other_provider)

@@ -23,6 +23,7 @@ use workforce_agent::llm::types::{
 use workforce_agent::runner::note_served;
 use workforce_common::subscription::{Served, SubscriptionRoute};
 
+use super::cooldown::Asks;
 use super::llm::{PlanLogins, SubscriptionError};
 use super::resolve::Login;
 use super::CliKind;
@@ -149,7 +150,11 @@ impl CliCompletion {
         let mut tried = std::collections::HashSet::new();
         let mut refused: Option<eyre::Report> = None;
         loop {
-            let login = match self.plans.scope().resolve(route.kind()) {
+            let login = match self
+                .plans
+                .scope()
+                .resolve_on(route.kind(), Asks::of(Some(model)))
+            {
                 Ok(login) if tried.insert(login.key.clone()) => login,
                 Ok(_) => break,
                 Err(_) if refused.is_some() => break,
@@ -724,7 +729,7 @@ mod tests {
     use workforce_knowledge_service::SummariserBuilder;
 
     use crate::claude_code::tests::scripted::{
-        answer, org_disabled, print, rejected, result, ScriptedClaude,
+        answer, org_disabled, print, rejected, rejected_for_fable, result, ScriptedClaude,
     };
     use crate::claude_code::ResolvedAuth;
     use crate::subscription::test_support::Metered;
@@ -1341,6 +1346,49 @@ mod tests {
             "never taken for an account at its limit"
         );
         CooldownStore::global().note_readable(&unread);
+        crate::hub_core::logins::install_pool::set(&hub.vault, None);
+    }
+
+    /// The hub's own call on a model one login is held for goes to the next
+    /// login; one on another model stays.
+    #[tokio::test]
+    async fn the_hubs_own_call_passes_over_a_login_held_for_its_model_alone() {
+        let (hub, install) = Hub::with_login();
+        let id = |name: &str| format!("{name}-{}", uuid::Uuid::new_v4());
+        let next_token = id("next-token");
+        crate::hub_core::logins::install_pool::set(
+            &hub.vault,
+            Some(Arc::new(crate::subscription::test_support::DeskAccounts {
+                person: None,
+                accounts: vec![(id("next"), Some(next_token.clone()))],
+            })),
+        );
+        hub.claude.reply(Some(1), &rejected_for_fable());
+        for n in 2..=4 {
+            hub.claude.reply(Some(n), &[result("Hello.")]);
+        }
+        let completion = hub.completion();
+        for model in ["fable", "fable", "opus"] {
+            let messages = [LlmMessage::user("hi")];
+            crate::hub_core::logins::install_pool::hub_own_work(
+                hub.claude.scoped(completion.create_message(
+                    None,
+                    &messages,
+                    &[],
+                    Some(model),
+                    None,
+                    true,
+                )),
+            )
+            .await
+            .unwrap();
+        }
+        let tokens: Vec<String> = hub.claude.calls().into_iter().map(|c| c.token).collect();
+        assert_eq!(
+            tokens,
+            [install.clone(), next_token.clone(), next_token, install],
+            "refused once, on the next from then, and opus where it was"
+        );
         crate::hub_core::logins::install_pool::set(&hub.vault, None);
     }
 

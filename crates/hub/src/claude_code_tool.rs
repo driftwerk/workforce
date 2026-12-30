@@ -136,7 +136,10 @@ impl Tool for ClaudeCodeTool {
         // Its payer's own login only when their own route says so: the
         // call came back through the gated MCP, outside the turn's scope.
         let login = match crate::personal_route::own_logins_if_routed(&self.service, async {
-            self.service.logins.resolve(SubscriptionKind::Claude)
+            self.service.logins.resolve_on(
+                SubscriptionKind::Claude,
+                crate::subscription::cooldown::Asks::of(input.model.as_deref()),
+            )
         })
         .await
         {

@@ -11,17 +11,54 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use parking_lot::RwLock;
+use workforce_common::model_limit::{claude_family, end_holds, keep_hold, ModelHold, ModelRoom};
 
 use super::resolve::{LoginKey, VaultSlot};
 
 /// How long a login cools when the limit came without a reset time.
-const UNKNOWN_RESET_COOLDOWN: TimeDelta = TimeDelta::minutes(15);
+pub(super) const UNKNOWN_RESET_COOLDOWN: TimeDelta = TimeDelta::minutes(15);
 
 /// The window named for a passing throttle, which is no plan's limit.
 pub const THROTTLED: &str = "throttled";
 /// The window named for a refusal that is no plan's limit either: a seat
 /// without the model, a group's cap of nothing, a service turned off.
 pub const OFF_PLAN: &str = "off_plan";
+
+/// Which model a login is asked for, as one may be held for one model alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// None in particular: how the login itself stands. Never for a call.
+    Any,
+    /// A call on a model of this family.
+    Model(&'static str),
+    /// A call whose model isn't known: any the login is held for may be it.
+    Unsaid,
+}
+
+impl Asks {
+    /// A call on `model`, as its caller names it.
+    pub fn of(model: Option<&str>) -> Self {
+        model
+            .and_then(claude_family)
+            .map_or(Self::Unsaid, Self::Model)
+    }
+
+    /// The hold among `holds` that keeps such a call off a login at `now`:
+    /// the last to end.
+    pub fn held(self, holds: &[ModelHold], now: DateTime<Utc>) -> Option<&ModelHold> {
+        holds
+            .iter()
+            .filter(|h| {
+                h.live(now)
+                    && match self {
+                        Self::Any => false,
+                        Self::Model(family) => h.model == family,
+                        Self::Unsaid => true,
+                    }
+            })
+            .max_by_key(|h| h.until)
+    }
+}
 
 /// What a login's cooldown ends with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +145,9 @@ pub struct CooldownStore {
     told: RwLock<HashSet<(String, String)>>,
     /// Each login whose sign-in couldn't be read, until it is read again.
     unreadable: RwLock<HashMap<LoginKey, DateTime<Utc>>>,
+    /// The models each login is held for, where Desk doesn't keep them. A
+    /// call that served ends none: extra usage may have paid for it.
+    models: RwLock<HashMap<LoginKey, Vec<ModelHold>>>,
 }
 
 impl CooldownStore {
@@ -173,6 +213,36 @@ impl CooldownStore {
             %until,
             "subscription login at its usage limit"
         );
+    }
+
+    /// Hold `key` for one model alone.
+    pub fn note_model(&self, key: &LoginKey, hold: ModelHold, now: DateTime<Utc>) {
+        let (model, until) = (hold.model.clone(), hold.until);
+        let mut models = self.models.write();
+        if keep_hold(models.entry(key.clone()).or_default(), hold, now) {
+            tracing::warn!(
+                kind = key.kind.label(),
+                fingerprint = %key.fingerprint,
+                %model,
+                %until,
+                "subscription login at its limit for one model"
+            );
+        }
+    }
+
+    /// What keeps a call asking for `asks` off `key` at `now`.
+    pub fn held_for(&self, key: &LoginKey, asks: Asks, now: DateTime<Utc>) -> Option<ModelHold> {
+        asks.held(self.models.read().get(key)?, now).cloned()
+    }
+
+    /// A call on `key`, begun at `began`, was reported with `room`.
+    pub fn note_room(&self, key: &LoginKey, room: &[ModelRoom], began: DateTime<Utc>) {
+        if room.is_empty() || !self.models.read().contains_key(key) {
+            return;
+        }
+        if let Some(holds) = self.models.write().get_mut(key) {
+            end_holds(holds, room, began);
+        }
     }
 
     /// When `key` stops cooling, if it is cooling at `now`.

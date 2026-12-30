@@ -659,8 +659,9 @@ impl Desk {
         true
     }
 
-    /// What a call on the credential `raw`, begun at `began`, reported beyond how full its plan is: the models it
-    /// showed `room` for, and whether extra usage is on, when it said.
+    /// What a call on the credential `raw`, begun at `began`, reported beyond
+    /// how full its plan is: the models it showed `room` for, and whether
+    /// extra usage is on, when it said.
     pub(super) fn report_seen(
         &self,
         raw: &super::identities::Raw,

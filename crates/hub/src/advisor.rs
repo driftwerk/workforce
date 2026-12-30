@@ -85,6 +85,7 @@ use crate::claude_code::{probe_cli, ClaudeCodeConfig, CliHealth, Contained};
 use crate::mcp_turn::{ClientTimeout, McpExposure, RoundTools};
 use crate::serve::AgentService;
 use crate::subscription::completion::Workdir;
+use crate::subscription::cooldown::Asks;
 use crate::subscription::limits::is_rate_limited;
 use crate::subscription::Login;
 
@@ -1122,11 +1123,15 @@ fn advisor_principal(identity_id: Option<&str>) -> String {
 
 /// Preflight the Claude Code backend once: the Claude login the payer in
 /// scope runs on, and the CLI on PATH. A fan-out checks this a single time
-/// before spawning N subprocesses rather than N times.
-async fn cc_preflight(service: &Arc<AgentService>) -> Result<Login, AdvisorFailure> {
+/// before spawning N subprocesses rather than N times. Its calls ask for
+/// `model`: a login held for it doesn't serve them.
+async fn cc_preflight(
+    service: &Arc<AgentService>,
+    model: Option<&str>,
+) -> Result<Login, AdvisorFailure> {
     let login = service
         .logins
-        .resolve(SubscriptionKind::Claude)
+        .resolve_on(SubscriptionKind::Claude, Asks::of(model))
         .map_err(|no_login| AdvisorFailure::NoLogin {
             notice: no_login_notice(service.agent_id.as_str(), &no_login),
         })?;
@@ -1306,7 +1311,7 @@ async fn dispatch_claude_code(
     identity_id: Option<&str>,
     cancel: Option<CancellationToken>,
 ) -> AdvisorOutcome {
-    let login = match cc_preflight(service).await {
+    let login = match cc_preflight(service, config.model.as_deref()).await {
         Ok(login) => login,
         Err(failure) => return AdvisorOutcome::Unavailable(failure),
     };
@@ -1339,7 +1344,7 @@ async fn dispatch_fanout_cc(
     cancel: Option<CancellationToken>,
 ) -> AdvisorOutcome {
     let start = Instant::now();
-    let login = match cc_preflight(service).await {
+    let login = match cc_preflight(service, config.model.as_deref()).await {
         Ok(login) => login,
         Err(failure) => return AdvisorOutcome::Unavailable(failure),
     };
@@ -1393,32 +1398,43 @@ async fn dispatch_fanout_cc(
         return outcome;
     }
 
+    // Its own login: the legs' may be at its limit by now, or for the
+    // synth's model. With none, nothing is called and the panel stands
+    // unmerged.
+    let synth_login = service
+        .logins
+        .resolve_on(SubscriptionKind::Claude, Asks::of(synth_model.as_deref()));
     let panel_count = panel.len();
-    let synth_outcome = tokio::time::timeout(
-        FANOUT_LEG_TIMEOUT,
-        run_cc_advisor(
-            service,
-            config,
-            &login,
-            render_panel_for_synth(request.question.as_deref(), &panel),
-            build_panel_synth_system_prompt(config),
-            synth_model.clone(),
-            "advisor:synth",
-            format!("claude_code:panel({panel_count})"),
-            None, // synth failure → unmerged-panel degrade, not a model re-review
-            identity_id,
-            cancel,
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        AdvisorOutcome::Unavailable(AdvisorFailure::Transient {
-            detail: format!(
-                "panel synthesis timed out after {}s",
-                FANOUT_LEG_TIMEOUT.as_secs()
+    let synth_outcome = match synth_login {
+        Err(no_login) => AdvisorOutcome::Unavailable(AdvisorFailure::NoLogin {
+            notice: no_login_notice(service.agent_id.as_str(), &no_login),
+        }),
+        Ok(synth_login) => tokio::time::timeout(
+            FANOUT_LEG_TIMEOUT,
+            run_cc_advisor(
+                service,
+                config,
+                &synth_login,
+                render_panel_for_synth(request.question.as_deref(), &panel),
+                build_panel_synth_system_prompt(config),
+                synth_model.clone(),
+                "advisor:synth",
+                format!("claude_code:panel({panel_count})"),
+                None, // synth failure → unmerged-panel degrade, not a model re-review
+                identity_id,
+                cancel,
             ),
-        })
-    });
+        )
+        .await
+        .unwrap_or_else(|_| {
+            AdvisorOutcome::Unavailable(AdvisorFailure::Transient {
+                detail: format!(
+                    "panel synthesis timed out after {}s",
+                    FANOUT_LEG_TIMEOUT.as_secs()
+                ),
+            })
+        }),
+    };
 
     finalize_panel(
         synth_outcome,

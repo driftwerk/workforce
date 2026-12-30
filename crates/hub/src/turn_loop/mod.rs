@@ -82,6 +82,7 @@ use crate::serve::{
     TurnOutcome, CLAIM_GROUNDING_MIN_RESPONSE, COMMITMENT_CHECK_TIMEOUT_SECS,
     CURATION_DATABASE_READ_TOOLS, REPLY_REVIEW_BACKSTOP_SLACK,
 };
+use crate::subscription::cooldown::Asks;
 
 /// Per-session runner-slot lifecycle (single write-lock acquisition each, no
 /// awaits under the lock).
@@ -3607,12 +3608,13 @@ pub(crate) async fn route_login(
     service: &AgentService,
     model: Option<&str>,
 ) -> Option<crate::hub_core::logins::resolve::Login> {
-    first_login(service, &route_kinds(service, model).await)
+    first_login(service, &route_calls(service, model).await)
 }
 
 /// [`route_login`], and when a turn on `model` could run again while every
-/// route of its chain is a plan whose every login is at its usage limit:
-/// the soonest any frees up (`None` while any route can serve).
+/// route of its chain is a plan whose every login is at its usage limit, or
+/// at its limit for that route's model: the soonest any frees up (`None`
+/// while any route can serve).
 pub(crate) async fn route_plan(
     service: &AgentService,
     model: Option<&str>,
@@ -3620,35 +3622,39 @@ pub(crate) async fn route_plan(
     Option<crate::hub_core::logins::resolve::Login>,
     Option<chrono::DateTime<chrono::Utc>>,
 ) {
-    let kinds = route_kinds(service, model).await;
-    let spent_until = kinds
+    let calls = route_calls(service, model).await;
+    let spent_until = calls
         .iter()
-        .map(|kind| {
+        .map(|(kind, model)| {
             service
                 .logins
-                .probe(kind.subscription_route()?.kind())
+                .probe_on(kind.subscription_route()?.kind(), Asks::of(Some(model)))
                 .err()?
                 .cooling_until()
         })
         .collect::<Option<Vec<_>>>()
         .and_then(|until| until.into_iter().min());
-    (first_login(service, &kinds), spent_until)
+    (first_login(service, &calls), spent_until)
 }
 
 fn first_login(
     service: &AgentService,
-    kinds: &[workforce_agent::llm::provider::ProviderKind],
+    calls: &[(workforce_agent::llm::provider::ProviderKind, String)],
 ) -> Option<crate::hub_core::logins::resolve::Login> {
-    let route = kinds.first()?.subscription_route()?;
-    service.logins.probe(route.kind()).ok()
+    let (kind, model) = calls.first()?;
+    let route = kind.subscription_route()?;
+    service
+        .logins
+        .probe_on(route.kind(), Asks::of(Some(model)))
+        .ok()
 }
 
-/// The routes of a turn on `model`'s chain (the agent's own when unset: its
-/// override, else its default), in order.
-async fn route_kinds(
+/// The calls the routes of a turn on `model`'s chain (the agent's own when
+/// unset: its override, else its default) may make, in order.
+async fn route_calls(
     service: &AgentService,
     model: Option<&str>,
-) -> Vec<workforce_agent::llm::provider::ProviderKind> {
+) -> Vec<(workforce_agent::llm::provider::ProviderKind, String)> {
     let spec = model.map_or_else(
         || {
             service
@@ -3660,7 +3666,7 @@ async fn route_kinds(
         str::to_string,
     );
     // Boxed: the turn's own future holds this one, and the chain is deep.
-    Box::pin(turn_chain(service, &spec)).await.kinds().to_vec()
+    Box::pin(turn_chain(service, &spec)).await.calls()
 }
 
 /// Process an incoming message and return the response.
@@ -6805,9 +6811,11 @@ pub(crate) async fn turn_has_route(service: &AgentService, model: Option<&str>) 
     );
     let chain = turn_chain(service, &spec).await;
     crate::agent_turn::personal_if(chain.personal_only(), async {
-        chain.kinds().iter().any(|kind| {
-            kind.subscription_route()
-                .is_none_or(|route| service.logins.probe(route.kind()).is_ok())
+        chain.calls().iter().any(|(kind, model)| {
+            kind.subscription_route().is_none_or(|route| {
+                let asks = Asks::of(Some(model));
+                service.logins.probe_on(route.kind(), asks).is_ok()
+            })
         })
     })
     .await

@@ -5225,10 +5225,10 @@ impl WorkflowRuntime {
 
                 let vault_ref = step_service.vault.as_deref();
                 let global_vault_ref = step_service.global_vault.as_deref();
-                let login = match step_service
-                    .logins
-                    .resolve(workforce_common::subscription::SubscriptionKind::Claude)
-                {
+                let login = match step_service.logins.resolve_on(
+                    workforce_common::subscription::SubscriptionKind::Claude,
+                    crate::subscription::cooldown::Asks::of(exec.model.as_deref()),
+                ) {
                     Ok(login) => login,
                     Err(no_login) => {
                         let msg = crate::agent_turn::connect::no_login_notice(

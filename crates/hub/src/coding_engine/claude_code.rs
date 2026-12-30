@@ -21,6 +21,7 @@ use crate::claude_code::{self, ClaudeAuth, ClaudeCodeConfig, CliHealth};
 use crate::coding_sandbox::CodingSandbox;
 use crate::mcp_turn::{ClientTimeout, RoundTools};
 use crate::serve::AgentService;
+use crate::subscription::cooldown::Asks;
 use crate::subscription::limits;
 
 pub const LABEL: &str = "claude-code";
@@ -111,8 +112,15 @@ impl CodingEngine for ClaudeCodeEngine {
         LABEL
     }
 
+    /// The round's model isn't known here: a login held for one model alone
+    /// still serves others, and [`Self::run`] checks the round's own.
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
-        ctx.login(SubscriptionKind::Claude).map(drop)
+        ctx.login_on(SubscriptionKind::Claude, Asks::Any).map(drop)
+    }
+
+    fn preflight_for(&self, ctx: &RoundContext<'_>, model: Option<&str>) -> Result<(), Refusal> {
+        ctx.login_on(SubscriptionKind::Claude, Asks::of(model))
+            .map(drop)
     }
 
     fn limit_reached(&self, text: &str) -> bool {
@@ -147,7 +155,7 @@ impl CodingEngine for ClaudeCodeEngine {
         let login = match collected {
             Some(login) => login,
             None => ctx
-                .login(SubscriptionKind::Claude)
+                .login_on(SubscriptionKind::Claude, Asks::of(round.model.as_deref()))
                 .map_err(|refusal| eyre!(refusal.reason))?,
         };
         let mcp = ctx

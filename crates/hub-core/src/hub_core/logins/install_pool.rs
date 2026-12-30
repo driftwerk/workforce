@@ -18,6 +18,8 @@
 //!   is never cooled here in turn, so a stop can't keep itself alive by
 //!   going round: it ends at its reset, when the account is signed in
 //!   again, or when a call on it succeeds.
+//! - **Held for one model.** An account refused for one model alone serves
+//!   the others. Desk keeps that hold, across restarts, and lists it.
 //! - **Signed in again, or served since.** A refusal heard before the
 //!   account's last sign-in or last success ([`PoolAccount::cleared_at`])
 //!   no longer cools it here.
@@ -28,6 +30,7 @@ use std::sync::{Arc, LazyLock, Weak};
 
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
+use workforce_common::model_limit::{ExtraUsage, ModelHold, ModelRoom};
 
 use super::cooldown::CoolsTo;
 use crate::vault::Vault;
@@ -43,6 +46,11 @@ pub struct PoolAccount {
     /// When it was last signed in, or a call on it last succeeded: a
     /// refusal heard before then is over.
     pub cleared_at: Option<DateTime<Utc>>,
+    /// The models it is held for, as Desk keeps them now: a call on another
+    /// is served. Never kept here in turn.
+    pub held: Vec<ModelHold>,
+    /// Whether a call past its limits is charged, as Desk last read it.
+    pub extra_usage: ExtraUsage,
 }
 
 /// Where the person's Claude accounts are kept: Desk, on their own hub.
@@ -66,6 +74,24 @@ pub trait InstallPool: Send + Sync {
     /// A call here on account `id`, begun at `at`, succeeded: a stop it had
     /// from before then is over.
     fn served(&self, _id: &str, _at: DateTime<Utc>) {}
+
+    /// A call here on account `id` was refused for one model alone. Whether
+    /// Desk keeps the hold, and lists it from now on
+    /// ([`PoolAccount::held`]); else it is kept here.
+    fn model_held(&self, _id: &str, _hold: &ModelHold) -> bool {
+        false
+    }
+
+    /// A call here on account `id`, begun at `began`, was reported with
+    /// `room` for these models, and with `extra` usage, when it said.
+    fn reported(
+        &self,
+        _id: &str,
+        _room: &[ModelRoom],
+        _extra: Option<ExtraUsage>,
+        _began: DateTime<Utc>,
+    ) {
+    }
 
     /// A call here on account `id` was refused by the provider for the
     /// account itself (`reason`, in plain words): it is skipped until it is

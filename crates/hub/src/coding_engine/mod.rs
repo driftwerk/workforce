@@ -40,6 +40,7 @@ use crate::coding_sandbox::CodingSandbox;
 use crate::mcp_gate::RouteResume;
 use crate::mcp_turn::{ClientTimeout, McpExposure, RoundTools};
 use crate::serve::AgentService;
+use crate::subscription::cooldown::Asks;
 use crate::subscription::Login;
 
 pub use agent_loop::AgentLoopEngine;
@@ -226,9 +227,15 @@ impl RoundContext<'_> {
     /// connect one, or why none serves — a login at its limit moving a chain
     /// on as a limit does.
     pub fn login(&self, kind: SubscriptionKind) -> Result<Login, Refusal> {
+        self.login_on(kind, Asks::Unsaid)
+    }
+
+    /// [`Self::login`], for a call that asks for `asks`: a login held for
+    /// that model doesn't serve it.
+    pub fn login_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, Refusal> {
         self.service
             .logins
-            .resolve(kind)
+            .resolve_on(kind, asks)
             .map_err(|no_login| Refusal {
                 trigger: match no_login.cooling_until() {
                     Some(_) => FallbackTrigger::RateLimited,
@@ -415,6 +422,12 @@ pub trait CodingEngine: Send + Sync {
     /// Why this engine cannot serve the caller right now, before any
     /// workspace is touched.
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal>;
+
+    /// [`Self::preflight`] for a round known to ask for `model`: a chain's
+    /// own check, so it moves past a login held for that model alone.
+    fn preflight_for(&self, ctx: &RoundContext<'_>, _model: Option<&str>) -> Result<(), Refusal> {
+        self.preflight(ctx)
+    }
 
     /// Whether `text`, a failed round's account of itself, says the engine's
     /// usage or rate limit is spent, so a chain should move on rather than
@@ -744,6 +757,10 @@ impl CodingEngine for ProviderLed {
 
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
         self.for_service(ctx.service).preflight(ctx)
+    }
+
+    fn preflight_for(&self, ctx: &RoundContext<'_>, model: Option<&str>) -> Result<(), Refusal> {
+        self.for_service(ctx.service).preflight_for(ctx, model)
     }
 
     fn limit_reached(&self, text: &str) -> bool {

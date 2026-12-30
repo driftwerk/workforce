@@ -16,8 +16,8 @@ use workforce_common::subscription::SubscriptionKind;
 
 use super::*;
 use crate::claude_code::tests::scripted::{
-    answer, assistant, failed_result, print, rejected, rejected_until, result, take_follow_up,
-    ScriptedClaude, READ_LINE,
+    answer, assistant, failed_result, print, rejected, rejected_for_fable, rejected_until, result,
+    take_follow_up, ScriptedClaude, READ_LINE,
 };
 use crate::cli_session::RotationPolicy;
 use crate::coding_engine::codex::tests::{
@@ -665,6 +665,55 @@ async fn a_turn_rolls_past_full_and_unreadable_logins_to_one_with_room() {
         "never taken for an account at its limit"
     );
     cooldowns.note_readable(&unread);
+    install_pool::set(&global, None);
+}
+
+/// A Fable turn refused for Fable alone goes to the person's next login; with
+/// each held for Fable it says so and calls nothing, and an Opus turn is
+/// still served on the first.
+#[tokio::test]
+async fn a_turn_refused_for_its_model_alone_rolls_on_and_other_models_stay() {
+    use crate::hub_core::logins::install_pool;
+    use crate::subscription::test_support::DeskAccounts;
+    let hub = hub(|config| {
+        config.llm.provider = "claude-code".into();
+        config.llm.default_model = "fable".into();
+        config.llm.failover = Vec::new();
+    })
+    .await;
+    let own = hub.claude_login(ALICE);
+    let global = Arc::clone(hub.service.global_vault.as_ref().unwrap());
+    let id = |name: &str| format!("{name}-{}", uuid::Uuid::new_v4());
+    let next_token = id("next-token");
+    install_pool::set(
+        &global,
+        Some(Arc::new(DeskAccounts {
+            person: uuid::Uuid::parse_str(ALICE).ok(),
+            accounts: vec![(id("next"), Some(next_token.clone()))],
+        })),
+    );
+    hub.claude.reply(Some(1), &rejected_for_fable());
+    hub.claude
+        .reply(Some(2), &answer("Served on the next login."));
+    hub.claude.reply(Some(3), &rejected_for_fable());
+    hub.claude.reply(Some(4), &answer("Opus goes on."));
+    let tokens = || -> Vec<String> { hub.claude.calls().into_iter().map(|c| c.token).collect() };
+
+    let reply = hub.ask(ALICE, "hello").await.unwrap();
+    assert_eq!(reply, "Served on the next login.");
+    assert_eq!(tokens(), [own.clone(), next_token.clone()]);
+
+    // The next one refuses Fable too, so nothing is left to serve it.
+    let err = hub.ask(ALICE, "again").await.unwrap_err();
+    assert_eq!(tokens().len(), 3);
+    assert!(err.to_string().contains("Fable"), "{err:#}");
+    let err = hub.ask(ALICE, "and again").await.unwrap_err();
+    assert_eq!(tokens().len(), 3, "every login is held: nothing is called");
+    assert!(err.to_string().contains("Fable"), "{err:#}");
+
+    *hub.service.active_model.write() = Some("claude-code:opus".into());
+    assert_eq!(hub.ask(ALICE, "on opus").await.unwrap(), "Opus goes on.");
+    assert_eq!(tokens().last(), Some(&own), "Opus stays on the first login");
     install_pool::set(&global, None);
 }
 

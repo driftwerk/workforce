@@ -166,6 +166,8 @@ impl super::install_pool::InstallPool for DeskAccounts {
                 id: id.clone(),
                 full_until: None,
                 cleared_at: None,
+                held: Vec::new(),
+                extra_usage: Default::default(),
             })
             .collect()
     }

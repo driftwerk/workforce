@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use workforce_common::model_limit::{ExtraUsage, ModelHold, ModelRoom};
 use workforce_desk::Desk;
 
 use crate::hub_core::logins::cooldown::CoolsTo;
@@ -27,10 +28,15 @@ impl InstallPool for DeskPool {
         self.desk
             .pool_accounts()
             .into_iter()
-            .map(|(id, full_until, cleared_at)| PoolAccount {
-                id: id.to_string(),
-                full_until,
-                cleared_at,
+            .map(|(id, full_until, cleared_at)| {
+                let (held, extra_usage) = self.desk.pool_models(id);
+                PoolAccount {
+                    id: id.to_string(),
+                    full_until,
+                    cleared_at,
+                    held,
+                    extra_usage,
+                }
             })
             .collect()
     }
@@ -58,6 +64,22 @@ impl InstallPool for DeskPool {
     fn served(&self, id: &str, at: DateTime<Utc>) {
         if let Ok(id) = Uuid::parse_str(id) {
             self.desk.hub_served(id, at);
+        }
+    }
+
+    fn model_held(&self, id: &str, hold: &ModelHold) -> bool {
+        Uuid::parse_str(id).is_ok_and(|id| self.desk.hub_model_held(id, hold.clone()))
+    }
+
+    fn reported(
+        &self,
+        id: &str,
+        room: &[ModelRoom],
+        extra: Option<ExtraUsage>,
+        began: DateTime<Utc>,
+    ) {
+        if let Ok(id) = Uuid::parse_str(id) {
+            self.desk.hub_reported(id, room, extra, began);
         }
     }
 
