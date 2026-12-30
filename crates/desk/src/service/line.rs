@@ -2984,6 +2984,8 @@ impl Desk {
             tokio::select! {
                 _ = self.0.cancel.cancelled() => return,
                 _ = tick.tick() => {
+                    // A hold that ran out by its time is said by nothing else.
+                    self.tell_model_held(None);
                     self.line_requeue_stale(Utc::now()).await;
                     self.line_pump_pending().await;
                     self.line_sweep_waits().await;

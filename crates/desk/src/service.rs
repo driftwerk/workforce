@@ -1102,6 +1102,9 @@ struct State {
     /// The sessions whose line words a hold on their login's model kept when
     /// last looked at.
     held_waits: HashSet<Uuid>,
+    /// What each session's view last said of its login's hold for its model,
+    /// where [`Desk::tell_model_held`] looked.
+    held_shown: HashMap<Uuid, crate::model::ModelHeld>,
     /// Each turned-away account's refusal the person was told of: its
     /// reason and when it was found, kept so a restart (which forgets what
     /// the hub's calls were told) doesn't tell it again as news.
@@ -2944,6 +2947,7 @@ impl Desk {
         view.untrusted = live
             .filter(|l| l.untrusted && r.state == SessionState::Starting)
             .map(|_| dialogs::untrusted_words(&r.cwd));
+        view.model_held = Self::model_held(state, r.id, Utc::now());
         view
     }
 
@@ -9260,6 +9264,7 @@ impl Desk {
         };
         // On another than its login is held for: what waited for that goes in.
         if news {
+            self.tell_model_held(Some(id));
             self.held_words_go_to(id);
         }
     }

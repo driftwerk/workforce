@@ -17,7 +17,7 @@ use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
 use crate::given::Giver;
 use crate::line::{LineMessage, Wait};
-use crate::model::SessionRecord;
+use crate::model::{DeskEvent, ModelHeld, SessionRecord, SessionState};
 use crate::runs_on::RunsOn;
 
 /// Where what the person was told of sessions left on a login held for their
@@ -28,6 +28,9 @@ pub(super) const HELD_TOLD: &str = "accounts.heldModelsTold";
 /// what they were told: that they may move them ("offer"), that no login
 /// has room ("none"), or that a message waits for them ("waits").
 pub(super) type HeldTold = BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>;
+
+/// A login, and what it is held for of one model.
+type HeldOn = (Option<Uuid>, ModelHold);
 
 /// The sessions that run on a model their login is held for.
 struct Stuck {
@@ -185,8 +188,7 @@ impl Desk {
     /// that may be charged. Only one known to run another now takes them. No
     /// one named is not the person.
     pub(super) fn held_model_refuses(&self, id: Uuid, by: Option<&By>) -> Result<(), DeskError> {
-        let side = Self::side_of_session(&self.0.state.lock(), id);
-        self.held_refuses(id, side, by, RunsOn::now_on_another)
+        self.held_refuses(id, by, Self::held_now)
     }
 
     /// [`Self::held_model_refuses`], for session `id` started again with
@@ -196,56 +198,111 @@ impl Desk {
         id: Uuid,
         by: Option<&By>,
     ) -> Result<(), DeskError> {
-        let side = {
-            let st = self.0.state.lock();
-            // The login its record names, whatever it ran on before.
-            let login = st.records.get(&id).map(|r| r.account);
-            login.map(|login| Self::canonical(&st, login))
-        };
-        self.held_refuses(id, side, by, RunsOn::on_another)
+        self.held_refuses(id, by, Self::held_at_start)
+    }
+
+    /// The login session `id` runs on, and the hold there that keeps words
+    /// typed into it now from starting a turn.
+    fn held_now(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
+        let side = Self::side_of_session(st, id)?;
+        Self::holds_back(st, id, side, RunsOn::now_on_another, now)
+    }
+
+    /// The same for session `id` started again with words to go on: on the
+    /// login its record names, whatever it ran on before.
+    fn held_at_start(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
+        let side = Self::canonical(st, st.records.get(&id)?.account);
+        Self::holds_back(st, id, side, RunsOn::on_another, now)
     }
 
     /// The hold on `side` that keeps session `id` from a turn there no one
     /// said yes to: for any model it isn't known to be off, as `off` tells.
     fn holds_back(
-        &self,
+        st: &State,
         id: Uuid,
         side: Option<Uuid>,
         off: fn(RunsOn, &str) -> bool,
-    ) -> Option<ModelHold> {
-        let now = Utc::now();
-        let st = self.0.state.lock();
+        now: DateTime<Utc>,
+    ) -> Option<HeldOn> {
+        // Asked for every view of a session: most often no login is held.
+        let mut kept = st.standing.values().chain(st.own_standing.values());
+        if kept.all(|s| s.model_holds.is_empty()) {
+            return None;
+        }
         let claude = st.records.get(&id)?.engine == Engine::Claude;
         // Their yes counts for one whose model isn't known too, whose hold it
         // couldn't end.
-        if !claude || Self::said_yes(&st, id, side, now) {
+        if !claude || Self::said_yes(st, id, side, now) {
             return None;
         }
-        let runs = Self::runs_on(&st, id);
-        let standing = Self::standing_of(&st, side);
+        let runs = Self::runs_on(st, id);
+        let standing = Self::standing_of(st, side);
         let hold = standing
             .model_bars(now)
             .find(|h| !off(runs, &h.model))
             .cloned();
-        hold
+        hold.map(|hold| (side, hold))
     }
 
-    /// `side`: the login its turn would run on; none when that is nobody's.
+    /// What a view of session `id` says of its login's hold for the model it
+    /// runs on, or may: there whenever words that aren't the person's own
+    /// would be refused, typed in or, where it isn't running, to start it.
+    pub(super) fn model_held(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHeld> {
+        let (_, hold) = match st.live.contains_key(&id) {
+            true => Self::held_now(st, id, now),
+            false => Self::held_at_start(st, id, now),
+        }?;
+        Some(ModelHeld {
+            until: hold.said.then_some(hold.until),
+            model: hold.model,
+        })
+    }
+
+    /// Tells every Desk of the sessions, or of `only` one, whose
+    /// [`Self::model_held`] isn't what was last told: a hold starts and ends
+    /// with no change of the session itself. Said under the lock, as a change
+    /// is, so never after a newer view.
+    pub(super) fn tell_model_held(&self, only: Option<Uuid>) {
+        let now = Utc::now();
+        let mut guard = self.0.state.lock();
+        let st = &mut *guard;
+        st.held_shown.retain(|id, _| st.records.contains_key(id));
+        let ids: Vec<Uuid> = match only {
+            Some(id) => vec![id],
+            None => st.records.keys().copied().collect(),
+        };
+        for id in ids {
+            // One closed isn't shown: told of, it would be again.
+            let open = st.records.get(&id).map(|r| r.state) != Some(SessionState::Closed);
+            let held = Self::model_held(st, id, now).filter(|_| open);
+            if st.held_shown.get(&id) == held.as_ref() {
+                continue;
+            }
+            match held {
+                Some(held) => st.held_shown.insert(id, held),
+                None => st.held_shown.remove(&id),
+            };
+            if let Some(r) = st.records.get(&id).filter(|_| open) {
+                self.announce(DeskEvent::Session {
+                    session: Box::new(Self::view_of(st, r)),
+                });
+            }
+        }
+    }
+
     fn held_refuses(
         &self,
         id: Uuid,
-        side: Option<Option<Uuid>>,
         by: Option<&By>,
-        off: fn(RunsOn, &str) -> bool,
+        held: fn(&State, Uuid, DateTime<Utc>) -> Option<HeldOn>,
     ) -> Result<(), DeskError> {
         // Nor what Desk or a boss wrote and the person only set going.
-        let theirs = Giver::of(by) == Giver::Person;
-        let Some(side) = side.filter(|_| !theirs) else {
+        if Giver::of(by) == Giver::Person {
             return Ok(());
-        };
-        let hold = self.holds_back(id, side, off);
+        }
+        let hold = held(&self.0.state.lock(), id, Utc::now());
         match hold {
-            Some(hold) => Err(DeskError::Conflict(format!(
+            Some((side, hold)) => Err(DeskError::Conflict(format!(
                 "{} Only the person's own messages go in until the hold ends, they move it to \
                  another login, or it has replied on another model",
                 self.held_warning(side, hold)
@@ -259,11 +316,7 @@ impl Desk {
     /// words of its own that start a turn there, and nothing told them it may
     /// be charged.
     pub(super) fn held_model_refuses_allow(&self, id: Uuid) -> Result<(), DeskError> {
-        let side = Self::side_of_session(&self.0.state.lock(), id);
-        let held = side.and_then(|side| {
-            self.holds_back(id, side, RunsOn::now_on_another)
-                .map(|hold| (side, hold))
-        });
+        let held = Self::held_now(&self.0.state.lock(), id, Utc::now());
         let Some((side, hold)) = held else {
             return Ok(());
         };
@@ -428,8 +481,10 @@ impl Desk {
     }
 
     /// What a hold kept waiting for sessions that none keeps it from now goes
-    /// in, soon: as a hold ends, never only at the line's next look.
+    /// in, soon: as a hold ends, never only at the line's next look. The
+    /// sessions' views say first what their logins are held for now.
     pub(super) fn held_words_go(&self) {
+        self.tell_model_held(None);
         let kept: Vec<Uuid> = {
             let st = self.0.state.lock();
             st.held_waits.iter().copied().collect()

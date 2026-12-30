@@ -4942,6 +4942,114 @@ async fn the_model_is_read_again_before_a_kept_note_after_an_ask_is_dismissed() 
     .await;
 }
 
+/// A session's view says that a message to it may be charged exactly while
+/// words that aren't the person's own would be refused, and every Desk hears
+/// of it as that changes, by time alone too.
+#[tokio::test]
+async fn a_sessions_view_says_while_a_message_to_it_may_be_charged() {
+    use crate::model::{DeskEvent, ModelHeld};
+    use crate::transcript::LastModel;
+    use std::collections::HashMap;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, next, [on, unknown, opus]) =
+            three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        d.change(unknown, |r, _| r.model = None);
+        // What the view says, once it was checked against the gate.
+        let held = |id: Uuid| {
+            let view = d.view(id).unwrap();
+            let refused = match view.live {
+                true => d.held_model_refuses(id, None),
+                false => d.held_model_refuses_start(id, None),
+            };
+            assert_eq!(view.model_held.is_some(), refused.is_err());
+            view.model_held
+        };
+        let mut events = d.events();
+        // What each session's last view told since says of it.
+        let mut told = || -> HashMap<Uuid, Option<ModelHeld>> {
+            let mut last = HashMap::new();
+            while let Ok(e) = events.try_recv() {
+                if let DeskEvent::Session { session } = e {
+                    last.insert(session.id, session.model_held.clone());
+                }
+            }
+            last
+        };
+        for id in [on, unknown, opus] {
+            assert_eq!(held(id), None, "no hold");
+        }
+
+        let hold = held_for_fable();
+        let fable = |until| {
+            Some(ModelHeld {
+                model: "fable".into(),
+                until,
+            })
+        };
+        let said = fable(Some(hold.until));
+        assert!(d.hub_model_held(work, hold.clone()));
+        settled(&d).await;
+        let heard = told();
+        for id in [on, unknown] {
+            assert_eq!(held(id), said);
+            assert_eq!(heard.get(&id), Some(&said));
+        }
+        assert_eq!(held(opus), None, "known to run another model");
+        let wire = |id| serde_json::to_value(d.view(id).unwrap()).unwrap();
+        let until = serde_json::to_value(hold.until).unwrap();
+        let expected = serde_json::json!({ "model": "fable", "until": until });
+        assert_eq!(wire(on)["modelHeld"], expected);
+        assert!(wire(opus).get("modelHeld").is_none());
+
+        // Heard on another model, then changed since.
+        d.model_heard(unknown, LastModel::On("opus"));
+        assert_eq!(held(unknown), None);
+        assert_eq!(told().get(&unknown), Some(&None));
+        d.model_heard(unknown, LastModel::Changed);
+        assert_eq!(held(unknown), said);
+        assert_eq!(told().get(&unknown), Some(&said));
+
+        // Not running, it goes by what a start would bring back.
+        d.change(opus, |r, _| r.model = Some("fable".into()));
+        d.model_heard(opus, LastModel::On("opus"));
+        assert_eq!(held(opus), None);
+        d.stop(opus, None).unwrap();
+        for _ in 0..200 {
+            if !d.view(opus).unwrap().live {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(held(opus), said);
+
+        // On another login.
+        d.change(on, |r, _| r.account = Some(next));
+        assert_eq!(held(on), None);
+        assert_eq!(told().get(&on), Some(&None));
+
+        // No reset said; then over by its time, with nothing else changed.
+        work_standing_mut(&d, work, |s| s.model_holds[0].said = false);
+        d.tell_model_held(None);
+        assert_eq!(told().get(&unknown), Some(&fable(None)));
+        work_standing_mut(&d, work, |s| {
+            s.model_holds[0].said = true;
+            s.model_holds[0].until = chrono::Utc::now() - chrono::Duration::hours(1);
+        });
+        d.tell_model_held(None);
+        assert_eq!(held(unknown), None);
+        assert_eq!(told().get(&unknown), Some(&None));
+    })
+    .await;
+}
+
 /// What waits for a hold goes in as the hold ends, or as its session is heard
 /// on another model: not at the line's next look, half a minute on.
 #[tokio::test]
