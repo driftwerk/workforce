@@ -51,7 +51,7 @@ use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
 use crate::boss::channels::{answered_key, answered_key_undated};
 use crate::boss::deliver::{card_about, Subject};
-use crate::boss::store::NoticeState;
+use crate::boss::store::{Notice, NoticeState};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::questions::{self, Question};
@@ -2082,7 +2082,10 @@ impl CrewHub {
         let kept = async {
             let mut kept = bosses.store.noticed_by(&closed.boss, &key).await?;
             let undated = answered_key_undated(&key);
-            kept.extend(bosses.store.noticed_by(&closed.boss, undated).await?);
+            // One kept before the item was closed is of an earlier answer.
+            let undated = bosses.store.noticed_by(&closed.boss, undated).await?;
+            let since = |n: &Notice| closed.closed_at.is_none_or(|at| n.recorded_at >= at);
+            kept.extend(undated.into_iter().filter(since));
             eyre::Ok(kept)
         };
         match kept.await {
