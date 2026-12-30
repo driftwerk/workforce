@@ -187,13 +187,15 @@ impl Desk {
             let mut st = self.0.state.lock();
             let changed = own.as_ref().is_some_and(|o| st.own_identity != *o);
             let was_known = st.own_known;
+            // What has run on it so far runs on it as it was until now.
+            let mut pinned = Self::pin_own_keys(&mut st);
             st.own_known = own.is_some();
             let moved = changed || st.own_known != was_known;
             if let Some(own) = own {
                 st.own_identity = own;
             }
             st.own_read = true;
-            let pinned = Self::pin_own_keys(&mut st);
+            pinned |= Self::pin_own_keys(&mut st);
             (changed, moved, pinned, std::mem::take(&mut st.own_waiting))
         };
         if pinned {
@@ -206,9 +208,13 @@ impl Desk {
         if changed {
             self.announce_accounts();
         }
-        // What a hold keeps back on this sign-in goes by who it is.
+        // What a hold keeps back on this sign-in goes by who it is; of what
+        // still waits, the person is told now that its login is known.
         if moved {
             self.held_words_go();
+            if !self.0.state.lock().held_waits.is_empty() {
+                self.fail_over_soon();
+            }
         }
     }
 
@@ -276,9 +282,21 @@ impl Desk {
             .insert(key.to_string(), named.merged(&holds));
     }
 
-    fn keep_own_keys(&self) {
-        let keys = self.0.state.lock().own_keys.clone();
-        self.keep_state(OWN_KEYS, serde_json::json!(keys));
+    /// Keeps which sign-in each session runs on, one write at a time. May be
+    /// called under the state's lock.
+    pub(super) fn keep_own_keys(&self) {
+        let desk = self.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            let _one = desk.0.standing_writes.lock().await;
+            // As they are by now, whichever change asked for this write.
+            let keys = serde_json::json!(desk.0.state.lock().own_keys);
+            if let Err(e) = desk.0.store.put_state(OWN_KEYS, &keys).await {
+                tracing::warn!(error = %format!("{e:#}"), "couldn't keep which sign-in sessions run on");
+            }
+        });
     }
 
     /// This computer's Claude Code said who `identity` is (`profile`): kept

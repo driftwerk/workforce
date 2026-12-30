@@ -645,7 +645,7 @@ impl Desk {
             return Ok(());
         };
         let other = match no_accounts {
-            true => "Name a model of another family, or the person can start it",
+            true => "This hub keeps no other login, so only the person can start it",
             false => "Name another login, or the person can choose this one",
         };
         Err(DeskError::Conflict(format!(

@@ -5507,6 +5507,13 @@ async fn a_kept_hold_counts_on_this_computers_sign_in_until_it_is_known_who_that
         };
         let maybe = "This computer's sign-in may be held for Fable until ";
 
+        // Taken back with its key kept: held for sure, with nothing said of
+        // a sign-in that wasn't read yet.
+        unread();
+        d.0.state.lock().live.get_mut(&own).unwrap().own_key = Some(gmail().key);
+        let said = boss_refused(&d, own).unwrap();
+        let sure = "The sign-in this session runs on is held for Fable until ";
+        assert!(said.starts_with(sure), "{said}");
         unread();
         let said = boss_refused(&d, own).unwrap();
         assert!(said.starts_with(maybe), "{said}");
@@ -5562,6 +5569,12 @@ async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
         let dir = tempfile::tempdir().unwrap();
         let (d, own) = held_on_own(pool, dir.path()).await;
         let boss = By::manager("desk", "Desk", "");
+        // One started in a terminal has no key until the next read.
+        {
+            let mut st = d.0.state.lock();
+            st.live.get_mut(&own).unwrap().own_key = None;
+            st.own_keys.clear();
+        }
         for who in ["star", "out"] {
             cli_signs_in_as(&d, dir.path(), who).await;
             let said = boss_refused(&d, own).unwrap();
@@ -5629,7 +5642,7 @@ async fn a_start_on_a_hub_with_no_accounts_goes_by_the_sign_ins_own_hold() {
             let refused = d.create(on(None), by).await.unwrap_err().to_string();
             assert!(
                 refused.contains("is held for Fable")
-                    && refused.contains("Name a model of another family"),
+                    && refused.contains("only the person can start it"),
                 "{refused}"
             );
         }

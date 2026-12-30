@@ -534,6 +534,8 @@ impl Desk {
         match on {
             identities::On::Side(side) => Self::login_called(st, *side),
             identities::On::Unread => Self::login_called(st, None),
+            // Before the first read, it may well be the one there is.
+            identities::On::Before(_) if !st.own_known => "the sign-in this session runs on".into(),
             identities::On::Before(_) => {
                 "the sign-in this session runs on, which this computer no longer has,".into()
             }

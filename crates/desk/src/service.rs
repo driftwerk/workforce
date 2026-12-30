@@ -1536,7 +1536,8 @@ struct Inner {
     usage_kick: tokio::sync::Notify,
     /// The accounts' standing as last written ([`accounts::STANDING`]).
     standing_kept: Mutex<Option<accounts::KeptStanding>>,
-    /// Held over each write of it, so an older one never lands last.
+    /// Held over each write of it, and of [`identities::OWN_KEYS`], so an
+    /// older one never lands last.
     standing_writes: tokio::sync::Mutex<()>,
     /// The budgets and every subject's breaker.
     breakers: Mutex<breaker::BreakerRun>,
@@ -2990,7 +2991,7 @@ impl Desk {
             self.keep_state(identities::RELOGGED, serde_json::json!(ids));
         }
         if r.state == SessionState::Closed && st.own_keys.remove(&r.id).is_some() {
-            self.keep_state(identities::OWN_KEYS, serde_json::json!(st.own_keys));
+            self.keep_own_keys();
         }
         let view = Self::view_of(st, &r);
         // Told below: [`Self::tell_model_held`] goes by what was last said.
@@ -5399,6 +5400,9 @@ impl Desk {
             st.resetting.remove(&id);
             st.deps.remove(&id);
             st.switch_by.remove(&id);
+            if st.own_keys.remove(&id).is_some() {
+                self.keep_own_keys();
+            }
             st.switch_notes.remove(&id);
             st.older_moves.remove(&id);
             st.live.remove(&id)
