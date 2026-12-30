@@ -168,7 +168,8 @@ pub(super) const NOT_KNOWN: &str = "not-known";
 pub(super) enum On {
     /// A login as it counts now ([`Desk::canonical`]).
     Side(Option<Uuid>),
-    /// The CLI's own sign-in, before it is known who that is.
+    /// The CLI's own sign-in, before it is known who that is; or, of a
+    /// session, one it had before another was made, and never known.
     Unread,
     /// The sign-in of this key, which the CLI had when the session started
     /// and has no longer, and no account is known as.
@@ -255,7 +256,11 @@ impl Desk {
     /// The other sessions stay on the one there was. Whether session `id` ran
     /// on an account until now.
     fn login_heard(st: &mut State, id: Option<Uuid>, at: DateTime<Utc>) -> bool {
-        Self::pin_own_keys(st);
+        if st.own_known {
+            Self::pin_own_keys(st);
+        } else {
+            Self::never_named(st, id);
+        }
         let moved = id.is_some_and(|id| Self::signed_in_there(st, id));
         st.own_known = false;
         st.own_login_at = st.own_login_at.max(Some(at));
@@ -264,6 +269,29 @@ impl Desk {
         // Given for whoever it was: it might be another by now.
         st.kept_at_limit.retain(|_, yes| yes.of.is_some());
         moved
+    }
+
+    /// The sign-in there was before one made in session `by` was never known,
+    /// and no read will say now: the holds that waited for its name, and the
+    /// other sessions on it, get a key of its own, which the next one named
+    /// can't take.
+    fn never_named(st: &mut State, by: Option<Uuid>) {
+        let key = format!("{NOT_KNOWN}-{}", Uuid::new_v4());
+        for id in Self::own_keyless(st).into_iter().filter(|s| Some(*s) != by) {
+            Self::runs_on_own(st, id, Some(key.clone()));
+        }
+        if let Some(waited) = st.own_standing.remove(NOT_KNOWN) {
+            let marks = st.limit_marks.values_mut();
+            for mark in marks.filter(|m| m.side == Raw::Own(NOT_KNOWN.into())) {
+                mark.side = Raw::Own(key.clone());
+            }
+            st.own_standing.insert(key, waited);
+        }
+    }
+
+    /// Whether `key` is one that stands for a sign-in no read named.
+    fn is_nameless(key: &str) -> bool {
+        key.starts_with(NOT_KNOWN)
     }
 
     /// Session `id` was signed in again inside: it runs on the CLI's own
@@ -309,17 +337,29 @@ impl Desk {
         let Some(key) = Self::own_key_known(st) else {
             return false;
         };
-        let ids: Vec<Uuid> = st
-            .live
-            .iter()
-            .filter(|(id, l)| l.own_key.is_none() && Self::running_on(st, **id).is_none())
-            .map(|(id, _)| *id)
-            .collect();
         let mut changed = false;
-        for id in ids {
+        for id in Self::own_keyless(st) {
             changed |= Self::runs_on_own(st, id, Some(key.clone()));
         }
         changed
+    }
+
+    /// The running sessions on the CLI's own sign-in with none kept as theirs.
+    fn own_keyless(st: &State) -> Vec<Uuid> {
+        let live = st.live.iter();
+        live.filter(|(id, l)| l.own_key.is_none() && Self::running_on(st, **id).is_none())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Session `id` runs on the sign-in made inside it, as it is read now:
+    /// not where another was made since, or a read said who it is already.
+    fn runs_on_read(st: &mut State, id: Uuid) {
+        if st.live.get(&id).is_some_and(|l| l.own_key.is_some()) {
+            return;
+        }
+        let key = Self::own_key_known(st);
+        Self::runs_on_own(st, id, key);
     }
 
     /// What waited to know who the CLI is signed in as, now that a read said:
@@ -583,6 +623,8 @@ impl Desk {
         match st.live.get(&id).and_then(|l| l.own_key.clone()) {
             Some(key) => match Self::side_of_raw(st, &Raw::Own(key.clone())) {
                 Some(side) => On::Side(side),
+                // It may be any login: every hold counts there.
+                None if Self::is_nameless(&key) => On::Unread,
                 None => On::Before(key),
             },
             None => Self::on_login(st, None),
@@ -618,7 +660,7 @@ impl Desk {
             On::Unread => {
                 // As it was last known to be, if that is held.
                 let side = Self::canonical(st, None);
-                if let Some(hold) = last(on_side(side)) {
+                if let Some(hold) = last(on_side(side)).filter(|_| !st.own_known) {
                     return Some((On::Side(side), hold));
                 }
                 let gone = st
@@ -731,7 +773,7 @@ impl Desk {
                 || super::accounts::plan_id(*account),
                 |l| l.identity.plan_id(),
             )]),
-            Raw::Own(key) if key.is_empty() => None,
+            Raw::Own(key) if key.is_empty() || Self::is_nameless(key) => None,
             Raw::Own(key) => Some(vec![format!("identity:{key}")]),
         }
     }
@@ -959,8 +1001,7 @@ impl Desk {
         {
             // It runs on the sign-in as it is now.
             let mut st = self.0.state.lock();
-            let key = Self::own_key_known(&st);
-            Self::runs_on_own(&mut st, id, key);
+            Self::runs_on_read(&mut st, id);
         }
         self.keep_own_keys();
         self.announce_accounts();
@@ -1145,8 +1186,7 @@ impl Desk {
         let (taken, waiting) = {
             let mut guard = self.0.state.lock();
             let st = &mut *guard;
-            let key = Self::own_key_known(st);
-            Self::runs_on_own(st, id, key);
+            Self::runs_on_read(st, id);
             let taken = was_on
                 .filter(|account| Self::own_account(st) != Some(*account))
                 .map(|account| Self::take_back_locked(st, id, account, since, hit_before));

@@ -534,6 +534,8 @@ impl Desk {
     pub(super) fn called_on(st: &super::State, on: &identities::On) -> String {
         match on {
             identities::On::Side(side) => Self::login_called(st, *side),
+            // Known by now, so it is a session's from before.
+            identities::On::Unread if st.own_known => "the sign-in this session runs on".into(),
             identities::On::Unread => Self::login_called(st, None),
             // Before the first read, it may well be the one there is.
             identities::On::Before(_) if !st.own_known => "the sign-in this session runs on".into(),

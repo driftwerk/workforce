@@ -185,12 +185,15 @@ impl Desk {
     fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
         let runs = Self::runs_on(st, id);
         let held = |on| Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold);
-        match Self::on_session(st, id) {
+        let kept = st.live.get(&id).and_then(|l| l.own_key.clone());
+        match (Self::on_session(st, id), kept) {
             // Another login's isn't known to be on it: only what goes in
-            // there waits on that. One that waits for its name is.
-            On::Unread => held(On::Side(Self::canonical(st, None)))
+            // there waits on that. Its own is, though never named, as is one
+            // that waits for its name.
+            (On::Unread, Some(key)) => held(On::Before(key)),
+            (On::Unread, None) => held(On::Side(Self::canonical(st, None)))
                 .or_else(|| held(On::Before(NOT_KNOWN.into()))),
-            on => held(on),
+            (on, _) => held(on),
         }
     }
 
