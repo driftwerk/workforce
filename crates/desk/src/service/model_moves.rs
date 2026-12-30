@@ -11,7 +11,7 @@ use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
 use super::identities::{On, Raw, NOT_KNOWN};
-use super::{Desk, DeskError, State};
+use super::{Desk, DeskError, State, Yes};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
@@ -163,8 +163,12 @@ impl Desk {
         };
         let ended = {
             let mut st = self.0.state.lock();
-            st.kept_at_limit
-                .insert(r.id, (r.account, hold.bars_until()));
+            // It starts there again.
+            let yes = Yes {
+                of: Self::login_as(&st, r.account),
+                until: hold.bars_until(),
+            };
+            st.kept_at_limit.insert(r.id, yes);
             Self::yes_ends_holds(&st, r.id, r.account)
                 && Self::try_held_model(&mut st, runs, r.account)
         };
@@ -222,22 +226,30 @@ impl Desk {
     /// typed into it now from starting a turn.
     fn held_now(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
         let on = Self::on_session(st, id);
-        Self::holds_back(st, id, on, RunsOn::now_on_another, now)
+        let runs = Self::runs_as(st, id);
+        Self::holds_back(st, id, (on, runs), RunsOn::now_on_another, now)
     }
 
     /// The same for session `id` started again with words to go on: on the
     /// login its record names, whatever it ran on before.
     fn held_at_start(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
-        let on = Self::on_login(st, st.records.get(&id)?.account);
-        Self::holds_back(st, id, on, RunsOn::on_another, now)
+        let login = st.records.get(&id)?.account;
+        let on = Self::on_login(st, login);
+        Self::holds_back(
+            st,
+            id,
+            (on, Self::login_as(st, login)),
+            RunsOn::on_another,
+            now,
+        )
     }
 
-    /// The hold on `on` that keeps session `id` from a turn there no one
-    /// said yes to: for any model it isn't known to be off, as `off` tells.
+    /// The hold on `on`, the credential `raw`, that keeps session `id` from a
+    /// turn there no one said yes to: for any model it isn't known to be off, as `off` tells.
     fn holds_back(
         st: &State,
         id: Uuid,
-        on: On,
+        (on, raw): (On, Option<Raw>),
         off: fn(RunsOn, &str) -> bool,
         now: DateTime<Utc>,
     ) -> Option<HeldOn> {
@@ -249,11 +261,7 @@ impl Desk {
         let claude = st.records.get(&id)?.engine == Engine::Claude;
         // Their yes counts for one whose model isn't known too, whose hold it
         // couldn't end.
-        let side = match on {
-            On::Side(side) => side,
-            On::Unread | On::Before(_) => Self::canonical(st, None),
-        };
-        if !claude || Self::said_yes(st, id, side, now) {
+        if !claude || Self::said_yes(st, id, raw.as_ref(), now) {
             return None;
         }
         let runs = Self::runs_on(st, id);

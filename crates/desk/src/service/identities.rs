@@ -270,11 +270,14 @@ impl Desk {
 
     /// What waited to know who the CLI is signed in as, now that a read said:
     /// the holds heard meanwhile are that sign-in's, and those from before a
-    /// `/login` heard meanwhile are over. Whether any hold changed.
+    /// `/login` heard meanwhile are over, as is a yes given meanwhile. Whether
+    /// any hold changed.
     fn named_now(st: &mut State) -> bool {
         let Some(key) = Self::own_key_known(st) else {
             return false;
         };
+        // Given for whoever it was: it might be another.
+        st.kept_at_limit.retain(|_, yes| yes.of.is_some());
         let mut changed = false;
         if let Some(waited) = st.own_standing.remove(NOT_KNOWN) {
             let named = st.own_standing.remove(&key).unwrap_or_default();
@@ -320,6 +323,13 @@ impl Desk {
             Some(key) => (Raw::Own(key.clone()), Raw::Own(key)),
             None => (Self::raw_of(st, None), raw.clone()),
         }
+    }
+
+    /// Whether session `id`, running, runs on another credential than it would
+    /// if it were started again on its login.
+    pub(super) fn runs_elsewhere(st: &State, id: Uuid) -> bool {
+        let login = st.records.get(&id).and_then(|r| r.account);
+        st.live.contains_key(&id) && Self::runs_as(st, id) != Self::login_as(st, login)
     }
 
     /// The credential a session started on login `side` now runs on. `None`

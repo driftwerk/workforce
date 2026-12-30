@@ -15,7 +15,7 @@ use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
 use super::failover::{Bar, Probing};
 use super::identities::On;
-use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
+use super::{Desk, DeskError, MayCost, Yes, SIGN_IN_WAIT};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
@@ -2174,12 +2174,21 @@ impl Desk {
             }
             // Going on where it stopped takes their yes as a move there does.
             if may == MayCost::PersonSaidYes && r.engine == Engine::Claude {
-                if let Some(full) = self.limit_on(to) {
-                    kept = self.past_limit(to, full, may).await?;
+                // For as long as what it runs on is held: not what its login
+                // is held for, where that is another sign-in by now.
+                let (elsewhere, side) = {
+                    let st = self.0.state.lock();
+                    let elsewhere = Self::runs_elsewhere(&st, id);
+                    (elsewhere, elsewhere.then(|| Self::side_of_session(&st, id)))
+                };
+                if let Some(side) = side.unwrap_or(Some(to)) {
+                    if let Some(full) = self.limit_on(side) {
+                        kept = self.past_limit(side, full, may).await?;
+                    }
                 }
                 let st = self.0.state.lock();
                 let held = [
-                    Self::held_from(&st, id, r.engine, to),
+                    Self::held_from(&st, id, r.engine, to).filter(|_| !elsewhere),
                     Self::held_where_it_runs(&st, id),
                 ];
                 let until = held.iter().flatten().map(ModelHold::bars_until).max();
@@ -2189,7 +2198,10 @@ impl Desk {
         let tried = {
             let mut st = self.0.state.lock();
             match kept {
-                Some(until) => st.kept_at_limit.insert(id, (to, until)),
+                Some(until) => {
+                    let of = Self::yes_is_for(&st, id, to);
+                    st.kept_at_limit.insert(id, Yes { of, until })
+                }
                 None => st.kept_at_limit.remove(&id),
             };
             st.older_moves.remove(&id);
@@ -2213,6 +2225,9 @@ impl Desk {
             self.keep_standing();
             self.announce_accounts();
             self.held_words_go();
+        } else if kept.is_some() {
+            // No hold ended: it alone is held no longer.
+            self.tell_model_held(Some(id));
         }
         self.drive_switch(id, by).await
     }

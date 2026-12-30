@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ModelHold};
 
-use super::{identities, Desk, DeskError, MayCost};
+use super::{identities, Desk, DeskError, MayCost, Yes};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{
@@ -646,7 +646,7 @@ impl Desk {
         }
         let now = Utc::now();
         let side = Self::canonical(st, to);
-        if Self::said_yes(st, id, side, now) {
+        if Self::said_yes(st, id, Self::login_as(st, to).as_ref(), now) {
             return None;
         }
         let past_limit = st.older_moves.get(&id) == Some(&to);
@@ -664,17 +664,67 @@ impl Desk {
             })
     }
 
-    /// Whether the person said yes to what session `id` may cost on the login
-    /// `side`: until the limit they knew of is over, as `at_limit` counts it.
+    /// Whether the person said yes to what session `id` may cost on the
+    /// credential `runs` (`None`: the CLI's own sign-in, while it isn't known
+    /// who that is): until the limit they knew of is over, as `at_limit`
+    /// counts it.
     pub(super) fn said_yes(
         st: &super::State,
         id: Uuid,
-        side: Option<Uuid>,
+        runs: Option<&identities::Raw>,
         now: DateTime<Utc>,
     ) -> bool {
-        st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
-            now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
+        st.kept_at_limit.get(&id).is_some_and(|yes| {
+            now < yes.until + workforce_common::usage::RESET_GRACE && Self::covers(st, yes, runs)
         })
+    }
+
+    /// Whether `yes` is one to a turn on the credential `runs`.
+    ///
+    /// A yes to the CLI's own sign-in is to who that was: another there since
+    /// needs its own. This alone says what a read that fails does to it: it
+    /// is set aside, counting for nothing that isn't known to run on that
+    /// sign-in, and counts again once a read names the same one.
+    fn covers(st: &super::State, yes: &Yes, runs: Option<&identities::Raw>) -> bool {
+        match (&yes.of, runs) {
+            // The CLI's own sign-in may be known to be this account.
+            (Some(identities::Raw::Account(account)), Some(runs)) => {
+                Self::side_of_raw(st, runs) == Some(Some(*account))
+            }
+            (Some(own), Some(runs)) => own == runs,
+            (Some(_), None) => false,
+            // Given while it wasn't known: over once a read says.
+            (None, runs) => runs.is_none(),
+        }
+    }
+
+    /// Session `id` was refused on the credential `on`, so a yes to that is
+    /// spent. While it isn't known who the CLI is signed in as, any yes to
+    /// its sign-in is; one to another login, where the session moves as its
+    /// turn ends, stands.
+    pub(super) fn yes_spent(st: &mut super::State, id: Uuid, on: &identities::Raw) {
+        let unnamed = *on == identities::Raw::Own(identities::NOT_KNOWN.into());
+        let spent = st.kept_at_limit.get(&id).is_some_and(|yes| match unnamed {
+            true => !matches!(yes.of, Some(identities::Raw::Account(_))),
+            false => Self::covers(st, yes, Some(on)),
+        });
+        if spent {
+            st.kept_at_limit.remove(&id);
+        }
+    }
+
+    /// What the person's yes for session `id` to run on `to` is for: where it
+    /// stays, what it runs on now, whatever its login's sign-in is since;
+    /// else what it starts on there.
+    pub(super) fn yes_is_for(
+        st: &super::State,
+        id: Uuid,
+        to: Option<Uuid>,
+    ) -> Option<identities::Raw> {
+        match st.records.get(&id).map(|r| r.account) == Some(to) {
+            true => Self::runs_as(st, id),
+            false => Self::login_as(st, to),
+        }
     }
 
     /// Another Claude login for session `id`, whose own was removed, when the
@@ -703,10 +753,16 @@ impl Desk {
     /// it is at its limit, which hasn't reset since: Desk leaves it there,
     /// unless its provider has turned that login away.
     pub(super) fn kept_at_limit(st: &super::State, id: Uuid, now: DateTime<Utc>) -> bool {
-        st.kept_at_limit.get(&id).is_some_and(|(side, until)| {
-            let side = Self::canonical(st, *side);
-            now < *until
-                && Self::side_of_session(st, id) == Some(side)
+        let runs = Self::runs_as(st, id);
+        let side = match &runs {
+            Some(raw) => Self::side_of_raw(st, raw).flatten(),
+            None => Self::canonical(st, None),
+        };
+        st.kept_at_limit.get(&id).is_some_and(|yes| {
+            // Left there while its yes is set aside: that starts no turn.
+            let aside = runs.is_none() && !matches!(yes.of, Some(identities::Raw::Account(_)));
+            now < yes.until
+                && (aside || Self::covers(st, yes, runs.as_ref()))
                 && side.is_none_or(|login| !st.refused.contains_key(&login))
         })
     }

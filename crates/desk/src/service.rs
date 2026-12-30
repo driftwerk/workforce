@@ -1072,9 +1072,9 @@ struct State {
     /// failed, when and their names: left out of moves for a while. One whose
     /// call taught nothing is in `told_nothing` instead.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
-    /// Sessions the person moved to a login at its limit, warned that it may
-    /// use extra usage: to which, and until when Desk doesn't move them off.
-    kept_at_limit: HashMap<Uuid, (Option<Uuid>, DateTime<Utc>)>,
+    /// Sessions the person moved to a login at its limit, or left on one,
+    /// warned that it may use extra usage. Never kept across a restart.
+    kept_at_limit: HashMap<Uuid, Yes>,
     /// Waiting switches the person asked for by hand from an app that can't
     /// warn them, to a login at its limit where a check served: to which.
     older_moves: HashMap<Uuid, Option<Uuid>>,
@@ -1166,6 +1166,16 @@ pub(super) struct LimitMark {
     /// model had before: then the side's last stop is as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<(ModelHold, Option<ModelHold>)>,
+}
+
+/// The person's yes to what a session may cost.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Yes {
+    /// What it was given for: an account, or the CLI's own sign-in as who it
+    /// was then. `None`: the CLI's own, while that wasn't known.
+    of: Option<identities::Raw>,
+    /// Until when Desk doesn't move the session off.
+    until: DateTime<Utc>,
 }
 
 /// How long a model stopped with no reset said is held before a call of
@@ -9028,14 +9038,8 @@ impl Desk {
             return None;
         }
         let (raw, held) = &Self::stopped_on(st, id, raw);
-        // It can't go on there, whatever the person said yes to. A yes to
-        // another login, where it moves as this turn ends, stands.
-        let kept_there = st.kept_at_limit.get(&id).is_some_and(|(side, _)| {
-            Self::side_of_raw(st, raw) == Some(Self::canonical(st, *side))
-        });
-        if kept_there {
-            st.kept_at_limit.remove(&id);
-        }
+        // It can't go on there, whatever the person said yes to.
+        Self::yes_spent(st, id, held);
         // The plan's own window fills the account, and extra usage spent says
         // one is full. A model's weekly window holds that model alone.
         let mut crossed = None;
