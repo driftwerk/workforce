@@ -10,7 +10,7 @@ const SUGGESTS: &str =
     "[oversight]\nenabled = true\nlevel = \"suggest\"\n[oversight.act]\nhand_off = true\n[oversight.work]\nparallel = 6\n";
 
 /// A stand-in Claude Code, installed and signed in with no account named.
-fn signed_in_cli(dir: &Path) -> PathBuf {
+pub(super) fn signed_in_cli(dir: &Path) -> PathBuf {
     let path = dir.join("signed-in-claude");
     workforce_common::executable::write(
         &path,

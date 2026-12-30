@@ -4115,6 +4115,80 @@ async fn a_machine_ticket_refused_on_a_held_login_waits_in_to_do_until_it_is_mov
     .await;
 }
 
+/// The boss of a ticket another computer refused on a held login reads when
+/// the hold ends as that computer said it: with its date and in UTC, or that
+/// no end was given and the latest it can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_reads_when_the_hold_that_refused_a_ticket_ends() {
+    for said_end in [true, false] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = super::charged_cards::signed_in_cli(dir.path());
+            let (overseer, state, d, llm) = hub_running(dir.path(), pool, ACTS, cli).await;
+            eventually("Desk to read its engines", async || {
+                d.engines()
+                    .iter()
+                    .any(|v| v.engine == Engine::Claude && v.installed == Some(true))
+                    .then_some(())
+            })
+            .await;
+            let now = chrono::Utc::now();
+            let hold = workforce_common::model_limit::ModelHold {
+                model: "fable".into(),
+                window: None,
+                until: now + chrono::Duration::minutes(5),
+                said: said_end,
+                at: now,
+                over_at: None,
+            };
+            let end = hold.bars_until().format("%-d %b %H:%M UTC");
+            let says = match said_end {
+                true => format!("until {end}"),
+                false => format!("no end time was given, at the latest {end}"),
+            };
+            // What a computer with that hold answers.
+            d.hold_own_sign_in(hold);
+            let refused = d.create_handed(
+                NewSession {
+                    fresh_worktree: false,
+                    worktree_beside: false,
+                    engine: Engine::Claude,
+                    view: None,
+                    name: "web".into(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    goal: "Fix it".into(),
+                    worktree: None,
+                    prompt: None,
+                    approvals: None,
+                    approve_for_me: false,
+                    fast: false,
+                    model: None,
+                    account: None,
+                    env: Default::default(),
+                    group: None,
+                    review_of: None,
+                },
+                uuid::Uuid::new_v4(),
+            );
+            let why = refused.await.unwrap_err().to_string();
+            assert!(why.contains(&says), "{says}: {why}");
+
+            let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+            let (poller, _starts) = refusing_devbox(
+                &crew,
+                json!({ "error": why, "code": workforce_desk::api::AT_LIMIT }),
+            );
+            let (_, key) = approved_on_devbox(&overseer, &d).await;
+            eventually("the boss told when it ends", async || {
+                (said(&llm, &format!("{why}. {key} is back in To do")).await >= 1).then_some(())
+            })
+            .await;
+            poller.abort();
+        })
+        .await;
+    }
+}
+
 /// At Act fully a ticket whose worktree on its machine is held by
 /// something else doesn't pause its plan: it is tried again later like any
 /// start that failed, and only the fifth refusal pauses it.

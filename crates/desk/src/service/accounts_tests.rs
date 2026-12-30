@@ -5545,6 +5545,72 @@ async fn work_handed_here_starts_nothing_while_this_computers_sign_in_is_held() 
     .await;
 }
 
+/// A start from another computer, where nobody can be asked, is told until
+/// when the login is held with its date and in UTC; where no end was given,
+/// that, and the latest it can be. It is told nothing of a yes.
+#[tokio::test]
+async fn a_start_from_another_computer_is_told_when_the_hold_ends_in_utc() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let now = chrono::Utc::now();
+        let written = |t: chrono::DateTime<chrono::Utc>| t.format("%-d %b %H:%M UTC").to_string();
+        // One due within minutes, so with no date of its own in the app.
+        let known = workforce_common::model_limit::ModelHold {
+            until: now + chrono::Duration::minutes(5),
+            said: true,
+            at: now,
+            ..held_for_fable()
+        };
+        let unknown = workforce_common::model_limit::ModelHold {
+            said: false,
+            window: None,
+            ..known.clone()
+        };
+        let latest = unknown.bars_until();
+        assert!(latest > unknown.until, "later than the hub's own next look");
+        for (hold, says) in [
+            (
+                known.clone(),
+                format!("held for Fable until {}.", written(known.until)),
+            ),
+            (
+                unknown,
+                format!("no end time was given, at the latest {}.", written(latest)),
+            ),
+        ] {
+            d.hold_own_sign_in(hold);
+            let new = || session(dir.path(), None);
+            for refused in [
+                d.create_chosen_carrying(new(), true, None)
+                    .await
+                    .unwrap_err(),
+                d.create_handed(new(), Uuid::new_v4()).await.unwrap_err(),
+            ] {
+                let DeskError::AtLimit(why) = &refused else {
+                    panic!("{refused:?}");
+                };
+                assert!(why.contains(&says), "{says}: {why}");
+                assert!(why.contains("Nothing was started."), "{why}");
+                assert!(!why.contains("yes") && !why.contains("Choose"), "{why}");
+            }
+        }
+        // In the app the person reads it as before, and may be asked.
+        d.hold_own_sign_in(known);
+        let refused = d.create_chosen(session(dir.path(), None), false).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            !why.contains("UTC") && why.contains("Choose another"),
+            "{why}"
+        );
+        assert!(d.0.state.lock().records.is_empty(), "nothing was started");
+    })
+    .await;
+}
+
 /// What the person starts by hand on a held login waits for their yes, which
 /// only their own Desk gives; on one that isn't held it starts as before.
 #[tokio::test]

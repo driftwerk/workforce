@@ -4342,8 +4342,10 @@ impl Desk {
             outside,
             ..By::you().in_desks_words()
         };
+        let on = (new.engine, new.account, new.model.clone());
         self.start_session(new, None, None, Some(by), true, deps)
             .await
+            .map_err(|e| self.held_elsewhere(e, on))
     }
 
     /// Starts a session the person asked for in Desk, as the session `id`:
@@ -4358,8 +4360,10 @@ impl Desk {
             )));
         }
         let by = By::you().in_desks_words();
+        let on = (new.engine, new.account, new.model.clone());
         self.start_session(new, Some(id), None, Some(by), true, false)
             .await
+            .map_err(|e| self.held_elsewhere(e, on))
     }
 
     /// Starts a session for `boss`, which runs it from the start: it is in

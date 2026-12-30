@@ -675,6 +675,40 @@ impl Desk {
         )))
     }
 
+    /// `refused`, a start of `engine` on `model` on the login `named`, as it
+    /// is told where nobody can be asked: a start from another computer. Until
+    /// when the login is held, in UTC, as its reader has a clock of their own;
+    /// where no end was given, that, and the latest it can be. It says nothing
+    /// of a yes.
+    pub(super) fn held_elsewhere(
+        &self,
+        refused: DeskError,
+        (engine, named, model): (Engine, Option<Option<Uuid>>, Option<String>),
+    ) -> DeskError {
+        if !matches!(refused, DeskError::AtLimit(_)) {
+            return refused;
+        }
+        let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+        let side = self.sure_login(named).filter(|_| engine == Engine::Claude);
+        let st = self.0.state.lock();
+        let held = side.and_then(|side| Self::held_on_login(&st, side, RunsOn::starting(model)));
+        let Some((on, hold)) = held else {
+            return refused;
+        };
+        let family = model_limit::family_name(&hold.model);
+        let end = hold.bars_until().format("%-d %b %H:%M UTC");
+        let until = match hold.said {
+            true => format!(" until {end}"),
+            false => format!("; no end time was given, at the latest {end}"),
+        };
+        DeskError::AtLimit(format!(
+            "{} {} held for {family}{until}. Nothing was started. What runs on {family} there \
+             may use extra usage, which is charged",
+            super::failover::opening(&Self::called_on(&st, &on)),
+            on.is(),
+        ))
+    }
+
     /// The login a start naming `named` is sure to run on: where this hub
     /// keeps no accounts, one naming none runs on the CLI's own sign-in.
     pub(super) fn sure_login(&self, named: Option<Option<Uuid>>) -> Option<Option<Uuid>> {
