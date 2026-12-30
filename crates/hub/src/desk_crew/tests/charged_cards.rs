@@ -54,11 +54,23 @@ fn fable_held() -> ModelHold {
 
 /// The card `tool` makes, called with `input`.
 async fn card(boss: &AgentService, d: &Desk, tool: &str, input: Value) -> Suggestion {
+    eventually("the boss's tools", async || {
+        boss.tools.has(tool).then_some(())
+    })
+    .await;
     let made = boss.tools.get(tool).unwrap().execute(input).await.unwrap();
     let id = made.output["suggestion_id"]
         .as_str()
         .unwrap_or_else(|| panic!("{made:?}"));
     d.store().suggestion(id).await.unwrap().unwrap()
+}
+
+/// The person accepts `card`, which is then done, as their answer leaves it:
+/// one still open counts against what the boss may suggest.
+async fn accepted(crew: &CrewHub, d: &Desk, mut card: Suggestion) {
+    crew.accept(&card).await.unwrap();
+    card.state = SuggestionState::Done;
+    d.store().put_suggestion(&card).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -136,7 +148,7 @@ async fn a_yes_to_a_starts_card_counts_only_where_the_card_warned() {
             let had = d.list().len();
             let plain = card(&boss, &d, tool, input).await;
             assert!(!warns(&plain), "{}", plain.text);
-            crew.accept(&plain).await.unwrap();
+            accepted(&crew, &d, plain).await;
             assert_eq!(d.list().len(), had + 1, "{tool}");
         }
 
@@ -157,7 +169,7 @@ async fn a_yes_to_a_starts_card_counts_only_where_the_card_warned() {
             let refused = crew.accept(&silent).await.unwrap_err();
             assert!(refused.contains("didn't say so"), "{tool}: {refused}");
             assert_eq!(d.list().len(), had, "{tool}: nothing was started");
-            crew.accept(&warned).await.unwrap();
+            accepted(&crew, &d, warned).await;
             assert_eq!(d.list().len(), had + 1, "{tool}: on their yes");
         }
         let given = d.ticket(tickets[1].ticket.id).await.unwrap().ticket;
@@ -168,7 +180,7 @@ async fn a_yes_to_a_starts_card_counts_only_where_the_card_warned() {
         let opus = start("Tidy up", Some("opus"));
         let opus = card(&boss, &d, "crew.start_session", opus).await;
         assert!(!warns(&opus), "{}", opus.text);
-        crew.accept(&opus).await.unwrap();
+        accepted(&crew, &d, opus).await;
     })
     .await;
 }
