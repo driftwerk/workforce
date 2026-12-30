@@ -1253,12 +1253,16 @@ pub async fn mount(
                 floor_sources.clone(),
             )),
     ));
+    let model = Arc::new(crate::floor::gists::HubModel {
+        state: Arc::clone(state),
+        fallback: config.floor.fallback_providers,
+    });
     if let Some(floor) = crate::floor::installed() {
-        floor.gists.serve(Arc::new(crate::floor::gists::HubModel {
-            state: Arc::clone(state),
-            fallback: config.floor.fallback_providers,
-        }));
+        floor
+            .gists
+            .serve(Arc::clone(&model) as Arc<dyn crate::floor::gists::Model>);
     }
+    crate::desk_threads::summary::install(model, cancel.clone());
     if !config.desk.enabled {
         // A boss hub's bosses of Desk groups elsewhere, each group's
         // conversation read through its person's paired Desk.
@@ -1532,6 +1536,34 @@ pub(crate) fn desk_api(routes: Router) -> Router {
 
 #[cfg(test)]
 mod tests {
+
+    /// A hub with no Desk of its own still serves its Threads lists, so it
+    /// has their summaries written. The summarist is the process's, so this
+    /// holds as its own test only where each test runs in a process of its
+    /// own, as under nextest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hub_without_a_desk_has_its_threads_summarised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            "ok",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, _) = crate::desk_attachments::tests::gateway(&scout);
+        let config = workforce_common::settings::WorkforceConfig::default();
+        assert!(!config.desk.enabled);
+        let _app = super::mount(
+            axum::Router::new(),
+            &state,
+            &config,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("mounted");
+        assert!(crate::desk_threads::summary::installed().is_some());
+    }
 
     /// A Desk route carries the gateway's headers and takes a hook's payload
     /// up to the limit, and a route's own smaller limit still holds.
