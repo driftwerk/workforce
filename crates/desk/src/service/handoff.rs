@@ -945,7 +945,7 @@ impl Desk {
         let mut notes = self.work_follows(&source, &view, &by).await;
         notes.extend(self.source_after(id, c.ask.source.unwrap_or(After::Keep), &by));
         if !tools {
-            self.paste_brief(view.id, b.text.clone());
+            self.paste_brief(view.id, b.text.clone(), &by);
         }
         Ok(HandedOff {
             session: self.view(view.id)?,
@@ -1275,7 +1275,8 @@ impl Desk {
 
     /// Types `brief` into `id` once it is idle: a target without Desk's
     /// session tools has no other way to read it.
-    pub(super) fn paste_brief(&self, id: Uuid, brief: String) {
+    pub(super) fn paste_brief(&self, id: Uuid, brief: String, by: &By) {
+        let theirs = by.party.kind == crate::crew::PartyKind::You;
         let desk = self.clone();
         tokio::spawn(async move {
             let ready = desk
@@ -1286,7 +1287,12 @@ impl Desk {
                 return;
             }
             let text = brief::rewrap(&brief, &nonce());
-            if let Err(e) = desk.type_prompt(id, &text, None) {
+            // The handoff was the person's own: so is what it goes on with.
+            let typed = match theirs {
+                true => desk.type_asked(id, &text, None),
+                false => desk.type_prompt(id, &text, None),
+            };
+            if let Err(e) = typed {
                 tracing::info!(session = %id, error = %e, "a handed-off session wasn't given its brief");
             }
         });

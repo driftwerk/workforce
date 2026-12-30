@@ -4886,6 +4886,10 @@ impl Desk {
         let lock = self.run_lock(id);
         let ending = lock.lock().await;
         let r = self.load(id).await?;
+        self.read_last_model(id).await;
+        if prompt.is_some() {
+            self.held_model_refuses_start(id, by.as_ref().or(carrier))?;
+        }
         if self.0.state.lock().live.contains_key(&id) {
             return Err(DeskError::Conflict("session is already running".into()));
         }
@@ -5014,7 +5018,11 @@ impl Desk {
         let held = self
             .breaker_refuses_prompt(id, by.as_ref().or(carrier))
             .is_err()
-            || (prompt.is_none() && self.held(&breaker::session_subject(id)).is_some());
+            || (prompt.is_none()
+                && (self.held(&breaker::session_subject(id)).is_some()
+                    // Nor where its turn may be charged, on a login held for
+                    // its model.
+                    || self.held_model_refuses_start(id, None).is_err()));
         // A slash command runs only as the first thing typed: told after it.
         let command = prompt
             .as_deref()
@@ -5214,6 +5222,9 @@ impl Desk {
         self.mode_lets(id, Some(&by))?;
         // A session Desk's breaker holds goes on only by the person.
         self.breaker_refuses_prompt(id, Some(&by))?;
+        if prompt.is_some() {
+            self.held_model_refuses_start(id, Some(&by))?;
+        }
         self.person_resumes(id, Some(&by)).await;
         let running = self.0.state.lock().live.contains_key(&id);
         if running {
@@ -5876,8 +5887,20 @@ impl Desk {
         text: &str,
         by: Option<&By>,
     ) -> Result<SessionView, DeskError> {
+        self.held_model_refuses(id, by)?;
+        self.type_asked(id, text, by)
+    }
+
+    /// [`Self::type_prompt`] for what the person themself asked for, though
+    /// the words are Desk's: a login held for its model doesn't keep it out.
+    pub(super) fn type_asked(
+        &self,
+        id: Uuid,
+        text: &str,
+        by: Option<&By>,
+    ) -> Result<SessionView, DeskError> {
         let given = Given::new(text, Giver::of(by));
-        let view = self.type_in(id, text, by)?;
+        let view = self.type_through(id, text, by)?;
         // A marked one is kept with its mark.
         if crate::line::opening_mark(text).is_none() {
             self.gave(id, given);
@@ -5892,6 +5915,16 @@ impl Desk {
 
     /// [`Self::type_prompt`], who gave it kept by its caller.
     pub(super) fn type_in(
+        &self,
+        id: Uuid,
+        text: &str,
+        by: Option<&By>,
+    ) -> Result<SessionView, DeskError> {
+        self.held_model_refuses(id, by)?;
+        self.type_through(id, text, by)
+    }
+
+    fn type_through(
         &self,
         id: Uuid,
         text: &str,
@@ -6128,7 +6161,8 @@ impl Desk {
             Some(input) => format!("{} `{input}`", denied.name()),
             None => denied.name().to_string(),
         };
-        self.prompt(id, &given::allowed(&what), None)?;
+        // The person's click, in Desk's words.
+        self.type_asked(id, &given::allowed(&what), None)?;
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(

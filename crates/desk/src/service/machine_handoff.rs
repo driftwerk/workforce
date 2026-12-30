@@ -555,7 +555,7 @@ impl Desk {
             ),
         ));
         if !tools {
-            self.paste_brief(to, b.text.clone());
+            self.paste_brief(to, b.text.clone(), &by);
         }
         Ok(HandedOff {
             session: self.view(to)?,

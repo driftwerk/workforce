@@ -12,7 +12,7 @@ use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
 use super::identities::Raw;
 use super::{Desk, DeskError, State};
-use crate::crew::{By, Event, Kind, Party};
+use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
 use crate::model::SessionRecord;
@@ -148,6 +148,66 @@ impl Desk {
             .model_bars(now)
             .find(|h| runs.on(&h.model))
             .cloned()
+    }
+
+    /// Refuses words that aren't the person's own for session `id` while its
+    /// login is held for the model it runs on: they would start a turn that
+    /// may be charged. No one named is not the person.
+    pub(super) fn held_model_refuses(&self, id: Uuid, by: Option<&By>) -> Result<(), DeskError> {
+        let side = Self::side_of_session(&self.0.state.lock(), id);
+        self.held_refuses(id, side, by, RunsOn::on)
+    }
+
+    /// [`Self::held_model_refuses`], for session `id` started again with
+    /// words to go on: its start may bring back the model its record says.
+    pub(super) fn held_model_refuses_start(
+        &self,
+        id: Uuid,
+        by: Option<&By>,
+    ) -> Result<(), DeskError> {
+        let side = {
+            let st = self.0.state.lock();
+            // The login its record names, whatever it ran on before.
+            let login = st.records.get(&id).map(|r| r.account);
+            login.map(|login| Self::canonical(&st, login))
+        };
+        self.held_refuses(id, side, by, RunsOn::starts_on)
+    }
+
+    /// `side`: the login its turn would run on; none when that is nobody's.
+    fn held_refuses(
+        &self,
+        id: Uuid,
+        side: Option<Option<Uuid>>,
+        by: Option<&By>,
+        runs_on: fn(RunsOn, &str) -> bool,
+    ) -> Result<(), DeskError> {
+        let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
+        let Some(side) = side.filter(|_| !theirs) else {
+            return Ok(());
+        };
+        let hold = {
+            let st = self.0.state.lock();
+            let claude = st
+                .records
+                .get(&id)
+                .is_some_and(|r| r.engine == Engine::Claude);
+            let runs = Self::runs_on(&st, id);
+            let standing = Self::standing_of(&st, side);
+            let hold = standing
+                .model_bars(Utc::now())
+                .find(|h| claude && runs_on(runs, &h.model))
+                .cloned();
+            hold
+        };
+        match hold {
+            Some(hold) => Err(DeskError::Conflict(format!(
+                "{} Only the person's own messages go in until the hold ends, or they move it or \
+                 pick another model",
+                self.held_warning(side, hold)
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Whether session `id`, its own login held for the model it runs on, may

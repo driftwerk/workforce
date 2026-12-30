@@ -50,6 +50,13 @@ impl RunsOn {
         }
     }
 
+    /// Whether a start of it may well run on `family`, as far as is known: a
+    /// start goes by its record, else its conversation's last model.
+    pub fn starts_on(self, family: &str) -> bool {
+        matches!(self.asks, Asks::Family(asked) if asked == family)
+            || matches!(self.last, LastModel::On(last) if last == family)
+    }
+
     /// Whether it is known to run on a model other than `family`, started
     /// again too: neither its record, which a start goes by, nor its last
     /// reply says `family`, and what they do say leaves no doubt.
@@ -99,6 +106,21 @@ mod tests {
             let runs = RunsOn::new(record, last);
             assert_eq!(runs.on("fable"), fable, "{record:?} {last:?}");
             assert_eq!(runs.on_another("fable"), another, "{record:?} {last:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_may_run_on_what_its_record_or_its_last_reply_says() {
+        use LastModel::{On, Unsaid};
+        for (record, last, may) in [
+            (Some("fable"), On("opus"), true),
+            (Some("opus"), On("fable"), true),
+            (None, On("fable"), true),
+            (Some("opus"), On("opus"), false),
+            (None, Unsaid, false),
+        ] {
+            let runs = RunsOn::new(record, last);
+            assert_eq!(runs.starts_on("fable"), may, "{record:?} {last:?}");
         }
     }
 }

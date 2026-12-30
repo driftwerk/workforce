@@ -4519,6 +4519,64 @@ async fn the_persons_yes_to_a_held_model_ends_its_hold_until_it_is_refused_again
     .await;
 }
 
+/// Nothing but the person's own words starts a turn of a session that stays
+/// on a login held for its model: not Desk's, a boss's or an agent's, typed,
+/// on its line or with a restart. The person's yes ends that.
+#[tokio::test]
+async fn only_the_persons_words_go_into_a_session_on_a_login_held_for_its_model() {
+    use super::MayCost;
+    use crate::crew::Party;
+    use crate::line::{LineKind, LineMessage, Wait};
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [a, _, opus]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let boss = || By::manager("desk", "Desk", "It should go on.");
+        d.prompt(a, "carry on", Some(boss())).unwrap();
+        stops_on_fable(&d, a).await;
+        settled(&d).await;
+        let waits = |id, from| {
+            let view = d.view(id).unwrap();
+            let to = Party::session(&view);
+            let m = LineMessage::new(from, to, LineKind::Tell, "carry on".into(), 0);
+            d.line_gate(&view, &m)
+        };
+        for by in [None, Some(boss())] {
+            let refused = d.prompt(a, "carry on", by).unwrap_err().to_string();
+            assert!(
+                refused.starts_with("Work is held for Fable until ")
+                    && refused.contains(Desk::MAY_CHARGE),
+                "{refused}"
+            );
+        }
+        assert_eq!(waits(a, Party::desk()), Some(Wait::HeldModel));
+        assert_eq!(waits(a, boss().party), Some(Wait::HeldModel));
+        let go_on = Some("carry on".to_string());
+        let refused = d.restart(a, go_on, By::desk("it stopped")).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("held for Fable"), "{refused}");
+        assert!(d.view(a).unwrap().live, "refused before it was stopped");
+        // One on another model there goes on, as does the person.
+        d.prompt(opus, "carry on", Some(boss())).unwrap();
+        assert_ne!(waits(opus, Party::desk()), Some(Wait::HeldModel));
+        assert_eq!(waits(a, Party::you()), None);
+        d.prompt(a, "carry on", Some(By::you())).unwrap();
+
+        let yes = MayCost::PersonSaidYes;
+        d.switch_account_as(a, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_ne!(waits(a, Party::desk()), Some(Wait::HeldModel));
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

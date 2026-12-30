@@ -2285,8 +2285,8 @@ impl Desk {
     }
 
     /// Why `m` mustn't go into `view` now, whatever its engine could take:
-    /// a session Desk's breaker paused takes only the person's own
-    /// messages; one the person drives, none of its boss's; one whose turn
+    /// a session Desk's breaker paused, or on a login held for its model,
+    /// takes only the person's own messages; one the person drives, none of its boss's; one whose turn
     /// ended asking the person something, only theirs, a boss's that runs
     /// it, or a boss's answer ([`Send::Answer`]), which goes in as the
     /// answer. A dialog on its screen holds every message earlier, in
@@ -2297,6 +2297,11 @@ impl Desk {
         }
         if self.breaker_refuses_prompt(view.id, None).is_err() {
             return Some(Wait::Paused);
+        }
+        // Its login is held for the model it runs on: a turn there may be
+        // charged, which only the person says yes to.
+        if self.held_model_refuses(view.id, None).is_err() {
+            return Some(Wait::HeldModel);
         }
         // Still in a mode that doesn't ask, from a boss that may no longer
         // keep it there: nothing but the person's goes in until Desk has
