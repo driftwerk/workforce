@@ -704,7 +704,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             answered_in(),
             (
                 "kind",
-                json!({ "type": "string", "enum": REPORT_KINDS.iter().chain([&ROUNDUP]).collect::<Vec<_>>(), "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it. roundup: the roundup a notice asked you for, text its headline" }),
+                json!({ "type": "string", "enum": REPORT_KINDS.iter().chain([&ROUNDUP]).collect::<Vec<_>>(), "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it. roundup: the roundup a notice asked you for, text its headline alone: one short sentence, no markdown, links or lists" }),
             ),
             (
                 ROUNDUP,
