@@ -513,19 +513,19 @@ fn the_connectors_that_make_media_share_a_line_for_each_badge() {
         render_loadable_skills(&catalog, &ready)
             .unwrap()
             .lines()
-            .filter(|line| line.contains("Make media"))
+            .filter(|line| line.contains("fish_audio") || line.contains("seedream"))
             .map(str::to_string)
             .collect()
     };
     assert_eq!(
         lines(&[]),
-        ["- **elevenlabs, fish_audio, seedream**: Make media [not configured]"]
+        ["- **elevenlabs, fish_audio**: audio, **seedream**: images [not configured]"]
     );
     assert_eq!(
         lines(&["fish_audio"]),
         [
-            "- **fish_audio**: Make media [ready]",
-            "- **elevenlabs, seedream**: Make media [not configured]",
+            "- **fish_audio**: audio [ready]",
+            "- **elevenlabs**: audio, **seedream**: images [not configured]",
         ]
     );
 }
