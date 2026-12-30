@@ -15,7 +15,7 @@ A row in `media.video_jobs` (Postgres) is written before anything is sent. The k
 | `submitting` | Written down; the request is about to be sent or is on its way | An answer is saved, or its lease ends |
 | `submitted` | The provider's job id is saved | The provider says how it ended |
 | `made` | The video is saved as an artifact | Final |
-| `failed` | The provider refused it or says it failed, in its words, or its id or video address ran out | Final |
+| `failed` | The provider refused it or says it failed, in its words, its id or video address ran out, or the video can't be kept: too large, or no usable video | Final |
 | `unknown` | It may have been made and charged for; no job id | A late job id arrives (`submitted`); otherwise final |
 
 Telling the person is kept apart from the state, as `told_at`, for every final state. With `deliver: false` a made video is marked told without a message. A failure or an unknown outcome is still posted: where it was asked for, or, where nobody reads that (a scheduled run, a sub-agent), in the person's own Slack or Desk DM.
@@ -29,7 +29,7 @@ A hub with no database, or a turn with nowhere a person reads (a scheduled job o
 - **The request runs in a task of its own,** so stopping the turn doesn't lose the job id. If saving the id fails, or saving that the request was refused or never sent, the save is retried for half an hour, never the request. A refusal saved after the job became `unknown` corrects it, and the person is told. That save is held to the submission's own token, not the driver's lease, so an id that arrives after the job became `unknown` still brings it back.
 - **The driver acts as who asked:** the agent, person, conversation and account are kept on the row, and the key is read from the vault each time.
 - **Trouble while checking isn't a failed job.** A refused key, a missing task, a rate limit or a server error is retried with growing waits, and the person is told if it lasts. A step that runs out of time is trouble too, and counted. A finished video is fetched at once, as its address lasts 24 hours; one the provider won't hand over is asked for until those are over.
-- **Checking ends.** A job id lasts seven days. After that, or once a finished video's address has run out, the job is `failed`, and the message says the video may have been charged for.
+- **Checking ends.** A job id lasts seven days. After that the job is `failed`, and the message says the video may have been made and charged for. Once a finished video's address has run out, or when it can't be kept, the job is `failed` too, and the message says it was made and charged for. The row's `lost` says which of the two it is, so the person is told the same after a restart. Both are said in our own words, also where the reason is left out.
 
 The table joins the records moved and erased with a person (`identity_lifecycle`, `schema_guard`).
 
@@ -70,7 +70,7 @@ All against a fake provider that counts requests; the store ones on real Postgre
 | | A `submitting` row with an ended lease becomes `unknown` with no request sent. |
 | | The same request again is refused on a second instance, however it is asked for. |
 | | A turn stopped after the job was submitted leaves nothing else blocking or paid. |
-| Fails clearly | A failed job posts the provider's words and no file. A 401, 404 or 429 while checking doesn't fail the job. One past its seven days ends, and the person is told. |
+| Fails clearly | A failed job posts the provider's words and no file. A 401, 404 or 429 while checking doesn't fail the job. One past its seven days ends, and the person is told it may have been charged for. One made that can't be brought in is told of as made and charged for, with the reason left out too, and on a later try by another instance. |
 | Accounts and keys | Two accounts run side by side on their own keys. No key or video address is in a row, log, error or answer. |
 
 None of these reach the real provider. That needs a person's key and their yes to the cost.

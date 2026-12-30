@@ -32,7 +32,7 @@ use workforce_skills::adapters::seedance;
 use crate::agent_registry::AgentRegistry;
 use crate::desk_attachments::{into_desk_conversation, DeskConversation, StagedFile};
 use crate::desk_surface::{deliver_as, save_on_head, Delivery};
-use crate::media_jobs::Held;
+use crate::media_jobs::{Held, Lost};
 use crate::media_store::PgMediaStore;
 use crate::serve::AgentService;
 use crate::user_config::LayeredUserVault;
@@ -74,6 +74,8 @@ const TELL_TRIES: u32 = 100;
 pub enum News {
     Made(Made),
     Failed(String),
+    /// It has nothing to show, and was or may have been charged for.
+    Lost(Lost, String),
     Unknown(String),
     /// It can't be checked for now, and is tried on.
     Stuck(String),
@@ -90,6 +92,7 @@ impl News {
             News::Unknown(_) => 3,
             News::Stuck(_) => 4,
             News::Unposted => 5,
+            News::Lost(..) => 6,
         };
         Uuid::from_u128(job.as_u128() ^ n)
     }
@@ -111,6 +114,17 @@ impl News {
             ),
             News::Failed(why) => format!(
                 "Your video wasn't made, with {model} on account '{account}': {}",
+                line(why)
+            ),
+            News::Lost(Lost::Made, why) => format!(
+                "Your video was made with {model} on account '{account}', and charged for, but \
+                 couldn't be brought in: {}. Asking for it again is charged for again.",
+                line(why)
+            ),
+            News::Lost(Lost::Forgotten, why) => format!(
+                "Your video, asked of {model} on account '{account}', can't be followed any \
+                 longer: {}. It may have been made and charged for, so look at the provider's \
+                 console before asking for it again.",
                 line(why)
             ),
             News::Unknown(why) => format!(
@@ -225,7 +239,7 @@ pub async fn step(store: &PgMediaStore, around: &dyn Around, mut job: Held) -> R
             // Its request takes less than this long, so whoever sent it is
             // gone.
             let why = "the hub stopped before the provider answered";
-            if !store.ended(&job, why).await? {
+            if !store.ended(&job, why, None).await? {
                 return Ok(());
             }
             job.state = State::Unknown;
@@ -248,8 +262,8 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
         return Err(eyre!("a submitted job with no id at its provider"));
     };
     if age(job) > REMEMBERED {
-        let why = "the provider no longer knows it, and it may have been charged for";
-        return fail(store, job, why.to_string()).await;
+        let why = "the provider no longer knows it";
+        return fail(store, job, why.to_string(), Some(Lost::Forgotten)).await;
     }
     let watcher = match around.watcher(job) {
         Ok(watcher) => watcher,
@@ -261,7 +275,7 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
             store.later(job, pace(age(job)), None).await?;
             return Ok(false);
         }
-        Ok(Look::Ended(why)) => return fail(store, job, why).await,
+        Ok(Look::Ended(why)) => return fail(store, job, why, None).await,
         Err(e) => {
             let mut why = e.said();
             if watcher.key_print() != job.key_print {
@@ -289,12 +303,11 @@ async fn look(store: &PgMediaStore, around: &dyn Around, job: &mut Held) -> Resu
             return trouble(store, around, job, why).await;
         }
         Err(Unfetched::Gone(e)) => {
-            let why = format!("it was made and charged for, but its address ran out: {e:#}");
-            return fail(store, job, why).await;
+            let why = format!("its address ran out: {e:#}");
+            return fail(store, job, why, Some(Lost::Made)).await;
         }
         Err(Unfetched::Final(e)) => {
-            let why = format!("it was made and charged for, but can't be kept: {e:#}");
-            return fail(store, job, why).await;
+            return fail(store, job, format!("{e:#}"), Some(Lost::Made)).await;
         }
     };
     let made = match around.keep(job, media) {
@@ -313,10 +326,16 @@ fn is_past_fetching(at: DateTime<Utc>) -> bool {
     (Utc::now() - at).to_std().is_ok_and(|age| age > FETCHABLE)
 }
 
-async fn fail(store: &PgMediaStore, job: &mut Held, why: String) -> Result<bool> {
-    let held = store.ended(job, &why).await?;
+async fn fail(
+    store: &PgMediaStore,
+    job: &mut Held,
+    why: String,
+    lost: Option<Lost>,
+) -> Result<bool> {
+    let held = store.ended(job, &why, lost).await?;
     job.state = State::Failed;
     job.why = Some(why);
+    job.lost = lost;
     job.tries = 0;
     Ok(held)
 }
@@ -352,7 +371,10 @@ async fn tell(store: &PgMediaStore, around: &dyn Around, job: &Held) -> Result<(
         (State::Made, Some(_)) if job.tries >= UNPOSTED_AFTER => Some(News::Unposted),
         (State::Made, Some(made)) => Some(News::Made(made.clone())),
         (State::Unknown, _) => Some(News::Unknown(why())),
-        _ => Some(News::Failed(why())),
+        _ => Some(match job.lost {
+            Some(lost) => News::Lost(lost, why()),
+            None => News::Failed(why()),
+        }),
     };
     if let Some(news) = news {
         if let Err(e) = told_in_time(around, job, &news).await {
@@ -623,6 +645,9 @@ mod tests {
         _dir: tempfile::TempDir,
         kept: Mutex<Vec<usize>>,
         heard: Mutex<Vec<(Uuid, String)>>,
+        /// Whether they are told in a conversation of the agent's own, where
+        /// no reason is given.
+        kept_words: Mutex<bool>,
         /// The next times the person can't be told.
         deaf: Mutex<u32>,
         limits: Mutex<Limits>,
@@ -642,6 +667,7 @@ mod tests {
                 _dir: dir,
                 kept: Mutex::default(),
                 heard: Mutex::default(),
+                kept_words: Mutex::default(),
                 deaf: Mutex::default(),
                 limits: Mutex::new(Limits {
                     step: STEP,
@@ -687,7 +713,11 @@ mod tests {
         }
 
         async fn is_made(&self) {
-            let url = format!("{}/video", self.provider.uri());
+            self.is_made_at(&format!("{}/video", self.provider.uri()))
+                .await;
+        }
+
+        async fn is_made_at(&self, url: &str) {
             let task = json!({ "status": "succeeded", "content": { "video_url": url } });
             self.stands(task).await;
         }
@@ -735,7 +765,10 @@ mod tests {
                 *deaf -= 1;
                 return Err(eyre!("nobody can be told"));
             }
-            let said = (news.message(job.id), news.text(job, false));
+            let said = (
+                news.message(job.id),
+                news.text(job, *self.kept_words.lock()),
+            );
             self.heard.lock().push(said);
             Ok(())
         }
@@ -944,7 +977,85 @@ mod tests {
             fake.is_refused(403, 25).await;
             turn(&one, &fake).await;
             assert_eq!(standing(&one, job.id).await.state, State::Failed);
-            assert!(fake.heard()[1].contains("made and charged for"));
+            let heard = fake.heard();
+            assert!(
+                heard[1].contains("was made with") && heard[1].contains("address ran out"),
+                "{heard:?}"
+            );
+            assert!(!heard[1].contains("wasn't made"));
+        })
+        .await;
+    }
+
+    /// The address of a file that says it is over the limit.
+    async fn too_big() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-length: 300000000\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.read(&mut [0; 1]).await;
+            }
+        });
+        format!("http://{address}/video")
+    }
+
+    /// How a job that ends at the first look is told of in web chat, Desk and
+    /// the person's own DM, where the reason is left out. The first try to
+    /// tell them fails, and another instance does it.
+    async fn told_without_a_reason(one: &PgMediaStore, two: &PgMediaStore, fake: &Fake) -> String {
+        let job = begun(one, "p").await;
+        jobs::Jobs::accepted(one, job, "cgt-1").await.unwrap();
+        *fake.kept_words.lock() = true;
+        *fake.deaf.lock() = 1;
+        fake.heard.lock().clear();
+        turn(one, fake).await;
+        assert!(fake.heard().is_empty(), "nobody could be told");
+        assert_eq!(standing(one, job.id).await.state, State::Failed);
+        // Nothing more is asked of the provider: the row says how it ended.
+        fake.provider.reset().await;
+        turn(two, fake).await;
+        turn(two, fake).await;
+        let heard = fake.heard.lock().clone();
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(fake.provider.received_requests().await.unwrap().is_empty());
+        let status = standing(two, job.id).await.why.unwrap();
+        assert!(status.contains("charged for"), "{status}");
+        let said = heard[0].1.clone();
+        assert!(said.contains(&format!("ask me why, about job {}", job.id)));
+        said
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_made_and_not_brought_in_is_told_of_as_charged_for() {
+        stored(|one, two| async move {
+            let fake = Fake::new().await;
+            for (case, why) in [
+                ("too big", "limit"),
+                ("no video", "not video"),
+                ("run out", "answered"),
+            ] {
+                match case {
+                    "too big" => fake.is_made_at(&too_big().await).await,
+                    "no video" => {
+                        let url = format!("{}/page", fake.provider.uri());
+                        fake.is_made_at(&url).await;
+                        Mock::given(path("/page"))
+                            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+                            .mount(&fake.provider)
+                            .await;
+                    }
+                    _ => fake.is_refused(403, 25).await,
+                }
+                let said = told_without_a_reason(&one, &two, &fake).await;
+                assert!(said.contains("was made with"), "{case}: {said}");
+                assert!(said.contains("and charged for"), "{case}: {said}");
+                assert!(!said.contains("wasn't made"), "{case}: {said}");
+                assert!(!said.contains(why), "the reason, of {case}: {said}");
+            }
         })
         .await;
     }
@@ -1027,16 +1138,26 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_job_its_provider_forgot_ends() {
-        stored(|one, _| async move {
+        stored(|one, two| async move {
             let fake = Fake::new().await;
             let job = begun(&one, "p").await;
             jobs::Jobs::accepted(&one, job, "cgt-1").await.unwrap();
             pass(&one, 1).await;
             let mut held = one.due(5, LEASE).await.unwrap().remove(0);
             held.submitted_at = Some(Utc::now() - REMEMBERED - Duration::from_secs(60));
+            *fake.kept_words.lock() = true;
+            *fake.deaf.lock() = 1;
             step(&one, &fake, held).await.unwrap();
-            assert!(fake.heard()[0].contains("may have been charged for"));
             assert_eq!(standing(&one, job.id).await.state, State::Failed);
+            assert!(fake.heard().is_empty(), "nobody could be told");
+            turn(&two, &fake).await;
+            let heard = fake.heard();
+            assert!(
+                heard[0].contains("may have been made and charged for"),
+                "{heard:?}"
+            );
+            assert!(!heard[0].contains("no longer knows"), "the reason");
+            assert!(!heard[0].contains("wasn't made"));
         })
         .await;
     }
@@ -1187,7 +1308,7 @@ mod tests {
         stored(|one, _| async move {
             let dir = tempfile::tempdir().unwrap();
             let files: Arc<dyn ArtifactStore> =
-                Arc::new(FsArtifactStore::new(dir.path().join("files")).unwrap());
+                FsArtifactStore::new(dir.path().join("files")).unwrap();
             let service = crate::mcp_turn::testing::service().await;
             let slack = Arc::new(Slack(Mutex::default(), Mutex::new(1)));
             service.surface_registry.write().await.register(

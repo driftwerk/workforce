@@ -44,6 +44,45 @@ fn made(row: &Row) -> Result<Option<Made>> {
         .context("reading a job's file")
 }
 
+/// How a job ended with nothing to show, though it may have been charged for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// It was made, and can't be brought in.
+    Made,
+    /// Its provider no longer knows it.
+    Forgotten,
+}
+
+impl Lost {
+    const ALL: [Lost; 2] = [Lost::Made, Lost::Forgotten];
+
+    fn word(self) -> &'static str {
+        match self {
+            Lost::Made => "made",
+            Lost::Forgotten => "forgotten",
+        }
+    }
+
+    /// What is known of it, for the agent, before why.
+    fn said(self) -> &'static str {
+        match self {
+            Lost::Made => "it was made and charged for, but couldn't be brought in",
+            Lost::Forgotten => "it may have been made and charged for",
+        }
+    }
+}
+
+fn lost(row: &Row) -> Result<Option<Lost>> {
+    row.try_get::<_, Option<&str>>("lost")?
+        .map(|word| {
+            Lost::ALL
+                .into_iter()
+                .find(|l| l.word() == word)
+                .ok_or_else(|| eyre!("a job lost in no known way: {word}"))
+        })
+        .transpose()
+}
+
 /// A job this instance follows, until its lease ends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Held {
@@ -64,6 +103,8 @@ pub struct Held {
     pub provider_id: Option<String>,
     pub made: Option<Made>,
     pub why: Option<String>,
+    /// Set on a failed one that may have been charged for.
+    pub lost: Option<Lost>,
     /// How often in a row it couldn't be moved on.
     pub tries: u32,
     pub submitted_at: Option<DateTime<Utc>>,
@@ -93,6 +134,7 @@ impl Held {
             provider_id: row.try_get("provider_id")?,
             made: made(row)?,
             why: row.try_get("why")?,
+            lost: lost(row)?,
             tries: u32::try_from(tries).unwrap_or(0),
             submitted_at: row.try_get("submitted_at")?,
             warned: row
@@ -212,18 +254,23 @@ impl Jobs for PgMediaStore {
     async fn standing(&self, id: Uuid, person: &str, agent: &str) -> Result<Option<Standing>> {
         let conn = self.pool.get().await?;
         conn.query_opt(
-            "SELECT state, model, account, file, why FROM video_jobs \
+            "SELECT state, model, account, file, why, lost FROM video_jobs \
              WHERE id = $1 AND owner = $2 AND agent = $3",
             &[&id, &person, &agent],
         )
         .await?
         .map(|row| {
+            let why: Option<String> = row.try_get("why")?;
+            let why = match lost(&row)? {
+                Some(lost) => Some(format!("{}: {}", lost.said(), why.unwrap_or_default())),
+                None => why,
+            };
             Ok(Standing {
                 state: state(row.try_get("state")?)?,
                 model: row.try_get("model")?,
                 account: row.try_get("account")?,
                 made: made(&row)?,
-                why: row.try_get("why")?,
+                why,
             })
         })
         .transpose()
@@ -284,18 +331,19 @@ impl PgMediaStore {
         Ok(held == 1)
     }
 
-    /// `job` came to nothing, for `why`. One still `submitting` was never
+    /// `job` came to nothing, for `why`, and was `lost` if it may have been
+    /// charged for all the same. One still `submitting` was never
     /// answered, and so may have been made: it is `unknown`, and goes on
     /// holding its request back.
-    pub async fn ended(&self, job: &Held, why: &str) -> Result<bool> {
+    pub async fn ended(&self, job: &Held, why: &str, lost: Option<Lost>) -> Result<bool> {
         let conn = self.pool.get().await?;
         let held = conn
             .execute(
-                "UPDATE video_jobs SET why = $3, tries = 0, ended_at = now(), \
+                "UPDATE video_jobs SET why = $3, lost = $4, tries = 0, ended_at = now(), \
                  blocking = (state = 'submitting'), \
                  state = CASE state WHEN 'submitting' THEN 'unknown' ELSE 'failed' END \
                  WHERE id = $1 AND lease = $2 AND state IN ('submitting', 'submitted')",
-                &[&job.id, &job.lease, &why],
+                &[&job.id, &job.lease, &why, &lost.map(Lost::word)],
             )
             .await?;
         Ok(held == 1)
@@ -523,7 +571,7 @@ pub(crate) mod tests {
             pass(&one, 1).await;
             let lost = only(&two).await;
             assert_eq!(lost.state, State::Submitting);
-            assert!(two.ended(&lost, "the hub stopped").await.unwrap());
+            assert!(two.ended(&lost, "the hub stopped", None).await.unwrap());
             assert_eq!(standing(&one, sent.id).await.state, State::Unknown);
             assert!(is_held_back(&one, "p").await);
 
@@ -550,7 +598,7 @@ pub(crate) mod tests {
             let sent = begun(&one, "p").await;
             pass(&one, 1).await;
             let lost = only(&one).await;
-            assert!(one.ended(&lost, "the hub stopped").await.unwrap());
+            assert!(one.ended(&lost, "the hub stopped", None).await.unwrap());
             assert!(one.told(&lost).await.unwrap());
             one.unsent(sent, true, "not allowed", true).await.unwrap();
             pass(&one, 1).await;
@@ -573,11 +621,14 @@ pub(crate) mod tests {
             pass(&one, 1).await;
             let second = only(&two).await;
             assert!(!one.made(&first, &file()).await.unwrap());
-            assert!(!one.ended(&first, "gone").await.unwrap());
+            assert!(!one.ended(&first, "gone", None).await.unwrap());
             assert!(!one.later(&first, LEASE, None).await.unwrap());
 
             assert!(two.made(&second, &file()).await.unwrap());
-            assert!(!two.ended(&second, "gone").await.unwrap(), "it was made");
+            assert!(
+                !two.ended(&second, "gone", None).await.unwrap(),
+                "it was made"
+            );
             assert!(!one.told(&first).await.unwrap());
             let now = standing(&one, sent.id).await;
             assert_eq!((now.state, now.made), (State::Made, Some(file())));

@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS media.video_jobs (
     provider_id  TEXT,
     file         JSONB,
     why          TEXT,
+    -- Of a failed one that may have been charged for all the same: whether it
+    -- was made and couldn't be brought in, or its provider forgot it.
+    lost         TEXT
+        CHECK (lost IN ('made', 'forgotten')),
     -- The instance that follows it now, until then.
     lease        UUID,
     leased_until TIMESTAMPTZ,
