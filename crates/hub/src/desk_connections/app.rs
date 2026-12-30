@@ -899,7 +899,7 @@ impl App {
             false => String::new(),
         };
         let or = match settings {
-            true => format!(" To give {name} a new app, use Reconnect on that connection."),
+            true => format!(" To give {name} a new app, disconnect it, then add it again."),
             false => String::new(),
         };
         format!(

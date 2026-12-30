@@ -5804,7 +5804,7 @@ mod setups {
             .await
             .unwrap_err();
         assert!(
-            said.contains("To give \"Acme Inc.\" a new app, use Reconnect"),
+            said.contains("To give \"Acme Inc.\" a new app, disconnect it, then add it again."),
             "{said}"
         );
         let view = to_approve(&s, &caller("allan"), "Harbor", ACME_APP_2)
@@ -5812,7 +5812,7 @@ mod setups {
             .unwrap();
         let said = approves(&h, &view, "acme").await.unwrap_err();
         assert!(said.contains("connected already"), "{said}");
-        assert!(!said.contains("Reconnect"), "{said}");
+        assert!(!said.contains("disconnect it"), "{said}");
         assert_eq!(kept(&h), before);
     }
 
