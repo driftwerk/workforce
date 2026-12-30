@@ -3992,7 +3992,7 @@ pub(super) fn said_a_charge(said: &str) -> bool {
 /// Refuses a card whose words, as `said`, warn of a charge where Desk doesn't
 /// (`warned`): the person's yes to a card is read from that warning, so it is
 /// Desk's alone to give, whatever a goal or a name on the card says.
-fn only_desk_warns(warned: bool, said: &str) -> Result<(), String> {
+pub(super) fn only_desk_warns(warned: bool, said: &str) -> Result<(), String> {
     match !warned && said_a_charge(said) {
         true => Err(format!(
             "The card wasn't made: its words include \"{}\", which only Desk says, where it \

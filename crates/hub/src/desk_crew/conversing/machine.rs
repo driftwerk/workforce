@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use workforce_common::oversight::{Act, Level, TakeOn};
 use workforce_desk::crew::{self, Kind, Suggestion, SuggestionState};
 
+use super::super::actions::only_desk_warns;
 use super::super::served::{Ceiling, ServedStatus};
 use super::super::tools::Bound;
 use super::super::CrewHub;
@@ -122,6 +123,8 @@ impl CrewHub {
             || format!("{} on {machine}", on_machine(tool)),
             |c| c.said(),
         );
+        // What it does there is never one Desk warns of here.
+        only_desk_warns(false, &text)?;
         let card = Suggestion {
             id: crew::new_id(),
             at: crew::now(),
