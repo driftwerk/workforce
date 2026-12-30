@@ -6224,7 +6224,9 @@ pub(crate) async fn stream_admitted(
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
     let turn_claim = unhanded.handed();
-    let handle = tokio::spawn(crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
+    // When whoever waits for the turn cuts it off, for its calls to know.
+    let ends_at_for_task = workforce_agent::turn_journal::ends_at();
+    let turn_for_task = crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(
         voice_channel_for_task,
@@ -6710,7 +6712,11 @@ pub(crate) async fn stream_admitted(
     ),
     ),
     ),
-    )))))))));
+    ))))))));
+    let handle = tokio::spawn(workforce_agent::turn_journal::ends_by(
+        ends_at_for_task,
+        turn_for_task,
+    ));
 
     // Everything downstream reads the reply without voice directions; they
     // travel beside it.

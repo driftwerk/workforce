@@ -53,7 +53,9 @@ const ALLOWED_PREFIXES: &[&str] = &[
     SubscriptionKind::ChatGpt.vault_key(),
     "skills/cloudflare/",
     "skills/datadog/",
+    "skills/elevenlabs/",
     "skills/email/accounts/",
+    "skills/fish_audio/",
     "skills/freeagent/workspaces/",
     "skills/github/workspaces/",
     "skills/google/workspaces/",
@@ -64,6 +66,7 @@ const ALLOWED_PREFIXES: &[&str] = &[
     "skills/metabase/",
     "skills/notion/",
     "skills/postmark/",
+    "skills/seedream/",
     "skills/sendgrid/",
     "skills/slack/",
     // Speech (TTS): per-user provider API key + voice, e.g.

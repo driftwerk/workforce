@@ -474,7 +474,12 @@ pub struct CrewHub {
     /// whether that was said.
     unread_since: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     machine_read: Mutex<HashMap<String, std::time::Instant>>,
-    /// When each machine last answered a call, of any kind.
+    /// What the store holds of each relayed boss's home having said Act
+    /// fully is off ([`relayed_decide`]), once read or written; held while
+    /// either is done.
+    relayed_off_kept: tokio::sync::Mutex<HashMap<(String, String), relayed_decide::KeptOff>>,
+    /// When each machine last answered a call, of any kind, that wasn't
+    /// refused: Desk's native side refuses those it couldn't send.
     machine_reached: Mutex<HashMap<String, std::time::Instant>>,
     /// Each machine's plan reads that failed in a row.
     machine_down: Mutex<HashMap<String, u32>>,
@@ -957,6 +962,13 @@ impl workforce_desk::charge::FullJudge for FullJudge {
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
     }
+    fn held_back(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+    ) -> Option<workforce_desk::charge::HeldBack> {
+        self.0.upgrade()?.held_back(boss, session)
+    }
     // No crew (gone at shutdown, or between two): no opinion, so what the
     // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
@@ -1208,6 +1220,7 @@ impl CrewHub {
             machine_known: Mutex::default(),
             unread_since: Mutex::default(),
             machine_read: Mutex::default(),
+            relayed_off_kept: tokio::sync::Mutex::default(),
             machine_reached: Mutex::default(),
             machine_down: Mutex::default(),
             reuse_claims: Mutex::default(),
@@ -1261,6 +1274,7 @@ impl CrewHub {
         tokio::spawn(watcher::wake_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(decide::decide_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_decide::pump_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(relayed_decide::word_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_work::work_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(answer::answer_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(idle::idle_loop(Arc::clone(&crew), cancel.clone()));
