@@ -5700,6 +5700,7 @@ async fn a_yes_with_no_login_held_starts_nothing_and_keeps_nothing() {
         }
         assert_eq!(kept().as_deref(), Some("first"));
         let id = d.list()[0].id;
+        d.change(id, |r, _| r.state = SessionState::Idle);
         let board = d
             .create_board(crate::NewBoard {
                 name: "Web".into(),

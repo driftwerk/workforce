@@ -345,7 +345,8 @@ async fn no_other_device_of_the_persons_gives_their_yes_to_a_start() {
         let folder = dir.path().to_string_lossy().into_owned();
         let handoff = json!({"engine": "claude", "source": "keep", "goalOnly": true,
             "mayCost": true});
-        let here = json!({"engine": "claude", "goalOnly": true, "egressConfirmed": true,
+        // Of a session this computer knows nothing of: refused once let in.
+        let here = json!({"engine": "claude", "egressConfirmed": true,
             "folder": &folder, "goal": "Go on", "mayCost": true});
         let start = json!({"engine": "claude", "name": "web", "cwd": &folder,
             "goal": "Fix it", "mayCost": true});
@@ -409,15 +410,50 @@ async fn no_other_device_of_the_persons_gives_their_yes_to_a_start() {
                 !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
                 "{uri}: {status} {said}"
             );
+            assert!(
+                !said.to_string().contains("no longer held"),
+                "{uri}: {said}"
+            );
         }
         assert_eq!(
             d.list().len(),
             had + 4,
-            "all but the machine's, which isn't there"
+            "all but the machine's, which isn't known here"
         );
         d.hold_own_sign_in(fable_held());
         let (status, said) = sent(&app, &who.sign_in, "/api/desk/sessions", &start).await;
         assert_eq!(status, StatusCode::OK, "{said}");
+    })
+    .await;
+}
+
+/// A card that warned of a charge is a yes to that very card: accepted from
+/// the person's Desk once its login is no longer held, it goes ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_that_warned_goes_ahead_once_its_login_is_no_longer_held() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, d, _llm) = overseen(dir.path(), pool).await;
+        let who = bearers();
+        let app = served(&who.state, &d, &crew);
+        d.hold_own_sign_in(fable_held());
+        let folder = dir.path().to_string_lossy().into_owned();
+        let input = json!({"folder": &folder, "goal": "Fix the picker",
+            "reason": "It is next.", "new": true});
+        let warned = card(&boss, &d, "crew.start_session", input).await;
+        assert!(workforce_desk::crew::may_charge(&warned), "{}", warned.text);
+
+        d.hold_own_sign_in(ModelHold {
+            until: chrono::Utc::now() - chrono::Duration::minutes(1),
+            ..fable_held()
+        });
+        assert_eq!(d.start_may_charge(Engine::Claude, None, None), None);
+        let uri = format!("/api/desk/suggestions/{}/accept", warned.id);
+        let (status, said) = sent(&app, &who.desk, &uri, &Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(d.list().len(), 1, "started on their yes");
+        let kept = d.store().suggestion(&warned.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, SuggestionState::Done);
     })
     .await;
 }
