@@ -3707,6 +3707,9 @@ pub(crate) mod tests {
             let mut session = store.get_or_create("cli", "ada", "desk").unwrap();
             session.messages.push(user_msg("hello"));
             store.save(&session).unwrap();
+            store
+                .append_to_archive(&session.id, &session.messages[0])
+                .unwrap();
             let id: Uuid = session.id.parse().unwrap();
             let conn = pool.get().await.unwrap();
             conn.batch_execute(
