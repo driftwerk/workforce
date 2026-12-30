@@ -777,6 +777,12 @@ async fn a_models_published_default_named_is_the_same_request() {
             false,
         ),
         ("seedance-9", "resolution", json!("720p"), false),
+        (
+            "dreamina-seedance-2-6-270101",
+            "resolution",
+            json!("720p"),
+            false,
+        ),
     ] {
         let f = Fake::new().await;
         f.answers(ResponseTemplate::new(500), if same { 1 } else { 2 })

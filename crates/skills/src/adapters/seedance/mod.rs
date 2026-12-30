@@ -140,23 +140,22 @@ async fn plan(access: Access, input: Value) -> Result<Planned> {
     })
 }
 
-/// What ByteDance publishes that leaving a setting out means, by model
-/// (https://docs.byteplus.com/docs/en/modelark/create-video-generation-task-api.md),
-/// under the ids it gives them there: `dreamina-seedance-2-0-fast-260128`,
-/// `seedance-1-0-pro-250528`. Nothing for any other id.
+/// What ByteDance publishes that leaving a setting out means, by model id
+/// (https://docs.byteplus.com/docs/en/modelark/create-video-generation-task-api.md).
+/// Nothing for an id it doesn't publish: another date may mean others.
 fn usual(model: &str) -> Value {
-    let id = model.strip_prefix("dreamina-").unwrap_or(model);
-    let version = id
-        .strip_prefix("seedance-")
-        .and_then(|id| id.rsplit_once('-'))
-        .filter(|(_, date)| date.len() == 6 && date.bytes().all(|b| b.is_ascii_digit()))
-        .map(|(version, _)| version);
-    let body = match version {
-        Some("2-6" | "2-6-flash" | "2-5" | "2-5-flash" | "2-0" | "2-0-fast" | "2-0-mini") => {
+    let body = match model {
+        "dreamina-seedance-2-6-261215"
+        | "dreamina-seedance-2-6-flash-261215"
+        | "dreamina-seedance-2-5-260628"
+        | "dreamina-seedance-2-5-flash-261115"
+        | "dreamina-seedance-2-0-260128"
+        | "dreamina-seedance-2-0-fast-260128"
+        | "dreamina-seedance-2-0-mini-260615" => {
             json!({ "resolution": "720p", "generate_audio": true, "seed": -1 })
         }
         // No usual resolution is published for these, and no sound.
-        Some("1-0-pro" | "1-0-pro-fast") => json!({ "seed": -1 }),
+        "seedance-1-0-pro-250528" | "seedance-1-0-pro-fast-251015" => json!({ "seed": -1 }),
         _ => return Value::Null,
     };
     json!({ "body": body })
