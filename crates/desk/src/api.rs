@@ -275,7 +275,7 @@ const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to ex
 
 /// What a move by hand may cost, once whoever asks may ask it. The person's
 /// yes to extra usage (`said_yes`) is taken only from the hub's holder, by
-/// their own sign-in or the Desk paired with it. An app that says it can show
+/// their own sign-in or the Desk paired with it ([`yes_from`]). An app that says it can show
 /// the warning (`warns`) has it to show first. One that says neither is an
 /// older app, which moves sessions with the hub's own token: its move is
 /// made as it was before the warning, and no one else's is.
@@ -287,7 +287,7 @@ async fn may_cost(
     warns: bool,
 ) -> Result<MayCost, Response> {
     if said_yes {
-        holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await?;
+        persons_yes(&*s.auth, h, q).await?;
         return Ok(MayCost::PersonSaidYes);
     }
     guard(&*s.auth, h, q).await?;
@@ -1040,7 +1040,9 @@ async fn check_anyway(
     Query(q): Q,
     Json(b): Json<CheckAnywayBody>,
 ) -> Response {
-    holder_only!(s, h, q, ONLY_YOU_SPEND);
+    if let Err(r) = persons_yes(&*s.auth, &h, &q).await {
+        return r;
+    }
     let Some(account) = b.account else {
         return DeskError::Invalid("Say which login to check: `account`.".into()).into_response();
     };

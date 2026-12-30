@@ -318,8 +318,24 @@ async fn no_other_device_of_the_persons_gives_their_yes_to_a_start() {
             ),
         ];
         let had = d.list().len();
+        // The same of a move to another login, and of a read of one.
+        let none = uuid::Uuid::new_v4();
+        let moves = [
+            (
+                format!("/api/desk/sessions/{}/account", s.id),
+                json!({"account": none, "mayCost": true, "warnsOfCost": true}),
+            ),
+            (
+                "/api/desk/accounts/switch-all".to_string(),
+                json!({"from": null, "to": none, "mayCost": true}),
+            ),
+            (
+                "/api/desk/accounts/check".to_string(),
+                json!({"account": none, "mayCost": true}),
+            ),
+        ];
         for (kind, token) in &who.others {
-            for (uri, body) in &asked {
+            for (uri, body) in asked.iter().chain(&moves) {
                 let (status, said) = sent(&app, token, uri, body).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{kind} {uri}: {said}");
                 let why = said["error"].as_str().unwrap_or_default();
@@ -334,7 +350,7 @@ async fn no_other_device_of_the_persons_gives_their_yes_to_a_start() {
         assert_eq!(kept.state, SuggestionState::Open);
 
         // Their Desk is let in on each, and so is their own sign-in.
-        for (uri, body) in &asked {
+        for (uri, body) in asked.iter().chain(&moves) {
             d.hold_own_sign_in(fable_held());
             let (status, said) = sent(&app, &who.desk, uri, body).await;
             assert!(

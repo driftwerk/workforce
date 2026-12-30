@@ -9379,7 +9379,14 @@ async fn the_person_warned_moves_a_session_to_a_login_at_its_limit_and_it_stays_
         );
         // Nobody else's yes counts, the hub's own token included.
         let all = serde_json::json!({ "from": work, "to": extra, "mayCost": true });
-        for (who, refused) in [(&other, 403), (&app, 401)] {
+        let phone = crate::api::sessions_router(d.clone(), crate::testing::other_device());
+        let check = serde_json::json!({ "account": extra, "mayCost": true });
+        for (who, refused) in [(&other, 403), (&app, 401), (&phone, 403)] {
+            let checks = "/api/desk/accounts/check";
+            let (code, said) = api(who, "POST", checks, Some(check.clone())).await;
+            assert_eq!(code, refused, "{said}");
+            let why = said["error"].as_str().unwrap();
+            assert!(why.contains("go ahead from Desk on your computer"), "{why}");
             let (code, said) = api(who, "POST", &uri, Some(agreed.clone())).await;
             assert_eq!(code, refused, "{said}");
             let switch_all = "/api/desk/accounts/switch-all";
