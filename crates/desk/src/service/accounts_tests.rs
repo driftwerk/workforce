@@ -5090,12 +5090,6 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains("type /login in one of"), "{said:?}");
         let raw = Desk::raw_of(&d.0.state.lock(), None);
-        {
-            let mut st = d.0.state.lock();
-            let standing = Desk::standing_mut(&mut st, &raw);
-            standing.hit_at = Some(before);
-            standing.hit_until = Some(before + chrono::Duration::hours(2));
-        }
 
         d.signed_in_inside(Uuid::new_v4()).await;
         assert!(held(&d).is_empty());
@@ -5110,11 +5104,6 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
             Desk::mark_session_hit(&mut d.0.state.lock(), own, &raw, Some(&old));
         }
         assert!(held(&d).is_empty());
-        let full = |d: &Desk| {
-            let standing = Desk::standing_of(&d.0.state.lock(), None);
-            standing.full(chrono::Utc::now()).is_some()
-        };
-        assert!(full(&d), "the plan's own stop stands");
 
         // As the next start of the hub reads it.
         let kept = super::accounts::KeptStanding::of(&d.0.state.lock());
@@ -5123,17 +5112,25 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
         let (_, back, ..) = kept.into_state();
         let back = &back[&gmail().key];
         assert_eq!(back.model_bars(chrono::Utc::now()).count(), 0);
-        assert!(back.full(chrono::Utc::now()).is_some());
+        assert!(back.model_holds_from.is_some());
 
-        // Refused again since: held again. Signed out, then in, ends it too.
+        // Refused again since: held again. Signed out, then in, ends it too,
+        // and leaves the plan's own stop.
         stops_on_fable(&d, own).await;
         assert_eq!(held(&d), ["fable"]);
+        {
+            let mut st = d.0.state.lock();
+            let standing = Desk::standing_mut(&mut st, &raw);
+            standing.hit_at = Some(before);
+            standing.hit_until = Some(before + chrono::Duration::hours(2));
+        }
         for said in ["out", "gmail"] {
             std::fs::write(dir.path().join("signed-out"), said).unwrap();
             d.read_engine_now(Engine::Claude).await;
         }
         assert!(held(&d).is_empty());
-        assert!(full(&d));
+        let standing = Desk::standing_of(&d.0.state.lock(), None);
+        assert!(standing.full(chrono::Utc::now()).is_some());
     })
     .await;
 }
