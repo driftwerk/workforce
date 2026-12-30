@@ -4861,6 +4861,25 @@ async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() 
             .unwrap();
         click(a).await.unwrap();
         assert_eq!(allowed(a), 1);
+
+        // And where its model isn't known, so that no hold ends.
+        let held = || {
+            let now = chrono::Utc::now();
+            work_standing(&d, work).model_bars(now).count()
+        };
+        assert!(d.hub_model_held(work, held_for_fable()));
+        assert_eq!(held(), 1);
+        d.change(b, |r, _| r.model = None);
+        d.model_heard(b, LastModel::Changed);
+        d.0.state.lock().live.get_mut(&b).unwrap().allowed.clear();
+        asks(b);
+        assert!(click(b).await.is_err(), "before the yes");
+        d.switch_account_as(b, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!(held(), 1, "it stands for the others");
+        click(b).await.unwrap();
+        assert_eq!(allowed(b), 1);
     })
     .await;
 }
