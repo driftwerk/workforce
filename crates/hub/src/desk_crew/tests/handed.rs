@@ -3,10 +3,12 @@
 //! sync takes it, its boss holds it as their own words relayed by the agent,
 //! and the goal's stall is told back in the Slack thread it was asked in.
 
+use tokio::sync::broadcast::{self, error::TryRecvError};
 use uuid::Uuid;
 use workforce_common::channels::SurfaceKey;
 use workforce_common::settings::DeskKnowsSyncConfig;
 use workforce_desk::conversations::SpeakerKind;
+use workforce_desk::model::DeskEvent;
 
 use super::goal_checks::{checking, mantis};
 use super::goals::boss_on;
@@ -470,6 +472,19 @@ async fn said_on(pool: &workforce_postgres::PostgresPool, h: &Asked) -> Vec<Stri
         .collect()
 }
 
+/// How often `events` said that what the person is asked of agent `desk`
+/// handing their boss requests moved, since last read.
+fn asks_moved(events: &mut broadcast::Receiver<DeskEvent>) -> usize {
+    std::iter::from_fn(|| loop {
+        match events.try_recv() {
+            Err(TryRecvError::Lagged(_)) => {}
+            said => return said.ok(),
+        }
+    })
+    .filter(|e| matches!(e, DeskEvent::Setting { key } if key == "hand:local/desk"))
+    .count()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_then_passed_on_or_dropped(
 ) {
@@ -514,8 +529,10 @@ async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_
             link(&d, None).await;
             let first = asked("desk", WORDS, None);
             handed_through(&crew, &d, &knows, &owner(), &first).await;
+            let mut events = d.events();
             let second = asked("desk", "keep the docs green on track please", None);
             handed_through(&crew, &d, &knows, &owner(), &second).await;
+            assert!(asks_moved(&mut events) > 0, "the ask counts one more");
             assert_eq!(saying(&slack, "Your Desk asks you first, in its Needs you").len(), 2);
             let needs = hand_needs().await;
             assert_eq!(needs.len(), 1, "asked once");
@@ -661,7 +678,9 @@ async fn a_request_from_a_link_not_let_hand_is_held_and_asked_once_on_the_floor_
             d.store().handed_keep(&kept).await.unwrap();
             d.store().handed_hold(&kept, "desk").await.unwrap();
             assert!(hand_needs().await.is_empty(), "never asked of the person");
+            asks_moved(&mut events);
             crew.release_handed("local/desk").await.unwrap();
+            assert!(asks_moved(&mut events) > 0, "its going said");
             assert_eq!(said_on(&pool, &stale).await.len(), 1);
             assert_eq!(held().await, 0);
             sync_of(&crew, &d, &knows, &owner()).says().await;

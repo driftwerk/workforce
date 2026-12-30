@@ -397,6 +397,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 read_only: false,
             }),
+            permission: false,
             call: None,
             agent: None,
             cli_session: None,

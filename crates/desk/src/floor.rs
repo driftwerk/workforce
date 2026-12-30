@@ -244,6 +244,9 @@ pub struct Wait {
     /// The answers a question it asks offers, as its terminal lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    /// It asks to allow something, whatever answers it offers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission: bool,
 }
 
 impl Wait {
@@ -388,10 +391,11 @@ pub enum TurnOp {
         question: Option<ItemQuestion>,
     },
     /// The subject's open questions stop needing the person (a session
-    /// stopped).
+    /// stopped), or only the one its `turn` ended on.
     Settle {
         subject: SubjectKey,
         owner: Option<String>,
+        turn: Option<Uuid>,
         at: DateTime<Utc>,
     },
     /// The subjects were never the person's (sessions the hub ran
@@ -507,9 +511,11 @@ impl TurnOp {
 /// Whose questions an op settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// All of a subject's, or only the one this turn of its ended on.
     Subject {
         subject: SubjectKey,
         owner: Option<String>,
+        only: Option<Uuid>,
     },
     /// The subject and owner of this turn, other than the turn itself.
     EarlierThan(Uuid),
@@ -533,6 +539,7 @@ pub fn settles(op: &TurnOp) -> Option<Settling> {
             target: Target::Subject {
                 subject: turn.subject.key(),
                 owner: turn.owner.clone(),
+                only: None,
             },
             at: turn.started_at,
         }),
@@ -545,10 +552,16 @@ pub fn settles(op: &TurnOp) -> Option<Settling> {
             target: Target::EarlierThan(*turn),
             at: *at,
         }),
-        TurnOp::Settle { subject, owner, at } => Some(Settling {
+        TurnOp::Settle {
+            subject,
+            owner,
+            turn,
+            at,
+        } => Some(Settling {
             target: Target::Subject {
                 subject: subject.clone(),
                 owner: owner.clone(),
+                only: *turn,
             },
             at: *at,
         }),
@@ -561,19 +574,24 @@ pub fn settles(op: &TurnOp) -> Option<Settling> {
 pub fn apply(mut turns: Vec<Turn>, op: &TurnOp) -> Vec<Turn> {
     if let Some(s) = settles(op) {
         let whose = match &s.target {
-            Target::Subject { subject, owner } => Some((subject.clone(), owner.clone(), None)),
+            Target::Subject {
+                subject,
+                owner,
+                only,
+            } => Some((subject.clone(), owner.clone(), *only, None)),
             Target::EarlierThan(id) => turns
                 .iter()
                 .find(|t| t.id == *id)
-                .map(|t| (t.subject.key(), t.owner.clone(), Some(*id))),
+                .map(|t| (t.subject.key(), t.owner.clone(), None, Some(*id))),
         };
-        if let Some((subject, owner, except)) = whose {
+        if let Some((subject, owner, only, except)) = whose {
             turns
                 .iter_mut()
                 .filter(|t| {
                     t.asking()
                         && t.subject.key() == subject
                         && t.owner == owner
+                        && only.is_none_or(|id| t.id == id)
                         && Some(t.id) != except
                 })
                 .for_each(|t| t.settled_at = Some(s.at));
@@ -599,6 +617,7 @@ pub fn apply(mut turns: Vec<Turn>, op: &TurnOp) -> Vec<Turn> {
                         w.ask = wait.ask.clone();
                         w.answer = wait.answer.clone();
                         w.options = wait.options.clone();
+                        w.permission = wait.permission;
                     }
                     None => t.waits.push(wait.clone()),
                 }
@@ -744,6 +763,10 @@ pub struct Need {
     /// What a plan's need asks; none for any other need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanAsk>,
+    /// What it asks is told apart from what it asked before by
+    /// ([`Need::revised`]); empty from a hub that sets no need aside.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
 }
 
 impl Need {
@@ -773,6 +796,7 @@ impl Need {
             needs_face_id: false,
             request: None,
             plan: None,
+            revision: String::new(),
         }
     }
 }
@@ -799,6 +823,9 @@ pub struct WentAhead {
     pub chose: Option<String>,
     pub asked_at: DateTime<Utc>,
     pub went_ahead_at: DateTime<Utc>,
+    /// What it asked, as [`Need::revision`] says it. Never on the wire.
+    #[serde(skip)]
+    pub revision: String,
 }
 
 /// A turn running, or one that finished.
@@ -892,6 +919,10 @@ pub struct More {
 pub struct FloorView {
     pub as_of: DateTime<Utc>,
     pub needs: Vec<Need>,
+    /// What the person set aside as not needed in the last day and still
+    /// waits, in none of the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_aside: Vec<Need>,
     /// Questions their sessions went ahead without: they no longer need
     /// the person, who may still look at them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1036,6 +1067,14 @@ pub fn backed(turns: Vec<Turn>, asks: &HashMap<Uuid, HashSet<String>>) -> Vec<Tu
         .collect()
 }
 
+/// What the need of a question a turn ended on is called, before that turn.
+const QUESTION_KEY: &str = "question:";
+
+/// The turn that ended on the question `need` names, when it names one.
+pub fn asked_turn(need: &str) -> Option<Uuid> {
+    need.strip_prefix(QUESTION_KEY)?.parse().ok()
+}
+
 /// What still needs the person, longest waiting first: every open wait of
 /// an open turn, and every question not yet settled.
 pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
@@ -1048,6 +1087,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
                 ..Need::new(
                     format!("wait:{}:{}", t.id, w.key),
                     match (&w.answer, &w.options) {
+                        _ if w.permission => NeedKind::Approval,
                         (Answer::Reply, _) | (_, Some(_)) => NeedKind::Question,
                         (Answer::Decide { .. } | Answer::Terminal, None) => NeedKind::Approval,
                     },
@@ -1064,7 +1104,7 @@ pub fn open_needs(turns: &[Turn]) -> Vec<Need> {
         Some(Need {
             options: q.options.clone(),
             ..Need::new(
-                format!("question:{}", t.id),
+                format!("{QUESTION_KEY}{}", t.id),
                 NeedKind::Question,
                 t.subject.who(&t.name),
                 q.text.clone(),
@@ -1304,6 +1344,7 @@ pub fn view(
     FloorView {
         as_of: now,
         needs,
+        set_aside: Vec::new(),
         went_ahead: Vec::new(),
         working,
         done: done.into_iter().take(DONE_CAP).collect(),
@@ -1330,7 +1371,7 @@ pub fn stamp(
         let boss = group.as_deref().and_then(&boss_of);
         (group, boss)
     };
-    for n in &mut view.needs {
+    for n in view.needs.iter_mut().chain(&mut view.set_aside) {
         let planned = match &n.answer {
             Answer::Decide {
                 at: DecideRef::Plan { .. },
@@ -1512,6 +1553,7 @@ mod tests {
             ask: "Run cargo test?".into(),
             answer,
             options: None,
+            permission: false,
         }
     }
 
@@ -1665,6 +1707,8 @@ mod tests {
                 (format!("wait:{}:in", asking.id), NeedKind::Question),
             ]
         );
+        assert_eq!(asked_turn(&needs[0].id), Some(asked.id));
+        assert_eq!(asked_turn(&needs[1].id), None);
         assert_eq!(needs[0].ask, "Ship it?");
         assert_eq!(needs[0].since, at("2026-10-29T08:30:00Z"));
         assert_eq!(needs, open_needs(&turns), "ids are stable");
@@ -1936,15 +1980,19 @@ mod tests {
         assert_eq!(log[0].settled_at, Some(at("2026-10-29T09:10:00Z")));
         assert!(log[1].asking());
         assert_eq!(open_needs(&log).len(), 1);
-        let cleared = apply(
-            log,
-            &TurnOp::Settle {
+        let settled = |log: &[Turn], turn| {
+            let settle = TurnOp::Settle {
                 subject: SubjectKey::agent("scout"),
                 owner: Some("u1".into()),
+                turn,
                 at: at("2026-10-29T10:00:00Z"),
-            },
-        );
-        assert!(open_needs(&cleared).is_empty());
+            };
+            apply(log.to_vec(), &settle)
+        };
+        let (earlier, newer) = (log[0].id, log[1].id);
+        assert_eq!(open_needs(&settled(&log, Some(earlier))).len(), 1);
+        assert!(open_needs(&settled(&log, Some(newer))).is_empty());
+        assert!(open_needs(&settled(&log, None)).is_empty());
     }
 
     #[test]
@@ -1983,6 +2031,8 @@ mod tests {
                 turn: id,
                 wait: Wait {
                     answer: Answer::Terminal,
+                    options: Some(vec!["Allow".into(), "Cancel".into()]),
+                    permission: true,
                     ..w.clone()
                 },
             },
@@ -1991,6 +2041,7 @@ mod tests {
         .fold(vec![t], apply);
         assert_eq!(log[0].waits.len(), 1);
         assert_eq!(log[0].waits[0].answer, Answer::Terminal);
+        assert_eq!(open_needs(&log)[0].kind, NeedKind::Approval);
         let log = [
             TurnOp::Unwait {
                 turn: id,
