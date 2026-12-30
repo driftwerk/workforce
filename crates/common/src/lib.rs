@@ -31,6 +31,7 @@ pub mod marks;
 pub mod metabase_schema;
 #[cfg(feature = "postgres")]
 pub mod metabase_schema_postgres;
+pub mod model_limit;
 pub mod open_files;
 pub mod pagination;
 pub mod permissions;

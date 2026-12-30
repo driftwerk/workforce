@@ -278,7 +278,7 @@ const ACCOUNT_REFUSAL_OPENINGS: &[&str] = &[
 /// A line as Claude Code's notice starts it, lower-cased: trimmed, past any
 /// blockquote marker or ellipsis a caller quoted it behind, and past the
 /// generic "API Error:" prefix.
-fn notice_line(line: &str) -> &str {
+pub(crate) fn notice_line(line: &str) -> &str {
     let line = line
         .trim()
         .trim_start_matches('…')
