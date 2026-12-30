@@ -347,7 +347,7 @@ impl Desk {
 
     /// Whether Desk's window is in front of the person at `now`, as the app
     /// last said within [`crate::away::PRESENCE_FRESH`].
-    fn attended_now(st: &State, now: DateTime<Utc>) -> bool {
+    pub(super) fn attended_now(st: &State, now: DateTime<Utc>) -> bool {
         let fresh = crate::away::of_minutes(crate::away::PRESENCE_FRESH);
         st.attended_at.is_some_and(|at| now - at <= fresh)
     }

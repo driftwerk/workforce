@@ -4246,6 +4246,131 @@ async fn an_older_apps_move_onto_a_login_held_for_the_sessions_model_is_refused(
     .await;
 }
 
+/// Session `id`'s turn ends on its login's limit for Fable.
+async fn stops_on_fable(d: &Desk, id: Uuid) {
+    d.change(id, |r, _| r.state = SessionState::Working);
+    let said = "You've hit your Fable limit · resets Tue 4am";
+    let stop = crate::claude::Hook::StopFailure {
+        transcript: None,
+        reply: Some(said.into()),
+        failure: crate::limit::of_stop_failure("rate_limit", Some(said)),
+        background: None,
+    };
+    d.apply_hook(id, stop, None).await;
+}
+
+/// Waits until Desk has nothing more to do for its logins' needs.
+async fn settled(d: &Desk) {
+    d.accounts_moved().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(d.0.failing_over.lock().await);
+}
+
+/// Two logins with room, and three sessions on the first: two on Fable, one
+/// on Opus. The second's extra usage as `extra` says, read `ago`.
+async fn three_on_work(
+    d: &Desk,
+    dir: &Path,
+    extra: workforce_common::model_limit::ExtraUsage,
+    ago: chrono::Duration,
+) -> (Uuid, Uuid, [Uuid; 3]) {
+    let work = paste(d, "Work", GOOD, true).await;
+    let next = paste(d, "Next", USAGE, false).await;
+    let [a, b] = two_idle(d, dir).await;
+    let [opus, spare] = two_idle(d, dir).await;
+    d.stop(spare, None).unwrap();
+    for (id, model) in [(a, "fable"), (b, "claude-fable-5-2"), (opus, "opus")] {
+        d.change(id, |r, _| r.model = Some(model.into()));
+    }
+    work_standing_mut(d, next, |s| {
+        s.signed_in_at = None;
+        s.read_extra_usage(extra, chrono::Utc::now() - ago);
+    });
+    (work, next, [a, b, opus])
+}
+
+/// A stop on one model moves that session, and the others known to run the
+/// model there, only to a login lately read with extra usage off.
+#[tokio::test]
+async fn a_stop_on_one_model_moves_its_sessions_only_where_extra_usage_is_off() {
+    use workforce_common::model_limit::ExtraUsage as E;
+    let mins = chrono::Duration::minutes;
+    for (extra, ago, moves) in [
+        (E::Off, mins(1), true),
+        (E::On, mins(1), false),
+        (E::Unknown, mins(1), false),
+        (E::Off, mins(20), false),
+    ] {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, _) = reading_desk(
+                pool,
+                key_options(dir.path(), Arc::new(MemoryKeys::default())),
+            )
+            .await;
+            let (work, next, [a, b, opus]) = three_on_work(&d, dir.path(), extra, ago).await;
+            let before = probes_on(dir.path(), USAGE);
+            stops_on_fable(&d, a).await;
+            if moves {
+                for id in [a, b] {
+                    until(|| (login_of(&d, id) == Some(next)).then_some(())).await;
+                }
+            }
+            settled(&d).await;
+            let on = match moves {
+                true => next,
+                false => work,
+            };
+            for id in [a, b] {
+                assert_eq!(login_of(&d, id), Some(on), "{extra:?} {ago}");
+            }
+            assert_eq!(login_of(&d, opus), Some(work), "on another model");
+            assert_eq!(work_standing(&d, work).full(chrono::Utc::now()), None);
+            // With nobody at the Mac, no login was called for it.
+            assert_eq!(probes_on(dir.path(), USAGE), before);
+            if !moves {
+                // Nor is it a boss's to move there, but the person may.
+                let boss = By::manager("desk", "Desk", "");
+                let refused = d.switch_account(a, Some(next), Some(boss)).await;
+                assert!(matches!(refused, Err(DeskError::AtLimit(_))), "{refused:?}");
+                d.switch_account(a, Some(next), Some(By::you()))
+                    .await
+                    .unwrap();
+                assert_eq!(login_of(&d, a), Some(next));
+            }
+        })
+        .await;
+    }
+}
+
+/// A move for a model that waited for its turn goes by what is known as it
+/// lands, not as it was made.
+#[tokio::test]
+async fn a_move_for_a_model_stays_when_extra_usage_is_on_as_it_lands() {
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, next, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::Off, ago).await;
+        d.change(b, |r, _| r.state = SessionState::Working);
+        stops_on_fable(&d, a).await;
+        until(|| (login_of(&d, a) == Some(next)).then_some(())).await;
+        until(|| d.view(b).unwrap().switching_to.map(|_| ())).await;
+        d.hub_reported(next, &[], Some(ExtraUsage::On), chrono::Utc::now());
+        d.change(b, |r, _| r.state = SessionState::Idle);
+        let _ = d.drive_switch(b, None).await;
+        until(|| d.0.state.lock().switches.is_empty().then_some(())).await;
+        settled(&d).await;
+        assert_eq!(login_of(&d, b), Some(work));
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

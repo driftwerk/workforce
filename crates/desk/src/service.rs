@@ -136,6 +136,7 @@ mod memory_line;
 #[cfg(test)]
 mod memory_line_tests;
 mod memory_recall;
+mod model_moves;
 #[cfg(test)]
 mod model_tests;
 mod modes;
@@ -1067,6 +1068,9 @@ struct State {
     /// Waiting switches the person asked for by hand from an app that can't
     /// warn them, to a login at its limit where a check served: to which.
     older_moves: HashMap<Uuid, Option<Uuid>>,
+    /// When each login was last asked whether its extra usage is off, for a
+    /// move there ([`model_moves`]).
+    extra_asked: HashMap<Option<Uuid>, DateTime<Utc>>,
     /// Sessions of a removed account whose person was told that they wait
     /// for a login with room.
     waiting_told: HashSet<Uuid>,

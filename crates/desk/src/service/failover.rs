@@ -39,7 +39,7 @@ const KEPT_AT_LIMIT_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(5);
 /// The longest a probe may take.
 pub(super) const PROBE_WAIT: Duration = Duration::from_secs(90);
 /// The most moves one look at the needs makes: each login is tried once.
-const MOVES_AT_MOST: usize = 8;
+pub(super) const MOVES_AT_MOST: usize = 8;
 /// Where what the person was last told of no login having room is kept,
 /// so it is said once until it changes, a restart too.
 pub(super) const NO_ROOM_TOLD: &str = "accounts.noRoomTold";
@@ -245,6 +245,9 @@ pub(super) enum Bar {
     Plan(accounts::Full),
     /// It is held for a model the session may run on.
     Model(ModelHold),
+    /// The session's own login is held for its model, and here a turn may be
+    /// charged: only the person moves it ([`accounts::Standing::by_itself`]).
+    MayCharge,
 }
 
 impl Bar {
@@ -253,6 +256,7 @@ impl Bar {
         match self {
             Self::Plan(full) => format!("at its {}", full.window_name()),
             Self::Model(hold) => format!("held for {}", family_name(&hold.model)),
+            Self::MayCharge => "not known to have extra usage off".into(),
         }
     }
 
@@ -261,6 +265,7 @@ impl Bar {
         match self {
             Self::Plan(full) => full.until,
             Self::Model(hold) => hold.said.then_some(hold.until),
+            Self::MayCharge => None,
         }
     }
 }
@@ -544,7 +549,8 @@ impl Desk {
     }
 
     /// The sessions of `engine` on `from` a move to `to` would take:
-    /// [`Self::moving_off`], less those `to` is held from.
+    /// [`Self::moving_off`], less those `to` is held from and those only the
+    /// person moves there.
     pub(super) fn moving_to(
         st: &super::State,
         engine: Engine,
@@ -552,7 +558,9 @@ impl Desk {
         to: Option<Uuid>,
     ) -> Vec<Uuid> {
         let mut moving = Self::moving_off(st, engine, from);
-        moving.retain(|id| Self::held_from(st, *id, engine, to).is_none());
+        moving.retain(|id| {
+            Self::held_from(st, *id, engine, to).is_none() && !Self::persons_to_move(st, *id, to)
+        });
         moving
     }
 
@@ -626,6 +634,13 @@ impl Desk {
             .filter(|_| !past_limit)
             .map(Bar::Plan)
             .or_else(|| Self::held_from(st, id, engine, to).map(Bar::Model))
+            .or_else(|| {
+                let theirs = st
+                    .switch_by
+                    .get(&id)
+                    .is_some_and(|by| by.party.kind == PartyKind::You);
+                (!theirs && Self::persons_to_move(st, id, to)).then_some(Bar::MayCharge)
+            })
     }
 
     /// Another Claude login for session `id`, whose own was removed, when the
@@ -1018,8 +1033,9 @@ impl Desk {
         Ok(said)
     }
 
-    /// [`Self::fail_over`] on its own task, one run at a time: one asked
-    /// for while another runs makes that one run once more.
+    /// [`Self::fail_over`], where the person lets Desk move sessions, then
+    /// [`Self::leave_held_models`], on their own task, one run at a time: one
+    /// asked for while another runs makes that one run once more.
     pub(super) fn fail_over_soon(&self) {
         use std::sync::atomic::Ordering;
         let desk = self.clone();
@@ -1037,12 +1053,12 @@ impl Desk {
                         }
                     }
                 };
-                // Turned off meanwhile: nothing more moves.
-                if !desk.auto_switch() {
-                    return;
-                }
                 desk.0.fail_over_again.store(false, Ordering::SeqCst);
-                desk.fail_over().await;
+                // Turned off, nothing moves by itself.
+                if desk.auto_switch() {
+                    desk.fail_over().await;
+                }
+                desk.leave_held_models().await;
                 drop(one);
                 if !desk.0.fail_over_again.swap(false, Ordering::SeqCst) {
                     return;
@@ -1509,7 +1525,7 @@ impl Desk {
 
 /// Sessions' names for one line: one that two share is told apart by the
 /// start of its id, in brackets.
-fn told_apart(labels: &[(Uuid, String)]) -> Vec<String> {
+pub(super) fn told_apart(labels: &[(Uuid, String)]) -> Vec<String> {
     labels
         .iter()
         .map(
@@ -1566,7 +1582,7 @@ pub(super) fn when(t: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
 }
 
 /// "A", "A and B", "A, B and C".
-fn and_list(names: &[String]) -> String {
+pub(super) fn and_list(names: &[String]) -> String {
     match names {
         [] => "its sessions".into(),
         [one] => one.clone(),

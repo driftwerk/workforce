@@ -1,0 +1,248 @@
+//! Sessions whose model their login is held for: what becomes of them. Desk
+//! moves one by itself only onto a login where a turn can't be charged
+//! ([`accounts::Standing::by_itself`]); else the person decides. It never
+//! changes a session's model.
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
+
+use super::failover::{and_list, told_apart, when, Probing, MOVES_AT_MOST};
+use super::{Desk, State};
+use crate::crew::{By, Event, Kind, Party};
+use crate::engine::Engine;
+use crate::engine_accounts::{self as accounts, ByItself};
+
+/// The sessions that run on a model their login is held for.
+struct Stuck {
+    from: Option<Uuid>,
+    hold: ModelHold,
+    sessions: Vec<Uuid>,
+}
+
+/// What Desk does next for them.
+enum Leave {
+    Move {
+        stuck: Stuck,
+        to: Option<Uuid>,
+    },
+    /// Whether extra usage is off there was read too long ago to go by.
+    Check(Option<Uuid>),
+}
+
+impl Desk {
+    /// The hold on the login session `id` runs on for the model it runs on.
+    fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
+        let runs = Self::runs_on(st, id);
+        Self::standing_of(st, Self::side_of_session(st, id)?)
+            .model_bars(now)
+            .find(|h| runs.on(&h.model))
+            .cloned()
+    }
+
+    /// Whether session `id`, its own login held for the model it runs on, may
+    /// go to `to` only if the person says so: a turn there may be charged.
+    pub(super) fn persons_to_move(st: &State, id: Uuid, to: Option<Uuid>) -> bool {
+        let now = Utc::now();
+        Self::held_there(st, id, now).is_some_and(|hold| {
+            let there = Self::standing_of(st, Self::canonical(st, to));
+            there.by_itself(&hold.model, now) != ByItself::Moves
+        })
+    }
+
+    /// Every session on a model its login is held for that a move would take,
+    /// by login and model, where any of them is running.
+    fn stuck_on_models(st: &State, now: DateTime<Utc>) -> Vec<Stuck> {
+        let mut stuck = Vec::new();
+        for (from, standing) in Self::effective_standing(st) {
+            for hold in standing.model_bars(now) {
+                let mut sessions = Self::moving_off(st, Engine::Claude, from);
+                sessions.retain(|id| Self::runs_on(st, *id).on(&hold.model));
+                if sessions.iter().any(|id| st.live.contains_key(id)) {
+                    stuck.push(Stuck {
+                        from,
+                        hold: hold.clone(),
+                        sessions,
+                    });
+                }
+            }
+        }
+        stuck
+    }
+
+    /// The logins with room for what `stuck` runs on, and whether Desk may
+    /// move there by itself: the accounts, then the CLI's own sign-in, where
+    /// it is on a plan (`own`) and known to be none of them.
+    fn ways_on(
+        st: &State,
+        stuck: &Stuck,
+        own: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<(Option<Uuid>, ByItself)> {
+        let by_itself = |to| Self::standing_of(st, to).by_itself(&stuck.hold.model, now);
+        let own = own
+            && stuck.from.is_some()
+            && Self::own_is_none(st)
+            && !Self::unchecked_now(st, None)
+            && by_itself(None) != ByItself::No;
+        Self::logins_with_room(st, stuck.from, |to| by_itself(to) != ByItself::No)
+            .into_iter()
+            .map(Some)
+            .chain(own.then_some(None))
+            .map(|to| (to, by_itself(to)))
+            .collect()
+    }
+
+    /// Moves the sessions whose login is held for their model, where Desk may
+    /// by itself. A login whose reading is too old to go by is checked first,
+    /// at most once in as long as a reading stands, and only while Desk is in
+    /// front of the person.
+    pub(super) async fn leave_held_models(&self) {
+        let mut tried = Vec::new();
+        for _ in 0..MOVES_AT_MOST {
+            if !self.auto_switch() {
+                break;
+            }
+            match self.next_leave(&tried) {
+                Some(Leave::Move { stuck, to }) => {
+                    tried.push((stuck.from, stuck.hold.model.clone(), to));
+                    self.move_for_model(stuck, to).await;
+                }
+                Some(Leave::Check(login)) => {
+                    if let Err(e) = self.read_claude(login, Probing::Move).await {
+                        tracing::warn!(?login, error = %e, "couldn't check whether a login's extra usage is off");
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn next_leave(&self, tried: &[(Option<Uuid>, String, Option<Uuid>)]) -> Option<Leave> {
+        let now = Utc::now();
+        let own = self.sign_ins().of(Engine::Claude).on_plan();
+        let mut st = self.0.state.lock();
+        let used = Self::plans_used(&Self::effective_standing(&st), now);
+        let mut check = None;
+        for stuck in Self::stuck_on_models(&st, now) {
+            // While whose the CLI's own sign-in is isn't known, nothing is
+            // moved off it.
+            if stuck.from.is_none() && !Self::own_is_none(&st) {
+                continue;
+            }
+            let ways = Self::ways_on(&st, &stuck, own, now);
+            let open: Vec<Option<Uuid>> = ways
+                .iter()
+                .filter(|(to, by_itself)| {
+                    *by_itself == ByItself::Moves
+                        && !tried.iter().any(|(from, model, tried)| {
+                            *from == stuck.from && *model == stuck.hold.model && tried == to
+                        })
+                })
+                .map(|(to, _)| *to)
+                .collect();
+            if let Some(to) = accounts::with_headroom(&open, &used) {
+                return Some(Leave::Move { stuck, to });
+            }
+            check = check.or_else(|| {
+                ways.iter()
+                    .map(|(to, _)| *to)
+                    .find(|to| Self::extra_usage_due(&st, *to, now))
+            });
+        }
+        let login = check?;
+        st.extra_asked.insert(login, now);
+        Some(Leave::Check(login))
+    }
+
+    /// Whether login `to` is to be asked again whether its extra usage is
+    /// off, before a move there.
+    fn extra_usage_due(st: &State, to: Option<Uuid>, now: DateTime<Utc>) -> bool {
+        let lately =
+            |at: DateTime<Utc>| at <= now && now - at <= workforce_common::usage::READ_EVERY;
+        let standing = Self::standing_of(st, to);
+        Self::attended_now(st, now)
+            && standing.extra_usage(now) == ExtraUsage::Unknown
+            && !standing.extra_usage.is_some_and(|read| lately(read.at))
+            && !st.extra_asked.get(&to).is_some_and(|at| lately(*at))
+            && Self::untaught(st, to).is_empty()
+    }
+
+    /// Moves `stuck` to `to`: idle ones now, working ones once their turn
+    /// ends, when the rule is asked again ([`Self::bars_landing`]).
+    async fn move_for_model(&self, stuck: Stuck, to: Option<Uuid>) {
+        let tz = self.timezone();
+        let model = family_name(&stuck.hold.model);
+        let until = match stuck.hold.said {
+            true => format!(" until {}", when(stuck.hold.until, tz)),
+            false => String::new(),
+        };
+        let (from_name, to_name) = {
+            let st = self.0.state.lock();
+            (
+                Self::login_called(&st, stuck.from),
+                Self::login_called(&st, to),
+            )
+        };
+        let because = format!("{from_name} is at its limit for {model}{until}");
+        let note = format!(
+            "Desk moved this session from {from_name} to {to_name} at {}, because {because}. \
+             The conversation is the same; it runs on {to_name} from here.",
+            when(Utc::now(), tz)
+        );
+        let by = By::desk(&format!(
+            "{because}, so Desk moved its {model} sessions to {to_name}"
+        ));
+        let mut moved = Vec::new();
+        for id in stuck.sessions {
+            {
+                let mut st = self.0.state.lock();
+                // Asked of each as its turn comes: the person may have moved
+                // it, or a report changed what is known, meanwhile.
+                let goes = Self::moving_off(&st, Engine::Claude, stuck.from).contains(&id)
+                    && !Self::persons_to_move(&st, id, to)
+                    && Self::held_from(&st, id, Engine::Claude, to).is_none();
+                if !goes {
+                    continue;
+                }
+                st.older_moves.remove(&id);
+                st.waiting_told.remove(&id);
+                st.switches.insert(id, to);
+                st.switch_by.insert(id, by.clone());
+                st.switch_notes.insert(id, (to, note.clone()));
+            }
+            match self.drive_switch(id, Some(by.clone())).await {
+                Ok(_) => moved.push(id),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "couldn't move a session off a login held for its model");
+                }
+            }
+        }
+        tracing::info!(from = %from_name, to = %to_name, %model, moved = moved.len(), "sessions moved off a login held for their model");
+        if moved.is_empty() {
+            return;
+        }
+        let text = format!(
+            "{because}; I moved {} to {to_name}.",
+            and_list(&self.labels(&moved))
+        );
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "from": { "id": stuck.from, "name": from_name },
+                "to": { "id": to, "name": to_name },
+                "sessions": moved,
+                "why": "limit",
+            })),
+        );
+    }
+
+    /// Sessions' names for one line.
+    fn labels(&self, ids: &[Uuid]) -> Vec<String> {
+        let labels: Vec<(Uuid, String)> = ids
+            .iter()
+            .filter_map(|id| self.view(*id).ok())
+            .map(|v| (v.id, v.label().to_string()))
+            .collect();
+        told_apart(&labels)
+    }
+}

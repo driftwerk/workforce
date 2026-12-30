@@ -461,7 +461,7 @@ impl Desk {
     }
 
     /// How far into its fullest plan window each side was as last read.
-    fn plans_used(
+    pub(super) fn plans_used(
         standing: &std::collections::HashMap<Option<Uuid>, accounts::Standing>,
         now: chrono::DateTime<Utc>,
     ) -> std::collections::HashMap<Option<Uuid>, f64> {
@@ -2120,6 +2120,15 @@ impl Desk {
             if let Some(hold) = held.filter(|_| may != MayCost::PersonSaidYes) {
                 return Err(self.at_limit_said(to, &Bar::Model(hold)));
             }
+            let theirs = by
+                .as_ref()
+                .is_some_and(|by| by.party.kind == PartyKind::You);
+            let persons = !theirs
+                && r.engine == Engine::Claude
+                && Self::persons_to_move(&self.0.state.lock(), id, to);
+            if persons {
+                return Err(self.at_limit_said(to, &Bar::MayCharge));
+            }
             kept = self.verify_move(by.as_ref(), r.engine, to, may).await?;
             kept = kept.max(over);
         } else {
@@ -2488,6 +2497,21 @@ impl Desk {
         besides: Option<Uuid>,
         takes: impl Fn(Option<Uuid>) -> bool,
     ) -> Option<Uuid> {
+        let room: Vec<Option<Uuid>> = Self::logins_with_room(st, besides, takes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let used = Self::plans_used(&Self::effective_standing(st), Utc::now());
+        accounts::with_headroom(&room, &used).flatten()
+    }
+
+    /// The Claude accounts a move may go to now, the default first, `besides`
+    /// apart, of those that `takes` what moves.
+    pub(super) fn logins_with_room(
+        st: &super::State,
+        besides: Option<Uuid>,
+        takes: impl Fn(Option<Uuid>) -> bool,
+    ) -> Vec<Uuid> {
         let now = Utc::now();
         let mut ordered: Vec<&accounts::Account> = st
             .accounts
@@ -2495,8 +2519,8 @@ impl Desk {
             .filter(|a| a.engine == Engine::Claude)
             .collect();
         ordered.sort_by_key(|a| !a.is_default);
-        let room: Vec<Option<Uuid>> = ordered
-            .iter()
+        ordered
+            .into_iter()
             .filter(|a| {
                 Some(a.id) != besides
                     && st.signed_in_accounts.contains(&a.id)
@@ -2506,10 +2530,8 @@ impl Desk {
                     && Self::standing_of(st, Some(a.id)).held(now).is_none()
                     && takes(Some(a.id))
             })
-            .map(|a| Some(a.id))
-            .collect();
-        let used = Self::plans_used(&Self::effective_standing(st), now);
-        accounts::with_headroom(&room, &used).flatten()
+            .map(|a| a.id)
+            .collect()
     }
 }
 
@@ -3103,9 +3125,7 @@ impl Desk {
             // Another is acting on the needs, maybe as they were before this
             // change: it is kept, acted on and told all the same.
             self.keep_standing();
-            if self.auto_switch() {
-                self.fail_over_soon();
-            }
+            self.fail_over_soon();
             self.announce_accounts();
             return;
         };
@@ -3131,11 +3151,9 @@ impl Desk {
             self.keep_put_off();
         }
         self.keep_standing();
-        if self.auto_switch() {
-            // Desk's own moves, as the person set it to: never theirs. Its
-            // probes may take a while: never on the asker's time.
-            self.fail_over_soon();
-        }
+        // Desk's own moves, as the person set it to: never theirs. Its probes
+        // may take a while: never on the asker's time.
+        self.fail_over_soon();
         self.announce_accounts();
     }
 

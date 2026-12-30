@@ -793,6 +793,33 @@ impl Full {
     }
 }
 
+/// Whether Desk may move a session stopped on one model to a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByItself {
+    /// By itself: a turn there is refused, never charged.
+    Moves,
+    /// Only as the person says: a turn there may be charged.
+    Asks,
+    /// Not at all: the login has no room for that model.
+    No,
+}
+
+impl Standing {
+    /// The one rule for moving a session stopped on `family` here: Desk does
+    /// so by itself only where the latest report, no older than a reading
+    /// stands, says extra usage is off. Where it is on, or not known, a turn
+    /// may be charged, and the person decides.
+    pub fn by_itself(&self, family: &str, now: DateTime<Utc>) -> ByItself {
+        if self.held(now).is_some() || self.model_bars(now).any(|h| h.model == family) {
+            return ByItself::No;
+        }
+        match self.extra_usage(now) {
+            ExtraUsage::Off => ByItself::Moves,
+            ExtraUsage::On | ExtraUsage::Unknown => ByItself::Asks,
+        }
+    }
+}
+
 impl Standing {
     /// `self` with what `other` knows that is newer: a later stop on the
     /// limit (with its reset), a later reading (with its windows).
@@ -2820,6 +2847,36 @@ mod tests {
         assert_eq!(s.extra_usage(at(118)), ExtraUsage::Unknown, "too old");
         s.signed_in_at = Some(at(103));
         assert_eq!(s.extra_usage(at(110)), ExtraUsage::Unknown);
+    }
+
+    #[test]
+    fn a_session_stopped_on_a_model_moves_by_itself_only_where_nothing_can_be_charged() {
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let read = |state| Standing {
+            extra_usage: Some(ExtraUsageRead { state, at: at(100) }),
+            ..plan_with(None)
+        };
+        let goes = |s: &Standing, m: i64| s.by_itself("fable", at(m));
+        let off = read(ExtraUsage::Off);
+        assert_eq!(goes(&off, 101), ByItself::Moves);
+        assert_eq!(goes(&off, 115), ByItself::Moves);
+        assert_eq!(goes(&off, 116), ByItself::Asks, "read too long ago");
+        assert_eq!(goes(&read(ExtraUsage::On), 101), ByItself::Asks);
+        assert_eq!(goes(&read(ExtraUsage::Unknown), 101), ByItself::Asks);
+        assert_eq!(goes(&plan_with(None), 101), ByItself::Asks, "never read");
+        // Held for the same model, or at its plan's limit: not at all.
+        let mut held = off.clone();
+        held.model_holds = vec![fable_hold(at(50), at(5_000))];
+        assert_eq!(goes(&held, 101), ByItself::No);
+        assert_eq!(held.by_itself("opus", at(101)), ByItself::Moves);
+        let mut full = off.clone();
+        full.hit_at = Some(at(99));
+        full.hit_until = Some(at(5_000));
+        assert_eq!(goes(&full, 101), ByItself::No);
+        // Another sign-in's reading says nothing of this one.
+        let mut again = off;
+        again.signed_in_at = Some(at(101));
+        assert_eq!(goes(&again, 102), ByItself::Asks);
     }
 
     #[test]
