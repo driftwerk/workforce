@@ -317,11 +317,6 @@ impl TurnChain {
         &self.routes
     }
 
-    /// The provider kinds the chain's entries run on, each once, in order.
-    pub fn kinds(&self) -> &[ProviderKind] {
-        &self.kinds
-    }
-
     /// Each call its routes may make, in order: the kind of provider it runs
     /// on, and the model it asks for as the route names it.
     pub fn calls(&self) -> Vec<(ProviderKind, String)> {

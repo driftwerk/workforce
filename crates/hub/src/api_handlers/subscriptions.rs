@@ -28,7 +28,7 @@ use crate::api_handlers::my_settings::{
 use crate::authz::Capability;
 use crate::gateway::{AgentViewer, CallerContext, GatewayState, WsQuery};
 use crate::hub_core::logins::chatgpt_auth::{Account, AuthJson, API_KEY_FILE};
-use crate::hub_core::logins::cooldown::CooldownStore;
+use crate::hub_core::logins::cooldown::{Asks, CooldownStore};
 use crate::hub_core::logins::device_login::{
     unsupported_reason, DeviceFlow, DeviceLoginError, DeviceLogins, FlowState, LoginTarget,
 };
@@ -575,8 +575,10 @@ pub async fn agent_logins(
     let serving_you = kinds
         .iter()
         .map(|&kind| {
+            // Who serves this person, whatever model they ask for.
             match resolve(
                 kind,
+                Asks::Any,
                 &vaults,
                 &payer,
                 &owner,
