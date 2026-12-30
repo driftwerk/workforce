@@ -224,7 +224,9 @@ async fn answer(
     };
     // An overseer's own limits are the holder's to change, as plans and
     // breakers are: nobody else's accept (or dismiss) of that card counts.
-    if crate::crew::holder_only(&suggestion) {
+    // Nor does anyone else's yes to what may be charged.
+    let charged = matches!(what, Answer::Accept) && crate::crew::may_charge(&suggestion);
+    if charged || crate::crew::holder_only(&suggestion) {
         if let Err(status) = s.auth.authorize_holder(&h, q.token.as_deref()).await {
             return error(status, "not allowed");
         }
@@ -2262,6 +2264,58 @@ mod tests {
             )
             .await;
             assert_eq!((status, done["state"].as_str()), (StatusCode::OK, Some("done")));
+        })
+        .await;
+    }
+
+    /// The yes to a card that warns of a charge is the holder's alone: the
+    /// hub's token by itself accepts none, and it stays open.
+    #[tokio::test]
+    async fn only_the_holder_accepts_a_card_that_warns_of_a_charge() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let hub = Arc::new(Hub::default());
+            let token = crate::testing::hub_token_alone();
+            let app = crew_router(d.clone(), token, hub.clone());
+            let card = |tool: &str, text: &str| Suggestion {
+                id: crate::crew::new_id(),
+                at: crate::crew::now(),
+                text: text.into(),
+                action: json!({"tool": tool, "input": {}}),
+                state: SuggestionState::Open,
+                subject: None,
+                agent_id: "desk".into(),
+            };
+            let plain = "Continue web in Claude Code?";
+            let warned = format!("{plain} Next is held for Fable. {}", Desk::MAY_CHARGE);
+            let charged = ["crew.handoff", "crew.switch_login"].map(|tool| card(tool, &warned));
+            let ordinary = [card("crew.handoff", plain), card("crew.nudge", "Nudge web")];
+            let dropped = card("crew.handoff", &warned);
+            for s in charged.iter().chain(&ordinary).chain([&dropped]) {
+                d.store().put_suggestion(s).await.unwrap();
+            }
+            let to =
+                |s: &Suggestion, answer: &str| format!("/api/desk/suggestions/{}/{answer}", s.id);
+            for s in &charged {
+                let (status, _) = call(&app, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", s.action);
+                let kept = d.store().suggestion(&s.id).await.unwrap().unwrap();
+                assert_eq!(kept.state, SuggestionState::Open);
+            }
+            assert!(hub.0.lock().is_empty(), "nothing was started");
+
+            // Every other card, and a no to this one, as before.
+            for s in &ordinary {
+                let (status, _) = call(&app, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::OK, "{}", s.action);
+            }
+            let (status, _) = call(&app, "POST", &to(&dropped, "dismiss")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let holder = crew_router(d.clone(), Arc::new(Bearer), hub.clone());
+            let (status, _) = call(&holder, "POST", &to(&charged[0], "accept")).await;
+            assert_eq!(status, StatusCode::OK);
         })
         .await;
     }

@@ -735,6 +735,15 @@ pub fn holder_only(suggestion: &Suggestion) -> bool {
         .is_some_and(|t| HOLDERS_TOOLS.contains(&t))
 }
 
+/// Whether accepting `suggestion` says yes to a charge its card warns of:
+/// work handed on, or a session moved, to a login a turn may be charged on.
+/// Only the hub's holder says that yes; anyone who may answer it dismisses it.
+pub fn may_charge(suggestion: &Suggestion) -> bool {
+    let tool = suggestion.action["tool"].as_str();
+    matches!(tool, Some("crew.handoff" | "crew.switch_login"))
+        && suggestion.text.contains(crate::Desk::MAY_CHARGE)
+}
+
 /// What the overseer proposed: `action` is the tool call it would have made
 /// (`{"tool": "crew.restart", "input": {…}}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
