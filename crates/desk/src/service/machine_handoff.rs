@@ -23,7 +23,9 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::handoff::{handed_over, named, nonce, Checked, HandedOff, HandoffPreview, Source};
+use super::handoff::{
+    handed_over, named, nonce, refusal_said, Checked, HandedOff, HandoffPreview, Source,
+};
 use super::{Desk, DeskError};
 use crate::crew::{By, Kind};
 use crate::engine::{self, Engine};
@@ -348,11 +350,7 @@ impl Desk {
                 )))
             }
         };
-        let signed_in = match self.account_for(target, ask.account) {
-            Err(_) => false,
-            Ok(Some(a)) => self.accounts().iter().any(|v| v.id == a && v.signed_in),
-            Ok(None) => !matches!(self.sign_ins().of(target), engine::SignIn::Out),
-        };
+        let (signed_in, no_room) = self.handoff_sign_in(target, ask.account);
         let facts = Facts {
             machine: false,
             source_engine: engine,
@@ -373,8 +371,7 @@ impl Desk {
             source: Some(After::Keep),
             ..ask.clone()
         };
-        let content =
-            rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
+        let content = rules::check(&facts, &ask).map_err(|why| refusal_said(why, no_room))?;
         let goal: String = ask
             .goal
             .as_deref()

@@ -470,17 +470,7 @@ impl Desk {
     /// is held for one model, then the next account with room, in the order a
     /// switch takes them. None left: said plainly, and nothing starts.
     fn with_room(st: &super::State, engine: Engine) -> Result<Option<Uuid>, DeskError> {
-        let mut ordered: Vec<&Account> =
-            st.accounts.iter().filter(|a| a.engine == engine).collect();
-        ordered.sort_by_key(|a| !a.is_default);
-        let first: Option<Uuid> = accounts::default_of(&st.accounts, engine);
-        let mut sides: Vec<Option<Uuid>> = vec![first];
-        sides.extend(ordered.iter().map(|a| Some(a.id)).filter(|id| *id != first));
-        // The CLI's own sign-in, when it is another account than all of
-        // these: a plan to start on too.
-        if st.own_identity.is_some() && Self::own_account(st).is_none() && !sides.contains(&None) {
-            sides.push(None);
-        }
+        let (first, sides) = Self::start_sides(st, engine);
         let now = Utc::now();
         let room: Vec<Option<Uuid>> = sides
             .iter()
@@ -498,6 +488,53 @@ impl Desk {
             return Ok(*side);
         }
         Err(Self::all_full(st, engine, &sides))
+    }
+
+    /// The side a new session of `engine` naming no account starts on first,
+    /// and all it may start on, that one leading.
+    fn start_sides(st: &super::State, engine: Engine) -> (Option<Uuid>, Vec<Option<Uuid>>) {
+        let mut ordered: Vec<&Account> =
+            st.accounts.iter().filter(|a| a.engine == engine).collect();
+        ordered.sort_by_key(|a| !a.is_default);
+        let first: Option<Uuid> = accounts::default_of(&st.accounts, engine);
+        let mut sides: Vec<Option<Uuid>> = vec![first];
+        sides.extend(ordered.iter().map(|a| Some(a.id)).filter(|id| *id != first));
+        // The CLI's own sign-in, when it is another account than all of
+        // these: a plan to start on too.
+        if st.own_identity.is_some() && Self::own_account(st).is_none() && !sides.contains(&None) {
+            sides.push(None);
+        }
+        (first, sides)
+    }
+
+    /// Whether what a handoff to `engine` naming `wanted` starts on is signed
+    /// in, and when it isn't because none has room, that refusal: signing in
+    /// again is no answer to it, and would end a hold. Logins all turned away
+    /// by the provider do need a sign-in.
+    pub(super) fn handoff_sign_in(
+        &self,
+        engine: Engine,
+        wanted: Option<Option<Uuid>>,
+    ) -> (bool, Option<DeskError>) {
+        match self.account_for(engine, wanted) {
+            Ok(Some(a)) => (
+                self.accounts().iter().any(|v| v.id == a && v.signed_in),
+                None,
+            ),
+            Ok(None) => (
+                !matches!(self.sign_ins().of(engine), engine::SignIn::Out),
+                None,
+            ),
+            Err(e) => {
+                let st = self.0.state.lock();
+                let no_room = wanted.is_none()
+                    && Self::start_sides(&st, engine)
+                        .1
+                        .into_iter()
+                        .any(|side| !Self::starts_on(&st, side));
+                (false, no_room.then_some(e))
+            }
+        }
     }
 
     /// "Every Claude account here is at its plan limit: Work (its 5-hour

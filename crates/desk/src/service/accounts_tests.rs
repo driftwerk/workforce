@@ -4226,6 +4226,81 @@ async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
     .await;
 }
 
+/// A handoff naming no login while every one is held says so, and for which
+/// model: told to sign in again, the person would end the hold. Logins the
+/// provider turned away do need that.
+#[tokio::test]
+async fn a_handoff_with_every_login_held_says_so_and_not_that_none_is_signed_in() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let ask = crate::handoff::Ask {
+            engine: Some(Engine::Claude),
+            source: Some(crate::handoff::After::Keep),
+            goal_only: true,
+            ..Default::default()
+        };
+        let there = Uuid::new_v4();
+        let turned_away = |login: Uuid| {
+            let now = chrono::Utc::now();
+            d.0.state.lock().refused.insert(
+                login,
+                crate::engine_accounts::Refused {
+                    reason: "its sign-in no longer works".into(),
+                    recheck_at: now + chrono::Duration::hours(1),
+                    at: now,
+                },
+            );
+        };
+
+        turned_away(work);
+        turned_away(next);
+        for refused in [
+            d.handoff(a, &ask, By::you()).await.unwrap_err(),
+            d.machine_handoff_preview("devbox", there, &ask)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(refused.to_string().contains("isn't signed in"), "{refused}");
+        }
+
+        d.0.state.lock().refused.clear();
+        for login in [work, next] {
+            assert!(d.hub_model_held(login, held_for_fable()));
+        }
+        for refused in [
+            d.handoff(a, &ask, By::you()).await.unwrap_err(),
+            d.machine_handoff_preview("devbox", there, &ask)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(refused, DeskError::Conflict(_)), "{refused:?}");
+            let said = refused.to_string();
+            assert!(
+                said.contains("Work (held for Fable, resets ")
+                    && said.contains("Next (held for Fable, resets ")
+                    && !said.contains("signed in"),
+                "{said}"
+            );
+        }
+        // One named that isn't there is still told as before.
+        let gone = crate::handoff::Ask {
+            account: Some(Some(Uuid::new_v4())),
+            ..ask
+        };
+        let refused = d.handoff(a, &gone, By::you()).await.unwrap_err();
+        assert!(refused.to_string().contains("isn't signed in"), "{refused}");
+    })
+    .await;
+}
+
 /// A stop on one model's window that gives no reset: 16 minutes on, the hub
 /// may try the model again, and still no session is moved or started there.
 #[tokio::test]

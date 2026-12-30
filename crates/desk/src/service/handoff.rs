@@ -396,14 +396,15 @@ impl Desk {
         crate::floor::fold_work(view, &handed, &from, day);
     }
 
-    /// The facts a handoff of `r` as `ask` asks is checked against, and
-    /// the session a hand back resumes.
+    /// The facts a handoff of `r` as `ask` asks is checked against, the
+    /// session a hand back resumes, and why nothing has room for a new one
+    /// ([`Self::handoff_sign_in`]).
     async fn handoff_facts(
         &self,
         r: &SessionRecord,
         ask: &Ask,
         target: Engine,
-    ) -> (Facts, Option<SessionRecord>) {
+    ) -> (Facts, Option<SessionRecord>, Option<DeskError>) {
         let lineage = self.lineage();
         let group_of = |id: Uuid| {
             self.group_of_member(&session_item(id))
@@ -442,13 +443,9 @@ impl Desk {
                 }
             }
         };
-        let signed_in = match ask.back {
-            true => true,
-            false => match self.account_for(target, ask.account) {
-                Err(_) => false,
-                Ok(Some(a)) => self.accounts().iter().any(|v| v.id == a && v.signed_in),
-                Ok(None) => !matches!(self.sign_ins().of(target), engine::SignIn::Out),
-            },
+        let (signed_in, no_room) = match ask.back {
+            true => (true, None),
+            false => self.handoff_sign_in(target, ask.account),
         };
         let in_terminal = self
             .0
@@ -474,7 +471,7 @@ impl Desk {
             back,
             in_terminal,
         };
-        (facts, back_record)
+        (facts, back_record, no_room)
     }
 
     /// The engine a handoff starts: what was asked, else (handing back)
@@ -751,15 +748,14 @@ impl Desk {
             true => After::Keep,
             false => After::default_for(working),
         }));
-        let (mut facts, back) = self.handoff_facts(&r, &ask, target).await;
+        let (mut facts, back, no_room) = self.handoff_facts(&r, &ask, target).await;
         facts.memory_on = self.0.store.session_memory_on(id).await?.unwrap_or(true);
         if let Some(m) = &ask.machine {
             // The machine signs its engine in; Desk there says so if not.
             facts.signed_in = true;
             self.machine_takes(m, facts.source_group.as_deref())?;
         }
-        let content =
-            rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
+        let content = rules::check(&facts, &ask).map_err(|why| refusal_said(why, no_room))?;
         let since = match ask.back {
             true => self.lineage().links.get(&id).map(|l| l.at),
             false => None,
@@ -1348,6 +1344,15 @@ impl Desk {
             goal: r.goal.clone(),
             project: self.project_of(r).await,
         }
+    }
+}
+
+/// `why` a handoff was refused, as it is told: that nothing has room, where
+/// that is why its login counts as not signed in.
+pub(super) fn refusal_said(why: rules::Refusal, no_room: Option<DeskError>) -> DeskError {
+    match (why, no_room) {
+        (rules::Refusal::NotSignedIn(_), Some(e)) => e,
+        (why, _) => DeskError::Conflict(why.to_string()),
     }
 }
 
