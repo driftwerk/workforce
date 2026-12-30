@@ -292,6 +292,16 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
     )
 }
 
+/// Whether a link of `person`'s hears `msg`.
+#[cfg(test)]
+pub(crate) fn heard_by(state: &GatewayState, person: &str, msg: &BroadcastMessage) -> bool {
+    let listener = Listener {
+        holds: holds(state, person),
+        identity: person.into(),
+    };
+    admitted(msg, &listener).is_some()
+}
+
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub

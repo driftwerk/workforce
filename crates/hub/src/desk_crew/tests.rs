@@ -2621,6 +2621,8 @@ async fn an_unprompted_answer_reaches_a_dm_left_open_for_days() {
 /// agents and Desk sessions log, and answering it in place.
 mod groups;
 
+mod floor_moves;
+
 mod handovers;
 mod holds;
 
@@ -2869,6 +2871,8 @@ mod floor {
                     json!({"hook_event_name": "UserPromptSubmit", "prompt": "fix it"}),
                 )
                 .await;
+                let moves = super::floor_moves::counting(d.events());
+                let was = super::floor_moves::settled(&moves).await;
                 for _ in 0..12 {
                     hook(
                         &url,
@@ -2884,6 +2888,7 @@ mod floor {
                     .next()
                     .unwrap();
                 assert_eq!(need.id, format!("breaker:session:{}", s.id));
+                super::floor_moves::moved(&moves, was, "the breaker said").await;
                 assert!(need.ask.contains("kept running"), "{}", need.ask);
                 let Answer::Decide { at } = need.answer else {
                     panic!("decided on the floor: {:?}", need.answer)
@@ -2912,13 +2917,15 @@ mod floor {
                     .unwrap(),
                     Err(Unanswered::NotOffered)
                 );
-                // Keep paused: the need goes; it is still held.
+                // Keep paused: the need goes, said; it is still held.
+                let was = super::floor_moves::settled(&moves).await;
                 assert_eq!(
                     answer(&state, &sources, &me(true), &at, Choice::Deny, None, None)
                         .await
                         .unwrap(),
                     Ok(())
                 );
+                super::floor_moves::moved(&moves, was, "its going said").await;
                 assert!(open_needs(&state, &sources, &me(true))
                     .await
                     .unwrap()

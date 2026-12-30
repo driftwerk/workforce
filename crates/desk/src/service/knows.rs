@@ -213,16 +213,29 @@ impl Desk {
     /// Whether linked `agent` may hand the person's boss requests now, as
     /// they say (`on`): the rule as it is then.
     pub async fn knows_hand_set(&self, agent: &str, on: bool) -> Result<RuleView, DeskError> {
-        let store = self.store();
-        if !store
-            .knows_hand_put(agent, on, Utc::now())
-            .await
-            .map_err(internal)?
-        {
+        if !self.hand_say(agent, on).await.map_err(internal)? {
             return Err(DeskError::NotFound);
         }
-        let kept = store.knows_rule(agent).await.map_err(internal)?;
+        let kept = self.store().knows_rule(agent).await.map_err(internal)?;
         Ok(RuleView::of(agent, kept))
+    }
+
+    /// Keeps whether linked `agent` may hand the person's boss requests, as
+    /// they say (`on`), and tells every window: false when it isn't linked.
+    pub async fn hand_say(&self, agent: &str, on: bool) -> eyre::Result<bool> {
+        let kept = self.store().knows_hand_put(agent, on, Utc::now()).await?;
+        if kept {
+            self.hand_moved(agent);
+        }
+        Ok(kept)
+    }
+
+    /// Tells every window that what the person is asked of `agent` handing
+    /// requests changed.
+    pub fn hand_moved(&self, agent: &str) {
+        self.announce(crate::model::DeskEvent::Setting {
+            key: format!("{HAND_NEED}{agent}"),
+        });
     }
 
     /// The requests of `agent` held for the person's word, in their own

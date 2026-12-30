@@ -575,7 +575,8 @@ pub enum DeskEvent {
     },
     /// One of the person's settings changed (`memory.paused`,
     /// `memory.group.<id>`, `memory.session.<id>` for a session's own
-    /// switch): read it again.
+    /// switch, `hand:<agent>` for whether an agent may hand their boss
+    /// requests): read it again.
     Setting {
         key: String,
     },
