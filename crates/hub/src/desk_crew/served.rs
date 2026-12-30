@@ -1614,7 +1614,7 @@ impl CrewHub {
         shown: &str,
         why: &str,
     ) -> Option<Value> {
-        let s = self
+        let made = self
             .suggest_for(
                 left.tool,
                 left.input,
@@ -1625,8 +1625,17 @@ impl CrewHub {
                     shown: shown.to_string(),
                 }),
             )
-            .await
-            .ok()?;
+            .await;
+        let s = match made {
+            Ok(s) => s,
+            // Its boss hears why, and that the person saw nothing.
+            Err(e) => {
+                return Some(json!({
+                    "suggested": shown,
+                    "note": format!("Not done: {why}. Nothing was put before the person. {e}"),
+                }))
+            }
+        };
         if self.outbox(&remote::card(l, &s.id, shown, s.at)).await {
             return Some(cards::said(&s.id, shown, why, None));
         }

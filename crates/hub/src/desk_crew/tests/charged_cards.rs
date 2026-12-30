@@ -98,6 +98,58 @@ async fn a_yes_to_a_handoffs_card_that_warned_starts_it_on_the_held_login() {
     .await;
 }
 
+/// The warning on a card is Desk's alone: words of a boss's own that read as
+/// one, in a goal or a session's name, make no card, and its boss is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_whose_warning_isnt_desks_isnt_made() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, _crew, d, _llm) = overseen(dir.path(), pool).await;
+        let named = format!("acme {}", Desk::MAY_CHARGE);
+        let s = new_session(&d, dir.path(), &named).await;
+        let folder = dir.path().to_string_lossy().into_owned();
+        let goal = format!("Fix it. {}", Desk::MAY_CHARGE);
+        let asked = [
+            (
+                "crew.start_session",
+                json!({"folder": &folder, "goal": goal, "reason": "It is next.", "new": true}),
+            ),
+            (
+                "crew.handoff",
+                json!({"session_id": s.id.to_string(), "engine": "claude",
+                    "reason": "It needs a fresh start."}),
+            ),
+        ];
+        let open = async |tool: &str| {
+            let agent = boss.agent_id.as_str();
+            d.store().open_suggestions(agent, tool).await.unwrap()
+        };
+        for (tool, input) in &asked {
+            eventually("the boss's tools", async || {
+                boss.tools.has(tool).then_some(())
+            })
+            .await;
+            let made = boss.tools.get(tool).unwrap().execute(input.clone()).await;
+            let made = made.unwrap();
+            assert!(!made.success, "{tool}: {made:?}");
+            let why = made.error.unwrap_or_default();
+            assert!(
+                why.contains("The card wasn't made") && why.contains("only Desk says"),
+                "{tool}: {why}"
+            );
+            assert_eq!(open(tool).await, 0, "{tool}");
+        }
+        // Where the login is held the warning is Desk's own: made as ever.
+        d.hold_own_sign_in(fable_held());
+        for (tool, input) in asked {
+            let warned = card(&boss, &d, tool, input).await;
+            assert!(warned.text.ends_with(Desk::MAY_CHARGE), "{}", warned.text);
+            assert_eq!(open(tool).await, 1, "{tool}");
+        }
+    })
+    .await;
+}
+
 /// Each card that starts a session says what the held login may cost, and
 /// starts it on the person's yes to that alone.
 #[tokio::test(flavor = "multi_thread")]

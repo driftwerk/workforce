@@ -3865,6 +3865,9 @@ impl CrewHub {
         by: &By,
         made_in: Option<MadeIn>,
     ) -> Result<crew::Suggestion, String> {
+        let starts = self.as_it_starts(action, by).await;
+        let text = self.describe(&starts);
+        only_desk_warns(self.charge_warning(&starts).is_some(), &text)?;
         let mut input = input.clone();
         if let Some(o) = input.as_object_mut() {
             o.remove("reason");
@@ -3876,7 +3879,7 @@ impl CrewHub {
         let suggestion = crew::Suggestion {
             id: crew::new_id(),
             at: crew::now(),
-            text: self.describe(&self.as_it_starts(action, by).await),
+            text,
             action: kept,
             state: crew::SuggestionState::Open,
             subject: self.subject_of(action),
@@ -3984,6 +3987,21 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
 /// Whether a card that `said` this told the person of a charge.
 pub(super) fn said_a_charge(said: &str) -> bool {
     said.contains(workforce_desk::Desk::MAY_CHARGE)
+}
+
+/// Refuses a card whose words, as `said`, warn of a charge where Desk doesn't
+/// (`warned`): the person's yes to a card is read from that warning, so it is
+/// Desk's alone to give, whatever a goal or a name on the card says.
+fn only_desk_warns(warned: bool, said: &str) -> Result<(), String> {
+    match !warned && said_a_charge(said) {
+        true => Err(format!(
+            "The card wasn't made: its words include \"{}\", which only Desk says, where it \
+             knows a login is held. Say it in other words; if it is in a session's name, ask \
+             the person to rename that session.",
+            workforce_desk::Desk::MAY_CHARGE
+        )),
+        false => Ok(()),
+    }
 }
 
 /// Refuses where `now` warns of a charge and the card, which `said` this,
