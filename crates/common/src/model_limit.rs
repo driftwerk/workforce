@@ -17,7 +17,7 @@ const FAMILIES: &[&str] = &["fable", "opus", "sonnet", "haiku"];
 pub const INCLUDED_WINDOW: &str = "seven_day_overage_included";
 
 /// How long a model that asks for usage credits is held on a login, as such
-/// a refusal names no reset.
+/// a refusal names no reset: the longest any window lasts.
 pub const CREDITS_HOLD: TimeDelta = TimeDelta::days(7);
 
 /// The family `model` belongs to. `None` for a name that says none, such as
@@ -116,7 +116,22 @@ pub struct ModelHold {
 }
 
 impl ModelHold {
-    /// Whether it holds the model at `now`.
+    /// Until when no session is put on the login for it: its reset, or where
+    /// none was said, the latest it could be. The hub's own calls may try the
+    /// model again sooner, at `until`.
+    pub fn bars_until(&self) -> DateTime<Utc> {
+        match self.said {
+            true => self.until,
+            false => self.until.max(self.at + CREDITS_HOLD),
+        }
+    }
+
+    /// Whether it keeps sessions from being put on the login at `now`.
+    pub fn bars(&self, now: DateTime<Utc>) -> bool {
+        self.over_at.is_none() && self.bars_until() > now
+    }
+
+    /// Whether it holds the model at `now`: no call asks for it.
     pub fn live(&self, now: DateTime<Utc>) -> bool {
         self.over_at.is_none() && self.until > now
     }
@@ -129,8 +144,8 @@ const SAME_HOLD: TimeDelta = TimeDelta::minutes(2);
 /// Keeps `new` among `holds`, one for each model: the later refusal, unless
 /// a report since showed room. Whether that is news.
 pub fn keep_hold(holds: &mut Vec<ModelHold>, new: ModelHold, now: DateTime<Utc>) -> bool {
-    holds.retain(|h| h.until > now);
-    if new.until <= now {
+    holds.retain(|h| h.bars_until() > now);
+    if new.bars_until() <= now {
         return false;
     }
     let Some(old) = holds.iter_mut().find(|h| h.model == new.model) else {
@@ -466,6 +481,46 @@ mod tests {
         assert!(keep_hold(&mut holds, again, now()));
         assert!(holds[0].live(now()));
         assert!(!holds[0].live(now() + TimeDelta::days(3)), "its reset");
+    }
+
+    #[test]
+    fn a_hold_with_no_reset_said_is_tried_again_long_before_it_stops_barring() {
+        let unsaid = ModelHold {
+            until: now() + mins(15),
+            said: false,
+            ..hold("fable", Some(INCLUDED_WINDOW), now())
+        };
+        let later = now() + mins(16);
+        assert!(!unsaid.live(later), "the hub tries it again");
+        assert!(unsaid.bars(later));
+        // Another model's refusal prunes it only once it bars nothing.
+        let mut holds = vec![unsaid.clone()];
+        assert!(keep_hold(
+            &mut holds,
+            hold("opus", Some("seven_day_opus"), later),
+            later
+        ));
+        assert_eq!(holds.len(), 2);
+        // Refused at that try: held, and barred from then.
+        let again = ModelHold {
+            until: later + mins(15),
+            at: later,
+            ..unsaid.clone()
+        };
+        assert!(keep_hold(&mut holds, again.clone(), later));
+        assert_eq!(holds[0], again);
+        // Room for it ends both, though it was no longer held.
+        let room = [ModelRoom {
+            model: "fable",
+            window: INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        let served = later + mins(20);
+        assert!(end_holds(&mut holds, &room, served));
+        assert!(!holds[0].bars(served));
+        assert!(!unsaid.bars(now() + CREDITS_HOLD));
+        let said = hold("fable", Some(INCLUDED_WINDOW), now());
+        assert_eq!(said.bars_until(), said.until, "a reset that was said");
     }
 
     #[test]

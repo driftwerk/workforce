@@ -2418,6 +2418,25 @@ mod tests {
     }
 
     #[test]
+    fn a_models_window_with_no_reset_said_is_tried_again_soon_and_bars_sessions_longer() {
+        let login = own_login();
+        let round = stopped(
+            None,
+            Some(INCLUDED_WINDOW),
+            None,
+            "You've reached your Fable 5 limit",
+        );
+        login.settle(&round, "desk").unwrap();
+        let (store, now) = (CooldownStore::global(), Utc::now());
+        let fable = Asks::of(Some("fable"));
+        let hold = store.held_for(&login.key, fable, now).unwrap();
+        assert!(!hold.said);
+        let later = now + chrono::Duration::minutes(16);
+        assert!(store.held_for(&login.key, fable, later).is_none());
+        assert!(hold.bars(later), "as Desk counts it");
+    }
+
+    #[test]
     fn a_hold_outlives_a_served_call_and_ends_at_a_report_of_room() {
         let login = own_login();
         let reset = Utc::now() + chrono::Duration::days(3);

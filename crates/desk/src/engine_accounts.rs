@@ -839,6 +839,20 @@ impl Standing {
             .collect()
     }
 
+    /// The one model's hold that keeps sessions off the account `now`: the
+    /// last to end, until its reset has passed by [`usage::RESET_GRACE`]. It
+    /// ends sooner only by a new sign-in or a report of room for that model:
+    /// a call on another that served, and room in the plan's own windows, say
+    /// nothing of it. Which model a session runs on isn't asked here.
+    pub fn model_bar(&self, now: DateTime<Utc>) -> Option<&ModelHold> {
+        self.model_holds
+            .iter()
+            .filter(|h| {
+                h.bars(now - usage::RESET_GRACE) && self.signed_in_at.is_none_or(|s| h.at >= s)
+            })
+            .max_by_key(|h| h.bars_until())
+    }
+
     /// Keeps what a report read at `at` said of extra usage, where later.
     /// Whether it did.
     pub fn read_extra_usage(&mut self, state: ExtraUsage, at: DateTime<Utc>) -> bool {
@@ -1052,8 +1066,7 @@ impl Standing {
     /// that served, or a session started, since ends neither: extra usage
     /// may have paid for it. A later reading with room does. An account
     /// passed over for a refusal of another kind is held until it is tried
-    /// again. One refused for a single model counts too, ending as a stop
-    /// does: which model a session runs on isn't asked here.
+    /// again. One held for a single model counts too ([`Self::model_bar`]).
     pub fn at_limit(&self, now: DateTime<Utc>) -> Option<Full> {
         let since_sign_in = |at: &DateTime<Utc>| self.signed_in_at.is_none_or(|s| *at >= s);
         let latest = |from: DateTime<Utc>, minutes: u32| {
@@ -1082,15 +1095,10 @@ impl Standing {
         let hit_at = self
             .hit_at
             .filter(|hit| since_sign_in(hit) && !room_since(*hit));
-        let one_model = self
-            .held_models(now - usage::RESET_GRACE)
-            .into_iter()
-            .filter(|h| !room_since(h.at))
-            .max_by_key(|h| h.until)
-            .map(|h| Full {
-                until: h.said.then_some(h.until),
-                minutes: None,
-            });
+        let one_model = self.model_bar(now).map(|h| Full {
+            until: h.said.then_some(h.until),
+            minutes: None,
+        });
         let known = Standing {
             read_at: self.read_at,
             hit_at,
@@ -1232,8 +1240,9 @@ impl Standing {
             }
             hold.until = hold.until.min(hold.at + model_limit::CREDITS_HOLD);
         }
-        s.model_holds
-            .retain(|h| h.until > now && h.at <= soon && h.over_at.is_none_or(|over| over <= soon));
+        s.model_holds.retain(|h| {
+            h.bars_until() > now && h.at <= soon && h.over_at.is_none_or(|over| over <= soon)
+        });
         // A start in the future can only be a wrong clock: not kept.
         s.started_at = s.started_at.filter(|t| *t <= soon);
         s.passed_over = s.passed_over.filter(|p| p.at <= soon);
@@ -2626,14 +2635,27 @@ mod tests {
         assert_eq!((bar.until, bar.minutes), (Some(at(5_000)), None));
         assert!(s.held(at(200)).is_some());
         assert_eq!(s.at_limit(at(5_002)), None, "its reset passed");
-        // Served and read with room since: the bar ends, as a stop's does.
-        // The model is held still, as extra usage may have paid.
+        // An Opus call served, and room in the plan's windows, say nothing of
+        // Fable's: the bar stays as long as the model is held.
         let mut served = s.clone();
         served.ok_at = Some(at(150));
-        assert!(served.at_limit(at(200)).is_some(), "a reply alone");
         served.read_at = Some(at(151));
-        assert_eq!(served.at_limit(at(200)), None);
+        assert!(served.plan_has_room(None));
+        assert_eq!(served.at_limit(at(200)).map(|f| f.until), Some(bar.until));
         assert_eq!(served.held_models(at(200)).len(), 1);
+        assert_eq!(served.at_limit(at(5_002)), None, "its reset passed");
+        // A report of room for Fable ends both.
+        let room = [model_limit::ModelRoom {
+            model: "fable",
+            window: model_limit::INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        assert!(model_limit::end_holds(
+            &mut served.model_holds,
+            &room,
+            at(160)
+        ));
+        assert_eq!(served.at_limit(at(200)), None);
         // A new sign-in ends both.
         s.signed_in_at = Some(at(160));
         assert_eq!(s.at_limit(at(200)), None);
@@ -2648,6 +2670,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unsaid.at_limit(at(200)).map(|f| f.until), Some(None));
+        // A window with no reset said: the hub tries the model again after
+        // 15 minutes, and nothing is moved on for as long as it could last.
+        let mut tried = Standing {
+            model_holds: vec![ModelHold {
+                said: false,
+                ..fable_hold(at(110), at(125))
+            }],
+            ..Default::default()
+        };
+        assert!(tried.held_models(at(126)).is_empty(), "the hub may call it");
+        assert_eq!(tried.at_limit(at(126)).map(|f| f.until), Some(None));
+        let week = 7 * 24 * 60;
+        assert!(tried.at_limit(at(109 + week)).is_some());
+        assert_eq!(tried.at_limit(at(112 + week)), None);
+        let seen = tried.as_seen(chrono::Duration::zero(), at(126)).unwrap();
+        assert_eq!(seen.model_holds, tried.model_holds, "on another computer");
+        tried.signed_in_at = Some(at(120));
+        assert_eq!(tried.at_limit(at(126)), None);
     }
 
     #[test]
