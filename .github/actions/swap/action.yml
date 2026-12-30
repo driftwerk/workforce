@@ -19,11 +19,17 @@ runs:
           echo "No room on /mnt for swap: building with the runner's own."
           exit 0
         fi
-        sudo swapoff -a
-        sudo fallocate -l 16G /mnt/build.swap
-        sudo chmod 600 /mnt/build.swap
-        sudo mkswap /mnt/build.swap >/dev/null
-        sudo swapon /mnt/build.swap
+        # Beside the runner's own swap, which stays on: whatever fails here,
+        # the build has no less than it started with, and no half-made file
+        # is left on the disk.
+        if ! { sudo fallocate -l 16G /mnt/build.swap &&
+          sudo chmod 600 /mnt/build.swap &&
+          sudo mkswap /mnt/build.swap >/dev/null &&
+          sudo swapon /mnt/build.swap; }; then
+          sudo rm -f /mnt/build.swap
+          echo "The swap couldn't be added."
+          exit 1
+        fi
         # Swap only under real pressure, so the runner itself isn't starved.
         sudo sysctl -q vm.swappiness=10
         free -h

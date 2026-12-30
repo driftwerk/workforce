@@ -12,8 +12,8 @@ use workforce_desk::update_write::EventKind;
 use crate::boss::roundup::{Line, Written};
 
 use super::super::{
-    board, closing, digests, directives, find, github, inside, items, machines, notifications,
-    plan, plan_conversing, preferences, rich, tickets, tools, watches,
+    assignments, board, closing, digests, directives, find, github, inside, items, machines,
+    notifications, plan, plan_conversing, preferences, rich, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -133,6 +133,14 @@ const WATCH: Routes = Routes {
     ],
 };
 
+const ASSIGNMENTS: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("list", assignments::LIST, Kind::Read),
+        ("close", assignments::CLOSE, Kind::Own),
+    ],
+};
+
 const PLAN: Routes = Routes {
     pick: "action",
     calls: &[
@@ -147,6 +155,7 @@ const PLAN: Routes = Routes {
 fn routes(tool: &str) -> Option<&'static Routes> {
     Some(match tool {
         plan_conversing::TOOL => &PLAN,
+        assignments::LIST => &ASSIGNMENTS,
         "crew.control" => &CONTROL,
         "crew.decide" => &DECIDE,
         "crew.ticket_edit" => &TICKET_EDIT,
@@ -236,6 +245,12 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 out
             }
             _ => input.clone(),
+        };
+        // Letting a held order go sends it to its session: an act of the
+        // boss's, where a close Desk checks is its own bookkeeping.
+        let kind = match *call == assignments::CLOSE && text(&input, "state") == Some("release") {
+            true => Kind::Act,
+            false => *kind,
         };
         return Ok(match kind {
             Kind::Read => Call::Read(call, input),
@@ -448,6 +463,7 @@ pub(crate) fn plainly(call: &str) -> &'static str {
         plan_conversing::FINISH => "finish a Desk plan",
         machines::MAKE_FOLDER => "make a folder on a machine",
         machines::RUN => "run a check on a machine",
+        assignments::CLOSE => "let a held job go to its new holder",
         preferences::PREFER => "add to the person's preferences",
         directives::NAME => "change the person's directives",
         super::super::cadence_tool::NAME => "change how the person's updates come",
@@ -458,8 +474,28 @@ pub(crate) fn plainly(call: &str) -> &'static str {
 /// The input `tool` takes: the word that picks its crew call, and every
 /// field the calls it picks between take.
 pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Value {
+    schema_served(tool, engines, |_| true)
+}
+
+/// [`schema`], with the fields only of the crew calls `served` serves, and
+/// of the boss's own bookkeeping: a field of any other would be one its
+/// boss can do nothing with.
+pub(crate) fn schema_served(
+    tool: &str,
+    engines: impl Fn() -> Vec<&'static str>,
+    served: impl Fn(&str) -> bool,
+) -> Value {
+    let own = |call: &str| {
+        routes(tool).is_some_and(|r| {
+            r.calls
+                .iter()
+                .any(|(_, c, k)| *c == call && *k == Kind::Own)
+        })
+    };
+    let one = crew_calls(tool).len() == 1;
     let calls: Vec<Value> = crew_calls(tool)
         .into_iter()
+        .filter(|call| own(call) || served(call))
         .map(|call| match call {
             watches::WATCH | watches::WATCHES => crate::boss::watch::schema(call),
             _ => tools::schema(call, &engines),
@@ -478,9 +514,7 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         properties.insert(k.into(), v);
     }
     let mut properties = Value::Object(properties);
-    if PLANNED.contains(&tool) {
-        all_in_its_words(&mut properties);
-    }
+    all_in_its_words(&mut properties);
     let required: Vec<Value> = match (routes(tool), calls.as_slice()) {
         (Some(r), _) => {
             let acts = r.calls.iter().all(|(_, _, k)| *k == Kind::Act);
@@ -489,8 +523,8 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
                 .map(Value::from)
                 .collect()
         }
-        (None, [one]) if tool != "crew.sessions" => {
-            one["required"].as_array().cloned().unwrap_or_default()
+        (None, [call]) if one && tool != "crew.sessions" => {
+            call["required"].as_array().cloned().unwrap_or_default()
         }
         (None, _) => required_of(tool).iter().map(|f| Value::from(*f)).collect(),
     };
@@ -515,10 +549,15 @@ fn classic_only(tool: &str) -> &'static [&'static str] {
     }
 }
 
-/// The tools whose inputs and answers speak of Desk plans in the crew
-/// calls' names: read in the conversing boss's own ([`all_in_its_words`]).
-pub(crate) const PLANNED: [&str; 3] =
-    [plan_conversing::TOOL, "crew.ask_person", "crew.ticket_edit"];
+/// The tools whose answers speak in the crew calls' names, of Desk plans or
+/// of the boss's assignments: read in the conversing boss's own
+/// ([`all_in_its_words`]). Every tool's input and refusals are.
+pub(crate) const REWORDED: [&str; 4] = [
+    plan_conversing::TOOL,
+    "crew.ask_person",
+    "crew.ticket_edit",
+    assignments::LIST,
+];
 
 /// `text`, written with the crew calls' names, in the words of a conversing
 /// boss's tools: each call named as the tool, and the word in it, that
@@ -552,6 +591,14 @@ fn its_name(call: &str) -> Option<String> {
     let names = crate::boss::tools::NAMES;
     if names.contains(&call) {
         return None;
+    }
+    // Made by a tool that picks its call by more than one word.
+    match call {
+        tools::LOGINS => return Some("crew.sessions (logins true)".into()),
+        directives::NAME => return Some("crew.preferences (of directives)".into()),
+        "crew.ask_session" => return Some("crew.send (kind ask)".into()),
+        "crew.account" | "crew.activity" => return Some("crew.read".into()),
+        _ => {}
     }
     names.iter().find_map(|tool| match routes(tool) {
         Some(r) => r
