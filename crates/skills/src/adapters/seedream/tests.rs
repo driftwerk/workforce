@@ -79,6 +79,18 @@ impl Fake {
             .unwrap()
     }
 
+    /// An image `who` has in the conversation, by its artifact id.
+    fn photo(&self, who: &str, bytes: &[u8]) -> String {
+        let media = Media {
+            bytes: bytes.to_vec(),
+            mime: "image/png",
+        };
+        let kept = CURRENT_AGENT_ID.sync_scope(self.agent.clone(), || {
+            CURRENT_USER_ID.sync_scope(who.to_string(), || stage("x.photo", "photo", media))
+        });
+        kept.unwrap().id.as_str().to_string()
+    }
+
     /// The body of the one request that made something.
     async fn sent(&self) -> Value {
         let all = self.server.received_requests().await.unwrap();
@@ -138,17 +150,8 @@ async fn an_image_is_made_with_the_accounts_model_and_delivered() {
 async fn an_edit_carries_the_callers_own_image() {
     let f = Fake::new().await;
     f.answers(made(&[PNG]), 1).await;
-    let photo = |who: &str| {
-        let media = Media {
-            bytes: PNG.to_vec(),
-            mime: "image/png",
-        };
-        CURRENT_AGENT_ID.sync_scope(f.agent.clone(), || {
-            CURRENT_USER_ID.sync_scope(who.to_string(), || stage("x.photo", "photo", media))
-        })
-    };
-    let mine = photo("robin").unwrap().id.as_str().to_string();
-    let theirs = photo("sam").unwrap().id.as_str().to_string();
+    let mine = f.photo("robin", PNG);
+    let theirs = f.photo("sam", PNG);
 
     let mut input = ask();
     input["images"] = json!([theirs]);
@@ -279,6 +282,44 @@ async fn a_server_error_is_never_sent_again_by_itself() {
         same[key] = value;
         let again = error(&f.call("seedream.image", same).await);
         assert!(again.contains("wasn't sent again"), "{key}: {again}");
+    }
+}
+
+/// An image is compared by what it is, and not by the id it goes by here.
+#[tokio::test]
+async fn a_request_is_told_from_others_by_what_is_sent() {
+    let f = Fake::new().await;
+    f.answers(ResponseTemplate::new(500), 4).await;
+    let with = |key: &str, value: Value| {
+        let mut input = ask();
+        input[key] = value;
+        input
+    };
+    let of = |bytes: &[u8]| with("images", json!([f.photo("robin", bytes)]));
+    let other: &[u8] = b"\x89PNG\r\nanother picture";
+    for (input, sent) in [
+        (of(PNG), true),
+        (of(PNG), false),
+        (of(other), true),
+        (with("size", json!("4K")), true),
+        (with("prompt", json!("A red kite\nover hills")), true),
+        (with("prompt", json!("A red  kite\nover hills ")), false),
+    ] {
+        let said = error(&f.call("seedream.image", input.clone()).await);
+        let wanted = match sent {
+            true => "may have been made",
+            false => "wasn't sent again",
+        };
+        assert!(said.contains(wanted), "{input}: {said}");
+    }
+    for (key, value) in [
+        ("set", json!("2")),
+        ("watermark", json!("true")),
+        ("size", json!(2048)),
+        ("images", json!([{ "artifact_id": "art_1" }])),
+    ] {
+        let refused = error(&f.call("seedream.image", with(key, value)).await);
+        assert!(refused.contains("nothing was sent"), "{key}: {refused}");
     }
 }
 

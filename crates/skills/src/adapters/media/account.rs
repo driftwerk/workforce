@@ -14,6 +14,7 @@ use eyre::{eyre, Result};
 use futures::future::BoxFuture;
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
+use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::RateLimitedError;
 use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
@@ -163,8 +164,8 @@ impl std::fmt::Display for Trouble {
             Trouble::Limited(_) => f.write_str("Nothing was made"),
             Trouble::Unclear(why) => write!(
                 f,
-                "{why}. It may have been made and charged for, and the same request won't be sent \
-                 again. Tell the person, and ask them before making it in other words"
+                "{why}. It may have been made and charged for, and the same request is refused \
+                 for a day. Tell the person, and ask them before making it in other words"
             ),
         }
     }
@@ -315,10 +316,6 @@ impl Access {
         self.defaults.get(makes).map(String::as_str)
     }
 
-    pub fn defaults(&self) -> &BTreeMap<&'static str, String> {
-        &self.defaults
-    }
-
     /// This provider's models as the account sees them now.
     pub async fn models(&self, refresh: bool) -> Result<Listed> {
         self.net
@@ -350,9 +347,9 @@ impl Access {
             let listed = self.models(false).await?;
             return Err(eyre!(
                 "No default {makes} model is chosen for {name} account '{}', so nothing was \
-                 made. Pass `model`: {}. The person can keep a default in the account's settings.",
+                 made. Pass `model`: {} The person can keep a default in the account's settings.",
                 self.account,
-                ids(&listed, makes)
+                self.ids(&listed, makes)
             ));
         };
         if !self.service.only_listed {
@@ -369,12 +366,27 @@ impl Access {
             Ok(l) => Err(eyre!(
                 "{name} has no {makes} model '{id}' now, and would bill it as another one, so \
                  nothing was sent. Its models: {}",
-                ids(&l, makes)
+                self.ids(&l, makes)
             )),
             Err(e) => Err(e.wrap_err(format!(
                 "{name}'s list of models couldn't be read to check '{id}', and it bills an \
                  unknown one as another, so nothing was sent"
             ))),
+        }
+    }
+
+    /// The models `listed` that make `makes`, as an agent may read them: the
+    /// provider named them, so they are fenced as anything from outside is.
+    fn ids(&self, listed: &Listed, makes: &str) -> String {
+        let ids: Vec<&str> = listed
+            .models
+            .iter()
+            .filter(|m| m.makes(makes))
+            .map(|m| m.id.as_str())
+            .collect();
+        match ids.is_empty() {
+            true => format!("none listed ({}).", listed.notes.join(" ")),
+            false => wrap_external_content(&ids.join(", "), self.service.id).wrapped_content,
         }
     }
 
@@ -521,19 +533,6 @@ impl Access {
                 message,
             },
         })
-    }
-}
-
-fn ids(listed: &Listed, makes: &str) -> String {
-    let ids: Vec<&str> = listed
-        .models
-        .iter()
-        .filter(|m| m.makes(makes))
-        .map(|m| m.id.as_str())
-        .collect();
-    match ids.is_empty() {
-        true => format!("none listed ({})", listed.notes.join(" ")),
-        false => ids.join(", "),
     }
 }
 

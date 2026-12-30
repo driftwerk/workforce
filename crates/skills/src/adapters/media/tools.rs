@@ -8,16 +8,19 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use eyre::{bail, eyre, Report, Result};
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use workforce_agent::llm::environment::{resolve_instance, InstanceSource};
 use workforce_agent::security::external_content::wrap_external_content;
+use workforce_agent::tools::arguments::{check_arguments, summarise_argument_problems};
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
 use super::ledger::{self, Begun, Ledger};
+use super::order::Order;
 use super::stage::{self, Media};
 use crate::adapters::utils::{
     unknown_instance, wrap_fields_in_place, LiveInstances, WorkspacesTool,
@@ -29,6 +32,24 @@ use crate::definition::{
 
 type Accounts = Arc<LiveInstances<Account>>;
 type Handler = fn(Access, Value) -> BoxFuture<'static, Result<Value>>;
+type Plan = fn(Access, Value) -> BoxFuture<'static, Result<Order>>;
+
+/// What a tool does, which says what it costs and how it is kept from being
+/// paid for twice.
+#[derive(Clone, Copy)]
+pub enum Does {
+    /// Reads, at no cost.
+    Reads(Handler),
+    /// Makes something the account is charged for, while the call waits: it
+    /// is planned at no cost, then sent once.
+    Makes(Plan),
+}
+
+impl Does {
+    fn is_paid(self) -> bool {
+        matches!(self, Does::Makes(_))
+    }
+}
 
 /// One tool of a connector.
 pub struct Spec {
@@ -36,9 +57,7 @@ pub struct Spec {
     pub description: &'static str,
     /// Its own inputs: a JSON Schema object.
     pub schema: Value,
-    /// It makes something the account is charged for.
-    pub paid: bool,
-    pub run: Handler,
+    pub does: Does,
 }
 
 /// A connector: its provider and its tools beside `workspaces` and
@@ -115,10 +134,9 @@ fn specs(connector: &'static Connector) -> Vec<Spec> {
             json!({ "refresh": { "type": "boolean", "description": "Read the list again now" } }),
             &[],
         ),
-        paid: false,
-        run: |access, input| {
+        does: Does::Reads(|access, input| {
             Box::pin(async move { models_answer(&access, input["refresh"] == true).await })
-        },
+        }),
     };
     std::iter::once(models).chain((connector.specs)()).collect()
 }
@@ -205,14 +223,17 @@ pub fn needed<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
     text(input, key).ok_or_else(|| eyre!("'{key}' is needed"))
 }
 
-/// The keys of `input` among `keys` that say something, as a request's body.
+/// The keys of `input` among `keys` that say something, as a request's body;
+/// words trimmed.
 pub fn given(input: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
         .filter_map(|k| {
-            Some((
-                k.to_string(),
-                input.get(*k).filter(|v| !v.is_null())?.clone(),
-            ))
+            let value = match input.get(*k)? {
+                Value::Null => return None,
+                Value::String(_) => json!(text(input, k)?),
+                other => other.clone(),
+            };
+            Some((k.to_string(), value))
         })
         .collect()
 }
@@ -237,87 +258,27 @@ pub fn stem(input: &Value, asked: &str) -> String {
 
 /// Keeps what was just made and answers for it. A file that can't be kept
 /// was still paid for, and says so.
-pub fn finish(
-    access: &Access,
-    tool: &str,
-    model: &str,
-    input: &Value,
-    asked: &str,
-    media: Media,
-) -> Result<Value> {
-    finish_all(access, tool, model, input, asked, vec![media])
+pub fn finish(order: &Order, input: &Value, media: Media) -> Result<Value> {
+    finish_all(order, input, vec![media])
 }
 
 /// [`finish`] for several files made by one request.
-pub fn finish_all(
-    access: &Access,
-    tool: &str,
-    model: &str,
-    input: &Value,
-    asked: &str,
-    made: Vec<Media>,
-) -> Result<Value> {
-    let stem = stem(input, asked);
+pub fn finish_all(order: &Order, input: &Value, made: Vec<Media>) -> Result<Value> {
+    let stem = stem(input, &order.asked);
     let several = made.len() > 1;
     let staged = made
         .into_iter()
         .enumerate()
         .map(|(i, media)| match several {
-            true => stage::stage(tool, &format!("{stem}-{}", i + 1), media),
-            false => stage::stage(tool, &stem, media),
+            true => stage::stage(order.tool, &format!("{stem}-{}", i + 1), media),
+            false => stage::stage(order.tool, &stem, media),
         })
         .collect::<Result<Vec<_>>>()
         .map_err(|e| Trouble::Unclear(format!("It was made, but {e}")))?;
     let mut out = stage::answer(&staged, input["deliver"] != false);
-    out["model"] = json!(model);
-    out["workspace"] = json!(access.account);
+    out["model"] = json!(order.model);
+    out["workspace"] = json!(order.access.account);
     Ok(out)
-}
-
-/// What tells this request from every other, for [`ledger`]. Spacing, and
-/// naming the model or a value it would use anyway (its `default` in the
-/// schema), make no other request of it; nor does an argument the tool
-/// doesn't have, which changes nothing it sends.
-fn print_of(spec: &Spec, access: &Access, input: &Value) -> String {
-    use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
-    let mut asked = input.clone();
-    if let Some(map) = asked.as_object_mut() {
-        map.retain(|key, value| {
-            let word = value.as_str().map(str::trim);
-            let usual = key == "model"
-                && word.is_none_or(|m| m.is_empty() || access.defaults().values().any(|d| d == m));
-            let has = spec.schema["properties"].get(key);
-            let default = has.and_then(|p| p.get("default"));
-            let usual = usual || word == Some("") || default.is_some_and(|d| same(d, value));
-            let sent = key == "model" || has.is_some();
-            sent && !usual && !value.is_null()
-        });
-        for value in map.values_mut() {
-            if let Some(words) = value.as_str() {
-                *value = json!(words.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-        }
-    }
-    let who = |local: &'static tokio::task::LocalKey<String>| {
-        local.try_with(Clone::clone).unwrap_or_default()
-    };
-    ledger::print_of(
-        &[
-            &who(&CURRENT_AGENT_ID),
-            &who(&CURRENT_USER_ID),
-            spec.name,
-            &access.account,
-        ],
-        &asked,
-    )
-}
-
-/// Whether two values say the same: 1 is 1.0, and " mp3" is "mp3".
-fn same(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(a), Some(b)) => a == b,
-        _ => a == b || (a.is_string() && a.as_str().map(str::trim) == b.as_str().map(str::trim)),
-    }
 }
 
 /// `spec`'s inputs with the ones every tool of its kind has.
@@ -326,7 +287,7 @@ fn whole_schema(service: &Service, spec: &Spec) -> Value {
     let mut also = json!({
         "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
     });
-    if spec.paid {
+    if spec.does.is_paid() {
         also["model"] = json!({ "type": "string", "description": format!(
             "Model id for this call only, from {}.models. Omit for the account's default.",
             service.id
@@ -338,6 +299,22 @@ fn whole_schema(service: &Service, spec: &Spec) -> Value {
         props.extend(also.clone());
     }
     schema
+}
+
+/// How a request the hub went down after had ended, as its turn's record
+/// keeps it: the artifacts made, none when it ended without a file. A
+/// provider's words are left out.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Ended {
+    made: Vec<String>,
+}
+
+/// The artifact ids in a tool's answer ([`stage::answer`]).
+fn made(answer: &Value) -> Vec<String> {
+    let files = answer["files"].as_array().into_iter().flatten();
+    files
+        .filter_map(|f| f["artifact_id"].as_str().map(str::to_string))
+        .collect()
 }
 
 struct MediaTool {
@@ -362,13 +339,35 @@ impl MediaTool {
     }
 
     async fn run(&self, input: Value) -> Result<Value> {
+        match self.spec.does {
+            Does::Reads(run) => run(self.account(&input)?.access()?, input).await,
+            Does::Makes(plan) => self.make(plan, input).await,
+        }
+    }
+
+    /// Refuses input the schema doesn't allow, whatever the hub's setting
+    /// for that is: a value a paid request would pass over unseen looks like
+    /// it changed something.
+    fn check(&self, input: &Value) -> Result<()> {
+        let report = check_arguments(&self.input_schema(), input)
+            .ok_or_else(|| eyre!("the arguments couldn't be checked, so nothing was sent"))?;
+        match report.problems.as_slice() {
+            [] => Ok(()),
+            problems => bail!(
+                "nothing was sent or charged for: {}",
+                summarise_argument_problems(problems)
+            ),
+        }
+    }
+
+    /// Makes something that is charged for while the call waits, once.
+    async fn make(&self, plan: Plan, input: Value) -> Result<Value> {
+        self.check(&input)?;
         let account = self.account(&input)?;
         let access = account.access()?;
-        if !self.spec.paid {
-            return (self.spec.run)(access, input).await;
-        }
         stage::ready()?;
-        let print = print_of(&self.spec, &access, &input);
+        let order = plan(access, input.clone()).await?;
+        let print = order.print();
         let unwritten =
             |e: Report| eyre!("nothing was sent, as it couldn't be written down first: {e:#}");
         let ledger = ledger::ledger().map_err(unwritten)?;
@@ -378,11 +377,10 @@ impl MediaTool {
             Begun::Ours(mark) => mark,
             Begun::Before(sent) => bail!(
                 "This same request was sent at {} and may have been made and charged for, or is \
-                 still being made, so it wasn't sent again, and nothing you can pass will send \
-                 it. It can be asked for again after {}. Tell the person, and that the usage page \
-                 of the {} account '{}' shows whether it was charged for: they should look there \
-                 first. Making it in other words is a new request, charged for again: do that \
-                 only if they say so.",
+                 still being made, so it wasn't sent again. It can be asked for again after {}. \
+                 Tell the person, and that the usage page of the {} account '{}' shows whether it \
+                 was charged for: they should look there first. Asking in other words, or with \
+                 other settings, is a new request, charged for again: do that only if they say so.",
                 sent.format("%Y-%m-%d %H:%M UTC"),
                 // A minute on, as the seconds aren't said.
                 (sent + ledger::REMEMBERED + Duration::from_secs(60)).format("%Y-%m-%d %H:%M UTC"),
@@ -399,14 +397,34 @@ impl MediaTool {
                 return Err(unwritten(e));
             }
         }
-        let done = (self.spec.run)(access, input).await;
+        let done = (order.send)(order, input).await;
         let unclear = done
             .as_ref()
             .is_err_and(|e| matches!(e.downcast_ref(), Some(Trouble::Unclear(_))));
-        if !unclear {
+        if !unclear && self.record(&done).await {
             self.settle(ledger.as_ref(), &print, mark).await;
         }
         done
+    }
+
+    /// Puts how a request ended in the turn's own record, before it is let
+    /// go of: a hub that goes down between the two still says it ended.
+    /// Whether it may be let go of.
+    async fn record(&self, done: &Result<Value>) -> bool {
+        let Some(call) = ToolCall::current() else {
+            return true;
+        };
+        let ended = Ended {
+            made: done.as_ref().map(made).unwrap_or_default(),
+        };
+        let kept = match serde_json::to_string(&ended) {
+            Ok(mark) => call.checkpoint(&mark).await,
+            Err(e) => Err(e.into()),
+        };
+        kept.inspect_err(|e| {
+            tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't journalled, so it stays held");
+        })
+        .is_ok()
     }
 
     async fn settle(&self, ledger: &dyn Ledger, print: &str, mark: Uuid) {
@@ -451,7 +469,7 @@ impl Tool for MediaTool {
     }
 
     fn reach(&self, _input: &Value) -> Option<workforce_agent::tools::Reach> {
-        (!self.spec.paid).then_some(workforce_agent::tools::Reach::Reads)
+        (!self.spec.does.is_paid()).then_some(workforce_agent::tools::Reach::Reads)
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
@@ -468,22 +486,35 @@ impl Tool for MediaTool {
     }
 
     /// A restart ended the call after its request was written down, and so
-    /// perhaps after it was sent. Nothing is sent here.
+    /// perhaps after it was sent; `checkpoint` is its end, where it had one.
+    /// Nothing is sent here.
     async fn collect(
         &self,
         _input: Value,
         plan: Value,
-        _checkpoint: Option<String>,
+        checkpoint: Option<String>,
     ) -> Result<ToolResult> {
-        Ok(ToolResult::failure(
-            format!(
-                "The hub restarted while {} was making this on account '{}', and how it ended \
-                 isn't known. It may have been made and charged for, and the same request won't \
-                 be sent again. Tell the person, and ask them before making it in other words.",
-                self.service.name,
-                plan["account"].as_str().unwrap_or("unknown"),
+        let name = self.service.name;
+        let account = plan["account"].as_str().unwrap_or("unknown");
+        let ended = checkpoint.and_then(|mark| serde_json::from_str::<Ended>(&mark).ok());
+        let told = match ended {
+            None => format!(
+                "The hub restarted while {name} was making this on account '{account}', and how \
+                 it ended isn't known. It may have been made and charged for, and the same \
+                 request is refused for a day. Tell the person, and ask them before making it in \
+                 other words."
             ),
-            0,
-        ))
+            Some(Ended { made }) if made.is_empty() => format!(
+                "{name} ended this on account '{account}' with no file just before the hub \
+                 restarted, and why is no longer known. It isn't known to have been charged for."
+            ),
+            Some(Ended { made }) => format!(
+                "{name} made this, and charged account '{account}' for it, just before the hub \
+                 restarted. It is kept as {}, and may not have been shown yet: \
+                 messaging.send_file sends it. Making it again would be charged for again.",
+                made.join(", ")
+            ),
+        };
+        Ok(ToolResult::failure(told, 0))
     }
 }

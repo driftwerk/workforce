@@ -214,6 +214,15 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
+    /// Refused by the client itself, as one a redirect leads to must be:
+    /// without that it would try to connect.
+    #[tokio::test]
+    async fn the_client_takes_nothing_but_https() {
+        let client = Downloader::public().unwrap().http;
+        let plain = client.get("http://example.invalid/a.png").send().await;
+        assert!(plain.unwrap_err().is_builder());
+    }
+
     #[tokio::test]
     async fn a_redirect_to_a_private_address_is_not_followed() {
         // One that would answer with an image, were it asked. Only the first
