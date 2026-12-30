@@ -296,7 +296,8 @@ mod tests {
     }
 
     /// `input`, sent just now with no known outcome, is refused, says when
-    /// it was sent, and no argument changes that.
+    /// it was sent, and an argument the tool doesn't have
+    /// changes nothing.
     async fn refused_since(hub: &Hub, input: serde_json::Value) {
         let mut insisting = input.clone();
         insisting["again"] = json!(true);
