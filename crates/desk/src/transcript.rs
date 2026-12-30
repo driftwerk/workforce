@@ -195,8 +195,9 @@ fn absorb(mut tail: Tail, v: &Value) -> Tail {
                 Some(crate::limit::TurnFailure::Limit(hit)) => match (hit.model, tail.model) {
                     // The refused call ran on the model its message names.
                     (Some(named), _) if !aside => tail.model = LastModel::On(named.family()),
-                    // It names none: the last reply's is the one.
-                    (None, LastModel::On(family)) => {
+                    // It names none: the last reply's is the one, but not a
+                    // sub-agent's. That isn't known, so it is the plan's.
+                    (None, LastModel::On(family)) if !aside => {
                         hit.model = Some(ModelNotice::Limit(family));
                     }
                     _ => {}
@@ -758,6 +759,10 @@ mod tests {
         assert_eq!(reach(&[fable, &named]), Reach::Model("opus"));
         // Not known which: the whole plan's.
         assert_eq!(reach(&[stopped]), Reach::Plan);
+        // Nor of a sub-agent's, whatever the session itself runs on.
+        let aside = stopped.replacen(r#"{"type""#, r#"{"isSidechain":true,"type""#, 1);
+        assert_eq!(reach(&[fable, &aside]), Reach::Plan);
+        assert_eq!(read(&[fable, &aside]).model, LastModel::On("fable"));
         assert_eq!(reach(&[fable, switched, stopped]), Reach::Plan);
 
         assert_eq!(
