@@ -852,7 +852,10 @@ impl Desk {
                 taught_nothing: false,
             });
         }
-        let raw = Self::raw_of(&self.0.state.lock(), side);
+        let (raw, was_known) = {
+            let st = self.0.state.lock();
+            (Self::raw_of(&st, side), st.own_known)
+        };
         let began = Utc::now();
         let out = self.probe_claude(token.as_ref()).await;
         let now = Utc::now();
@@ -869,9 +872,20 @@ impl Desk {
             }
             // As its limits are: the CLI's own sign-in's only once it is
             // known who that is.
-            let known = !matches!(raw, identities::Raw::Own(_)) || self.0.state.lock().own_read;
-            if known {
-                self.report_seen(&raw, &report.room(Some(PROBE_MODEL)), report.extra, began);
+            // While that isn't known, it is of the sign-in still to be named,
+            // never of the last one known; and of none once named meanwhile.
+            let of = {
+                let st = self.0.state.lock();
+                match (side, st.own_read, was_known, st.own_known) {
+                    (Some(_), ..) | (None, true, true, true) => Some(raw.clone()),
+                    (None, true, _, false) => {
+                        Some(identities::Raw::Own(identities::NOT_KNOWN.into()))
+                    }
+                    (None, ..) => None,
+                }
+            };
+            if let Some(of) = of {
+                self.report_seen(&of, &report.room(Some(PROBE_MODEL)), report.extra, began);
             }
         }
         let file = |limits: Option<serde_json::Value>| {

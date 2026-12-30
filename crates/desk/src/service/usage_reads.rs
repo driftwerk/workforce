@@ -225,6 +225,7 @@ impl Desk {
     /// it falls due, no sooner. A stop on its limit stands: it may be the
     /// same plan. What it was held for of one model is over: a hold that is
     /// wrong ends so, and one that isn't is made again by the next refusal.
+    /// While it isn't known who that is, none ends until a read says.
     pub(super) fn own_signed_in_again(&self, at: DateTime<Utc>) {
         let ended = {
             let mut st = self.0.state.lock();
@@ -233,7 +234,12 @@ impl Desk {
                 st.told_nothing.remove(&raw);
             }
             st.unchecked.remove(&None);
-            Self::own_holds_end(&mut st, at)
+            if st.own_known {
+                Self::own_holds_end(&mut st, at)
+            } else {
+                st.own_login_at = st.own_login_at.max(Some(at));
+                false
+            }
         };
         self.keep_standing();
         if ended {

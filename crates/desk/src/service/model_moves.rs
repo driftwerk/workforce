@@ -10,7 +10,7 @@ use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
-use super::identities::{On, Raw};
+use super::identities::{On, Raw, NOT_KNOWN};
 use super::{Desk, DeskError, State};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
@@ -178,12 +178,14 @@ impl Desk {
     /// The hold on the login session `id` runs on for the model it runs on.
     fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
         let runs = Self::runs_on(st, id);
-        let on = match Self::on_session(st, id) {
-            // Not known to be held: only what goes in there waits on that.
-            On::Unread => On::Side(Self::canonical(st, None)),
-            on => on,
-        };
-        Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold)
+        let held = |on| Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold);
+        match Self::on_session(st, id) {
+            // Another login's isn't known to be on it: only what goes in
+            // there waits on that. One that waits for its name is.
+            On::Unread => held(On::Side(Self::canonical(st, None)))
+                .or_else(|| held(On::Before(NOT_KNOWN.into()))),
+            on => held(on),
+        }
     }
 
     /// The hold where session `id` runs now for a model it may run on: on the

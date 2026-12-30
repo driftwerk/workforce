@@ -1024,6 +1024,9 @@ struct State {
     /// Whether the last read of it said who it is, or that it is signed out:
     /// until one does, a hold on any Claude login may be on this one.
     own_known: bool,
+    /// The last `/login` heard of while it wasn't known: what the sign-in the
+    /// next read names was held for before then is over.
+    own_login_at: Option<DateTime<Utc>>,
     own_waiting: Vec<(Value, Option<Uuid>, DateTime<Utc>)>,
     /// The last `/login` each session's transcript showed.
     logins_seen: HashMap<Uuid, String>,
@@ -3052,7 +3055,7 @@ impl Desk {
         if hit_limit {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
-            let raw = Self::raw_running(st, id);
+            let raw = Self::raw_stopped(st, id);
             Self::mark_hit(
                 st,
                 id,
@@ -8813,7 +8816,7 @@ impl Desk {
             let st = self.0.state.lock();
             st.records
                 .contains_key(&id)
-                .then(|| Self::raw_running(&st, id))
+                .then(|| Self::raw_stopped(&st, id))
         };
         let heard = said
             .as_deref()
@@ -9024,6 +9027,7 @@ impl Desk {
             identities::Waiting::Hit(id, hit.cloned(), now).wait(st);
             return None;
         }
+        let (raw, held) = &Self::stopped_on(st, id, raw);
         // It can't go on there, whatever the person said yes to. A yes to
         // another login, where it moves as this turn ends, stands.
         let kept_there = st.kept_at_limit.get(&id).is_some_and(|(side, _)| {
@@ -9065,7 +9069,7 @@ impl Desk {
             }
             Some(crate::limit::Reach::Model(model)) => {
                 // The plan has room for the others: that model alone is held.
-                let kept = hit.is_some_and(|hit| Self::hold_model(st, raw, hit, model, now));
+                let kept = hit.is_some_and(|hit| Self::hold_model(st, held, hit, model, now));
                 tracing::info!(session = %id, %model, kept, "a session stopped on one model's limit; the account isn't full");
                 return None;
             }
@@ -9200,11 +9204,12 @@ impl Desk {
         hit: Option<&crate::limit::LimitHit>,
         now: DateTime<Utc>,
     ) {
-        let s = Self::standing_mut(st, raw);
+        let (plan, held) = Self::stopped_on(st, id, raw);
+        let s = Self::standing_mut(st, &plan);
         let before = (s.hit_at, s.hit_until, s.hit_window);
-        let holds = s.model_holds.clone();
+        let holds = Self::standing_mut(st, &held).model_holds.clone();
         let marked = Self::mark_hit(st, id, raw, hit, now);
-        let made = Self::standing_mut(st, raw)
+        let made = Self::standing_mut(st, &held)
             .model_holds
             .iter()
             .find(|h| marked.is_none() && !holds.contains(h))
@@ -9216,10 +9221,11 @@ impl Desk {
             let was = holds.into_iter().find(|h| h.model == made.model);
             (made, was)
         });
+        let side = if model.is_some() { held } else { plan };
         st.limit_marks.insert(
             id,
             LimitMark {
-                side: raw.clone(),
+                side,
                 at,
                 before,
                 model,
@@ -9416,6 +9422,7 @@ impl Desk {
         use crate::limit::TurnFailure;
         let settled = {
             let mut st = self.0.state.lock();
+            let (plan_on, _) = Self::stopped_on(&st, id, &account);
             let pending = st.verdict_pending.remove(&id);
             // Asked again since: the turn it was is behind it, though the
             // account's standing still learns when it resets.
@@ -9424,7 +9431,7 @@ impl Desk {
                 (Some(TurnFailure::Limit(was)), TurnFailure::Limit(hit)) => {
                     let plan = crate::limit::Reach::Plan;
                     if hit.reach() == plan && was.reach() == plan {
-                        let standing = Self::standing_mut(&mut st, &account);
+                        let standing = Self::standing_mut(&mut st, &plan_on);
                         if hit.at.is_none_or(|at| standing.counts(at)) {
                             standing.hit_until = hit.resets_at.or(standing.hit_until);
                             standing.hit_window = hit.minutes().or(standing.hit_window);
@@ -9461,7 +9468,7 @@ impl Desk {
                     false
                 }
                 (None, TurnFailure::Limit(hit)) => {
-                    let standing = Self::standing_mut(&mut st, &account);
+                    let standing = Self::standing_mut(&mut st, &plan_on);
                     if standing.hit_at.is_some()
                         && hit.reach() == crate::limit::Reach::Plan
                         && hit.at.is_none_or(|at| standing.counts(at))

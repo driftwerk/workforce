@@ -153,6 +153,10 @@ pub(super) const OWN_KEYS: &str = "accounts.ownKeys";
 pub(super) const PRINTS: &str = "accounts.prints";
 pub(super) const PROFILES: &str = "accounts.profiles";
 
+/// Where, among what the CLI's own sign-ins reported, a hold heard while it
+/// wasn't known who that is waits for its name: no identity's key.
+pub(super) const NOT_KNOWN: &str = "not-known";
+
 /// What a turn runs on, as far as is known, to tell whether a hold keeps it
 /// back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,24 +187,30 @@ impl Desk {
     pub(super) fn own_identity_read(&self, own: Option<Option<Identity>>) {
         // Read, whatever it said: what was held is filed now, under the
         // identity said, or (it said nothing) under none, as before.
-        let (changed, moved, pinned, waiting) = {
-            let mut st = self.0.state.lock();
+        let (changed, moved, pinned, holds, waiting) = {
+            let mut guard = self.0.state.lock();
+            let st = &mut *guard;
             let changed = own.as_ref().is_some_and(|o| st.own_identity != *o);
             let was_known = st.own_known;
             // What has run on it so far runs on it as it was until now.
-            let mut pinned = Self::pin_own_keys(&mut st);
+            let mut pinned = Self::pin_own_keys(st);
             st.own_known = own.is_some();
             let moved = changed || st.own_known != was_known;
             if let Some(own) = own {
                 st.own_identity = own;
             }
             st.own_read = true;
-            pinned |= Self::pin_own_keys(&mut st);
-            (changed, moved, pinned, std::mem::take(&mut st.own_waiting))
+            pinned |= Self::pin_own_keys(st);
+            let holds = Self::named_now(st);
+            let waiting = std::mem::take(&mut st.own_waiting);
+            (changed, moved, pinned, holds, waiting)
         };
         if pinned {
             self.keep_own_keys();
+        }
+        if holds {
             self.keep_standing();
+            self.models_changed();
         }
         for (limits, session, at) in waiting {
             self.report_usage_at(limits, session, at);
@@ -254,32 +264,83 @@ impl Desk {
         let mut changed = false;
         for id in ids {
             changed |= Self::runs_on_own(st, id, Some(key.clone()));
-            Self::hold_goes_along(st, id, &key);
         }
         changed
     }
 
-    /// The hold session `id`'s stop made while it wasn't known who the CLI is
-    /// signed in as is `key`'s.
-    fn hold_goes_along(st: &mut State, id: Uuid, key: &str) {
-        let nameless = Raw::Own(String::new());
-        let mark = st.limit_marks.get_mut(&id);
-        let Some(mark) = mark.filter(|m| m.side == nameless && !key.is_empty()) else {
-            return;
+    /// What waited to know who the CLI is signed in as, now that a read said:
+    /// the holds heard meanwhile are that sign-in's, and those from before a
+    /// `/login` heard meanwhile are over. Whether any hold changed.
+    fn named_now(st: &mut State) -> bool {
+        let Some(key) = Self::own_key_known(st) else {
+            return false;
         };
-        let Some((made, _)) = mark.model.clone() else {
-            return;
+        let mut changed = false;
+        if let Some(waited) = st.own_standing.remove(NOT_KNOWN) {
+            let named = st.own_standing.remove(&key).unwrap_or_default();
+            let marks = st.limit_marks.values_mut();
+            for mark in marks.filter(|m| m.side == Raw::Own(NOT_KNOWN.into())) {
+                mark.side = Raw::Own(key.clone());
+                // Taken back, what that sign-in was held for before stands.
+                if let Some((made, was)) = &mut mark.model {
+                    let before = named.model_holds.iter().find(|h| h.model == made.model);
+                    *was = was.take().or_else(|| before.cloned());
+                }
+            }
+            st.own_standing.insert(key, named.merged(&waited));
+            changed = true;
+        }
+        if let Some(at) = st.own_login_at.take() {
+            Self::own_holds_end(st, at);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Where a stop session `id` is told of now is kept: as
+    /// [`Self::raw_running`], but [`NOT_KNOWN`] on the CLI's own sign-in while
+    /// it isn't known who that is.
+    pub(super) fn raw_stopped(st: &State, id: Uuid) -> Raw {
+        match Self::runs_as(st, id) {
+            Some(raw) => raw,
+            None => Raw::Own(NOT_KNOWN.into()),
+        }
+    }
+
+    /// The credentials a stop of session `id` on `raw` is kept on: its plan's,
+    /// and one model's. They differ only while it isn't known who the CLI is
+    /// signed in as: a hold waits for the name, never filed on the last one
+    /// known. One known since is that one, for a stop told of late.
+    pub(super) fn stopped_on(st: &State, id: Uuid, raw: &Raw) -> (Raw, Raw) {
+        if *raw != Raw::Own(NOT_KNOWN.into()) {
+            return (raw.clone(), raw.clone());
+        }
+        let key = st.live.get(&id).and_then(|l| l.own_key.clone());
+        match key.or_else(|| Self::own_key_known(st)) {
+            Some(key) => (Raw::Own(key.clone()), Raw::Own(key)),
+            None => (Self::raw_of(st, None), raw.clone()),
+        }
+    }
+
+    /// The credential a session started on login `side` now runs on. `None`
+    /// for the CLI's own sign-in while it isn't known who that is.
+    pub(super) fn login_as(st: &State, side: Option<Uuid>) -> Option<Raw> {
+        match side {
+            Some(account) => Some(Raw::Account(account)),
+            None => Self::own_key_known(st).map(Raw::Own),
+        }
+    }
+
+    /// The credential session `id` runs on, or would once started. `None` as
+    /// for [`Self::login_as`].
+    pub(super) fn runs_as(st: &State, id: Uuid) -> Option<Raw> {
+        let Some(live) = st.live.get(&id) else {
+            return Self::login_as(st, st.records.get(&id).and_then(|r| r.account));
         };
-        mark.side = Raw::Own(key.to_string());
-        let was = Self::standing_mut(st, &nameless);
-        was.model_holds.retain(|h| *h != made);
-        let holds = Standing {
-            model_holds: vec![made],
-            ..Default::default()
-        };
-        let named = st.own_standing.remove(key).unwrap_or_default();
-        st.own_standing
-            .insert(key.to_string(), named.merged(&holds));
+        match (Self::running_on(st, id), &live.own_key) {
+            (None, Some(key)) => Some(Raw::Own(key.clone())),
+            (side, _) => Self::login_as(st, side),
+        }
     }
 
     /// Keeps which sign-in each session runs on, one write at a time. May be
@@ -535,7 +596,28 @@ impl Desk {
                 out.insert(side, merged);
             }
         }
+        if !st.own_known && Self::own_account(st).is_none() {
+            if let Some(waits) = st.own_standing.get(NOT_KNOWN) {
+                Self::may_be_held(out.entry(None).or_default(), waits);
+            }
+        }
         out
+    }
+
+    /// `own`, the CLI sign-in as last known, held for what `waits` for its
+    /// name too: for each model the hold that is the last to end, as either
+    /// may be the one that counts.
+    fn may_be_held(own: &mut Standing, waits: &Standing) {
+        let now = Utc::now();
+        let bars: Vec<ModelHold> = own.model_bars(now).cloned().collect();
+        for hold in waits.model_bars(now) {
+            let longer =
+                |h: &ModelHold| h.model == hold.model && h.bars_until() >= hold.bars_until();
+            if !bars.iter().any(longer) {
+                own.model_holds.retain(|h| h.model != hold.model);
+                own.model_holds.push(hold.clone());
+            }
+        }
     }
 
     /// One side's standing as it reads now.
@@ -896,7 +978,7 @@ impl Desk {
                 Waiting::Usage(limits, id, at) => self.report_usage_at(limits, Some(id), at),
                 Waiting::Hit(id, limit, at) => {
                     let mut st = self.0.state.lock();
-                    let raw = Self::raw_running(&st, id);
+                    let raw = Self::raw_stopped(&st, id);
                     Self::mark_session_hit_at(&mut st, id, &raw, limit.as_ref(), at);
                     hit = true;
                 }
