@@ -483,6 +483,7 @@ impl CrewHub {
                 hop: 0,
                 about: None,
                 group: b.group.clone(),
+                session: None,
                 handed: None,
                 routine: false,
             }));

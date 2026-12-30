@@ -635,7 +635,8 @@ impl CrewHub {
     }
 
     /// Puts decision `d` in its boss's DM, said verbatim from the row, with
-    /// its Undo where it has one.
+    /// its Undo where it has one; of a session they muted, only there to
+    /// read.
     pub(crate) async fn post_decision(&self, d: &BossDecision) {
         let Some((service, _)) = self.overseer_named(&d.boss) else {
             return;
@@ -648,6 +649,7 @@ impl CrewHub {
             ..Default::default()
         };
         let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Notice, d.said());
+        let delivery = self.quiet_if_muted(delivery, d.session);
         if let Err(e) = self
             .deliver_with_extras(&service, &owner, delivery, &extras)
             .await

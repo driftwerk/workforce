@@ -841,8 +841,8 @@ impl CrewHub {
         let asking = match classic {
             true => None,
             false => {
-                self.asked_in_turn(opened.item().id, &opened.item().text)
-                    .await
+                let i = opened.item();
+                self.asked_in_turn(i.id, &i.text, self.item_muted(i)).await
             }
         };
         let tz = self.desk.timezone();
@@ -1211,22 +1211,25 @@ impl CrewHub {
                 .view(session)
                 .map_or(true, |v| v.state == SessionState::Closed),
         };
-        self.say_of_session(&closed.boss, text, ids, link, m.at)
+        self.say_of_session(&closed, session, text, ids, link, m.at)
             .await;
     }
 
-    /// Says `text`, about the session `link` opens, in `boss`'s DM as a
-    /// notice: one item, its `ids` in brackets, with the session's link
-    /// beside it. At once, as the reply comes: not yet by the cadence.
+    /// Says `text`, about `session`, which `link` opens, that replied to
+    /// `promise`, in its boss's DM as a notice: one item, its `ids` in
+    /// brackets, with the session's link beside it. At once, as the reply
+    /// comes: not yet by the cadence; while the person has it muted, only
+    /// there to read.
     async fn say_of_session(
         &self,
-        boss: &str,
+        promise: &OpenItem,
+        session: Uuid,
         text: String,
         ids: Vec<String>,
         link: workforce_desk::update_write::SessionLink,
         at: DateTime<Utc>,
     ) {
-        let Some((service, _)) = self.overseer_named(boss) else {
+        let Some((service, _)) = self.overseer_named(&promise.boss) else {
             return;
         };
         let Some(owner) = self.person(Some(&service)) else {
@@ -1259,6 +1262,7 @@ impl CrewHub {
             false => format!("{text} ({})", ids_said.join(", ")),
         };
         let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Notice, plain);
+        let delivery = self.quiet_if_muted(delivery, Some(session));
         if let Err(e) = self
             .deliver_with_extras(&service, &owner, delivery, &extras)
             .await
@@ -1267,14 +1271,24 @@ impl CrewHub {
         }
     }
 
-    /// Says `text` in `boss`'s DM, as a notice: weighed as `saying` when it
-    /// runs as one conversation ([`Self::said_in_conversation`]); else in
-    /// the person's conversation with `boss` off Desk, when a turn of theirs
-    /// there is what says it ([`crate::desk_surface::notice`]). Never one
-    /// that says nothing: blank, or only a session's marks.
-    async fn say(&self, boss: &str, text: String, saying: Saying) {
+    /// Says `text`, about the item `i`, in its boss's DM, as a notice:
+    /// weighed as `saying` when it runs as one conversation
+    /// ([`Self::said_in_conversation`]); else in the person's conversation
+    /// with it off Desk, when a turn of theirs there is what says it
+    /// ([`crate::desk_surface::notice`]). Of a session they muted, only
+    /// there to read ([`Self::item_quiet`]). Never one that says nothing:
+    /// blank, or only a session's marks.
+    async fn say(&self, i: &OpenItem, text: String, saying: Saying) {
+        let boss = i.boss.as_str();
         let text = workforce_desk::line::without_marks(&text);
-        if text.trim().is_empty() || self.said_in_conversation(boss, &text, saying).await {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.item_quiet(i) {
+            self.say_quietly(boss, &text).await;
+            return;
+        }
+        if self.said_in_conversation(boss, &text, saying).await {
             return;
         }
         let Some((service, _)) = self.overseer_named(boss) else {
@@ -1380,7 +1394,7 @@ impl CrewHub {
                         tracing::warn!(error = %e, "an owed promise couldn't be closed");
                     }
                     self.say(
-                        &i.boss,
+                        i,
                         format!("Still owed to you: {what}. It isn't in yet, and its session ended, so I'm no longer tracking it."),
                         Saying::Report(EventKind::Progress),
                     )
@@ -1388,7 +1402,7 @@ impl CrewHub {
                 }
                 None => {
                     self.say(
-                        &i.boss,
+                        i,
                         format!("Still owed to you: {what}. It isn't in yet."),
                         Saying::Report(EventKind::Progress),
                     )
@@ -1487,7 +1501,7 @@ impl CrewHub {
                 .is_some_and(|(_, o)| o.updates.enabled);
             if let (Some(closed), false) = (closed, composed) {
                 if let Some(text) = kept_line(&closed) {
-                    self.say(boss, text, Saying::Report(EventKind::Finished))
+                    self.say(&closed, text, Saying::Report(EventKind::Finished))
                         .await;
                 }
             }
@@ -2517,7 +2531,7 @@ impl CrewHub {
                             if !o.as_ref().is_some_and(|o| o.updates.enabled) =>
                         {
                             if let Some(text) = kept_line(&closed) {
-                                self.say(&closed.boss, text, Saying::Report(EventKind::Finished))
+                                self.say(&closed, text, Saying::Report(EventKind::Finished))
                                     .await;
                             }
                         }
@@ -2525,7 +2539,7 @@ impl CrewHub {
                         // news, said once in its own words.
                         (OpenKind::Promise, ClosedBy::Lapsed) => {
                             self.say(
-                                &closed.boss,
+                                &closed,
                                 format!(
                                     "I'm no longer tracking “{}”: {why}.",
                                     crew::one_line(&closed.text, 200)
@@ -2542,7 +2556,7 @@ impl CrewHub {
                         // line, which says how.
                         _ if waiting::is_waiting(&closed.dedupe_key) && closed.said() => {
                             self.say(
-                                &closed.boss,
+                                &closed,
                                 why.clone(),
                                 Saying::Report(EventKind::Routine),
                             )
@@ -2568,24 +2582,12 @@ impl CrewHub {
     /// their conversation with it off Desk instead, when a turn of theirs
     /// there closed it: [`crate::desk_surface::notice`]).
     async fn say_closed(&self, i: &OpenItem, why: &str) {
-        let Some((service, _)) = self.overseer_named(&i.boss) else {
-            return;
-        };
-        let Some(owner) = self.person(Some(&service)) else {
-            return;
-        };
         let text = format!(
             "No longer waiting on you: {} ({})",
             crew::one_line(&i.text, 300),
             why.trim_end_matches('.')
         );
-        let routine = Saying::Report(EventKind::Routine);
-        if self.said_in_conversation(&i.boss, &text, routine).await {
-            return;
-        }
-        if let Err(e) = crate::desk_surface::notice(&service, &owner, text).await {
-            tracing::info!(error = %e, "saying an open item closed failed");
-        }
+        self.say(i, text, Saying::Report(EventKind::Routine)).await;
     }
 
     /// Says again what has waited on the person past its time, for each

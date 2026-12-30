@@ -299,3 +299,174 @@ async fn a_notification_that_opens_a_muted_session_stays_in_history() {
     })
     .await;
 }
+
+/// How the rows of the person's DM with `overseer` that say `text` are
+/// marked: whether each notifies, and what it is said to be.
+fn marked(overseer: &AgentService, text: &str) -> Vec<(Option<bool>, Option<String>)> {
+    let sessions = &overseer.sessions;
+    sessions
+        .find(DESK_CHANNEL, PERSON)
+        .unwrap()
+        .and_then(|head| sessions.get(&head.id).unwrap())
+        .map(|dm| dm.messages)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.content.contains(text))
+        .map(|m| {
+            let mark = m.desk.unwrap_or_default();
+            (mark.notify, mark.said)
+        })
+        .collect()
+}
+
+/// How a row there only to read is marked.
+fn silent() -> Vec<(Option<bool>, Option<String>)> {
+    vec![(Some(false), Some("muted".into()))]
+}
+
+/// What `crew`'s boss says of session `s`, named `name`, by each way it
+/// says something of a session by itself: the words of each.
+async fn says_of(crew: &CrewHub, s: uuid::Uuid, name: &str) -> [String; 3] {
+    use super::super::left::Left;
+    use workforce_desk::update_cadence::Saying;
+    let ask = format!("may {name} erase the staging records?");
+    let left = Left::Asks {
+        session: name.into(),
+        ask: ask.clone(),
+    };
+    crew.leave("desk", Some(s), left).await;
+    let turn = format!("{name} finished its turn: which way next?");
+    crew.tell_dm("desk", Some(s), &turn, Saying::NeedsYou).await;
+    let mut d = workforce_desk::decision::BossDecision::new(
+        "desk",
+        workforce_desk::decision::Need::Question,
+        &format!("answered {name}'s question"),
+        "Because.",
+        workforce_desk::decision::How::Own,
+    );
+    d.session = Some(s);
+    crew.post_decision(&d).await;
+    [ask, turn, format!("{name}'s question")]
+}
+
+/// What a classic boss says in its DM of a muted session is there to read,
+/// and neither notifies nor is read aloud; of any other it says as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_classic_boss_says_of_a_muted_session_is_only_there_to_read() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let muted = new_session(&d, dir.path(), "acme-web").await;
+        let other = new_session(&d, dir.path(), "acme-api").await;
+        mute(&d, muted.id, MuteFor::Always).await;
+        for text in says_of(&crew, muted.id, "acme-web").await {
+            assert_eq!(marked(&overseer, &text), silent(), "{text}");
+        }
+        for text in says_of(&crew, other.id, "acme-api").await {
+            assert_eq!(marked(&overseer, &text), [(None, None)], "{text}");
+        }
+    })
+    .await;
+}
+
+/// A conversation boss says it as silently, whatever the person's settings
+/// do with what needs them: held for a roundup, that roundup would pop up.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_conversation_boss_says_of_a_muted_session_is_silent_and_never_held() {
+    use super::conversing::{conversing, with_stores, Boss};
+    for needs_you in ["right_away", "roundup"] {
+        with_stores(|pool, store| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let oversight = format!(
+                "{}updates = {{ needs_you = \"{needs_you}\", quiet_hours = \"\", needs_you_roundup = \"\" }}\n",
+                conversing("act", "nudge = true")
+            );
+            let b = Boss::new(dir.path(), pool, store, &oversight).await;
+            b.open_dm();
+            let muted = new_session(&b.d, dir.path(), "acme-web").await;
+            let other = new_session(&b.d, dir.path(), "acme-api").await;
+            mute(&b.d, muted.id, MuteFor::Always).await;
+            for text in says_of(&b.crew, muted.id, "acme-web").await {
+                assert_eq!(marked(&b.overseer, &text), silent(), "{needs_you}: {text}");
+            }
+            assert!(
+                b.store.held(b.conversation).await.unwrap().is_empty(),
+                "{needs_you}: nothing waits for a roundup"
+            );
+            let [ask, ..] = says_of(&b.crew, other.id, "acme-api").await;
+            let held = b.store.held(b.conversation).await.unwrap();
+            match needs_you {
+                "roundup" => {
+                    assert!(marked(&b.overseer, &ask).is_empty());
+                    assert!(held.iter().any(|h| h.text.contains(&ask)), "{held:?}");
+                }
+                _ => assert_eq!(
+                    marked(&b.overseer, &ask),
+                    [(Some(true), Some("needs_you".into()))]
+                ),
+            }
+        })
+        .await;
+    }
+}
+
+/// A card proposing something of a muted session is put in the DM once,
+/// silently, with its buttons, whatever the settings hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_about_a_muted_session_is_put_there_silently_and_never_held() {
+    use super::conversing::{conversing, with_stores, Boss};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let oversight = format!(
+            "{}updates = {{ needs_you = \"roundup\", quiet_hours = \"\", needs_you_roundup = \"\" }}\n",
+            conversing("suggest", "nudge = true")
+        );
+        let b = Boss::new(dir.path(), pool, store, &oversight).await;
+        b.open_dm();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        mute(&b.d, s.id, MuteFor::Always).await;
+        let input = json!({ "session_id": s.id, "message": "Run the tests.", "reason": "The ticket says so." });
+        let action = super::super::actions::Action::parse("crew.nudge", &input).unwrap();
+        let by = b.crew.by_boss(&b.overseer, "The ticket says so.");
+        let card = b
+            .crew
+            .suggest("crew.nudge", &input, &action, &by)
+            .await
+            .unwrap();
+        let rows = b.rows_carrying(&card.id).await;
+        assert_eq!(rows.len(), 1);
+        let mark = rows[0].desk.as_ref().unwrap();
+        assert_eq!(
+            (mark.notify, mark.said.as_deref()),
+            (Some(false), Some("muted"))
+        );
+        assert!(b.store.held(b.conversation).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// A classic boss woken by a muted session's news alone works off its DM:
+/// what it answers is posted nowhere. Woken by another's it says it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_woken_by_a_muted_session_alone_says_nothing_in_the_chat() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let act = format!("{ACT}updates = {{ enabled = false }}\n");
+        let said = "The import stopped halfway.";
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, said, &act, &[]).await;
+        let muted = new_session(&d, dir.path(), "acme-web").await;
+        let other = new_session(&d, dir.path(), "acme-api").await;
+        mute(&d, muted.id, MuteFor::Always).await;
+        overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        for (s, posts) in [(muted.id, 0), (other.id, 1)] {
+            let (service, o) = crew.overseer_named("desk").unwrap();
+            let news = crew.news_about("desk", s, format!("import:{s}"), "Its import stopped.".into());
+            assert!(crew.wake(service, o, vec![news]).await, "its turn ran");
+            assert_eq!(marked(&overseer, said).len(), posts);
+        }
+    })
+    .await;
+}

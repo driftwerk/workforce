@@ -9,7 +9,8 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_desk::crew::Extras;
+use workforce_common::channels::desk::DeliveryKind;
+use workforce_desk::crew::{Extras, PartyKind, Suggestion};
 use workforce_desk::mutes::{until_words, MuteFor, MuteOf};
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::update_store::HeldCard;
@@ -17,6 +18,7 @@ use workforce_desk::update_store::HeldCard;
 use super::tools::Bound;
 use super::CrewHub;
 use crate::boss::deliver::Delivered;
+use crate::desk_surface::{Delivery, Stamp};
 
 pub const NAME: &str = "crew.mute";
 
@@ -98,6 +100,74 @@ impl CrewHub {
     pub(super) fn item_hushed(&self, item: &OpenItem) -> bool {
         item.session
             .is_some_and(|s| self.desk.hushed(s, item.opened_at))
+    }
+
+    /// Whether a line about the session `about` is only there to read: the
+    /// person has it muted now.
+    pub(super) fn about_muted(&self, about: Option<Uuid>) -> bool {
+        about.is_some_and(|s| self.desk.muted(s).is_some())
+    }
+
+    /// Whether a line about `item` is only there to read: each session it
+    /// is about or linked to is muted now, or was as it opened.
+    pub(super) fn item_quiet(&self, item: &OpenItem) -> bool {
+        self.item_quiet_at(item, item.opened_at)
+    }
+
+    /// Whether what came of `item` at `at` came of sessions muted alone,
+    /// now or then: no update or roundup comes because of it.
+    pub(super) fn item_quiet_at(&self, item: &OpenItem, at: DateTime<Utc>) -> bool {
+        let about = match item.session {
+            Some(s) => vec![s],
+            None => item.linked(),
+        };
+        !about.is_empty() && about.iter().all(|s| self.desk.hushed(*s, at))
+    }
+
+    /// Whether the card `s` proposes something of a session muted now.
+    pub(crate) fn suggestion_muted(&self, s: &Suggestion) -> bool {
+        s.subject
+            .as_ref()
+            .filter(|p| p.kind == PartyKind::Session)
+            .and_then(|p| p.id.parse().ok())
+            .is_some_and(|id| self.desk.muted(id).is_some())
+    }
+
+    /// The requests that wait in sessions muted now.
+    pub(super) fn muted_requests(&self) -> Vec<Uuid> {
+        self.desk
+            .list()
+            .iter()
+            .filter(|v| v.muted.is_some())
+            .filter_map(|v| v.pending.as_ref().map(|p| p.id))
+            .collect()
+    }
+
+    /// Says `text`, of a session the person muted, in `boss`'s Desk DM,
+    /// however that boss runs: there to read, never notified of, read aloud
+    /// or sent to Slack, and never held, where a roundup would bring it.
+    pub(super) async fn say_quietly(&self, boss: &str, text: &str) {
+        let Some((service, _)) = self.overseer_named(boss) else {
+            tracing::warn!(%boss, text, "no DM to say a muted session's line in");
+            return;
+        };
+        let Some(owner) = self.person(Some(&service)) else {
+            return;
+        };
+        let line = Delivery::text(DeliveryKind::Notice, text).stamped(Stamp::MUTED);
+        let dm = super::conversing::cards::dm_target();
+        if let Err(e) = crate::desk_surface::deliver(&service, &owner, &dm, line).await {
+            tracing::warn!(%boss, error = %format!("{e:#}"), "a muted session's line wasn't put in the DM");
+        }
+    }
+
+    /// `line`, about the session `about`: only there to read while the
+    /// person has that muted.
+    pub(super) fn quiet_if_muted(&self, line: Delivery, about: Option<Uuid>) -> Delivery {
+        match self.about_muted(about) {
+            true => line.stamped(Stamp::MUTED),
+            false => line,
+        }
     }
 
     /// [`Self::item_muted`] of the item `id`; one that can't be read isn't.
