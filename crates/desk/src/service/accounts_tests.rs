@@ -5605,6 +5605,122 @@ async fn a_start_by_hand_on_a_held_login_waits_for_the_yes_of_the_persons_own_de
     .await;
 }
 
+/// The person's Desk is let in with their yes only where a login is held: a
+/// start, a ticket or a handoff there that nothing is to be agreed to for is
+/// refused before anything of it is kept.
+#[tokio::test]
+async fn a_yes_with_no_login_held_starts_nothing_and_keeps_nothing() {
+    use crate::board::TicketState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let admin = crate::api::sessions_router(d.clone(), crate::testing::allow_all());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let sessions = "/api/desk/sessions";
+        let new = |env: &str, yes: bool| {
+            serde_json::json!({
+                "engine": "claude", "name": "web", "cwd": dir.path(), "goal": "Fix it",
+                "env": { "DEMO": env }, "mayCost": yes,
+            })
+        };
+        let kept = || d.0.state.lock().session_env.get("DEMO").cloned();
+        // An administrator's start goes on as ever, with a yes or without.
+        for yes in [false, true] {
+            let (code, said) = api(&admin, "POST", sessions, Some(new("first", yes))).await;
+            assert_eq!(code, 200, "{said}");
+        }
+        assert_eq!(kept().as_deref(), Some("first"));
+        let id = d.list()[0].id;
+        let board = d
+            .create_board(crate::NewBoard {
+                name: "Web".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let ticket = crate::NewTicket {
+            board: board.id,
+            title: "Not held".into(),
+            body: String::new(),
+            state: Some(TicketState::Todo),
+            needs: vec![],
+        };
+        let ticket = d.create_ticket(ticket, &By::you()).await.unwrap().ticket.id;
+
+        let handoff = serde_json::json!({
+            "engine": "claude", "source": "keep", "goalOnly": true, "mayCost": true,
+        });
+        let asked = [
+            (sessions.to_string(), new("second", true)),
+            (
+                format!("/api/desk/tickets/{ticket}/assign"),
+                serde_json::json!({
+                    "to": { "newSession": { "path": dir.path(), "engine": "claude" } },
+                    "mayCost": true,
+                }),
+            ),
+            (format!("/api/desk/sessions/{id}/handoff"), handoff.clone()),
+            (
+                format!(
+                    "/api/desk/machines/devbox/sessions/{}/handoff",
+                    Uuid::new_v4()
+                ),
+                handoff,
+            ),
+        ];
+        for (uri, body) in &asked {
+            let (code, said) = api(&person, "POST", uri, Some(body.clone())).await;
+            assert_eq!(code, 409, "{uri}: {said}");
+            assert!(said.get("code").is_none(), "{uri}: {said}");
+            let why = said["error"].as_str().unwrap();
+            assert!(why.contains("no longer held; start it again"), "{why}");
+        }
+        // Nor on one known to run a model that isn't the held one.
+        d.hold_own_sign_in(held_for_fable());
+        let mut opus = new("second", true);
+        opus["model"] = "opus".into();
+        let (code, said) = api(&person, "POST", sessions, Some(opus)).await;
+        assert_eq!(code, 409, "{said}");
+        assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+        assert_eq!(kept().as_deref(), Some("first"));
+        let t = d.ticket(ticket).await.unwrap().ticket;
+        assert_eq!((t.state, t.assignee), (TicketState::Todo, None));
+
+        // What a review's start names is an administrator's to ask for, and
+        // no other device gives the yes: it is told where to.
+        let mut review = new("second", true);
+        review["reviewOf"] = serde_json::json!({
+            "owner": "acme", "repo": "web", "number": 7,
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+        });
+        let held = new("second", true);
+        let phone = crate::api::sessions_router(d.clone(), crate::testing::other_device());
+        for (uri, body) in &asked {
+            let (code, said) = api(&phone, "POST", uri, Some(body.clone())).await;
+            assert_eq!(code, 403, "{uri}: {said}");
+            let why = said["error"].as_str().unwrap();
+            assert!(why.contains("go ahead from Desk on your computer"), "{why}");
+        }
+        let unread = crate::api::sessions_router(d.clone(), crate::testing::not_looked_up());
+        let (code, said) = api(&unread, "POST", sessions, Some(held.clone())).await;
+        assert_eq!(code, 503, "{said}");
+        let (code, said) = api(&person, "POST", sessions, Some(review)).await;
+        assert_eq!(code, 403, "{said}");
+        assert_eq!(kept().as_deref(), Some("first"));
+
+        // Held: the yes is one, and what the start brings is kept.
+        let (code, said) = api(&person, "POST", sessions, Some(held)).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(kept().as_deref(), Some("second"));
+        assert_eq!(d.0.state.lock().records.len(), 3);
+    })
+    .await;
+}
+
 /// A ticket the person gives to a new session on a held login stays where it
 /// is, with no one, until they say yes.
 #[tokio::test]

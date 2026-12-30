@@ -808,15 +808,7 @@ impl Desk {
             )
             .await?;
         let search = self.has_tools(c.target);
-        let may_charge = match &c.back {
-            Some(s) => {
-                self.hear_model(s.id, None).await;
-                self.back_may_charge(s)
-            }
-            // A machine is asked for its own sign-in as it starts there.
-            None if c.ask.machine.is_some() => None,
-            None => self.start_may_charge(c.target, c.ask.account, c.model_kept()),
-        };
+        let may_charge = self.warning_of(&c).await;
         let back = match &c.back {
             Some(s) => Some(self.hop(s.id, None).await),
             None => None,
@@ -861,6 +853,32 @@ impl Desk {
             included: b.included,
             brief: b.text,
         })
+    }
+
+    /// What the person is told before the handoff `c`: that the login its
+    /// work goes to, or back to, is held for the model it may run on.
+    async fn warning_of(&self, c: &Checked) -> Option<String> {
+        match &c.back {
+            Some(s) => {
+                self.hear_model(s.id, None).await;
+                self.back_may_charge(s)
+            }
+            // A machine is asked for its own sign-in as it starts there.
+            None if c.ask.machine.is_some() => None,
+            None => self.start_may_charge(c.target, c.ask.account, c.model_kept()),
+        }
+    }
+
+    /// Whether the person is warned now of a charge before `id`'s work is
+    /// handed on as `ask` asks, this computer's sign-in read as the handoff
+    /// reads it.
+    pub(crate) async fn handoff_warned(&self, id: Uuid, ask: &Ask) -> Result<bool, DeskError> {
+        let words = By::you().in_desks_words();
+        let engine = ask.engine.filter(|_| !ask.back).unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
+        let c = self.handoff_checked(id, ask).await?;
+        Ok(self.warning_of(&c).await.is_some())
     }
 
     /// Hands `id`'s work on as `ask` asks, as `by`: starts the session that

@@ -441,6 +441,18 @@ impl Desk {
         })
     }
 
+    /// Whether the person is warned now of a charge before a machine's work
+    /// continues on this computer as `ask` asks.
+    pub(crate) async fn machine_handoff_warned(&self, ask: &Ask) -> bool {
+        let Some(engine) = ask.engine else {
+            return false;
+        };
+        let words = By::you().in_desks_words();
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
+        self.start_may_charge(engine, ask.account, None).is_some()
+    }
+
     /// Hands the work of the session `id` on `machine` on to a new session
     /// on this computer, in `ask.folder`, as `by`. The machine's session
     /// keeps running there.

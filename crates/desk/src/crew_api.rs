@@ -72,6 +72,8 @@ const GONE: &str = "That isn’t open any more.";
 /// Said to whoever accepts a card that warns of a charge and isn't the
 /// hub's holder, or whose app doesn't say that it is them.
 const ONLY_THEIR_YES: &str = "Only the person whose Desk this is can agree to a charge, so nothing was started. If that is you, start it yourself in Desk, or update Desk and answer this again.";
+/// Said to the person on a device that isn't their Desk.
+const FROM_YOUR_DESK: &str = "Accept this from Desk on your computer.";
 const NO_DECISION: &str = "That decision isn’t there.";
 
 /// The card `id` names, as `card` reads it, when the caller may settle it:
@@ -212,19 +214,24 @@ async fn answer(
     Query(q): Query<TokenQuery>,
     Path((id, what)): Path<(String, Answer)>,
 ) -> Response {
-    // The hub's holder needn't be an administrator (the Desk paired with
-    // them isn't): let in as the holder, they may only accept a card that
-    // warns of a charge ([`crate::crew::paired_desk_accepts`]).
-    // Read from the header alone, never a token in the address.
-    let holder = match what {
-        Answer::Accept => s.auth.authorize_holder(&h, None).await.map(drop),
+    // The person's own Desk is no administrator: it is let in only to accept
+    // a card that warns of a charge ([`crate::crew::paired_desk_accepts`]).
+    let theirs = match what {
+        Answer::Accept => crate::api::yes_from(&*s.auth, &h).await,
         Answer::Dismiss => Err(StatusCode::FORBIDDEN),
     };
     let not_let_in = guard(&s, &h, q.token.as_deref()).await.err();
-    if holder.is_err() {
-        if let Some(r) = not_let_in {
-            return r;
+    let turned_away = not_let_in.as_ref().map(|r| r.status());
+    if let (Err(status), Some(refused)) = (theirs, turned_away) {
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return error(status, crate::api::CANT_TELL);
         }
+        // Another device of theirs is told where they answer it.
+        let accepts = matches!(what, Answer::Accept);
+        if accepts && s.auth.authorize_holder(&h, None).await.is_ok() {
+            return error(status, FROM_YOUR_DESK);
+        }
+        return error(refused, "not allowed");
     }
     let mut suggestion = match s.desk.store().suggestion(&id).await {
         Ok(Some(found)) => found,
@@ -239,8 +246,8 @@ async fn answer(
     // The yes to what may be charged is the holder's alone. Refused as a
     // conflict: who asks is signed in, and is told what to do instead.
     match matches!(what, Answer::Accept) && crate::crew::may_charge(&suggestion) {
-        true => match holder {
-            Ok(()) => {}
+        true => match theirs {
+            Ok(_) => {}
             Err(StatusCode::SERVICE_UNAVAILABLE) => {
                 return error(StatusCode::SERVICE_UNAVAILABLE, crate::api::CANT_TELL)
             }
@@ -248,8 +255,8 @@ async fn answer(
         },
         // Let in as an administrator, or as the holder for this card.
         false => {
-            let theirs = holder.is_ok() && crate::crew::paired_desk_accepts(&suggestion);
-            if let Some(r) = not_let_in.filter(|_| !theirs) {
+            let may = theirs.is_ok() && crate::crew::paired_desk_accepts(&suggestion);
+            if let Some(r) = not_let_in.filter(|_| !may) {
                 return r;
             }
         }
@@ -2351,6 +2358,19 @@ mod tests {
             }
             let (status, _) = call(&app, "POST", &to(&dropped, "dismiss")).await;
             assert_eq!(status, StatusCode::OK);
+
+            // Another device of theirs, as a phone, is told where to answer.
+            let phone = crew_router(d.clone(), crate::testing::other_device(), hub.clone());
+            let (status, said) = call(&phone, "POST", &to(&charged[0], "accept")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(said["error"], FROM_YOUR_DESK);
+            assert!(FROM_YOUR_DESK.contains("Desk on your computer"));
+            // Not known who it is: said so, and nothing done.
+            let unread = crew_router(d.clone(), crate::testing::not_looked_up(), hub.clone());
+            let (status, _) = call(&unread, "POST", &to(&charged[0], "accept")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let kept = d.store().suggestion(&charged[0].id).await.unwrap().unwrap();
+            assert_eq!(kept.state, SuggestionState::Open);
 
             // The Desk paired with the holder is no administrator: it accepts
             // the cards that warn of a charge, by their tool and not by their

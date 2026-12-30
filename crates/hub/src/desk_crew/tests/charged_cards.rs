@@ -184,3 +184,172 @@ async fn a_yes_to_a_starts_card_counts_only_where_the_card_warned() {
     })
     .await;
 }
+
+/// The hub's own answer to who asks, with the bearers of the person who holds
+/// it: their Desk, each other kind of device paired with them, and their own
+/// sign-in.
+struct Bearers {
+    state: Arc<GatewayState>,
+    desk: String,
+    others: Vec<(&'static str, String)>,
+    sign_in: String,
+}
+
+fn bearers() -> Bearers {
+    use crate::remote_mcp::testing::{fixture_with_devices, pair_device, pair_device_as};
+    use workforce_identity::store::IdentityStore as _;
+    use workforce_identity::types::{Identity, IdentityRole};
+    let (fixture, devices) = fixture_with_devices(false);
+    let mut holder = Identity::new("Sam", IdentityRole::SystemAdmin);
+    fixture.identities.create(&holder).unwrap();
+    let (_, desk) = pair_device(&fixture, &devices, &mut holder, "Desk");
+    let others = ["ios_device", "voice_device"]
+        .into_iter()
+        .map(|kind| {
+            let (_, token) = pair_device_as(&fixture, &devices, &mut holder, kind, kind);
+            (kind, token)
+        })
+        .collect();
+    let jwt =
+        crate::jwt::JwtConfig::new("a-test-secret-of-at-least-32-bytes!!".into(), 3600).unwrap();
+    let sign_in = crate::jwt::generate_token_with_identity(
+        &jwt,
+        &holder.display_name,
+        holder.role,
+        Some(holder.id.to_string()),
+    )
+    .unwrap();
+    let state = Arc::try_unwrap(fixture.state)
+        .ok()
+        .expect("the fixture's only handle");
+    Bearers {
+        state: Arc::new(GatewayState {
+            jwt_config: Some(jwt),
+            ..state
+        }),
+        desk,
+        others,
+        sign_in,
+    }
+}
+
+/// `body` sent to `uri` with `token`, and the answer.
+async fn sent(app: &axum::Router, token: &str, uri: &str, body: &Value) -> (StatusCode, Value) {
+    let request = Request::post(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    let status = answer.status();
+    let read = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&read).unwrap_or_default())
+}
+
+/// Every route of `d` as this hub serves it, to whom `state` lets in.
+fn served(state: &Arc<GatewayState>, d: &Desk, crew: &Arc<CrewHub>) -> axum::Router {
+    let crew: Arc<dyn Crew> = crew.clone();
+    let config = Default::default();
+    crate::desk_driver::served_with(state, &config, d.clone(), crew, None)
+        .desk_routes(crate::desk_driver::admins(state))
+}
+
+/// A yes to a charge comes from the person's own Desk or their own sign-in:
+/// any other device paired with them is told to go ahead from Desk.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_other_device_of_the_persons_gives_their_yes_to_a_start() {
+    use workforce_desk::board::TicketState;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, crew, d, _llm) = overseen(dir.path(), pool).await;
+        let who = bearers();
+        let app = served(&who.state, &d, &crew);
+        let s = new_session(&d, dir.path(), "acme-api").await;
+        let worked = new_session(&d, dir.path(), "acme-web").await;
+        let board = d
+            .create_board(workforce_desk::NewBoard {
+                name: "Web".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let ticket = workforce_desk::NewTicket {
+            board: board.id,
+            title: "Held".into(),
+            body: String::new(),
+            state: Some(TicketState::Todo),
+            needs: vec![],
+        };
+        let ticket = d.create_ticket(ticket, &By::you()).await.unwrap().ticket.id;
+        d.hold_own_sign_in(fable_held());
+        let input = json!({"session_id": worked.id.to_string(), "engine": "claude",
+            "reason": "It needs a fresh start."});
+        let warned = card(&boss, &d, "crew.handoff", input).await;
+        assert!(workforce_desk::crew::may_charge(&warned), "{}", warned.text);
+
+        let folder = dir.path().to_string_lossy().into_owned();
+        let handoff = json!({"engine": "claude", "source": "keep", "goalOnly": true,
+            "mayCost": true});
+        let here = json!({"engine": "claude", "goalOnly": true, "egressConfirmed": true,
+            "folder": &folder, "goal": "Go on", "mayCost": true});
+        let start = json!({"engine": "claude", "name": "web", "cwd": &folder,
+            "goal": "Fix it", "mayCost": true});
+        let asked = [
+            ("/api/desk/sessions".to_string(), start.clone()),
+            (
+                format!("/api/desk/tickets/{ticket}/assign"),
+                json!({"to": {"newSession": {"path": &folder, "engine": "claude"}},
+                    "mayCost": true}),
+            ),
+            (format!("/api/desk/sessions/{}/handoff", s.id), handoff),
+            (
+                format!(
+                    "/api/desk/machines/devbox/sessions/{}/handoff",
+                    uuid::Uuid::new_v4()
+                ),
+                here,
+            ),
+            (
+                format!("/api/desk/suggestions/{}/accept", warned.id),
+                Value::Null,
+            ),
+        ];
+        let had = d.list().len();
+        for (kind, token) in &who.others {
+            for (uri, body) in &asked {
+                let (status, said) = sent(&app, token, uri, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{kind} {uri}: {said}");
+                let why = said["error"].as_str().unwrap_or_default();
+                assert!(
+                    why.contains("Desk on your computer"),
+                    "{kind} {uri}: {said}"
+                );
+            }
+        }
+        assert_eq!(d.list().len(), had, "nothing was started");
+        let kept = d.store().suggestion(&warned.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, SuggestionState::Open);
+
+        // Their Desk is let in on each, and so is their own sign-in.
+        for (uri, body) in &asked {
+            d.hold_own_sign_in(fable_held());
+            let (status, said) = sent(&app, &who.desk, uri, body).await;
+            assert!(
+                !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "{uri}: {status} {said}"
+            );
+        }
+        assert_eq!(
+            d.list().len(),
+            had + 4,
+            "all but the machine's, which isn't there"
+        );
+        d.hold_own_sign_in(fable_held());
+        let (status, said) = sent(&app, &who.sign_in, "/api/desk/sessions", &start).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    })
+    .await;
+}

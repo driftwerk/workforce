@@ -517,6 +517,8 @@ async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new()
             Desk::standing_of(&st, None).model_bars(chrono::Utc::now()).count()
         };
         w.d.change(w.acme, |r, _| r.model = Some("fable".into()));
+        let to_give_back = Ask { back: true, ..Ask::default() };
+        assert!(!w.d.handoff_warned(codex, &to_give_back).await.unwrap());
         {
             let mut st = w.d.0.state.lock();
             let own = Desk::raw_of(&st, None);
@@ -530,7 +532,9 @@ async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new()
                 over_at: None,
             }];
         }
-        let ask = Ask { back: true, ..Ask::default() };
+        // That warning is one the person's Desk may bring their yes to.
+        assert!(w.d.handoff_warned(codex, &to_give_back).await.unwrap());
+        let ask = to_give_back;
         let p = w.d.handoff_preview(codex, &ask, false).await.unwrap();
         assert!(p.may_charge.unwrap().ends_with(Desk::MAY_CHARGE));
         let refused = w.d.handoff(codex, &ask, By::you()).await.unwrap_err();

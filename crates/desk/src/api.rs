@@ -236,13 +236,17 @@ pub(crate) async fn holder_guard(
     header_only(q)?;
     auth.authorize_holder(headers, None)
         .await
-        .map_err(|status| {
-            let why = match status {
-                StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
-                _ => why,
-            };
-            (status, Json(json!({ "error": why }))).into_response()
-        })
+        .map_err(|status| not_theirs(status, why))
+}
+
+/// Whoever isn't let in as the person, told `why`, or that it couldn't be
+/// read who they are.
+fn not_theirs(status: StatusCode, why: &str) -> Response {
+    let why = match status {
+        StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
+        _ => why,
+    };
+    (status, Json(json!({ "error": why }))).into_response()
 }
 
 /// Said when who asks couldn't be looked up.
@@ -267,7 +271,7 @@ pub(crate) fn header_only(q: &TokenQuery) -> Result<(), Response> {
 const ONLY_YOU_SIGN_IN: &str = "Only the person whose Desk this is signs its engines in.";
 
 /// What may use extra usage is the hub holder's alone to say yes to.
-const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to extra usage.";
+const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to extra usage. If that is you, go ahead from Desk on your computer.";
 
 /// What a move by hand may cost, once whoever asks may ask it. The person's
 /// yes to extra usage (`said_yes`) is taken only from the hub's holder, by
@@ -295,20 +299,78 @@ async fn may_cost(
     })
 }
 
-/// Lets in who may ask for what may be charged: the hub's holder alone where
-/// the person's yes to that comes with it (`said_yes`), by their own sign-in
-/// or the Desk paired with it, which is no administrator; else an
+/// Who gives the person's yes to a charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YesFrom {
+    /// The Desk paired with them, which is no administrator.
+    Desk,
+    /// Their own sign-in, an administrator's.
+    SignIn,
+}
+
+/// Who gives the person's yes with this request, by the `Authorization`
+/// header alone: their own Desk, or their own sign-in. No other device paired
+/// with them does, nor the hub's token, an agent's or anyone else's.
+pub(crate) async fn yes_from(
+    auth: &dyn Authorize,
+    headers: &HeaderMap,
+) -> Result<YesFrom, StatusCode> {
+    match auth.authorize_desk(headers).await {
+        Ok(_) => return Ok(YesFrom::Desk),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => {}
+    }
+    // A device is no administrator, and the hub's token is no person.
+    auth.authorize(headers, None).await?;
+    auth.authorize_holder(headers, None).await?;
+    Ok(YesFrom::SignIn)
+}
+
+/// [`yes_from`], or the refusal: what the person can do from elsewhere.
+async fn persons_yes(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+) -> Result<YesFrom, Response> {
+    header_only(q)?;
+    yes_from(auth, h)
+        .await
+        .map_err(|status| not_theirs(status, ONLY_YOU_SPEND))
+}
+
+/// Lets in who may ask for what may be charged, and says whether it is for
+/// their yes alone. With that yes (`said_yes`), only the person ([`yes_from`]):
+/// their Desk is let in for it and for nothing else, so what it asks goes on
+/// only where there is a charge to agree to ([`nothing_held`]). Else an
 /// administrator, as for anything asked here.
 pub(crate) async fn yes_guard(
     auth: &dyn Authorize,
     h: &HeaderMap,
     q: &TokenQuery,
     said_yes: bool,
-) -> Result<(), Response> {
+) -> Result<bool, Response> {
     match said_yes {
-        true => holder_guard(auth, h, q, ONLY_YOU_SPEND).await.map(drop),
-        false => guard(auth, h, q).await,
+        true => Ok(persons_yes(auth, h, q).await? == YesFrom::Desk),
+        false => guard(auth, h, q).await.map(|()| false),
     }
+}
+
+/// Said to the person's Desk whose yes comes when no login is held: there is
+/// no charge to agree to, so nothing was done.
+pub(crate) fn nothing_held() -> DeskError {
+    DeskError::Conflict("This login is no longer held; start it again".into())
+}
+
+/// Whether a start of `engine` on `model`, on the login `named`, is one the
+/// person is warned of now.
+pub(crate) fn warned_of(
+    desk: &Desk,
+    engine: crate::engine::Engine,
+    named: Option<Option<Uuid>>,
+    model: Option<&str>,
+) -> bool {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    desk.start_may_charge(engine, named, model).is_some()
 }
 
 macro_rules! holder_only {
@@ -1131,9 +1193,16 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
         && start.id.is_none()
         && !start.deps
         && start.outside.is_none()
-        && !start.handed;
-    if let Err(r) = yes_guard(&*s.auth, &h, &q, own && start.may_cost).await {
-        return r;
+        && !start.handed
+        && start.new.review_of.is_none();
+    let only_yes = match yes_guard(&*s.auth, &h, &q, own && start.may_cost).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
+    // Before anything of it is kept, its environment among them.
+    let new = &start.new;
+    if only_yes && !warned_of(&s.desk, new.engine, new.account, new.model.as_deref()) {
+        return nothing_held().into_response();
     }
     if s.auth.phone().is_some() {
         if let Err(refused) = phone_may_start(&start) {
@@ -2554,13 +2623,21 @@ async fn handoff(
 ) -> Response {
     // One on a machine is asked for its own sign-in there: no yes to it here.
     let said_yes = (body.as_ref()).is_ok_and(|b| b.may_cost && b.machine.is_none());
-    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
-        return r;
-    }
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if only_yes {
+        match s.desk.handoff_warned(id, &ask).await {
+            Ok(true) => {}
+            Ok(false) => return nothing_held().into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
     match ask.machine {
         // Desk starts it there, as the brief kept here says.
         Some(_) => s
@@ -2640,13 +2717,17 @@ async fn machine_handoff(
     body: Result<Json<crate::handoff::Ask>, JsonRejection>,
 ) -> Response {
     let said_yes = body.as_ref().is_ok_and(|b| b.may_cost);
-    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
-        return r;
-    }
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if only_yes && !s.desk.machine_handoff_warned(&ask).await {
+        return nothing_held().into_response();
+    }
     s.desk
         .handoff_from_machine(&machine, id, &ask, By::you())
         .await

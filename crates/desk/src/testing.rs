@@ -226,6 +226,37 @@ impl Authorize for PairedDesk {
     ) -> Result<Option<String>, StatusCode> {
         Ok(Some("holder".into()))
     }
+
+    async fn authorize_desk(&self, _: &HeaderMap) -> Result<String, StatusCode> {
+        Ok("holder".into())
+    }
+}
+
+/// Another device paired with the hub's holder, as a phone: theirs, and
+/// neither their Desk nor an administrator.
+struct PairedPhone;
+
+#[async_trait]
+impl Authorize for PairedPhone {
+    async fn authorize(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Err(StatusCode::FORBIDDEN)
+    }
+
+    async fn authorize_holder(
+        &self,
+        _: &HeaderMap,
+        _: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        Ok(Some("holder".into()))
+    }
+}
+
+pub(crate) fn other_device() -> std::sync::Arc<dyn Authorize> {
+    std::sync::Arc::new(PairedPhone)
 }
 
 pub(crate) fn paired_desk() -> std::sync::Arc<dyn Authorize> {

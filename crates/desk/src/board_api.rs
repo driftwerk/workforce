@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api::{or_update, yes_guard, Authorize, TokenQuery};
+use crate::api::{nothing_held, or_update, warned_of, yes_guard, Authorize, TokenQuery};
 use crate::crew::By;
 use crate::service::{
     AssignTo, BoardPatch, Desk, DeskError, Move, NewBoard, NewTicket, TicketPatch, TicketQuery,
@@ -174,9 +174,18 @@ async fn assign(
     Path(id): Path<Uuid>,
     Json(b): Json<AssignBody>,
 ) -> Response {
-    let said_yes = b.may_cost && matches!(b.to, Some(AssignTo::NewSession(_)));
-    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
-        return r;
+    let new = match &b.to {
+        Some(AssignTo::NewSession(new)) if b.may_cost => Some(new),
+        _ => None,
+    };
+    let said_yes = new.is_some();
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
+    let warned = new.is_some_and(|n| warned_of(&s.desk, n.engine, None, n.model.as_deref()));
+    if only_yes && !warned {
+        return nothing_held().into_response();
     }
     let by = By::you().agreeing(said_yes);
     let given = s.desk.assign_ticket(id, b.to, &by).await;
