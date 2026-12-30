@@ -5140,6 +5140,10 @@ impl Desk {
             });
             return Err(e);
         }
+        // Back on a login held for its model: the person is told, or it moves.
+        if self.held_model_refuses_start(id, None).is_err() {
+            self.fail_over_soon();
+        }
         let view = self.view(id)?;
         let stopped = view.restarted.map(|r| r.stopped);
         // [`Self::restart`] says it, as its restart.

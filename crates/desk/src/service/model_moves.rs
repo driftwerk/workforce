@@ -23,9 +23,10 @@ use crate::runs_on::RunsOn;
 /// model is kept, so each is said once, a restart too.
 pub(super) const HELD_TOLD: &str = "accounts.heldModelsTold";
 
-/// What the person was told of, by login, model and reset: that they may move
-/// the sessions ("offer"), that no login has room ("none").
-pub(super) type HeldTold = BTreeMap<String, BTreeSet<String>>;
+/// The sessions the person was told of, by login, model and reset, then by
+/// what they were told: that they may move them ("offer"), or that no login
+/// has room ("none").
+pub(super) type HeldTold = BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>;
 
 /// The sessions that run on a model their login is held for.
 struct Stuck {
@@ -381,7 +382,7 @@ impl Desk {
 
     /// Tells the person of the sessions that stay on a login held for their
     /// model: that they may move them, and what that may cost, or that no
-    /// login has room. Each once for as long as the hold stands.
+    /// login has room. Of each session once for as long as the hold stands.
     fn tell_held_models(&self) {
         let now = Utc::now();
         let own = self.sign_ins().of(Engine::Claude).on_plan();
@@ -394,19 +395,25 @@ impl Desk {
                 .flat_map(|(from, s)| s.model_bars(now).map(move |h| Self::held_key(*from, h)))
                 .collect();
             st.held_told.retain(|key, _| stand.contains(key));
-            for stuck in Self::stuck_on_models(&st, now) {
+            for mut stuck in Self::stuck_on_models(&st, now) {
                 let ways = Self::ways_on(&st, &stuck, own, now);
                 let kind = match ways.is_empty() {
                     true => "none",
                     false => "offer",
                 };
                 let key = Self::held_key(stuck.from, &stuck.hold);
-                if st
-                    .held_told
-                    .entry(key)
-                    .or_default()
-                    .insert(kind.to_string())
-                {
+                let told = st.held_told.get(&key).and_then(|t| t.get(kind));
+                stuck
+                    .sessions
+                    .retain(|id| told.is_none_or(|told| !told.contains(id)));
+                // Of one that isn't running once it is, or with one that is.
+                if stuck.sessions.iter().any(|id| st.live.contains_key(id)) {
+                    st.held_told
+                        .entry(key)
+                        .or_default()
+                        .entry(kind.to_string())
+                        .or_default()
+                        .extend(stuck.sessions.iter().copied());
                     let from = Self::login_called(&st, stuck.from);
                     let ways: Vec<(String, ByItself)> = ways
                         .into_iter()

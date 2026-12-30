@@ -4409,7 +4409,7 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
         )
         .await;
         let ago = chrono::Duration::minutes(1);
-        let (work, next, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let (work, next, [a, b, late]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
         let mut events = d.events();
         stops_on_fable(&d, a).await;
         settled(&d).await;
@@ -4421,6 +4421,19 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
                 && said[0].contains("You can move them to Next, but a turn there may be charged"),
             "{said:?}"
         );
+        // One on that model there since is told of alone, once.
+        d.change(late, |r, _| r.model = Some("fable".into()));
+        settled(&d).await;
+        settled(&d).await;
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::model::DeskEvent::Activity { event } = event {
+                if event.kind == crate::crew::Kind::LoginsFull {
+                    told.push(event.detail.as_ref().unwrap()["sessions"].clone());
+                }
+            }
+        }
+        assert_eq!(told, [serde_json::json!([late])]);
         // The other login is held for it too: none is left.
         assert!(d.hub_model_held(next, held_for_fable()));
         settled(&d).await;
@@ -4433,7 +4446,7 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
                 && said[0].contains("until "),
             "{said:?}"
         );
-        for (id, model) in [(a, "fable"), (b, "claude-fable-5-2")] {
+        for (id, model) in [(a, "fable"), (b, "claude-fable-5-2"), (late, "fable")] {
             assert_eq!(login_of(&d, id), Some(work));
             assert_eq!(d.view(id).unwrap().model.as_deref(), Some(model));
         }
