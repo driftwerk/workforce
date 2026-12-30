@@ -85,8 +85,8 @@ fn all_day(c: Cadence) -> Cadence {
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
-/// database, with what reaches its rows. However the test ends, the hubs in
-/// [`Kept::hubs`] are stopped after it ([`stop_hubs`]).
+/// database, with what reaches its rows. However the test ends, what is in
+/// [`Kept::running`] is stopped after it ([`stop_hubs`]).
 async fn on_postgres<F, Fut>(test: F)
 where
     F: FnOnce(PostgresPool, Kept) -> Fut,
@@ -103,12 +103,13 @@ where
         |pool| async move {
             let c = config.lock().unwrap().take().unwrap();
             let kept = Kept::new(&c).await;
-            let hubs = Arc::clone(&kept.hubs);
+            let running = Arc::clone(&kept.running);
             let test = Box::pin(test(pool, kept));
             let ran = AssertUnwindSafe(test).catch_unwind().await;
-            let hubs = std::mem::take(&mut *hubs.lock().unwrap());
-            stop_hubs(hubs).await;
-            if let Err(why) = ran {
+            let running = std::mem::take(&mut *running.lock().unwrap());
+            let stopped = AssertUnwindSafe(stop_hubs(running)).catch_unwind().await;
+            // The test's own error first.
+            if let Err(why) = ran.and(stopped) {
                 std::panic::resume_unwind(why);
             }
         },
@@ -116,35 +117,58 @@ where
     .await;
 }
 
-/// The hub `name`, whose sessions are in Postgres, and their pool.
-struct OnPool {
-    name: String,
-    crew: Arc<CrewHub>,
-    cancel: CancellationToken,
-    sessions: deadpool_postgres::Pool,
+/// The hubs of a test whose sessions are in Postgres, and their pool.
+#[derive(Default)]
+struct Running {
+    hubs: Vec<(Arc<CrewHub>, CancellationToken)>,
+    sessions: Option<deadpool_postgres::Pool>,
 }
 
-/// Stops `hubs`, and waits until no call to their sessions is left and their
-/// loops over the open items have ended. Other loops of theirs call the
-/// sessions, and so does what one left to a task: with the pool closed, no
-/// call begins any more.
-async fn stop_hubs(hubs: Vec<OnPool>) {
-    for hub in &hubs {
-        hub.cancel.cancel();
-        hub.sessions.close();
+/// Stops the hubs, and waits until no call to their sessions is left and
+/// their loops over the open items have ended. Other loops of theirs call the
+/// sessions, and so does what one left to a task: a call can still begin, but
+/// with the pool closed it fails at once, without waiting.
+async fn stop_hubs(running: Running) {
+    for (_, cancel) in &running.hubs {
+        cancel.cancel();
     }
-    for hub in &hubs {
-        let what = format!("the end of the last session call, of hub {}", hub.name);
-        eventually(&what, async || {
-            let left = hub.sessions.status();
-            // One still opening its connection only waits.
-            (left.size == 0 && left.waiting == 0).then_some(())
-        })
+    if let Some(sessions) = &running.sessions {
+        sessions.close();
+        eventually(
+            "the end of the last call to the hubs' sessions",
+            async || {
+                // One given back as the pool closed can be left in it.
+                sessions.retain(|_, _| false);
+                let left = sessions.status();
+                // One still opening its connection only waits.
+                (left.size == 0 && left.waiting == 0).then_some(())
+            },
+        )
         .await;
     }
-    for hub in &hubs {
-        looks_ended(&hub.crew).await;
+    for (crew, _) in &running.hubs {
+        looks_ended(crew).await;
     }
+}
+
+/// Runs `test` on a runtime of its own, as `tokio::test` does, which ends
+/// within a fixed time: one that doesn't fails the test.
+fn on_a_runtime(test: impl Future<Output = ()>) {
+    let limit = std::time::Duration::from_secs(10);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(test)));
+    let ending = std::time::Instant::now();
+    runtime.shutdown_timeout(limit);
+    if let Err(why) = ran {
+        std::panic::resume_unwind(why);
+    }
+    assert!(
+        ending.elapsed() < limit,
+        "a thread of the test's hubs never ended"
+    );
 }
 
 /// The boss store, and its rows as a test reads them.
@@ -153,8 +177,8 @@ struct Kept {
     store: Arc<dyn BossStore>,
     rows: PostgresPool,
     config: PostgresConfig,
-    /// The hubs to stop once the test is over.
-    hubs: Arc<Mutex<Vec<OnPool>>>,
+    /// What to stop once the test is over.
+    running: Arc<Mutex<Running>>,
 }
 
 /// A notice's row: its kind, its state, how many turns were given it.
@@ -171,7 +195,7 @@ impl Kept {
             store: Arc::new(PostgresBossStore::new(config).await.unwrap()),
             rows: PostgresBossStore::build_pool(config).unwrap(),
             config: config.clone(),
-            hubs: Arc::default(),
+            running: Arc::default(),
         }
     }
 

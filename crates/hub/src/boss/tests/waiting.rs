@@ -335,7 +335,8 @@ impl App {
 }
 
 /// Two hubs over the same sessions, each kept in one of `dirs`, and their
-/// boss's one conversation. [`on_postgres`] stops them.
+/// boss's one conversation. [`on_postgres`] stops them, and the test runs
+/// [`on_a_runtime`].
 async fn two_hubs(
     dirs: &[tempfile::TempDir; 2],
     pool: &PostgresPool,
@@ -343,10 +344,10 @@ async fn two_hubs(
 ) -> ([Hub; 2], Conversation) {
     use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
     let sessions = PostgresSessionStore::build_pool(&kept.config).unwrap();
-    run_session_migrations(&sessions).await.unwrap();
     let one = sessions.get().await.unwrap();
-    let in_pool = deadpool_postgres::Object::pool(&one).unwrap();
+    kept.running.lock().unwrap().sessions = deadpool_postgres::Object::pool(&one);
     drop(one);
+    run_session_migrations(&sessions).await.unwrap();
     let start = async |dir: &tempfile::TempDir, instance: &str| {
         let store: Arc<dyn SessionStore> =
             PostgresSessionStore::with_shared_pool_as(sessions.clone(), BOSS, instance);
@@ -355,12 +356,8 @@ async fn two_hubs(
         let hub = crate::session_store_factory::KEPT_IN
             .scope(store, hub)
             .await;
-        kept.hubs.lock().unwrap().push(OnPool {
-            name: instance.to_string(),
-            crew: Arc::clone(&hub.crew),
-            cancel: hub.cancel.clone(),
-            sessions: in_pool.clone(),
-        });
+        let stops = (Arc::clone(&hub.crew), hub.cancel.clone());
+        kept.running.lock().unwrap().hubs.push(stops);
         hub
     };
     let hubs = [start(&dirs[0], "one").await, start(&dirs[1], "two").await];
@@ -685,45 +682,47 @@ async fn a_message_a_turn_had_is_found_in_any_dm_set_aside() {
 
 /// Kept in Postgres, in the archive alone, of the DM or of one before it: it
 /// is known, with no line and no other turn.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_a_turn_had_is_found_in_the_archive() {
-    for fresh in [false, true] {
-        on_postgres(|pool, kept| async move {
-            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-            let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
-            let hub = &hubs[0];
-            let sessions = &hub.overseer.sessions;
-            let id = Uuid::new_v4();
-            let notice = persons(&main, id, SAID);
-            let held = unheard(hub, &main).await;
-            kept.store.record(&notice).await.unwrap().unwrap();
-            for hub in &hubs {
-                write_config(&hub.overseer, CLASSIC);
-            }
-            let (at, mark) = (dm(hub).id, again_id(id).to_string());
-            let asked = SessionMessage::user(SAID, Some(&mark), None, None);
-            let answer = SessionMessage {
-                role: MessageRole::Assistant,
-                ..SessionMessage::user("Done.", None, None, None)
-            };
-            for m in [&asked, &answer] {
-                sessions.append_to_archive(&at, m).unwrap();
-            }
-            let holds = |mark: &str| {
-                crate::desk_crew::phone_said::holds(sessions.as_ref(), &at, mark).unwrap()
-            };
-            assert!(holds(&mark));
-            assert!(!holds(&id.to_string()));
-            if fresh {
-                sessions.start_fresh(DESK_CHANNEL, PERSON, BOSS).unwrap();
-            }
-            held.release().await;
-            assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(RESENT));
-            assert_eq!(told(hub, &[SAID]), 0);
-            assert_eq!(again(hub, id).await, Resent::Had, "started afresh: {fresh}");
-        })
-        .await;
-    }
+#[test]
+fn a_message_a_turn_had_is_found_in_the_archive() {
+    on_a_runtime(async {
+        for fresh in [false, true] {
+            on_postgres(|pool, kept| async move {
+                let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+                let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
+                let hub = &hubs[0];
+                let sessions = &hub.overseer.sessions;
+                let id = Uuid::new_v4();
+                let notice = persons(&main, id, SAID);
+                let held = unheard(hub, &main).await;
+                kept.store.record(&notice).await.unwrap().unwrap();
+                for hub in &hubs {
+                    write_config(&hub.overseer, CLASSIC);
+                }
+                let (at, mark) = (dm(hub).id, again_id(id).to_string());
+                let asked = SessionMessage::user(SAID, Some(&mark), None, None);
+                let answer = SessionMessage {
+                    role: MessageRole::Assistant,
+                    ..SessionMessage::user("Done.", None, None, None)
+                };
+                for m in [&asked, &answer] {
+                    sessions.append_to_archive(&at, m).unwrap();
+                }
+                let holds = |mark: &str| {
+                    crate::desk_crew::phone_said::holds(sessions.as_ref(), &at, mark).unwrap()
+                };
+                assert!(holds(&mark));
+                assert!(!holds(&id.to_string()));
+                if fresh {
+                    sessions.start_fresh(DESK_CHANNEL, PERSON, BOSS).unwrap();
+                }
+                held.release().await;
+                assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(RESENT));
+                assert_eq!(told(hub, &[SAID]), 0);
+                assert_eq!(again(hub, id).await, Resent::Had, "started afresh: {fresh}");
+            })
+            .await;
+        }
+    });
 }
 
 /// Taken by a classic turn under its first id, it has no line and isn't run
@@ -751,87 +750,91 @@ async fn a_message_a_classic_turn_took_as_it_was_has_no_line() {
 
 /// While the DM can't be read, the words stay open and a boss switched back
 /// stays paused. Read again, there is one line.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dm_that_cannot_be_read_keeps_words_open() {
-    on_postgres(|pool, kept| async move {
-        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-        let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
-        let hub = &hubs[0];
-        let sql = async |sql: &str| {
-            let rows = kept.rows.get().await.unwrap();
-            rows.batch_execute(sql).await.unwrap();
-        };
-        let notice = persons(&main, Uuid::new_v4(), SAID);
-        let held = unheard(hub, &main).await;
-        kept.store.record(&notice).await.unwrap().unwrap();
-        let telling = untold(hub, &main).await;
-        for hub in &hubs {
-            write_config(&hub.overseer, CLASSIC);
-        }
-        held.release().await;
-        eventually("marked", async || {
-            hub.ready().await;
-            row(&kept, &notice).await.left().then_some(())
+#[test]
+fn a_dm_that_cannot_be_read_keeps_words_open() {
+    on_a_runtime(async {
+        on_postgres(|pool, kept| async move {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
+            let hub = &hubs[0];
+            let sql = async |sql: &str| {
+                let rows = kept.rows.get().await.unwrap();
+                rows.batch_execute(sql).await.unwrap();
+            };
+            let notice = persons(&main, Uuid::new_v4(), SAID);
+            let held = unheard(hub, &main).await;
+            kept.store.record(&notice).await.unwrap().unwrap();
+            let telling = untold(hub, &main).await;
+            for hub in &hubs {
+                write_config(&hub.overseer, CLASSIC);
+            }
+            held.release().await;
+            eventually("marked", async || {
+                hub.ready().await;
+                row(&kept, &notice).await.left().then_some(())
+            })
+            .await;
+            sql("ALTER TABLE sessions.session_archive RENAME TO session_archive_away").await;
+            telling.release().await;
+            for hub in &hubs {
+                write_config(&hub.overseer, &conversing(""));
+            }
+            for _ in 0..3 {
+                hub.ready().await;
+            }
+            assert!(row(&kept, &notice).await.left(), "still open");
+            let c = kept.store.conversation(main.id).await.unwrap().unwrap();
+            assert_eq!(c.pause.map(|p| p.why), Some(PauseWhy::Config));
+
+            sql("ALTER TABLE sessions.session_archive_away RENAME TO session_archive").await;
+            assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(TOLD));
+            assert_eq!(told(hub, &[SAID, NOT_HAD]), 1);
+            assert_eq!(rounds_on(hub, SAID).await, 0);
         })
         .await;
-        sql("ALTER TABLE sessions.session_archive RENAME TO session_archive_away").await;
-        telling.release().await;
-        for hub in &hubs {
-            write_config(&hub.overseer, &conversing(""));
-        }
-        for _ in 0..3 {
-            hub.ready().await;
-        }
-        assert!(row(&kept, &notice).await.left(), "still open");
-        let c = kept.store.conversation(main.id).await.unwrap().unwrap();
-        assert_eq!(c.pause.map(|p| p.why), Some(PauseWhy::Config));
-
-        sql("ALTER TABLE sessions.session_archive_away RENAME TO session_archive").await;
-        assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(TOLD));
-        assert_eq!(told(hub, &[SAID, NOT_HAD]), 1);
-        assert_eq!(rounds_on(hub, SAID).await, 0);
-    })
-    .await;
+    });
 }
 
 /// DMs set aside whose messages can't be read hold nothing up, and what their
 /// archives say still counts.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dm_set_aside_that_cannot_be_read_holds_nothing_up() {
-    on_postgres(|pool, kept| async move {
-        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-        let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
-        let hub = &hubs[0];
-        let sessions = &hub.overseer.sessions;
-        let (id, ran) = (Uuid::new_v4(), Uuid::new_v4());
-        let [notice, taken] = [(id, SAID), (ran, LATER)].map(|(id, t)| persons(&main, id, t));
-        let held = unheard(hub, &main).await;
-        for n in [&notice, &taken] {
-            kept.store.record(n).await.unwrap().unwrap();
-        }
-        let mark = again_id(ran).to_string();
-        let asked = SessionMessage::user(LATER, Some(&mark), None, None);
-        let at = main.id.to_string();
-        sessions.append_to_archive(&at, &asked).unwrap();
-        for hub in &hubs {
-            write_config(&hub.overseer, CLASSIC);
-        }
-        for _ in 0..2 {
-            sessions.start_fresh(DESK_CHANNEL, PERSON, BOSS).unwrap();
-        }
-        let rows = kept.rows.get().await.unwrap();
-        rows.batch_execute("UPDATE sessions.sessions SET messages = '{}' WHERE sealed")
-            .await
-            .unwrap();
-        assert!(sessions.get(&at).is_err());
-        held.release().await;
-        assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(TOLD));
-        assert_eq!(told(hub, &[SAID, NOT_HAD]), 1);
-        assert_eq!(done(hub, &kept, &taken).await.as_deref(), Some(RESENT));
-        assert_eq!(told(hub, &[LATER]), 0);
-        assert_eq!(again(hub, ran).await, Resent::Unanswered);
-    })
-    .await;
+#[test]
+fn a_dm_set_aside_that_cannot_be_read_holds_nothing_up() {
+    on_a_runtime(async {
+        on_postgres(|pool, kept| async move {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
+            let hub = &hubs[0];
+            let sessions = &hub.overseer.sessions;
+            let (id, ran) = (Uuid::new_v4(), Uuid::new_v4());
+            let [notice, taken] = [(id, SAID), (ran, LATER)].map(|(id, t)| persons(&main, id, t));
+            let held = unheard(hub, &main).await;
+            for n in [&notice, &taken] {
+                kept.store.record(n).await.unwrap().unwrap();
+            }
+            let mark = again_id(ran).to_string();
+            let asked = SessionMessage::user(LATER, Some(&mark), None, None);
+            let at = main.id.to_string();
+            sessions.append_to_archive(&at, &asked).unwrap();
+            for hub in &hubs {
+                write_config(&hub.overseer, CLASSIC);
+            }
+            for _ in 0..2 {
+                sessions.start_fresh(DESK_CHANNEL, PERSON, BOSS).unwrap();
+            }
+            let rows = kept.rows.get().await.unwrap();
+            rows.batch_execute("UPDATE sessions.sessions SET messages = '{}' WHERE sealed")
+                .await
+                .unwrap();
+            assert!(sessions.get(&at).is_err());
+            held.release().await;
+            assert_eq!(done(hub, &kept, &notice).await.as_deref(), Some(TOLD));
+            assert_eq!(told(hub, &[SAID, NOT_HAD]), 1);
+            assert_eq!(done(hub, &kept, &taken).await.as_deref(), Some(RESENT));
+            assert_eq!(told(hub, &[LATER]), 0);
+            assert_eq!(again(hub, ran).await, Resent::Unanswered);
+        })
+        .await;
+    });
 }
 
 /// While the boss's store can't be read, no message to it is taken, one its
@@ -871,60 +874,62 @@ async fn a_store_that_cannot_be_read_holds_up_only_a_boss() {
 
 /// One message sent again to two hubs at once runs in one turn: a classic
 /// one, or the conversation's once its boss is switched back.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_sent_again_to_two_hubs_runs_once() {
-    for back in [false, true] {
-        on_postgres(|pool, kept| async move {
-            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-            let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
-            let [one, two] = &hubs;
-            let (mut first, mut second) = (App::on(one).await, App::on(two).await);
-            let id = Uuid::new_v4();
-            let notice = persons(&main, id, SAID);
-            let held = unheard(one, &main).await;
-            kept.store.record(&notice).await.unwrap().unwrap();
-            let telling = untold(one, &main).await;
-            for hub in [one, two] {
-                write_config(&hub.overseer, CLASSIC);
-            }
-            held.release().await;
-            eventually("marked", async || {
-                one.ready().await;
-                row(&kept, &notice).await.left().then_some(())
-            })
-            .await;
-            if back {
+#[test]
+fn a_message_sent_again_to_two_hubs_runs_once() {
+    on_a_runtime(async {
+        for back in [false, true] {
+            on_postgres(|pool, kept| async move {
+                let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+                let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
+                let [one, two] = &hubs;
+                let (mut first, mut second) = (App::on(one).await, App::on(two).await);
+                let id = Uuid::new_v4();
+                let notice = persons(&main, id, SAID);
+                let held = unheard(one, &main).await;
+                kept.store.record(&notice).await.unwrap().unwrap();
+                let telling = untold(one, &main).await;
                 for hub in [one, two] {
-                    write_config(&hub.overseer, &conversing(""));
+                    write_config(&hub.overseer, CLASSIC);
                 }
-            }
-
-            tokio::join!(first.send(id, SAID), second.send(id, SAID));
-            telling.release().await;
-            assert_eq!(done(one, &kept, &notice).await.as_deref(), Some(RESENT));
-            if back {
-                let sent = persons(&main, again_id(id), SAID);
-                eventually("heard", async || {
-                    one.bosses.bus.kick(main.id).await;
-                    (row(&kept, &sent).await.state == NoticeState::Done).then_some(())
+                held.release().await;
+                eventually("marked", async || {
+                    one.ready().await;
+                    row(&kept, &notice).await.left().then_some(())
                 })
                 .await;
-                assert_eq!(row(&kept, &sent).await.gives, 1);
-            } else {
-                let sent = again_id(id).to_string();
-                let turns = dm(one).messages;
-                assert_eq!(turns.iter().filter(|m| m.asks(&sent)).count(), 1);
-            }
-            // And once more to each, one after the other.
-            first.send(id, SAID).await;
-            second.send(id, SAID).await;
-            swept_together([one, two]).await;
-            let rounds = rounds_on(one, SAID).await + rounds_on(two, SAID).await;
-            assert_eq!(rounds, 1, "switched back: {back}");
-            assert_eq!(told(one, &[SAID]), 0);
-        })
-        .await;
-    }
+                if back {
+                    for hub in [one, two] {
+                        write_config(&hub.overseer, &conversing(""));
+                    }
+                }
+
+                tokio::join!(first.send(id, SAID), second.send(id, SAID));
+                telling.release().await;
+                assert_eq!(done(one, &kept, &notice).await.as_deref(), Some(RESENT));
+                if back {
+                    let sent = persons(&main, again_id(id), SAID);
+                    eventually("heard", async || {
+                        one.bosses.bus.kick(main.id).await;
+                        (row(&kept, &sent).await.state == NoticeState::Done).then_some(())
+                    })
+                    .await;
+                    assert_eq!(row(&kept, &sent).await.gives, 1);
+                } else {
+                    let sent = again_id(id).to_string();
+                    let turns = dm(one).messages;
+                    assert_eq!(turns.iter().filter(|m| m.asks(&sent)).count(), 1);
+                }
+                // And once more to each, one after the other.
+                first.send(id, SAID).await;
+                second.send(id, SAID).await;
+                swept_together([one, two]).await;
+                let rounds = rounds_on(one, SAID).await + rounds_on(two, SAID).await;
+                assert_eq!(rounds, 1, "switched back: {back}");
+                assert_eq!(told(one, &[SAID]), 0);
+            })
+            .await;
+        }
+    });
 }
 
 /// A turn on a message sent again takes a copy of it, as another hub passes
@@ -1841,37 +1846,39 @@ async fn a_message_only_shown_is_let_in() {
 }
 
 /// Two hubs over the same sessions keep one line, and run no round.
-#[tokio::test(flavor = "multi_thread")]
-async fn two_hubs_keep_one_line() {
-    on_postgres(|pool, kept| async move {
-        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-        let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
-        let [one, two] = &hubs;
+#[test]
+fn two_hubs_keep_one_line() {
+    on_a_runtime(async {
+        on_postgres(|pool, kept| async move {
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let (hubs, main) = two_hubs(&dirs, &pool, &kept).await;
+            let [one, two] = &hubs;
 
-        let notice = persons(&main, Uuid::new_v4(), SAID);
-        let held = unheard(one, &main).await;
-        let there = TurnsClaim::take(&two.bosses, &two.overseer.sessions, main.id).unwrap();
-        assert!(there.is_none(), "held off in both");
-        kept.store.record(&notice).await.unwrap().unwrap();
-        for hub in [one, two] {
-            write_config(&hub.overseer, CLASSIC);
-        }
-        held.release().await;
+            let notice = persons(&main, Uuid::new_v4(), SAID);
+            let held = unheard(one, &main).await;
+            let there = TurnsClaim::take(&two.bosses, &two.overseer.sessions, main.id).unwrap();
+            assert!(there.is_none(), "held off in both");
+            kept.store.record(&notice).await.unwrap().unwrap();
+            for hub in [one, two] {
+                write_config(&hub.overseer, CLASSIC);
+            }
+            held.release().await;
 
-        eventually("done", async || {
-            swept_together([one, two, one]).await;
-            let row = row(&kept, &notice).await;
-            (row.state == NoticeState::Done).then_some(())
+            eventually("done", async || {
+                swept_together([one, two, one]).await;
+                let row = row(&kept, &notice).await;
+                (row.state == NoticeState::Done).then_some(())
+            })
+            .await;
+            swept_together([two, one, two]).await;
+            assert_eq!(told(one, &[SAID, NOT_HAD]), 1);
+            assert_eq!(told(one, &[SAID]), 1);
+            for hub in [one, two] {
+                assert_eq!(rounds_on(hub, SAID).await, 0);
+            }
         })
         .await;
-        swept_together([two, one, two]).await;
-        assert_eq!(told(one, &[SAID, NOT_HAD]), 1);
-        assert_eq!(told(one, &[SAID]), 1);
-        for hub in [one, two] {
-            assert_eq!(rounds_on(hub, SAID).await, 0);
-        }
-    })
-    .await;
+    });
 }
 
 /// Closed words stay so, whatever a turn that had them does.
