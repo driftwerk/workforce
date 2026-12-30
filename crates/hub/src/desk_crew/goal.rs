@@ -662,50 +662,42 @@ impl CrewHub {
         service: &AgentService,
         since: DateTime<Utc>,
     ) -> Vec<(DateTime<Utc>, String)> {
-        self.person_wrote(service, since)
-            .into_iter()
-            .map(|(at, text)| (at, goal::answered_text(&text).to_string()))
-            .collect()
-    }
-
-    /// The person's messages to `service` since `since`, in its DM and the
-    /// DM's threads, whole.
-    fn person_wrote(
-        &self,
-        service: &AgentService,
-        since: DateTime<Utc>,
-    ) -> Vec<(DateTime<Utc>, String)> {
         let Some(person) = self.person(Some(service)) else {
             return Vec::new();
         };
-        let mut out = super::orchestrator::person_messages(service, &person, since, MESSAGES_READ);
-        out.extend(super::orchestrator::person_thread_messages(
-            service,
-            &person,
-            since,
-            MESSAGES_READ,
-        ));
-        out
+        super::orchestrator::dm_talks(service, &person, since, MESSAGES_READ)
+            .into_iter()
+            .flat_map(|talk| talk.theirs)
+            .map(|(at, text)| (at, goal::answered_text(&text).to_string()))
+            .collect()
     }
 
     /// Whether `answer` is, letter for letter, the whole of a message the
     /// person wrote `service` since `since`: never a part of one, nor one
     /// reworded. A short one ("yes") counts only when `service` has said
-    /// nothing to them since, as it answers what was said last. Their answer
-    /// on another item's buttons is that item's, and never counts.
+    /// nothing to them since where they wrote it, the DM itself or that one
+    /// thread of it, as it answers what was said last there. Their answer on
+    /// another item's buttons is that item's, and never counts.
     pub(super) fn person_wrote_exactly(
         &self,
         service: &AgentService,
         answer: &str,
         since: DateTime<Utc>,
     ) -> bool {
-        let last = self.boss_last_said(service);
-        self.person_wrote(service, since)
+        let Some(person) = self.person(Some(service)) else {
+            return false;
+        };
+        super::orchestrator::dm_talks(service, &person, since, MESSAGES_READ)
             .iter()
-            .filter(|(_, text)| !text.starts_with(goal::ANSWER_LEAD))
-            .any(|(at, text)| {
-                text.trim() == answer.trim()
-                    && (goal::stands_alone(text) || last.is_none_or(|l| *at > l))
+            .any(|talk| {
+                let last = talk.boss.iter().map(|(at, _)| *at).max();
+                talk.theirs
+                    .iter()
+                    .filter(|(_, text)| !text.starts_with(goal::ANSWER_LEAD))
+                    .any(|(at, text)| {
+                        text.trim() == answer.trim()
+                            && (goal::stands_alone(text) || last.is_none_or(|l| *at > l))
+                    })
             })
     }
 

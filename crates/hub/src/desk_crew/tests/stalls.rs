@@ -428,6 +428,51 @@ async fn an_answer_a_boss_words_itself_never_passes_as_the_persons() {
     .await;
 }
 
+/// A short "yes" answers what the boss said last where it was written: the
+/// DM, or that one thread of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_yes_in_a_thread_goes_by_what_the_boss_said_last_in_that_thread() {
+    use super::goals::says_in_thread;
+    use super::holds::call;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let boss = overseer.agent_id.as_str();
+        let thread = || workforce_core::desk::dm_thread_channel(&uuid::Uuid::new_v4().to_string());
+        let dm = || DESK_CHANNEL.to_string();
+        // Where the boss speaks once more after their "yes".
+        for (n, (wrote_in, then_in, theirs)) in [
+            (thread(), Some(dm()), true),
+            (thread(), Some(thread()), true),
+            (dm(), Some(thread()), true),
+            (thread(), None, false),
+            (dm(), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let new = NewItem::ask(boss, OpenKind::Ask, None, &format!("Upgrade tier {n}?"));
+            let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
+                panic!("a new item");
+            };
+            says_in_thread(&overseer, &wrote_in, "Shall I upgrade it?", false);
+            says_in_thread(&overseer, &wrote_in, "yes", true);
+            let then_in = then_in.unwrap_or_else(|| wrote_in.clone());
+            says_in_thread(&overseer, &then_in, "The nightly build is green.", false);
+            let input = json!({ "item_id": open.id.to_string(), "answer": "yes" });
+            let closed = call(&crew, "crew.close_item", input).await;
+            assert!(closed.success, "{:?}", closed.error);
+            let item = d.store().open_item(open.id).await.unwrap().unwrap();
+            let by = match theirs {
+                true => ClosedBy::Person,
+                false => ClosedBy::Boss,
+            };
+            assert_eq!(item.closed_by, Some(by), "case {n}");
+        }
+    })
+    .await;
+}
+
 /// An answer the hub stopped before sending, after closing its waiting
 /// item as answered, is open again at start; one that went stays closed.
 #[tokio::test(flavor = "multi_thread")]

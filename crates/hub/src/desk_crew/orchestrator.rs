@@ -843,21 +843,6 @@ fn thread_talks(
         .collect()
 }
 
-/// The person's own messages in the threads of `service`'s DM with
-/// `person` written to since `since`, newer than it: their replies there,
-/// as [`person_messages`] reads the DM itself.
-pub(super) fn person_thread_messages(
-    service: &AgentService,
-    person: &str,
-    since: DateTime<Utc>,
-    look: usize,
-) -> Vec<(DateTime<Utc>, String)> {
-    thread_talks(service, person, since, look)
-        .into_iter()
-        .flat_map(|t| t.theirs)
-        .collect()
-}
-
 /// The DM of `service`'s with `person` and each of its threads written to
 /// since `since`, newer than it.
 pub(super) fn dm_talks(
