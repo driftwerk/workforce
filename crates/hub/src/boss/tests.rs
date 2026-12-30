@@ -14,6 +14,7 @@ mod updates;
 mod waiting;
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +37,8 @@ use super::store::{Conversation, ItemState, NewNotice, NoticeKind, Watch, WatchK
 use super::watch::{Github, Poller, Unread};
 use super::{BossKey, BossStore, Bosses};
 use crate::desk_crew::tests::{
-    agent, desk, eventually, hook, hook_url, hub_with, new_session, write_config, FAST, PERSON,
+    agent, desk, eventually, hook, hook_url, hub_with, looks_ended, new_session, write_config,
+    FAST, PERSON,
 };
 use crate::desk_crew::{CrewHub, Timing};
 use crate::serve::AgentService;
@@ -83,12 +85,14 @@ fn all_day(c: Cadence) -> Cadence {
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
-/// database, with what reaches its rows.
+/// database, with what reaches its rows. However the test ends, the hubs in
+/// [`Kept::hubs`] are stopped after it ([`stop_hubs`]).
 async fn on_postgres<F, Fut>(test: F)
 where
     F: FnOnce(PostgresPool, Kept) -> Fut,
     Fut: Future<Output = ()>,
 {
+    use futures::FutureExt as _;
     let config = Mutex::new(None);
     let config = &config;
     with_test_pool(
@@ -98,10 +102,49 @@ where
         },
         |pool| async move {
             let c = config.lock().unwrap().take().unwrap();
-            test(pool, Kept::new(&c).await).await
+            let kept = Kept::new(&c).await;
+            let hubs = Arc::clone(&kept.hubs);
+            let test = Box::pin(test(pool, kept));
+            let ran = AssertUnwindSafe(test).catch_unwind().await;
+            let hubs = std::mem::take(&mut *hubs.lock().unwrap());
+            stop_hubs(hubs).await;
+            if let Err(why) = ran {
+                std::panic::resume_unwind(why);
+            }
         },
     )
     .await;
+}
+
+/// The hub `name`, whose sessions are in Postgres, and their pool.
+struct OnPool {
+    name: String,
+    crew: Arc<CrewHub>,
+    cancel: CancellationToken,
+    sessions: deadpool_postgres::Pool,
+}
+
+/// Stops `hubs`, and waits until no call to their sessions is left and their
+/// loops over the open items have ended. Other loops of theirs call the
+/// sessions, and so does what one left to a task: with the pool closed, no
+/// call begins any more.
+async fn stop_hubs(hubs: Vec<OnPool>) {
+    for hub in &hubs {
+        hub.cancel.cancel();
+        hub.sessions.close();
+    }
+    for hub in &hubs {
+        let what = format!("the end of the last session call, of hub {}", hub.name);
+        eventually(&what, async || {
+            let left = hub.sessions.status();
+            // One still opening its connection only waits.
+            (left.size == 0 && left.waiting == 0).then_some(())
+        })
+        .await;
+    }
+    for hub in &hubs {
+        looks_ended(&hub.crew).await;
+    }
 }
 
 /// The boss store, and its rows as a test reads them.
@@ -110,6 +153,8 @@ struct Kept {
     store: Arc<dyn BossStore>,
     rows: PostgresPool,
     config: PostgresConfig,
+    /// The hubs to stop once the test is over.
+    hubs: Arc<Mutex<Vec<OnPool>>>,
 }
 
 /// A notice's row: its kind, its state, how many turns were given it.
@@ -126,6 +171,7 @@ impl Kept {
             store: Arc::new(PostgresBossStore::new(config).await.unwrap()),
             rows: PostgresBossStore::build_pool(config).unwrap(),
             config: config.clone(),
+            hubs: Arc::default(),
         }
     }
 

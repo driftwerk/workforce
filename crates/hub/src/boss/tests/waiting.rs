@@ -335,7 +335,7 @@ impl App {
 }
 
 /// Two hubs over the same sessions, each kept in one of `dirs`, and their
-/// boss's one conversation.
+/// boss's one conversation. [`on_postgres`] stops them.
 async fn two_hubs(
     dirs: &[tempfile::TempDir; 2],
     pool: &PostgresPool,
@@ -344,14 +344,24 @@ async fn two_hubs(
     use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
     let sessions = PostgresSessionStore::build_pool(&kept.config).unwrap();
     run_session_migrations(&sessions).await.unwrap();
+    let one = sessions.get().await.unwrap();
+    let in_pool = deadpool_postgres::Object::pool(&one).unwrap();
+    drop(one);
     let start = async |dir: &tempfile::TempDir, instance: &str| {
         let store: Arc<dyn SessionStore> =
             PostgresSessionStore::with_shared_pool_as(sessions.clone(), BOSS, instance);
         let oversight = conversing("");
         let hub = Hub::start(dir.path(), pool.clone(), kept, &oversight);
-        crate::session_store_factory::KEPT_IN
+        let hub = crate::session_store_factory::KEPT_IN
             .scope(store, hub)
-            .await
+            .await;
+        kept.hubs.lock().unwrap().push(OnPool {
+            name: instance.to_string(),
+            crew: Arc::clone(&hub.crew),
+            cancel: hub.cancel.clone(),
+            sessions: in_pool.clone(),
+        });
+        hub
     };
     let hubs = [start(&dirs[0], "one").await, start(&dirs[1], "two").await];
     let main = hubs[0].conversation().await;
