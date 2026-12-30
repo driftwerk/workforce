@@ -5749,6 +5749,25 @@ async fn words_wait_while_either_the_earlier_or_the_present_sign_in_is_held() {
     .await;
 }
 
+/// A refusal in a session on an earlier sign-in is that one's: the one there
+/// is now gets no hold from it.
+#[tokio::test]
+async fn a_refusal_on_an_earlier_sign_in_holds_only_that_one() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        let a = own_on_fable(&d, dir.path()).await;
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        let b = own_on_fable(&d, dir.path()).await;
+        stops_on_fable(&d, a).await;
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 0));
+        assert!(boss_refused(&d, a).is_some());
+        assert_eq!(boss_refused(&d, b), None);
+    })
+    .await;
+}
+
 /// Claude Code never says who this computer is signed in as: after a restart
 /// one yes, to whoever that is, is enough for as long as it doesn't.
 #[tokio::test]
