@@ -245,6 +245,15 @@ pub(super) fn counts(c: &Conversation, place: Option<&str>, item: &WorkItem) -> 
         && asked_of(c, item).is_some_and(|via| place.is_none_or(|p| via.said_in(p)))
 }
 
+/// Whether a word of `c`'s where it landed, `place`, naming nothing, is
+/// one on `item`: an ask it [`counts`], or other work no child of `c` has.
+pub(super) fn counts_unnamed(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
+    match is_ask(item) {
+        true => counts(c, place, item),
+        false => c.child.is_some() || item.held_by.is_none(),
+    }
+}
+
 /// Has the boss replied to the person now on those of the asks `named` that
 /// [`replied`] never counts, wherever they were said: one a child of `c`
 /// has, or of words never said to `c`. One of its own is replied to only

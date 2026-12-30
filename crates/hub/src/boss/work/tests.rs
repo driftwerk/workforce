@@ -2324,6 +2324,41 @@ pub(super) async fn main_naming_requests_of_work_replies_to_those_alone(store: A
     assert!(replied(helped.id).await);
 }
 
+/// Main telling the person of a session's ended work, naming none, tells
+/// the outcome of the work it set going for a task of its own, which is no
+/// ask of the person's words: that task's work is told, to be closed.
+pub(super) async fn main_telling_unnamed_of_its_own_tasks_work_tells_it(store: Arc<dyn BossStore>) {
+    use crate::boss::closing::BossTurn;
+    let c = conversation(store.as_ref()).await;
+    let session = Uuid::new_v4().to_string();
+    let now = store.now().await.unwrap();
+    let task = store
+        .add_item(&crate::boss::work::blank(Uuid::new_v4(), c.id, now, now))
+        .await
+        .unwrap();
+    let waiting = waits::waiting_on(
+        &session,
+        now - Duration::seconds(1),
+        now + Duration::hours(2),
+    );
+    assert!(store.rewait(&task, &waiting).await.unwrap());
+    let end = ended(store.as_ref(), c.id, NoticeKind::TurnEnd, &session).await;
+    let heard = BossTurn::new("t:1".into(), &[]);
+    hears(store.as_ref(), &heard, &c, &end, "t:1").await;
+    let (kept, at, about) = (Arc::clone(&store), c.clone(), format!("session:{session}"));
+    in_turn(&heard, async move {
+        tells_about(&kept, &at, "The build finished green.", &about).await;
+    })
+    .await;
+    let told = store.item(task.id).await.unwrap().unwrap();
+    assert!(
+        told.work
+            .iter()
+            .all(|w| w.ended.is_some() && w.told.is_some()),
+        "its own work's outcome is told: {told:?}"
+    );
+}
+
 /// Of the person's requests a kept turn served more than one with the
 /// work it set going, each it gave any words to, if only to hold them on,
 /// keeps waiting on that work: the one its words named alone is tied to
@@ -3354,6 +3389,7 @@ mod memory {
         work_set_going_for_a_request_come_back_or_helped_holds_it,
         main_telling_unnamed_of_work_held_or_left_replies_to_none,
         main_naming_requests_of_work_replies_to_those_alone,
+        main_telling_unnamed_of_its_own_tasks_work_tells_it,
         work_set_going_beside_a_request_given_no_words_is_let_go,
         a_request_whose_work_never_ends_comes_back_when_due,
         work_running_past_its_most_comes_back_all_the_same,
@@ -3441,6 +3477,7 @@ mod postgres {
             work_set_going_for_a_request_come_back_or_helped_holds_it(Arc::clone(&store)).await;
             main_telling_unnamed_of_work_held_or_left_replies_to_none(Arc::clone(&store)).await;
             main_naming_requests_of_work_replies_to_those_alone(Arc::clone(&store)).await;
+            main_telling_unnamed_of_its_own_tasks_work_tells_it(Arc::clone(&store)).await;
             work_set_going_beside_a_request_given_no_words_is_let_go(Arc::clone(&store)).await;
             a_request_whose_work_never_ends_comes_back_when_due(Arc::clone(&store)).await;
             work_running_past_its_most_comes_back_all_the_same(Arc::clone(&store)).await;

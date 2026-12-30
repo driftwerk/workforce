@@ -1169,8 +1169,8 @@ pub(crate) async fn told(
 /// Those of the requests `turn` heard the work of end that a word of
 /// `c`'s answering `answers`, `about` what it is about, tells of but is
 /// no reply on: when it is main's, those it didn't name among `named` that
-/// a word of it where it landed, `place`, never replies to ([`asks::counts`]),
-/// and any that can't be read. Told of their work, they come back for it
+/// a word of it where it landed, `place`, is none on
+/// ([`asks::counts_unnamed`]), and any that can't be read. Told of their work, they come back for it
 /// to name them.
 async fn uncounted(
     store: &dyn BossStore,
@@ -1186,7 +1186,7 @@ async fn uncounted(
     let reached = turn.work(|w| w.reached(answers, about));
     for id in reached.into_iter().filter(|id| !named.contains(id)) {
         let counts = match store.item(id).await {
-            Ok(Some(item)) => asks::counts(c, place, &item),
+            Ok(Some(item)) => asks::counts_unnamed(c, place, &item),
             Ok(None) => {
                 tracing::warn!(conversation = %c.id, ask = %id, "a request a word to the person told of is gone: the word is no reply on it");
                 false
