@@ -2206,6 +2206,7 @@ impl Desk {
             let runs = Self::runs_on(&st, id);
             may == MayCost::PersonSaidYes
                 && r.engine == Engine::Claude
+                && Self::yes_ends_holds(&st, id, to)
                 && Self::try_held_model(&mut st, runs, to)
         };
         if tried {

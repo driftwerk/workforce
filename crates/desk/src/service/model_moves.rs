@@ -165,7 +165,8 @@ impl Desk {
             let mut st = self.0.state.lock();
             st.kept_at_limit
                 .insert(r.id, (r.account, hold.bars_until()));
-            Self::try_held_model(&mut st, runs, r.account)
+            Self::yes_ends_holds(&st, r.id, r.account)
+                && Self::try_held_model(&mut st, runs, r.account)
         };
         if ended {
             self.keep_standing();
@@ -350,6 +351,20 @@ impl Desk {
             let there = Self::standing_of(st, Self::canonical(st, to));
             there.by_itself(&hold.model, now) != ByItself::Moves
         })
+    }
+
+    /// Whether the person's yes for session `id` to run on `login` is one to
+    /// that login as it is now, whose holds end by it: the session moves
+    /// there, starts there, or runs there. Not where it stays on a sign-in
+    /// the CLI has no longer, or was signed in again inside: the yes is for
+    /// it alone. Nor while it isn't known who the CLI is signed in as.
+    pub(super) fn yes_ends_holds(st: &State, id: Uuid, login: Option<Uuid>) -> bool {
+        if login.is_none() && !st.own_known {
+            return false;
+        }
+        let named = st.records.get(&id).map(|r| r.account);
+        let stays = st.live.contains_key(&id) && named == Some(login);
+        !stays || Self::on_session(st, id) == On::Side(Self::canonical(st, login))
     }
 
     /// The person, told that it may be charged, chose to run a session on
