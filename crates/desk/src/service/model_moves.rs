@@ -10,7 +10,7 @@ use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
-use super::identities::Raw;
+use super::identities::{On, Raw};
 use super::{Desk, DeskError, State};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
@@ -29,8 +29,8 @@ pub(super) const HELD_TOLD: &str = "accounts.heldModelsTold";
 /// has room ("none"), or that a message waits for them ("waits").
 pub(super) type HeldTold = BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>;
 
-/// A login, and what it is held for of one model.
-type HeldOn = (Option<Uuid>, ModelHold);
+/// What a turn runs on, and what that is held for of one model.
+type HeldOn = (On, ModelHold);
 
 /// The sessions that run on a model their login is held for.
 struct Stuck {
@@ -59,11 +59,11 @@ impl Desk {
     /// words without it is no yes to a charge.
     pub const MAY_CHARGE: &'static str = "A turn there may be charged as extra usage.";
 
-    /// `side` is held as `hold` says, and what a turn there may cost.
-    fn held_warning(&self, side: Option<Uuid>, hold: ModelHold) -> String {
+    /// What `on` is held for as `hold` says, and what a turn there may cost.
+    fn held_warning(&self, (on, hold): HeldOn) -> String {
         format!(
             "{}. {}",
-            opening(&self.bar_said(side, &Bar::Model(hold))),
+            opening(&self.bar_said_on(&on, &Bar::Model(hold))),
             Self::MAY_CHARGE
         )
     }
@@ -83,9 +83,9 @@ impl Desk {
             // The model it ran on, on the same engine.
             let model = st.records.get(&id).filter(|r| r.engine == engine);
             let runs = RunsOn::starting(model.and_then(|r| r.model.as_deref()));
-            Self::model_barred(&st, side, runs)?
+            Self::held_on_login(&st, side, runs)?
         };
-        Some(self.held_warning(side, hold))
+        Some(self.held_warning(hold))
     }
 
     /// What the person is told before session `id`, its own login held for
@@ -100,7 +100,7 @@ impl Desk {
         let name = Self::login_called(&st, side);
         drop(st);
         Some(match hold {
-            Some(hold) => self.held_warning(side, hold),
+            Some(hold) => self.held_warning((On::Side(side), hold)),
             None => format!(
                 "{}'s extra usage isn't known to be off. {}",
                 opening(&name),
@@ -121,26 +121,26 @@ impl Desk {
         };
         Some(format!(
             "{} Name another login: Desk moves nothing there while it is held",
-            self.held_warning(side, hold)
+            self.held_warning((On::Side(side), hold))
         ))
     }
 
     /// What is known of the model `r`, to be resumed, runs on, and what its
     /// login is held for of it.
-    fn resumes_on_held(&self, r: &SessionRecord) -> Option<(RunsOn, ModelHold)> {
+    fn resumes_on_held(&self, r: &SessionRecord) -> Option<(RunsOn, HeldOn)> {
         if r.engine != Engine::Claude {
             return None;
         }
         let st = self.0.state.lock();
         let runs = Self::runs_on(&st, r.id);
-        Self::model_barred(&st, r.account, runs).map(|hold| (runs, hold))
+        Self::held_on_login(&st, r.account, runs).map(|held| (runs, held))
     }
 
     /// What the person is told before work is handed back to `r`, which goes
     /// on where it ran.
     pub(super) fn back_may_charge(&self, r: &SessionRecord) -> Option<String> {
-        let (_, hold) = self.resumes_on_held(r)?;
-        Some(self.held_warning(r.account, hold))
+        let (_, held) = self.resumes_on_held(r)?;
+        Some(self.held_warning(held))
     }
 
     /// Refuses to hand work back to `r` while its login is held for a model
@@ -158,7 +158,7 @@ impl Desk {
     /// may cost: what its login is held for of its model ends, and the yes is
     /// kept, as a move's is, for what isn't known to be its model.
     pub(super) fn hands_back_all_the_same(&self, r: &SessionRecord) {
-        let Some((runs, hold)) = self.resumes_on_held(r) else {
+        let Some((runs, (_, hold))) = self.resumes_on_held(r) else {
             return;
         };
         let ended = {
@@ -177,10 +177,12 @@ impl Desk {
     /// The hold on the login session `id` runs on for the model it runs on.
     fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
         let runs = Self::runs_on(st, id);
-        Self::standing_of(st, Self::side_of_session(st, id)?)
-            .model_bars(now)
-            .find(|h| runs.on(&h.model))
-            .cloned()
+        let on = match Self::on_session(st, id) {
+            // Not known to be held: only what goes in there waits on that.
+            On::Unread => On::Side(Self::canonical(st, None)),
+            on => on,
+        };
+        Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold)
     }
 
     /// Refuses words that aren't the person's own for session `id` while its
@@ -201,26 +203,26 @@ impl Desk {
         self.held_refuses(id, by, Self::held_at_start)
     }
 
-    /// The login session `id` runs on, and the hold there that keeps words
+    /// What session `id` runs on, and the hold there that keeps words
     /// typed into it now from starting a turn.
     fn held_now(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
-        let side = Self::side_of_session(st, id)?;
-        Self::holds_back(st, id, side, RunsOn::now_on_another, now)
+        let on = Self::on_session(st, id);
+        Self::holds_back(st, id, on, RunsOn::now_on_another, now)
     }
 
     /// The same for session `id` started again with words to go on: on the
     /// login its record names, whatever it ran on before.
     fn held_at_start(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
-        let side = Self::canonical(st, st.records.get(&id)?.account);
-        Self::holds_back(st, id, side, RunsOn::on_another, now)
+        let on = Self::on_login(st, st.records.get(&id)?.account);
+        Self::holds_back(st, id, on, RunsOn::on_another, now)
     }
 
-    /// The hold on `side` that keeps session `id` from a turn there no one
+    /// The hold on `on` that keeps session `id` from a turn there no one
     /// said yes to: for any model it isn't known to be off, as `off` tells.
     fn holds_back(
         st: &State,
         id: Uuid,
-        side: Option<Uuid>,
+        on: On,
         off: fn(RunsOn, &str) -> bool,
         now: DateTime<Utc>,
     ) -> Option<HeldOn> {
@@ -232,16 +234,15 @@ impl Desk {
         let claude = st.records.get(&id)?.engine == Engine::Claude;
         // Their yes counts for one whose model isn't known too, whose hold it
         // couldn't end.
+        let side = match on {
+            On::Side(side) => side,
+            On::Unread | On::Before(_) => Self::canonical(st, None),
+        };
         if !claude || Self::said_yes(st, id, side, now) {
             return None;
         }
         let runs = Self::runs_on(st, id);
-        let standing = Self::standing_of(st, side);
-        let hold = standing
-            .model_bars(now)
-            .find(|h| !off(runs, &h.model))
-            .cloned();
-        hold.map(|hold| (side, hold))
+        Self::hold_on(st, on, now, |h| !off(runs, &h.model))
     }
 
     /// What a view of session `id` says of its login's hold for the model it
@@ -302,10 +303,10 @@ impl Desk {
         }
         let hold = held(&self.0.state.lock(), id, Utc::now());
         match hold {
-            Some((side, hold)) => Err(DeskError::Conflict(format!(
+            Some(held) => Err(DeskError::Conflict(format!(
                 "{} Only the person's own messages go in until the hold ends, they move it to \
                  another login, or it has replied on another model",
-                self.held_warning(side, hold)
+                self.held_warning(held)
             ))),
             None => Ok(()),
         }
@@ -317,7 +318,7 @@ impl Desk {
     /// be charged.
     pub(super) fn held_model_refuses_allow(&self, id: Uuid) -> Result<(), DeskError> {
         let held = Self::held_now(&self.0.state.lock(), id, Utc::now());
-        let Some((side, hold)) = held else {
+        let Some(held) = held else {
             return Ok(());
         };
         Err(DeskError::Conflict(format!(
@@ -325,7 +326,7 @@ impl Desk {
              nothing was allowed yet. You can type in the session yourself, or pick another model \
              in it first and then type. While the session still asks for this, you can click again \
              once the hold has ended",
-            self.held_warning(side, hold)
+            self.held_warning(held)
         )))
     }
 

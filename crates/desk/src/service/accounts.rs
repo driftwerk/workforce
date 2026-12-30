@@ -14,6 +14,7 @@ use uuid::Uuid;
 use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
 use super::failover::{Bar, Probing};
+use super::identities::On;
 use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::{self, Engine};
@@ -439,9 +440,19 @@ impl Desk {
         side: Option<Uuid>,
         runs: RunsOn,
     ) -> Option<ModelHold> {
-        Self::standing_of(st, Self::canonical(st, side))
-            .model_bar(runs, Utc::now())
-            .cloned()
+        Self::held_on_login(st, side, runs).map(|(_, hold)| hold)
+    }
+
+    /// [`Self::model_barred`], with what it holds: `side`, or any login while
+    /// it isn't known which one the CLI's own sign-in is.
+    pub(super) fn held_on_login(
+        st: &super::State,
+        side: Option<Uuid>,
+        runs: RunsOn,
+    ) -> Option<(On, ModelHold)> {
+        Self::hold_on(st, Self::on_login(st, side), Utc::now(), |h| {
+            !runs.on_another(&h.model)
+        })
     }
 
     /// Whether a new session on `runs` naming no account may start on
@@ -610,11 +621,11 @@ impl Desk {
     }
 
     /// Refuses a start of `engine` on `model` that names its login (`named`:
-    /// an account, or the CLI's own sign-in) while that login is held for
-    /// one model, unless the person themself asks for it: what runs on that
-    /// model there may be charged, and only they say yes to that. One known
-    /// to run a model of another family goes ahead; one that doesn't say
-    /// which it runs is refused.
+    /// an account, or the CLI's own sign-in) while that login is held for one
+    /// model, unless the person themself asks for it: what runs
+    /// on that model there may be charged, and only they say yes to that. One
+    /// known to run a model of another family goes ahead; one that doesn't
+    /// say which it runs is refused.
     pub(super) fn only_the_person_starts_on_held(
         &self,
         by: Option<&By>,
@@ -627,15 +638,15 @@ impl Desk {
             return Ok(());
         };
         let st = self.0.state.lock();
-        let standing = Self::standing_of(&st, Self::canonical(&st, side));
-        let Some(hold) = standing.model_bar(RunsOn::starting(model), Utc::now()) else {
+        let Some((on, hold)) = Self::held_on_login(&st, side, RunsOn::starting(model)) else {
             return Ok(());
         };
         Err(DeskError::Conflict(format!(
-            "{} is {}. What runs on {} there may use extra usage, which is charged, so nothing \
+            "{} {} {}. What runs on {} there may use extra usage, which is charged, so nothing \
              was started on it. Name another login, or the person can choose this one",
-            super::failover::opening(&Self::login_called(&st, side)),
-            Self::held_words(hold),
+            super::failover::opening(&Self::called_on(&st, &on)),
+            on.is(),
+            Self::held_words(&hold),
             model_limit::family_name(&hold.model),
         )))
     }
@@ -650,18 +661,18 @@ impl Desk {
         }
         let account = session.account.as_ref().map(|a| a.id);
         let runs = RunsOn::starting(session.model.as_deref());
-        let (name, hold) = {
+        let (name, on, hold) = {
             let st = self.0.state.lock();
-            let standing = Self::standing_of(&st, Self::canonical(&st, account));
-            let Some(hold) = standing.model_bar(runs, Utc::now()) else {
+            let Some((on, hold)) = Self::held_on_login(&st, account, runs) else {
                 return;
             };
-            (Self::login_called(&st, account), hold.clone())
+            (Self::login_called(&st, account), on, hold)
         };
         let text = format!(
-            "{} started on {name}, which is {}: what runs on {} there may use extra usage, \
+            "{} started on {name}, which {} {}: what runs on {} there may use extra usage, \
              which is charged.",
             session.label(),
+            on.is(),
             Self::held_words(&hold),
             model_limit::family_name(&hold.model),
         );

@@ -5446,6 +5446,142 @@ async fn signing_this_computers_claude_code_in_again_ends_its_holds_and_not_its_
     .await;
 }
 
+/// A desk signed in as [`gmail`], with a session on that sign-in stopped on
+/// its limit for Fable, which stays there.
+async fn held_on_own(pool: workforce_postgres::PostgresPool, dir: &Path) -> (Desk, Uuid) {
+    let d = signed_in_as_gmail(pool, dir, Arc::new(Plans::default())).await;
+    d.set_auto_switch(false).await.unwrap();
+    let own = d.create(session(dir, Some(None)), None).await.unwrap().id;
+    started(dir, own, 0).await;
+    d.change(own, |r, _| {
+        r.state = SessionState::Idle;
+        r.model = Some("fable".into());
+    });
+    stops_on_fable(&d, own).await;
+    settled(&d).await;
+    (d, own)
+}
+
+/// Why a boss's words for session `id`, running, are refused now; its view
+/// says it is held whenever they are.
+fn boss_refused(d: &Desk, id: Uuid) -> Option<String> {
+    let boss = By::manager("desk", "Desk", "");
+    let refused = d.held_model_refuses(id, Some(&boss)).err();
+    let shown = d.view(id).unwrap().model_held;
+    assert_eq!(shown.is_some(), refused.is_some(), "{shown:?}");
+    refused.map(|e| e.to_string())
+}
+
+/// After the hub starts, a hold it kept counts on this computer's own sign-in
+/// until Claude Code says who that is: any login's may be on it.
+#[tokio::test]
+async fn a_kept_hold_counts_on_this_computers_sign_in_until_it_is_known_who_that_is() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, own) = held_on_own(pool, dir.path()).await;
+        // As the next start has it before the first read, with no key kept.
+        let unread = || {
+            let mut st = d.0.state.lock();
+            st.own_identity = None;
+            st.own_known = false;
+            st.own_keys.clear();
+            st.live.get_mut(&own).unwrap().own_key = None;
+        };
+        let boss = By::manager("desk", "Desk", "");
+        let starts = |model: Option<&str>| {
+            d.only_the_person_starts_on_held(Some(&boss), Engine::Claude, Some(None), model)
+        };
+        let maybe = "This computer's sign-in may be held for Fable until ";
+
+        unread();
+        let said = boss_refused(&d, own).unwrap();
+        assert!(said.starts_with(maybe), "{said}");
+        assert!(d.held_model_refuses_start(own, Some(&boss)).is_err());
+        assert!(d.held_model_refuses(own, Some(&By::you())).is_ok());
+        assert!(starts(None).is_err() && starts(Some("fable")).is_err());
+        assert!(starts(Some("opus")).is_ok(), "known to run another model");
+        // A read that says nothing leaves it so, to be read again soon.
+        d.own_identity_read(None);
+        assert!(boss_refused(&d, own).is_some());
+        assert!(d.holds_wait_on_sign_in());
+        // Signed out is known: the hold is on none it has.
+        d.own_identity_read(Some(None));
+        assert_eq!(boss_refused(&d, own), None);
+        assert!(starts(None).is_ok() && !d.holds_wait_on_sign_in());
+        // As the one that is held.
+        unread();
+        d.own_identity_read(Some(Some(gmail())));
+        let said = boss_refused(&d, own).unwrap();
+        assert!(said.contains("sign-in is held for Fable"), "{said}");
+        assert!(starts(None).is_err() && !d.holds_wait_on_sign_in());
+
+        // A stop before it was known is that sign-in's.
+        d.0.state.lock().own_standing.clear();
+        unread();
+        assert_eq!(boss_refused(&d, own), None);
+        stops_on_fable(&d, own).await;
+        d.own_identity_read(Some(Some(gmail())));
+        assert!(boss_refused(&d, own).is_some());
+        let bars = d.0.state.lock().own_standing[&gmail().key]
+            .model_bars(chrono::Utc::now())
+            .count();
+        assert_eq!(bars, 1);
+
+        // One of the accounts kept here is held: the sign-in may be it.
+        d.0.state.lock().own_standing.clear();
+        let work = paste(&d, "Work", GOOD, false).await;
+        assert!(d.hub_model_held(work, held_for_fable()));
+        assert_eq!(boss_refused(&d, own), None);
+        unread();
+        assert!(boss_refused(&d, own).unwrap().starts_with(maybe));
+        d.own_identity_read(Some(Some(gmail())));
+        assert_eq!(boss_refused(&d, own), None);
+    })
+    .await;
+}
+
+/// Signed in as someone else, or out, this computer's earlier sign-in is what
+/// a session started on it still runs on: its hold stands there.
+#[tokio::test]
+async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, own) = held_on_own(pool, dir.path()).await;
+        let boss = By::manager("desk", "Desk", "");
+        for who in ["star", "out"] {
+            cli_signs_in_as(&d, dir.path(), who).await;
+            let said = boss_refused(&d, own).unwrap();
+            assert!(
+                said.starts_with("The sign-in this session runs on, "),
+                "{who}: {said}"
+            );
+            // What starts now isn't on it.
+            assert!(d
+                .only_the_person_starts_on_held(Some(&boss), Engine::Claude, Some(None), None)
+                .is_ok());
+        }
+        // Kept for the hub's next start, which takes the session back with it.
+        let mut kept = None;
+        for _ in 0..200 {
+            let e = d.0.store.state(super::identities::OWN_KEYS).await.unwrap();
+            kept = e.and_then(|e| e.value[own.to_string()].as_str().map(str::to_string));
+            if kept.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(kept, Some(gmail().key));
+
+        // Started afresh, it runs on the one there is now.
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        assert!(boss_refused(&d, own).is_some());
+        d.started_afresh(own);
+        assert_eq!(boss_refused(&d, own), None);
+        assert_eq!(d.0.state.lock().own_keys[&own], star().key);
+    })
+    .await;
+}
+
 /// A handoff naming no login while every one is held says so, and for which
 /// model: told to sign in again, the person would end the hold. Logins the
 /// provider turned away do need that.
@@ -7372,6 +7508,7 @@ impl crate::usage::PlanSink for Readings {
 async fn reading_desk(pool: workforce_postgres::PostgresPool, o: Options) -> (Desk, Arc<Readings>) {
     DeskStore::migrate(&pool).await.unwrap();
     let readings = Arc::new(Readings::default());
+    let asked = std::time::Instant::now();
     let d = Desk::start(
         DeskStore::from_pool(pool),
         o,
@@ -7383,6 +7520,10 @@ async fn reading_desk(pool: workforce_postgres::PostgresPool, o: Options) -> (De
     )
     .await
     .unwrap();
+    // Its first read of the sign-in is over: until then a hold on any login
+    // counts on this computer's own.
+    d.read_engine_since(Engine::Claude, asked, super::Since::Ended)
+        .await;
     (d, readings)
 }
 

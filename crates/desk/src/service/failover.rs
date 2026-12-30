@@ -511,15 +511,33 @@ impl Desk {
 
     /// "Extra is at its 5-hour limit until 9:00": why nothing lands on `side`.
     pub(super) fn bar_said(&self, side: Option<Uuid>, bar: &Bar) -> String {
+        self.bar_said_on(&identities::On::Side(side), bar)
+    }
+
+    /// [`Self::bar_said`], of what a turn runs on: only "may be" held while it
+    /// isn't known who the CLI's own sign-in is.
+    pub(super) fn bar_said_on(&self, on: &identities::On, bar: &Bar) -> String {
         let until = bar
             .until()
             .map(|u| format!(" until {}", when(u, self.timezone())))
             .unwrap_or_default();
         format!(
-            "{} is {}{until}",
-            Self::login_called(&self.0.state.lock(), side),
+            "{} {} {}{until}",
+            Self::called_on(&self.0.state.lock(), on),
+            on.is(),
             bar.what()
         )
+    }
+
+    /// What Desk calls what a turn runs on.
+    pub(super) fn called_on(st: &super::State, on: &identities::On) -> String {
+        match on {
+            identities::On::Side(side) => Self::login_called(st, *side),
+            identities::On::Unread => Self::login_called(st, None),
+            identities::On::Before(_) => {
+                "the sign-in this session runs on, which this computer no longer has,".into()
+            }
+        }
     }
 
     /// What is known of the model session `id` runs on: the one its last

@@ -1012,11 +1012,18 @@ struct State {
     /// Sessions signed in again inside (`/login`): on the CLI's own
     /// sign-in until they start afresh.
     relogged: HashSet<Uuid>,
+    /// Which sign-in each session on the CLI's own runs on, by its identity
+    /// key ([`Live::own_key`]), for the hub's next start to take it back
+    /// with.
+    own_keys: HashMap<Uuid, String>,
     /// The CLI sign-ins the person said are none of their accounts.
     own_none: HashSet<String>,
     /// Whether the CLI's own sign-in was read yet: until it is, its
     /// readings wait, never filed as nobody's.
     own_read: bool,
+    /// Whether the last read of it said who it is, or that it is signed out:
+    /// until one does, a hold on any Claude login may be on this one.
+    own_known: bool,
     own_waiting: Vec<(Value, Option<Uuid>, DateTime<Utc>)>,
     /// The last `/login` each session's transcript showed.
     logins_seen: HashMap<Uuid, String>,
@@ -1263,6 +1270,10 @@ pub(super) enum Since {
 
 /// How often the engines' versions and sign-ins are read again.
 const ENGINES_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often Claude Code's sign-in is read again while a login is held for
+/// one model and it isn't known who this computer is signed in as. It only
+/// asks the CLI for its status: no call to a model, so nothing is charged.
+const UNREAD_EVERY: Duration = Duration::from_secs(60);
 /// How long a CLI may take to say its version or who it is signed in as.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(20);
 /// How long a stopped session's process has after each signal before the
@@ -2222,6 +2233,8 @@ impl Desk {
             serde_json::from_value(kept(identities::OWN_NONE).await).unwrap_or_default();
         let relogged: HashSet<Uuid> =
             serde_json::from_value(kept(identities::RELOGGED).await).unwrap_or_default();
+        let own_keys: HashMap<Uuid, String> =
+            serde_json::from_value(kept(identities::OWN_KEYS).await).unwrap_or_default();
         let put_off: HashSet<String> =
             serde_json::from_value(kept(accounts::PUT_OFF).await).unwrap_or_default();
         let refused_told: HashMap<Uuid, accounts::Told> =
@@ -2361,6 +2374,7 @@ impl Desk {
                 links: account_links,
                 own_none,
                 relogged,
+                own_keys,
                 prints,
                 standing,
                 own_standing,
@@ -2792,6 +2806,8 @@ impl Desk {
             if scan.is_some() {
                 st.scan_pending.insert(id);
             }
+            // The sign-in it was started on, whoever the CLI is by now.
+            let own_key = st.own_keys.get(&id).cloned();
             let pty = Arc::new(pty);
             let exited = Arc::downgrade(&pty);
             if record.engine == Engine::Claude {
@@ -2837,7 +2853,7 @@ impl Desk {
                     plan_approved: None,
                     flights: HashMap::new(),
                     behind: Vec::new(),
-                    own_key: None,
+                    own_key,
                     started_at,
                     breaker: Default::default(),
                     after_dialog: None,
@@ -2972,6 +2988,9 @@ impl Desk {
         if r.state == SessionState::Closed && st.relogged.remove(&r.id) {
             let ids: Vec<Uuid> = st.relogged.iter().copied().collect();
             self.keep_state(identities::RELOGGED, serde_json::json!(ids));
+        }
+        if r.state == SessionState::Closed && st.own_keys.remove(&r.id).is_some() {
+            self.keep_state(identities::OWN_KEYS, serde_json::json!(st.own_keys));
         }
         let view = Self::view_of(st, &r);
         // Told below: [`Self::tell_model_held`] goes by what was last said.
@@ -3244,13 +3263,23 @@ impl Desk {
     }
 
     /// Reads every engine's version and sign-in now and every
-    /// [`ENGINES_EVERY`], until the desk stops.
+    /// [`ENGINES_EVERY`], until the desk stops; Claude Code's sooner while
+    /// sessions wait on it ([`UNREAD_EVERY`]).
     async fn read_engines(self) {
         let mut tick = tokio::time::interval(ENGINES_EVERY);
+        let first = tokio::time::Instant::now() + UNREAD_EVERY;
+        let mut soon = tokio::time::interval_at(first, UNREAD_EVERY);
+        soon.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.0.cancel.cancelled() => return,
                 _ = tick.tick() => {}
+                _ = soon.tick() => {
+                    if self.holds_wait_on_sign_in() {
+                        self.read_engine_now(Engine::Claude).await;
+                    }
+                    continue;
+                }
             }
             let asked = std::time::Instant::now();
             let reads = Engine::ALL
@@ -9335,17 +9364,15 @@ impl Desk {
         let st = self.0.state.lock();
         let r = st.records.get(&id).filter(|r| r.engine == Engine::Claude)?;
         let now = Utc::now();
-        let sides = [
-            Self::side_of_session(&st, id),
-            Some(Self::canonical(&st, r.account)),
-            to.map(|to| Self::canonical(&st, to)),
+        let ons = [
+            Some(Self::on_session(&st, id)),
+            Some(Self::on_login(&st, r.account)),
+            to.map(|to| Self::on_login(&st, to)),
         ];
-        let held = sides.into_iter().flatten().any(|side| {
-            Self::standing_of(&st, side)
-                .model_bars(now)
-                .next()
-                .is_some()
-        });
+        let held = ons
+            .into_iter()
+            .flatten()
+            .any(|on| Self::hold_on(&st, on, now, |_| true).is_some());
         let path = r.transcript.clone().filter(|_| held)?;
         Some((path, st.last_models.get(&id).copied()))
     }
