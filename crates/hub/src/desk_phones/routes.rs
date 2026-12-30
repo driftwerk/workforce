@@ -254,6 +254,14 @@ const ROUTES: &[Route] = &[
         "/api/desk/connections/{connector}/{connection}/approve",
     ),
     never(
+        "GET",
+        "/api/desk/connections/{connector}/{connection}/models",
+    ),
+    never(
+        "PUT",
+        "/api/desk/connections/{connector}/{connection}/models",
+    ),
+    never(
         "POST",
         "/api/desk/connections/{connector}/{connection}/test",
     ),

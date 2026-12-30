@@ -703,17 +703,18 @@ pub(crate) fn read_by_run(
 /// Once `over` (the turn's task has ended, however), keeps the follow-ups
 /// still in `heard`: those of a turn stopped or cut short, which no end path
 /// took. They are added to the session's transcript and its archive as they
-/// arrived.
+/// arrived, a phone's only when it may still speak into the turn.
 pub(crate) async fn keep_heard_left(
     over: tokio_util::sync::CancellationToken,
-    heard: crate::hub_core::live_turns::HeardLog,
+    intake: crate::desk_crew::phone_intake::PhoneIntake,
     sessions: Arc<dyn workforce_common::session::SessionStore>,
     session_id: String,
     trust_level: Option<workforce_common::trust::TrustLevel>,
     desk: Option<workforce_common::channels::desk::DeskTurnContext>,
 ) {
     over.cancelled().await;
-    let left = heard.take();
+    let heard = intake.heard();
+    let left = intake.left().await;
     if left.is_empty() {
         heard.kept();
         return;
