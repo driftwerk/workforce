@@ -498,3 +498,29 @@ fn a_roundup_asked_for_tells_since_the_one_before_or_the_time_before_it() {
     assert_eq!(since(&asked, None, &c, &tz), at(13, 0));
     assert_eq!(since(&asked, Some(at(12, 0)), &c, &tz), at(12, 0));
 }
+
+/// A boss's lines about sessions muted now, or whose only news came while
+/// they were, are left out, and with them its headline.
+#[test]
+fn a_bosss_lines_about_muted_sessions_are_left_out_of_its_roundup() {
+    let line = |session: Option<&str>, text: &str| Line {
+        session: session.map(str::to_string),
+        text: text.into(),
+        covers: vec![],
+    };
+    let w = Written {
+        slot: "s".into(),
+        headline: "Billing merged.".into(),
+        lines: vec![
+            line(Some("web"), "Merged billing."),
+            line(Some("api"), "Raised the limit."),
+            line(Some("docs"), "Published the docs."),
+            line(None, "Nothing else."),
+        ],
+    };
+    let quiet = HashSet::from(["api".to_string()]);
+    let left = unmuted(&w, &quiet, &|s| s == "web");
+    assert_eq!(left.lines, w.lines[2..]);
+    assert_eq!(left.headline, "", "the hub's plain one stands in");
+    assert_eq!(unmuted(&w, &HashSet::new(), &|_| false), w);
+}

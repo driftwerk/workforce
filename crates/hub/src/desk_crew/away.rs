@@ -697,15 +697,26 @@ impl CrewHub {
         let open = store.items_not_closed(Some(boss)).await.unwrap_or_default();
         let asks = |i: &&OpenItem| i.waits_on_answer();
         let gap = self.answer_gap(o);
+        // What a mute still holds comes with its own card.
+        let held = self.held_by_mute(&open).await;
         let waiting: Vec<&OpenItem> = open
             .iter()
             .filter(asks)
             .filter(|i| i.state == OpenState::Open && !self.item_muted(i))
+            .filter(|i| !held.contains(&i.id))
             .filter(|i| {
                 i.session
                     .is_none_or(|s| !self.person_in_for(s, i.opened_at, gap))
             })
             .collect();
+        // What came of sessions while they were muted brings no catch-up of
+        // its own: listed when something else does.
+        let loud = |i: &OpenItem| !self.item_quiet(i);
+        let waits = waiting.iter().copied().any(loud)
+            || open
+                .iter()
+                .filter(asks)
+                .any(|i| i.state == OpenState::Parked && loud(i));
         let parked: Vec<ParkedItem> = open
             .iter()
             .filter(asks)
@@ -715,15 +726,12 @@ impl CrewHub {
                 text: i.text.clone(),
             })
             .collect();
-        if b.sessions.is_empty()
-            && b.decisions.is_empty()
-            && b.kept.is_empty()
-            && waiting.is_empty()
-            && parked.is_empty()
-        {
+        if b.sessions.is_empty() && b.decisions.is_empty() && b.kept.is_empty() && !waits {
             store.update_back(boss, since).await?;
             if b.change == Change::None && state.gather_since.is_some() {
                 store.update_regather(boss, &b.told).await?;
+            } else {
+                self.keep_quieted(boss, state, &b).await?;
             }
             return Ok(());
         }

@@ -563,6 +563,20 @@ impl Hands for HubHands {
         Some((o.updates.cadence, crew.desk().timezone()))
     }
 
+    fn hushed(&self, c: &Conversation, id: &str, at: DateTime<Utc>) -> bool {
+        let Some((crew, _, _)) = self.boss(c) else {
+            return false;
+        };
+        id.parse().is_ok_and(|id| crew.desk().hushed(id, at))
+    }
+
+    async fn muted(&self, c: &Conversation, about: &str) -> bool {
+        match self.boss(c) {
+            Some((crew, _, _)) => crew.of_muted(about).await,
+            None => false,
+        }
+    }
+
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink> {
         let (crew, _, _) = self.boss(c)?;
         let v = crew.desk().view(id.parse().ok()?).ok()?;
@@ -651,11 +665,18 @@ impl Hands for HubHands {
             .await?
             .into_iter()
             .filter(OpenItem::waits_on_answer)
-            .filter(|i| i.said() && i.state == OpenState::Open && !crew.item_muted(i))
+            .filter(|i| i.said() && i.state == OpenState::Open)
+            // What a muted session asks has a card of its own, put to them
+            // silently once the mute is over: in a roundup it would ring.
+            .filter(|i| !crew.item_quiet(i))
             .collect();
+        let decided = store.decisions_since(boss, since, DECIDED_MOST).await?;
         Ok(Beside {
             waiting,
-            decided: store.decisions_since(boss, since, DECIDED_MOST).await?,
+            decided: decided
+                .into_iter()
+                .filter(|d| !d.session.is_some_and(|s| crew.desk().hushed(s, d.at)))
+                .collect(),
             full: crew.acts_fully(boss),
         })
     }

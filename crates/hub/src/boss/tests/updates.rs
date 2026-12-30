@@ -1548,3 +1548,127 @@ async fn a_word_said_once_is_one_row_where_it_is_said() {
     })
     .await;
 }
+
+/// Session `s` of the boss's finished a turn saying `text`, half an hour
+/// before the next roundup.
+async fn finished_a_turn(kept: &Kept, c: &Conversation, s: Uuid, text: &str) {
+    let notice = NewNotice {
+        conversation: c.id,
+        kind: NoticeKind::TurnEnd,
+        source: "desk".into(),
+        about: Some(format!("session:{s}")),
+        dedupe: format!("turn:{s}"),
+        text: text.into(),
+        at: Utc::now(),
+        digest: None,
+    };
+    kept.store.record(&notice).await.unwrap();
+}
+
+/// What a muted session did brings no roundup: one left late with nothing
+/// else to say is settled unposted, muted still or just turned back on.
+/// Beside another's news, only the other's is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_roundup_comes_for_what_a_muted_session_did_then_or_after() {
+    use workforce_desk::mutes::{MuteFor, MuteOf};
+    for (over, beside) in [(false, false), (true, false), (true, true)] {
+        on_postgres(|pool, kept| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = Hub::start(
+                dir.path(),
+                pool,
+                &kept,
+                &written(&all_day(Cadence::default())),
+            )
+            .await;
+            let c = hub.conversation().await;
+            let store = kept.store.as_ref();
+            quiet_since_a_roundup(&hub, &kept, &c).await;
+            let s = new_session(&hub.d, dir.path(), "acme-web").await;
+            let other = new_session(&hub.d, dir.path(), "acme-api").await;
+            let mute = async |how| hub.d.mute(MuteOf::Session(s.id), how).await.unwrap();
+            mute(MuteFor::Always).await;
+            let shards = "Rebuilt the shard map.";
+            finished_a_turn(&kept, &c, s.id, shards).await;
+            let merged = "Merged the retry budget (#620).";
+            let mut held = holding(&c, HeldKind::Finished, Keeping::Hold, merged);
+            held.about = Some(format!("session:{}", s.id));
+            store.hold(&held).await.unwrap();
+            let mut decided = workforce_desk::decision::BossDecision::new(
+                BOSS,
+                workforce_desk::decision::Need::Approval,
+                "allowed acme-web's test run",
+                "Because.",
+                workforce_desk::decision::How::Own,
+            );
+            decided.session = Some(s.id);
+            hub.d.store().decision_put(&decided).await.unwrap();
+            if over {
+                mute(MuteFor::Off).await;
+            }
+            let docs = "Published the docs.";
+            if beside {
+                finished_a_turn(&kept, &c, other.id, docs).await;
+            }
+            kept.earlier(c.id, std::time::Duration::from_secs(30 * 60))
+                .await;
+            let late = left_late(&kept, &c).await;
+            swept_twice(&hub).await;
+            eventually("it is settled", async || {
+                let slot = store.roundup_at(c.id, &late).await.unwrap()?;
+                (slot.state == RoundupState::Told).then_some(())
+            })
+            .await;
+            let roundups: Vec<SessionMessage> = rows(&hub, "")
+                .into_iter()
+                .filter(|m| {
+                    m.desk.as_ref().and_then(|d| d.said.as_deref()) == Some("roundup")
+                })
+                .collect();
+            assert_eq!(roundups.len(), usize::from(beside), "over: {over}");
+            for text in [shards, merged, "test run"] {
+                assert!(rows(&hub, text).is_empty(), "{text}");
+            }
+            assert_eq!(rows(&hub, docs).len(), usize::from(beside));
+            assert!(store.held(c.id).await.unwrap().is_empty(), "folded unsaid");
+        })
+        .await;
+    }
+}
+
+/// A card held for the roundup when its session is muted stays held: no
+/// roundup puts it before them until the mute is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_card_of_a_session_muted_since_is_in_no_roundup() {
+    use workforce_desk::mutes::{MuteFor, MuteOf};
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(
+            dir.path(),
+            pool,
+            &kept,
+            &written(&all_day(Cadence::default())),
+        )
+        .await;
+        let c = hub.conversation().await;
+        let s = new_session(&hub.d, dir.path(), "acme-web").await;
+        let question = "Ship the billing fix today?";
+        let new = NewItem::ask(BOSS, OpenKind::Ask, Some(s.id), question);
+        let item = hub.d.store().item_open(&new).await.unwrap().item().clone();
+        let mut held = holding(&c, HeldKind::NeedsYou, Keeping::Hold, question);
+        held.about = Some(format!("item:{}", item.id));
+        kept.store.hold(&held).await.unwrap();
+        hub.d
+            .mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        late_roundup(&hub, &kept, &c).await;
+        swept_twice(&hub).await;
+        assert!(rows(&hub, question).is_empty());
+        let still = kept.store.held(c.id).await.unwrap();
+        assert_eq!(still.len(), 1, "held for after the mute");
+        assert_eq!(still[0].id, held.id);
+    })
+    .await;
+}

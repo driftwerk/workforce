@@ -621,3 +621,102 @@ async fn a_conversation_bosss_held_question_comes_silently_and_not_in_a_roundup(
     })
     .await;
 }
+
+/// Nothing a session did while it was muted is in its boss's update,
+/// catch-up or roundup, during the mute or in the first after it, nor
+/// brings one; what it does from then on is told as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_muted_session_did_brings_no_update_catch_up_or_roundup_then_or_after() {
+    use super::updates::{account, begun, updates};
+    use workforce_desk::update::Change;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        begun(&crew).await;
+        let since = chrono::Utc::now();
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        account(&d, s.id, &[], "Reading the code", "").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let merged = "Merged PR #622 for the lead picker";
+        account(&d, s.id, &[merged], "", "Archive the old invoices").await;
+        let mut decided = workforce_desk::decision::BossDecision::new(
+            "desk",
+            workforce_desk::decision::Need::Approval,
+            "allowed acme-web's test run",
+            "Because.",
+            workforce_desk::decision::How::Own,
+        );
+        decided.session = Some(s.id);
+        d.store().decision_put(&decided).await.unwrap();
+        given(&crew, &d, s.id, "May I erase the staging records?").await;
+
+        let nothing = async |when: &str| {
+            let (service, o) = crew.overseer_named("desk").unwrap();
+            let now = chrono::Utc::now();
+            let state = d.store().update_state("desk", now).await.unwrap();
+            for away in [None, Some(since)] {
+                let b = crew.batch(&service, &o, &state, now, away).await;
+                assert_eq!(b.change, Change::None, "{when}");
+                assert!(b.sessions.is_empty() && b.decisions.is_empty(), "{when}");
+            }
+            let roundup = crew
+                .roundup(&service, PERSON, &o, &state, since, now, false)
+                .await
+                .unwrap();
+            assert!(roundup.is_none(), "{when}: no roundup of it alone");
+            crew.catch_up(&service, PERSON, &o, &state, since)
+                .await
+                .unwrap();
+            crew.look_at_updates().await;
+            assert!(updates(&overseer).is_empty(), "{when}");
+        };
+        nothing("muted").await;
+        mute(&d, s.id, MuteFor::Off).await;
+        a_minute_on(&crew, &d).await;
+        nothing("after").await;
+
+        account(&d, s.id, &["Opened PR #640 for the export"], "", "").await;
+        let told = eventually("its news", async || {
+            crew.look_at_updates().await;
+            updates(&overseer).into_iter().next()
+        })
+        .await;
+        assert!(told.content.contains("export"), "{}", told.content);
+        assert!(!told.content.contains("lead picker"), "{}", told.content);
+    })
+    .await;
+}
+
+/// The morning's list of what needs the person doesn't come for what a
+/// session asked while it was muted alone: that has its own silent card.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_morning_roundup_comes_for_what_was_asked_while_muted_alone() {
+    use chrono::Timelike as _;
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let asked = NewItem::ask("desk", OpenKind::Ask, Some(s.id), "May I rotate the key?");
+        d.store().item_open(&asked).await.unwrap();
+        mute(&d, s.id, MuteFor::Off).await;
+        let local = chrono::Utc::now().with_timezone(&d.timezone());
+        let at = format!(
+            "{ACT}[oversight.updates]\nneeds_you_roundup = \"{:02}:{:02}\"\n",
+            local.hour(),
+            local.minute()
+        );
+        let (overseer, _crew, d, _llm) =
+            overseeing_on(dir.path(), d, "ok", &at, &[], FAST).await;
+        let later = local.date_naive() + chrono::Duration::days(2);
+        eventually("the day's roundup taken", async || {
+            d.store().roundup_before("desk", later).await.unwrap()
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(super::items::dm_posts(&overseer, "**Good morning.").is_empty());
+    })
+    .await;
+}

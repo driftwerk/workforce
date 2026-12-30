@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_common::channels::desk::DeliveryKind;
-use workforce_desk::crew::{Extras, PartyKind, Suggestion};
+use workforce_desk::crew::{Extras, MentionedSuggestion, PartyKind, Suggestion};
 use workforce_desk::mutes::{until_words, MuteFor, MuteOf};
 use workforce_desk::open_item::OpenItem;
 use workforce_desk::update_store::HeldCard;
@@ -139,7 +139,7 @@ impl CrewHub {
 
     /// Whether a line about `item` is only there to read: each session it
     /// is about or linked to is muted now, or was as it opened.
-    pub(super) fn item_quiet(&self, item: &OpenItem) -> bool {
+    pub(crate) fn item_quiet(&self, item: &OpenItem) -> bool {
         self.item_quiet_at(item, item.opened_at)
     }
 
@@ -190,6 +190,40 @@ impl CrewHub {
         }
     }
 
+    /// Puts the card `s`, of a session the person muted, in `boss`'s Desk
+    /// DM with its buttons, once: there to read, and in no update.
+    pub(super) async fn suggest_quietly(&self, boss: &str, s: &Suggestion) {
+        let request = format!("muted-suggestion:{}", s.id);
+        if self.in_dm(boss, &request) {
+            return;
+        }
+        let Some((service, _)) = self.overseer_named(boss) else {
+            return;
+        };
+        let Some(owner) = self.person(Some(&service)) else {
+            return;
+        };
+        let line = Delivery {
+            request_id: Some(request),
+            ..Delivery::text(DeliveryKind::Question, format!("Suggested: {}", s.text))
+        }
+        .stamped(Stamp::MUTED);
+        let extras = Extras {
+            suggestions: vec![MentionedSuggestion {
+                id: s.id.clone(),
+                text: s.text.clone(),
+                state: s.state,
+            }],
+            ..Default::default()
+        };
+        if let Err(e) = self
+            .deliver_with_extras(&service, &owner, line, &extras)
+            .await
+        {
+            tracing::warn!(%boss, card = %s.id, error = %format!("{e:#}"), "a muted session's card wasn't put in the DM");
+        }
+    }
+
     /// `line`, about the session `about`: only there to read while the
     /// person has that muted.
     pub(super) fn quiet_if_muted(&self, line: Delivery, about: Option<Uuid>) -> Delivery {
@@ -211,6 +245,23 @@ impl CrewHub {
         self.item_of_card(id)
             .await
             .is_some_and(|i| self.item_hushed(&i))
+    }
+
+    /// Whether what `about` names, an item (`item:<id>`) or a boss's card
+    /// (`card:<id>`), is of a session muted now; one that can't be read
+    /// isn't.
+    pub(crate) async fn of_muted(&self, about: &str) -> bool {
+        match about.split_once(':') {
+            Some(("item", id)) => self.card_muted(id.parse().ok()).await,
+            Some(("card", id)) => match self.desk.store().suggestion(id).await {
+                Ok(s) => s.is_some_and(|s| self.suggestion_muted(&s)),
+                Err(e) => {
+                    tracing::info!(card = %id, error = %format!("{e:#}"), "a held card couldn't be read to see whether it is muted: it goes");
+                    false
+                }
+            },
+            _ => false,
+        }
     }
 
     async fn item_of_card(&self, id: Option<Uuid>) -> Option<OpenItem> {
