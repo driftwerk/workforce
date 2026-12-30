@@ -2145,6 +2145,9 @@ impl Desk {
                     .into(),
             ));
         }
+        // What a yes with it is for, as it was asked: who the CLI is signed
+        // in as may change while the rest is looked at.
+        let of = Self::yes_is_for(&self.0.state.lock(), id, to);
         self.hear_model(id, Some(to)).await;
         // Never onto a login that can't serve: probed first. Staying on its
         // own, its sign-in is still read.
@@ -2197,11 +2200,10 @@ impl Desk {
         }
         let tried = {
             let mut st = self.0.state.lock();
-            match kept {
-                Some(until) => {
-                    let of = Self::yes_is_for(&st, id, to);
-                    st.kept_at_limit.insert(id, Yes { of, until })
-                }
+            let still = Self::yes_is_for(&st, id, to) == of;
+            // One given while that wasn't known is over once it is.
+            match kept.filter(|_| still || of.is_some()) {
+                Some(until) => st.kept_at_limit.insert(id, Yes { of, until }),
                 None => st.kept_at_limit.remove(&id),
             };
             st.older_moves.remove(&id);
@@ -2218,6 +2220,7 @@ impl Desk {
             let runs = Self::runs_on(&st, id);
             may == MayCost::PersonSaidYes
                 && r.engine == Engine::Claude
+                && still
                 && Self::yes_ends_holds(&st, id, to)
                 && Self::try_held_model(&mut st, runs, to)
         };
@@ -2455,10 +2458,10 @@ impl Desk {
             Self::on_login(&st, to)
         };
         Some(DeskError::Conflict(format!(
-            "{}. This session last ran on another sign-in, and would go on there, where a turn \
-             may be charged as extra usage. A yes to the one it ran on doesn't cover that, so \
-             nothing was stopped. Restart the session first: it then runs there, and you can \
-             choose to go on",
+            "{}. This session last ran on another sign-in, and going on would start it on that \
+             login, where a turn may be charged as extra usage. A yes to the sign-in it ran on \
+             doesn't cover that, so nothing was stopped. Restart the session first: it then runs \
+             on that login, and you can choose to go on",
             opening(&self.bar_said_on(&on, bar))
         )))
     }

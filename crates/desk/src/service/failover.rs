@@ -909,9 +909,9 @@ impl Desk {
                 taught_nothing: false,
             });
         }
-        let (raw, was_known) = {
+        let (raw, was_known, login) = {
             let st = self.0.state.lock();
-            (Self::raw_of(&st, side), st.own_known)
+            (Self::raw_of(&st, side), st.own_known, st.own_login_heard)
         };
         let began = Utc::now();
         let out = self.probe_claude(token.as_ref()).await;
@@ -930,15 +930,18 @@ impl Desk {
             // As its limits are: the CLI's own sign-in's only once it is
             // known who that is.
             // While that isn't known, it is of the sign-in still to be named,
-            // never of the last one known; and of none once named meanwhile.
+            // never of the last one known; and of none told for sure where
+            // that changed as the call ran.
             let of = {
                 let st = self.0.state.lock();
-                match (side, st.own_read, was_known, st.own_known) {
-                    (Some(_), ..) | (None, true, true, true) => Some(raw.clone()),
-                    (None, true, _, false) => {
+                let stands = st.own_read && st.own_login_heard == login;
+                match (side, was_known, st.own_known) {
+                    (Some(_), ..) => Some(raw.clone()),
+                    (None, true, true) if stands => Some(raw.clone()),
+                    (None, false, false) if stands => {
                         Some(identities::Raw::Own(identities::NOT_KNOWN.into()))
                     }
-                    (None, ..) => None,
+                    _ => None,
                 }
             };
             if let Some(of) = of {

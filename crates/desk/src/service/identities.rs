@@ -931,6 +931,7 @@ impl Desk {
     pub(super) async fn signed_in_inside(&self, id: Uuid) {
         let at = Utc::now();
         let moved = Self::login_heard(&mut self.0.state.lock(), Some(id), at);
+        self.keep_own_keys();
         if moved {
             tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
             self.keep_relogged();
@@ -1089,6 +1090,7 @@ impl Desk {
             };
             (was_on, moved)
         };
+        self.keep_own_keys();
         if moved {
             tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
             self.keep_relogged();

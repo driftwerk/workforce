@@ -1081,6 +1081,7 @@ impl Desk {
     ) -> Result<SessionView, DeskError> {
         // Held since it was checked: only a yes that was given goes on.
         self.hear_model(back.id, None).await;
+        let of = Self::login_as(&self.0.state.lock(), back.account);
         self.may_hand_back(back, c.ask.may_cost)?;
         let was: Option<KeptLineage> = self.0.store.lineage_row(back.id).await?;
         self.still_in_group(c, &[c.r.id, back.id])?;
@@ -1095,7 +1096,7 @@ impl Desk {
             })
             .await?;
         let prompt = brief::short_prompt(c.r.engine, named(&c.r), true, tools);
-        self.hands_back_all_the_same(back);
+        self.hands_back_all_the_same(back, of);
         let by = by.clone().in_desks_words();
         match self.resume(back.id, Some(prompt), Some(by)).await {
             Ok(view) => Ok(view),

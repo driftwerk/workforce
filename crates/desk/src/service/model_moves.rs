@@ -156,20 +156,22 @@ impl Desk {
 
     /// `r` is about to go on where it ran, on the person's yes to what that
     /// may cost: what its login is held for of its model ends, and the yes is
-    /// kept, as a move's is, for what isn't known to be its model.
-    pub(super) fn hands_back_all_the_same(&self, r: &SessionRecord) {
+    /// kept, as a move's is, for what isn't known to be its model. `of`: what
+    /// it would have started on as the yes was looked at.
+    pub(super) fn hands_back_all_the_same(&self, r: &SessionRecord, of: Option<Raw>) {
         let Some((runs, (_, hold))) = self.resumes_on_held(r) else {
             return;
         };
         let ended = {
             let mut st = self.0.state.lock();
-            // It starts there again.
-            let yes = Yes {
-                of: Self::login_as(&st, r.account),
-                until: hold.bars_until(),
-            };
-            st.kept_at_limit.insert(r.id, yes);
-            Self::yes_ends_holds(&st, r.id, r.account)
+            let still = Self::login_as(&st, r.account) == of;
+            // One given while that wasn't known is over once it is.
+            if still || of.is_some() {
+                let until = hold.bars_until();
+                st.kept_at_limit.insert(r.id, Yes { of, until });
+            }
+            still
+                && Self::yes_ends_holds(&st, r.id, r.account)
                 && Self::try_held_model(&mut st, runs, r.account)
         };
         if ended {
