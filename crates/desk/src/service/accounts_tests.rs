@@ -54,6 +54,7 @@ const REFUSED: &str = "sk-ant-oat01-good-refused-5555555555abcdefghijklmnopqr";
 /// computer it was never logged in on; one that says `garbled`, it says
 /// nothing readable; `key`, an API key), counts each look at its own sign-in in `own-reads`,
 /// answers none of them while a file `own-waits` is there,
+/// nor a call on it while a file `own-call-waits` is,
 /// is served at the limit on extra usage by its own sign-in while a file
 /// `own-extra` is there, runs `setup-token` as the real one shows it (its page shortened unless
 /// asked for whole; with the code `slow` it stops for a while partway
@@ -82,6 +83,7 @@ fn claude(dir: &Path) -> PathBuf {
                *) echo '{{\"loggedIn\":false}}' ;;\n\
              esac ;;\n\
              '-p --model') t=$(cat <&3 2>/dev/null); echo \"$t\" >> '{d}/probes'\n\
+               [ -z \"$t\" ] && while [ -e '{d}/own-call-waits' ]; do sleep 0.05; done\n\
                [ -z \"$t\" ] && [ -e '{d}/own-extra' ] && t=extra\n\
                case \"$t\" in *later*) sleep 1 ;; *hang*) exec sleep 20 ;; esac\n\
                r=$(( $(date +%s) + 7200 )); w=$(( $(date +%s) + 259200 ))\n\
@@ -5747,6 +5749,13 @@ async fn a_yes_is_set_aside_while_the_sign_in_cant_be_read_and_never_counts_for_
         assert!(boss_refused(&d, a).is_none() && !starts());
         let why = restart_refused(&d, a).await;
         assert!(why.contains("held for Fable"), "{why}");
+        d.0.state
+            .lock()
+            .turn_failures
+            .insert(a, crate::limit::TurnFailure::Limit(fable_stop(None)));
+        let why = says_yes(&d, a, None).await.unwrap_err().to_string();
+        assert!(why.contains("Desk can't tell whether"), "{why}");
+        d.0.state.lock().turn_failures.remove(&a);
         cli_signs_in_as(&d, dir.path(), "gmail").await;
         assert!(boss_refused(&d, a).is_none() && starts());
         // Someone else, held too.
@@ -5936,6 +5945,146 @@ async fn a_hold_heard_while_the_sign_in_cant_be_read_is_the_next_one_nameds() {
     .await;
 }
 
+/// A `/login` in a session is told of twice, at once and by its transcript as
+/// the turn ends: it stays on the sign-in made there, whoever is by then.
+#[tokio::test]
+async fn a_login_told_of_again_leaves_the_session_on_the_sign_in_made_in_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        let a = own_on_fable(&d, dir.path()).await;
+        let typed = chrono::Utc::now();
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        d.signed_in_inside(a).await;
+        cli_signs_in_as(&d, dir.path(), "gmail").await;
+        stops_on_fable(&d, a).await;
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (0, 1));
+        // Dated as it was typed, or once it was done.
+        let done = typed + chrono::Duration::seconds(1);
+        for (line, at) in [("in-1", typed), ("in-1s", done)] {
+            d.login_in_transcript(a, Some((line.into(), at))).await;
+            assert_eq!(d.0.state.lock().own_keys[&a], star().key, "{line}");
+            assert!(boss_refused(&d, a).is_some(), "{line}");
+        }
+        // One made since, which no one told of, is a new one.
+        let since = chrono::Utc::now() + chrono::Duration::minutes(1);
+        d.login_in_transcript(a, Some(("in-2".into(), since))).await;
+        assert_eq!(d.0.state.lock().own_keys[&a], gmail().key);
+    })
+    .await;
+}
+
+/// Refused while Claude Code didn't say who it was signed in as, and then
+/// someone signs in within another session: the hold isn't theirs, and theirs
+/// isn't all that may count in the sessions from before.
+#[tokio::test]
+async fn a_hold_of_a_sign_in_never_named_isnt_ended_by_the_next_ones_login() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = signed_in_as_gmail(pool, dir.path(), Arc::new(Plans::default())).await;
+        d.set_auto_switch(false).await.unwrap();
+        cli_signs_in_as(&d, dir.path(), "garbled").await;
+        let a = own_on_fable(&d, dir.path()).await;
+        let b = own_on_fable(&d, dir.path()).await;
+        let c = own_on_fable(&d, dir.path()).await;
+        stops_on_fable(&d, a).await;
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        d.signed_in_inside(b).await;
+        assert_eq!(own_bars(&d, &star()), 0);
+        assert_eq!(boss_refused(&d, b), None);
+        for before in [a, c] {
+            let why = boss_refused(&d, before).unwrap();
+            let maybe = "The sign-in this session runs on may be held for Fable until ";
+            assert!(why.starts_with(maybe), "{why}");
+        }
+        // A yes covers that session alone, and a restart puts one on the
+        // sign-in there is now.
+        d.0.state.lock().turn_failures.remove(&a);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(boss_refused(&d, a), None);
+        assert!(boss_refused(&d, c).is_some());
+        d.restart(c, None, By::you()).await.unwrap();
+        started(dir.path(), c, 1).await;
+        assert_eq!(boss_refused(&d, c), None);
+        assert_eq!(d.0.state.lock().own_keys[&c], star().key);
+    })
+    .await;
+}
+
+/// The computer signs in as someone else while a move onto its sign-in, or
+/// a hand back to a session on it, is still being looked at: the yes that came
+/// with it ends no hold of theirs.
+#[tokio::test]
+async fn a_yes_ends_no_hold_of_a_sign_in_made_while_it_was_looked_at() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, own) = held_on_own(pool, dir.path()).await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        d.change(a, |r, _| r.model = Some("fable".into()));
+        own_held(&d, &star());
+        d.0.state.lock().verified.clear();
+        let calls = probes_on_own(dir.path());
+        let waits = dir.path().join("own-call-waits");
+        std::fs::write(&waits, "").unwrap();
+        let desk = d.clone();
+        let moves = tokio::spawn(async move { says_yes(&desk, a, None).await });
+        until(|| (probes_on_own(dir.path()) > calls).then_some(())).await;
+        let was = Desk::login_as(&d.0.state.lock(), None);
+        cli_signs_in_as(&d, dir.path(), "star").await;
+        std::fs::remove_file(&waits).unwrap();
+        assert!(moves.await.unwrap().is_err());
+        assert_eq!(login_of(&d, a), Some(work), "it stayed");
+        assert_eq!((own_bars(&d, &gmail()), own_bars(&d, &star())), (1, 1));
+
+        let back = d.record(own).unwrap();
+        d.hands_back_all_the_same(&back, was);
+        assert_eq!(own_bars(&d, &star()), 1);
+        let now = Desk::login_as(&d.0.state.lock(), None);
+        d.stop(own, None).unwrap();
+        until(|| (!d.view(own).unwrap().live).then_some(())).await;
+        d.hands_back_all_the_same(&back, now);
+        assert_eq!(own_bars(&d, &star()), 0, "a yes to that one does");
+    })
+    .await;
+}
+
+/// A move the person said yes to waits for a turn, which stops on its limit;
+/// meanwhile someone else signed in in a terminal, held too. They are told it
+/// wasn't made.
+#[tokio::test]
+async fn a_waiting_move_kept_off_a_sign_in_made_since_is_told() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = held_on_own(pool, dir.path()).await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        d.change(a, |r, _| {
+            r.model = Some("fable".into());
+            r.state = SessionState::Working;
+        });
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(login_of(&d, a), Some(work), "it waits");
+        own_held(&d, &star());
+        std::fs::write(dir.path().join("signed-out"), "star").unwrap();
+        // As if the last read were long ago.
+        *d.0.engine_reads[&Engine::Claude].lock().await = None;
+        let pid = d.attach(a).unwrap().pid();
+        let mut events = d.events();
+        stops_on_fable(&d, a).await;
+        until(|| d.view(a).unwrap().switching_to.is_none().then_some(())).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = warnings(&mut events);
+        let moved = |t: &&String| t.contains(" wasn't moved as you asked: ");
+        assert_eq!(told.iter().filter(moved).count(), 1, "{told:?}");
+        assert_eq!(login_of(&d, a), Some(work));
+        assert_eq!(d.attach(a).unwrap().pid(), pid, "nothing was stopped");
+        assert_eq!(own_bars(&d, &star()), 1);
+    })
+    .await;
+}
+
 /// The hub restarts while a session it keeps runs on the sign-in this
 /// computer had before: the session is taken back on that one, held as it
 /// was, and the person's yes is over.
@@ -5962,6 +6111,8 @@ async fn a_session_on_an_earlier_sign_in_is_taken_back_on_it_after_a_hub_restart
         first.set_auto_switch(false).await.unwrap();
         first.read_engine_now(Engine::Claude).await;
         let a = own_on_fable(&first, dir.path()).await;
+        let typed = chrono::Utc::now();
+        first.signed_in_inside(a).await;
         own_held(&first, &gmail());
         first.keep_standing();
         model_not_known(&first, a);
@@ -5973,8 +6124,10 @@ async fn a_session_on_an_earlier_sign_in_is_taken_back_on_it_after_a_hub_restart
         for _ in 0..200 {
             let store = &first.0.store;
             let keys = store.state(super::identities::OWN_KEYS).await.unwrap();
+            let logins = store.state(super::identities::LOGINS_AT).await.unwrap();
             let kept = store.state(super::accounts::STANDING).await.unwrap();
             saved = keys.is_some_and(|e| e.value[a.to_string()] == gmail().key.as_str())
+                && logins.is_some_and(|e| e.value[a.to_string()].is_string())
                 && kept.is_some_and(|e| {
                     let holds = &e.value["own"][&gmail().key]["modelHolds"];
                     holds.as_array().is_some_and(|holds| holds.len() == 1)
@@ -5984,7 +6137,7 @@ async fn a_session_on_an_earlier_sign_in_is_taken_back_on_it_after_a_hub_restart
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(saved, "its key and the hold");
+        assert!(saved, "its key, its login and the hold");
         first.persisted().await;
         let port = first.0.hook_port;
         stops.cancel();
@@ -5999,6 +6152,9 @@ async fn a_session_on_an_earlier_sign_in_is_taken_back_on_it_after_a_hub_restart
         let second = hub(&CancellationToken::new()).await;
         for who in ["garbled", "star"] {
             cli_signs_in_as(&second, dir.path(), who).await;
+            // Still in its transcript: handled before the restart.
+            let login = Some(("in-1".to_string(), typed));
+            second.login_in_transcript(a, login).await;
             assert_eq!(second.attach(a).unwrap().pid(), pid, "{who}");
             let key = second.0.state.lock().live[&a].own_key.clone();
             assert_eq!(key, Some(gmail().key), "{who}");
