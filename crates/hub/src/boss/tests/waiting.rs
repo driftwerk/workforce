@@ -7,12 +7,14 @@ use crate::boss::channels::{answered_key, retire};
 use crate::boss::conversation::{switched_off, HANDED_BACK};
 use crate::boss::person::{Via, UNKEPT};
 use crate::boss::resent::{resent, Resent, RESENT, TOLD};
+use crate::boss::runner::OWN_AGAIN_HEAD;
 use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy, LEFT};
 use crate::boss::turns_claim::TurnsClaim;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::turn_loop::kept_if::{kept_if, Look};
 use crate::turn_loop::next_turn::{answer_left, NextTurn};
 use crate::turn_loop::{sent_again_in, unanswered_question};
+use crate::turn_prompt::TURN_CONTEXT_HEADER;
 use workforce_common::channels::desk::{DeskMark, DeskTurn, DeskTurnContext};
 use workforce_common::session::{MessageRole, SessionMessage, SessionStore};
 
@@ -64,8 +66,49 @@ async fn left_waiting(hub: &Hub, c: &Conversation, notice: &NewNotice, to: &str)
     held.release().await;
 }
 
+/// What heads the new notices in a round's input.
+const NEW: &str = "[Notices since your last look, oldest first]";
+
+/// Whether `content`, a message's, has `text` as something new to answer:
+/// not in the hub's own context, nor among what a round is given again
+/// before its new notices.
+fn asks_anew(content: &Value, text: &str) -> bool {
+    let anew = |said: &str| {
+        !said.starts_with(TURN_CONTEXT_HEADER)
+            && said
+                .split_once(NEW)
+                .map_or(said, |(_, new)| new)
+                .contains(text)
+    };
+    match content {
+        Value::String(said) => anew(said),
+        Value::Array(blocks) => blocks.iter().any(|block| match block["text"].as_str() {
+            Some(said) => anew(said),
+            None => block.to_string().contains(text),
+        }),
+        other => other.to_string().contains(text),
+    }
+}
+
+/// A message counts by what it asks, never by what it only quotes.
+#[test]
+fn only_what_is_new_is_asked_anew() {
+    let block = |text: String| serde_json::json!({ "type": "text", "text": text });
+    let context = block(format!("{TURN_CONTEXT_HEADER}\n\nThey said: {SAID}"));
+    let again = format!("{OWN_AGAIN_HEAD}\n- {SAID}\n\n{NEW}\n\n1. ");
+    for (content, anew) in [
+        (serde_json::json!(SAID), true),
+        (serde_json::json!([context, block(LATER.into())]), false),
+        (serde_json::json!([context, block(SAID.into())]), true),
+        (serde_json::json!([block(format!("{again}{LATER}"))]), false),
+        (serde_json::json!([block(format!("{again}{SAID}"))]), true),
+    ] {
+        assert_eq!(asks_anew(&content, SAID), anew, "{content}");
+    }
+}
+
 /// How many of the boss's rounds had `text` as something new to answer:
-/// one whose history alone holds it doesn't count.
+/// one whose history or context alone holds it doesn't count.
 async fn rounds_on(hub: &Hub, text: &str) -> usize {
     hub.sent()
         .await
@@ -77,7 +120,7 @@ async fn rounds_on(hub: &Hub, text: &str) -> usize {
                 .iter()
                 .rev()
                 .take_while(|m| m["role"] != "assistant")
-                .any(|m| m["content"].to_string().contains(text))
+                .any(|m| asks_anew(&m["content"], text))
         })
         .count()
 }
