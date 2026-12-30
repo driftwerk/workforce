@@ -1039,6 +1039,11 @@ struct State {
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
+    /// When the app last said its window is in front of the person
+    /// (`/api/desk/presence`); none once it said it isn't. Only Desk's main
+    /// window says so (a detached grid's window doesn't, nor does a phone),
+    /// and the last to say wins.
+    attended_at: Option<DateTime<Utc>>,
     /// This computer's Codex plan as Desk last read it.
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
@@ -2949,28 +2954,11 @@ impl Desk {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
             let raw = Self::raw_running(st, id);
-            // What Claude Code said; else what the words name, if not the
-            // plan's own window.
-            let in_words = view
-                .failure
-                .is_none()
-                .then(|| {
-                    transitions.iter().find_map(|t| match t {
-                        Transition::Finished { reply } => {
-                            Some(crate::limit::LimitHit::in_words(reply))
-                        }
-                        _ => None,
-                    })
-                })
-                .flatten();
             Self::mark_hit(
                 st,
                 id,
                 &raw,
-                view.failure
-                    .as_ref()
-                    .and_then(|f| f.limit())
-                    .or(in_words.as_ref()),
+                view.failure.as_ref().and_then(|f| f.limit()),
                 Utc::now(),
             );
             let desk = self.clone();
@@ -6870,7 +6858,7 @@ impl Desk {
                         .await;
                 }
                 self.claude_ended(r.id);
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };
@@ -8634,10 +8622,7 @@ impl Desk {
         let said_whole = said.clone().filter(|_| unsure);
         // It ended well: a call on its sign-in succeeded, so a stop on that
         // sign-in from before is over.
-        let ended_well = !failed
-            && said
-                .as_deref()
-                .is_none_or(|s| !crate::limit::says_plan_limit(s));
+        let ended_well = !failed;
         let reader = unsure.then(|| self.reader()).flatten();
         let running = self.running_now(id).await;
         let found = self.0.state.lock().sight.get(&id).map(|s| s.found.clone());

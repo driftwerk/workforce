@@ -544,8 +544,7 @@ async fn take_after(
         return Ok(shown || waited.again);
     }
     if unheard {
-        let event = super::channels::Event::Wrote;
-        super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
+        super::channels::wrote_to_main(bosses, c, &heard, text).await?;
         return Ok(shown || waited.again);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
