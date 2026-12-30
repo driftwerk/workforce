@@ -4950,7 +4950,13 @@ impl WorkflowRuntime {
                     description: &cc_description,
                     resume: crate::mcp_gate::RouteResume::Nowhere,
                 };
-                if let Err(reason) = engine.preflight_for(&ctx, exec.model.as_deref()) {
+                // A round the worker already has is collected whatever its
+                // model is held for: that makes no new call.
+                let checked = match coding_round::collects(&instance, &exec.step_id) {
+                    true => engine.preflight(&ctx),
+                    false => engine.preflight_for(&ctx, exec.model.as_deref()),
+                };
+                if let Err(reason) = checked {
                     let msg = format!("Claude Code engine cannot run this step: {reason}");
                     error!(instance_id = %instance_id, step = %exec.step_id, %msg);
                     self.halt(
@@ -11447,6 +11453,36 @@ mod tests {
             assert_eq!(run.engine.runs(), vec![(mark, true, None)]);
             assert_eq!(done.status, InstanceStatus::Completed);
             assert!(note(&done).is_none());
+        }
+
+        #[tokio::test]
+        async fn a_login_held_for_the_steps_model_stops_a_new_round_but_not_one_to_collect() {
+            let run = run_with(
+                false,
+                Rounds {
+                    model_held: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = RoundKey::new();
+            let mark = format!("{}.0.1", key.round);
+            let id = run.interrupted(&key, Some(&mark));
+            let done = run.pick_up(&id).await;
+            assert_eq!(run.engine.runs(), vec![(mark, true, None)]);
+            assert_eq!(done.status, InstanceStatus::Completed);
+
+            // Neither a new round nor one noted before it reached a job.
+            for id in [run.saved(), run.interrupted(&RoundKey::new(), None)] {
+                let halted = run.pick_up(&id).await;
+                assert_eq!(halted.status, InstanceStatus::Failed);
+                assert!(
+                    failure(&halted).contains(crate::coding_testing::MODEL_HELD),
+                    "{}",
+                    failure(&halted)
+                );
+            }
+            assert_eq!(run.engine.runs().len(), 1, "no other round ran");
         }
 
         #[tokio::test]
