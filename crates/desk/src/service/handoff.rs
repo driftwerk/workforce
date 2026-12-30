@@ -872,7 +872,8 @@ impl Desk {
         }
         // What it starts with is Desk's words, whoever asked for it.
         let words = by.clone().in_desks_words();
-        self.own_read_first(Some(&words), Engine::Claude, ask.account.flatten())
+        let engine = ask.engine.filter(|_| !ask.back).unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
             .await;
         let _one = self.0.handoff.write.lock().await;
         let c = self.handoff_checked(id, ask).await?;

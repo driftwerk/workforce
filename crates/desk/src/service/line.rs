@@ -2263,27 +2263,33 @@ impl Desk {
         let mut rx = self.0.events.subscribe();
         let deadline = tokio::time::Instant::now() + wait;
         let mut read = false;
+        let mut reading: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             match self.line_next_now(caller, read).await {
                 Ok(Next::Goes(next)) => return Some(next),
-                Ok(Next::ReadFirst) => {
-                    // On its own task: it ends, and is shared, though this
-                    // call is over before it.
-                    let one = tokio::spawn(self.clone().line_read_first(caller));
-                    if tokio::time::timeout_at(deadline, one).await.is_err() {
-                        return None;
-                    }
-                    read = true;
-                    continue;
+                // On its own task: it ends, and is shared, though this call is
+                // over before it. The person's own words, sent meanwhile, are
+                // still heard of below.
+                Ok(Next::ReadFirst) if reading.is_none() => {
+                    reading = Some(tokio::spawn(self.clone().line_read_first(caller)));
                 }
-                Ok(Next::None) => read = false,
+                Ok(Next::ReadFirst | Next::None) => {}
                 Err(e) => {
                     tracing::warn!(session = %caller, error = %e, "couldn't read a session's line");
                     return None;
                 }
             }
+            read = false;
             loop {
-                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                let heard = tokio::select! {
+                    _ = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
+                        reading = None;
+                        read = true;
+                        break;
+                    }
+                    heard = tokio::time::timeout_at(deadline, rx.recv()) => heard,
+                };
+                match heard {
                     Err(_) | Ok(Err(broadcast::error::RecvError::Closed)) => return None,
                     Ok(Ok(DeskEvent::Line { message, .. }))
                         if message.to_session() == Some(caller) =>

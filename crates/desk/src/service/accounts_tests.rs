@@ -5892,6 +5892,7 @@ async fn a_read_that_hangs_holds_up_no_other_words_and_is_shared() {
         let b = own_on_fable(&d, dir.path()).await;
         let plugin = own_on_fable(&d, dir.path()).await;
         let person = own_on_fable(&d, dir.path()).await;
+        let both = own_on_fable(&d, dir.path()).await;
         own_held(&d, &star());
         *d.0.engine_reads[&Engine::Claude].lock().await = None;
         let reads = own_reads(dir.path());
@@ -5921,6 +5922,20 @@ async fn a_read_that_hangs_holds_up_no_other_words_and_is_shared() {
         }
         let next = d.line_next(plugin, Duration::from_millis(300)).await;
         assert!(next.is_none(), "{next:?}");
+        // Nor do they where the plugin waits for a boss's already.
+        assert!(d.line_next(both, Duration::from_millis(50)).await.is_none());
+        let kept_back = boss_tells(&d, both, "Go on 6.").await;
+        let looks = d.clone();
+        let asked =
+            tokio::spawn(async move { looks.line_next(both, Duration::from_secs(10)).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!asked.is_finished());
+        d.line_post(both, "Tag it.".into(), crate::line::When::Queue)
+            .await
+            .unwrap();
+        let next = asked.await.unwrap().expect("handed while the read hangs");
+        assert!(next["text"].as_str().unwrap().contains("Tag it."), "{next}");
+        assert!(waits.exists() && still_waits(&d, &kept_back).await);
         for m in [&sent[0].2, &sent[1].2, &handed, &theirs] {
             // As the next start of the hub would find it.
             let kept = d.0.store.line_message(m.id).await.unwrap().unwrap();
