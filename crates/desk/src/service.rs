@@ -1035,6 +1035,9 @@ struct State {
     own_waiting: Vec<(Value, Option<Uuid>, DateTime<Utc>)>,
     /// The last `/login` each session's transcript showed.
     logins_seen: HashMap<Uuid, String>,
+    /// When a `/login` in each session was last handled, kept for the hub's
+    /// next start: its transcript tells of the same one again.
+    logins_at: HashMap<Uuid, DateTime<Utc>>,
     /// Who wrote each credential's standing as it is now: its last reading,
     /// its last stop on the limit. Only what a session wrote itself is taken
     /// back when it turns out to have run on another sign-in.
@@ -2254,6 +2257,8 @@ impl Desk {
             serde_json::from_value(kept(identities::RELOGGED).await).unwrap_or_default();
         let own_keys: HashMap<Uuid, String> =
             serde_json::from_value(kept(identities::OWN_KEYS).await).unwrap_or_default();
+        let logins_at: HashMap<Uuid, DateTime<Utc>> =
+            serde_json::from_value(kept(identities::LOGINS_AT).await).unwrap_or_default();
         let put_off: HashSet<String> =
             serde_json::from_value(kept(accounts::PUT_OFF).await).unwrap_or_default();
         let refused_told: HashMap<Uuid, accounts::Told> =
@@ -2394,6 +2399,7 @@ impl Desk {
                 own_none,
                 relogged,
                 own_keys,
+                logins_at,
                 prints,
                 standing,
                 own_standing,
@@ -5463,7 +5469,8 @@ impl Desk {
             st.resetting.remove(&id);
             st.deps.remove(&id);
             st.switch_by.remove(&id);
-            if st.own_keys.remove(&id).is_some() {
+            let login = st.logins_at.remove(&id).is_some();
+            if st.own_keys.remove(&id).is_some() || login {
                 self.keep_own_keys();
             }
             st.switch_notes.remove(&id);

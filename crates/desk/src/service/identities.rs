@@ -150,8 +150,13 @@ struct TakenBack {
 pub(super) const OWN_NONE: &str = "accounts.ownNone";
 pub(super) const RELOGGED: &str = "accounts.relogged";
 pub(super) const OWN_KEYS: &str = "accounts.ownKeys";
+pub(super) const LOGINS_AT: &str = "accounts.loginsAt";
 pub(super) const PRINTS: &str = "accounts.prints";
 pub(super) const PROFILES: &str = "accounts.profiles";
+
+/// How much later than Claude Code's own notice of a `/login` its transcript
+/// may date the same one.
+const SAME_LOGIN: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Where, among what the CLI's own sign-ins reported, a hold heard while it
 /// wasn't known who that is waits for its name: no identity's key.
@@ -402,8 +407,9 @@ impl Desk {
         }
     }
 
-    /// Keeps which sign-in each session runs on, one write at a time. May be
-    /// called under the state's lock.
+    /// Keeps which sign-in each session runs on, and when a `/login` in it
+    /// was last handled, one write at a time. May be called under the state's
+    /// lock.
     pub(super) fn keep_own_keys(&self) {
         let desk = self.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -412,9 +418,17 @@ impl Desk {
         rt.spawn(async move {
             let _one = desk.0.standing_writes.lock().await;
             // As they are by now, whichever change asked for this write.
-            let keys = serde_json::json!(desk.0.state.lock().own_keys);
-            if let Err(e) = desk.0.store.put_state(OWN_KEYS, &keys).await {
-                tracing::warn!(error = %format!("{e:#}"), "couldn't keep which sign-in sessions run on");
+            let (keys, logins) = {
+                let st = desk.0.state.lock();
+                (
+                    serde_json::json!(st.own_keys),
+                    serde_json::json!(st.logins_at),
+                )
+            };
+            for (name, value) in [(OWN_KEYS, keys), (LOGINS_AT, logins)] {
+                if let Err(e) = desk.0.store.put_state(name, &value).await {
+                    tracing::warn!(error = %format!("{e:#}"), "couldn't keep which sign-in sessions run on");
+                }
             }
         });
     }
@@ -930,7 +944,11 @@ impl Desk {
     /// changed and is read again. Kept across a restart of the hub.
     pub(super) async fn signed_in_inside(&self, id: Uuid) {
         let at = Utc::now();
-        let moved = Self::login_heard(&mut self.0.state.lock(), Some(id), at);
+        let moved = {
+            let mut st = self.0.state.lock();
+            Self::login_handled(&mut st, id, at);
+            Self::login_heard(&mut st, Some(id), at)
+        };
         self.keep_own_keys();
         if moved {
             tracing::info!(session = %id, "a session signed in again inside: it runs on this computer's sign-in now");
@@ -948,6 +966,13 @@ impl Desk {
         self.announce_accounts();
         // What waited for the one it was on may go in on this one.
         self.held_words_go();
+    }
+
+    /// A `/login` in session `id`, as of `at`, is handled: told of again, it
+    /// is no new one.
+    fn login_handled(st: &mut State, id: Uuid, at: DateTime<Utc>) {
+        let last = st.logins_at.entry(id).or_insert(at);
+        *last = at.max(*last);
     }
 
     /// Session `id` started afresh: on its account again, whatever it was
@@ -993,7 +1018,7 @@ impl Desk {
         let Some((login, at)) = last_login else {
             return;
         };
-        self.login_seen(id, login, at, None, false).await;
+        self.login_seen(id, login, (at, at), None, false).await;
     }
 
     /// The whole transcript of a session taken back was read for a `/login`
@@ -1006,8 +1031,8 @@ impl Desk {
     ) {
         match found {
             Some(f) => {
-                self.login_seen(id, f.last_id, f.first_at, f.hit_before, true)
-                    .await
+                let at = (f.first_at, f.last_at);
+                self.login_seen(id, f.last_id, at, f.hit_before, true).await
             }
             None => {
                 let waiting = Self::scan_released(&mut self.0.state.lock(), id);
@@ -1050,8 +1075,9 @@ impl Desk {
         }
     }
 
-    /// A `/login` in session `id`, the last `last` and the first since its
-    /// process started at `since`: a new one is a sign-in inside it. From
+    /// A `/login` in session `id`, the last `last` at `last_at` and the first
+    /// since its process started at `since`: a new one is a sign-in inside it,
+    /// not one handled already ([`Self::login_handled`]). From
     /// `since` it ran on the sign-in made there, so what it reported as its
     /// account's since is taken back (unless it signed in to that account
     /// again), and the limit it stopped on before (`hit_before`) is the
@@ -1060,23 +1086,33 @@ impl Desk {
         &self,
         id: Uuid,
         last: String,
-        since: DateTime<Utc>,
+        (since, last_at): (DateTime<Utc>, DateTime<Utc>),
         hit_before: Option<(DateTime<Utc>, crate::limit::LimitHit)>,
         release: bool,
     ) {
-        let new = {
+        let (new, unread) = {
             let mut st = self.0.state.lock();
             let started = st.live.get(&id).map(|l| l.started_at);
             let before = st.logins_seen.insert(id, last.clone());
-            match before {
-                Some(seen) => seen != last,
-                None => started.is_some_and(|s| since >= s),
+            let handled = st.logins_at.get(&id).copied();
+            let again = !release && handled.is_some_and(|at| last_at <= at + SAME_LOGIN);
+            let new = !again
+                && match before {
+                    Some(seen) => seen != last,
+                    None => started.is_some_and(|s| since >= s),
+                };
+            if new {
+                Self::login_handled(&mut st, id, last_at);
             }
+            (new, st.own_login_unread)
         };
         if !new {
             if release {
                 let waiting = Self::scan_released(&mut self.0.state.lock(), id);
                 self.replay(waiting);
+            } else if unread {
+                // What its turn said is filed on that sign-in, once read.
+                self.read_engine_now(Engine::Claude).await;
             }
             return;
         }
