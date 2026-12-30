@@ -434,7 +434,7 @@ impl Desk {
             notes_pending: false,
             back: None,
             // Which model it ran on there isn't known here.
-            may_charge: self.handoff_may_charge(id, c.target, ask.account),
+            may_charge: self.start_may_charge(c.target, ask.account, None),
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,
@@ -452,8 +452,16 @@ impl Desk {
         by: By,
     ) -> Result<HandedOff, DeskError> {
         let folder = folder_of(ask.folder.as_deref(), "this computer")?;
+        // As its start asks, with the brief for its first words.
+        let words = by.clone().in_desks_words();
+        let engine = ask.engine.unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
         let _one = self.0.handoff.write.lock().await;
         let c = self.machine_handoff_checked(machine, id, ask).await?;
+        // Before its brief is written; only the person's own yes is one.
+        let yes = ask.may_cost && by.party.kind == crate::crew::PartyKind::You;
+        self.hands_on_to_held(Some(&by), c.target, ask.account, None, yes)?;
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !ask.egress_confirmed {
@@ -522,17 +530,7 @@ impl Desk {
             group: group.clone(),
             review_of: None,
         };
-        let view = match self
-            .start_session(
-                new,
-                Some(to),
-                None,
-                Some(by.clone().in_desks_words()),
-                true,
-                false,
-            )
-            .await
-        {
+        let view = match self.start_handed_on(new, to, words, true, yes).await {
             Ok(view) => view,
             Err(e) => {
                 if let Err(undo) = self.0.store.restore_lineage(to, None).await {

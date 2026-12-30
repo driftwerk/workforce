@@ -4407,6 +4407,23 @@ impl Desk {
             .await
     }
 
+    /// Starts `new` as the session `id`, for work handed on to it. The
+    /// person's yes to what it may cost is `may_cost`: its login may have
+    /// come to be held since the handoff was checked
+    /// ([`Self::hands_on_to_held`]).
+    async fn start_handed_on(
+        &self,
+        new: NewSession,
+        id: Uuid,
+        by: By,
+        folder_chosen: bool,
+        may_cost: bool,
+    ) -> Result<SessionView, DeskError> {
+        let handed = Some(may_cost);
+        self.start_session_as(new, Some(id), None, Some(by), folder_chosen, false, handed)
+            .await
+    }
+
     /// Starts `new`; `deps`: its folder's dependencies are installed as it
     /// starts ([`crate::deps`]): a plan's ticket, its folder vouched for by
     /// the plan's approval, or a folder the person chose.
@@ -4418,6 +4435,23 @@ impl Desk {
         by: Option<By>,
         folder_chosen: bool,
         deps: bool,
+    ) -> Result<SessionView, DeskError> {
+        self.start_session_as(new, id, boss, by, folder_chosen, deps, None)
+            .await
+    }
+
+    /// [`Self::start_session`]; `handed`: work is handed on to it, with
+    /// whether the person said yes to what that may cost.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_as(
+        &self,
+        new: NewSession,
+        id: Option<Uuid>,
+        boss: Option<&Party>,
+        by: Option<By>,
+        folder_chosen: bool,
+        deps: bool,
+        handed: Option<bool>,
     ) -> Result<SessionView, DeskError> {
         let name = new.name.trim();
         if name.is_empty() {
@@ -4520,12 +4554,11 @@ impl Desk {
         let named_login = new.account.is_some();
         let runs = RunsOn::starting(model.as_deref());
         let account = self.account_for(new.engine, new.account, runs)?;
-        self.only_the_person_starts_on_held(
-            by.as_ref(),
-            new.engine,
-            new.account,
-            model.as_deref(),
-        )?;
+        let (who, on) = (by.as_ref(), model.as_deref());
+        match handed {
+            Some(yes) => self.hands_on_to_held(who, new.engine, new.account, on, yes)?,
+            None => self.only_the_person_starts_on_held(who, new.engine, new.account, on)?,
+        }
         if new.engine == Engine::Claude {
             self.started_on(account);
         }

@@ -2769,6 +2769,9 @@ impl CrewHub {
                     engine: Some(*engine),
                     account: *account,
                     egress_confirmed: true,
+                    // Held only since the card was made: refused, as they
+                    // weren't told.
+                    may_cost: order.may_cost,
                     ..Default::default()
                 };
                 let done = apart(|| d.handoff(*session, &ask, by))
@@ -2776,6 +2779,7 @@ impl CrewHub {
                     // Desk's refusals are said whole, as its dialog says them.
                     .map_err(|e| match e {
                         workforce_desk::DeskError::Conflict(why)
+                        | workforce_desk::DeskError::AtLimit(why)
                         | workforce_desk::DeskError::Invalid(why) => why,
                         e => plain(e),
                     })?;
@@ -3914,11 +3918,16 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
     }
 }
 
+/// Whether a card that `said` this told the person of a charge.
+pub(super) fn said_a_charge(said: &str) -> bool {
+    said.contains(workforce_desk::Desk::MAY_CHARGE)
+}
+
 /// Refuses where `now` warns of a charge and the card, which `said` this,
 /// didn't.
 fn unsaid_charge(now: Option<String>, said: &str) -> Result<(), String> {
     match now {
-        Some(now) if !said.contains(workforce_desk::Desk::MAY_CHARGE) => Err(format!(
+        Some(now) if !said_a_charge(said) => Err(format!(
             "{now} The suggestion didn't say so when it was made, so nothing was done."
         )),
         _ => Ok(()),
@@ -3938,6 +3947,8 @@ mod tests {
         // Said, though the hold has changed since, or nothing to say.
         let said = format!("Continue web in Claude Code? Next is held for Opus. {may}");
         assert_eq!(unsaid_charge(now(), &said), Ok(()));
+        // What the handoff is told of their yes goes by the same words.
+        assert!(said_a_charge(&said) && !said_a_charge("Continue web in Claude Code?"));
         assert_eq!(unsaid_charge(None, "Continue web in Claude Code?"), Ok(()));
     }
 

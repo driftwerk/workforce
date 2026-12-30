@@ -42,6 +42,29 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let w = world(&pool, dir.path(), false).await;
+        // This computer's sign-in is held for a model: it runs on that one
+        // here, never on the machine.
+        {
+            let now = chrono::Utc::now();
+            let mut st = w.d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds =
+                vec![workforce_common::model_limit::ModelHold {
+                    model: "fable".into(),
+                    window: None,
+                    until: now + chrono::Duration::days(2),
+                    said: true,
+                    at: now,
+                    over_at: None,
+                }];
+        }
+        for (ask, warned) in [
+            (to(Engine::Claude), true),
+            (on_machine(to(Engine::Claude)), false),
+        ] {
+            let preview = w.d.handoff_preview(w.acme, &ask, false).await.unwrap();
+            assert_eq!(preview.may_charge.is_some(), warned, "{:?}", ask.machine);
+        }
         let done =
             w.d.handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
                 .await
@@ -210,7 +233,10 @@ fn said(words: &str) -> Kept {
 async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        // Its sign-in is read at once, as a held one is before a start.
+        std::fs::write(dir.path().join("claude-signs-in"), "").unwrap();
         let w = world(&pool, dir.path(), false).await;
+        w.d.read_engine_now(Engine::Claude).await;
         let there = Uuid::new_v4();
         let item = format!("session:{MACHINE}/{there}");
         w.d.change_layout(|l| l.put(&item, ACME, None))
@@ -270,13 +296,30 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
             warning.contains("held for Fable") && warning.ends_with(Desk::MAY_CHARGE),
             "{warning}"
         );
-        hold(Vec::new());
         let folder = dir.path().join("acme-api").to_string_lossy().into_owned();
         let ask = Ask {
             egress_confirmed: true,
             folder: Some(folder.clone()),
             goal: Some("Queue the zebracorn job".into()),
             ..to(Engine::Claude)
+        };
+        // Naming no login says so too, as this hub keeps no accounts, and
+        // nothing starts here without the person's yes to it.
+        let unnamed = w.d.machine_handoff_preview(MACHINE, there, &ask).await;
+        assert_eq!(unnamed.unwrap().may_charge, Some(warning));
+        let had = w.d.list().len();
+        let refused =
+            w.d.handoff_from_machine(MACHINE, there, &ask, By::you())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(refused, crate::service::DeskError::AtLimit(_)),
+            "{refused:?}"
+        );
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        let ask = Ask {
+            may_cost: true,
+            ..ask
         };
         let done =
             w.d.handoff_from_machine(MACHINE, there, &ask, By::you())

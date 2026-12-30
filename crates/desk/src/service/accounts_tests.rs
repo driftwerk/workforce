@@ -5309,7 +5309,7 @@ async fn only_the_person_starts_a_session_on_a_login_held_for_its_model() {
 }
 
 /// A handoff an agent asks for that names a login held for a model is
-/// refused as a start is; the person's goes ahead with the warning.
+/// refused as a start is; the person's goes ahead on their yes to the warning.
 #[tokio::test]
 async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
     with_test_pool(build_pool, |pool| async move {
@@ -5361,9 +5361,172 @@ async fn only_the_person_hands_work_on_to_a_login_held_for_its_model() {
         assert_eq!(preview.may_charge, Some(said));
 
         let mut events = d.events();
+        let ask = crate::handoff::Ask {
+            may_cost: true,
+            ..ask
+        };
         let done = d.handoff(b, &ask, By::you()).await.unwrap();
         assert_eq!(done.session.account.map(|x| x.id), Some(next));
         assert_eq!(warnings(&mut events).len(), 1);
+    })
+    .await;
+}
+
+/// A login that comes to be held once the preview was read takes no work
+/// handed on before the person is warned and says yes, however late the hold
+/// begins; nobody else's yes counts.
+#[tokio::test]
+async fn a_handoff_whose_login_is_held_since_its_preview_waits_for_the_persons_yes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let ask = crate::handoff::Ask {
+            engine: Some(Engine::Claude),
+            account: Some(Some(next)),
+            source: Some(crate::handoff::After::Keep),
+            goal_only: true,
+            ..Default::default()
+        };
+        let agreed = crate::handoff::Ask {
+            may_cost: true,
+            ..ask.clone()
+        };
+        let preview = d.handoff_preview(a, &ask, false).await.unwrap();
+        assert_eq!(preview.may_charge, None);
+        assert!(d.hub_model_held(next, held_for_fable()));
+
+        let refused = d.handoff(a, &ask, By::you()).await.unwrap_err();
+        let DeskError::AtLimit(why) = &refused else {
+            panic!("{refused:?}");
+        };
+        let said = d.handoff_preview(a, &ask, false).await.unwrap().may_charge;
+        assert!(why.starts_with(&said.unwrap()), "{why}");
+        // A boss's yes is none.
+        let boss = By::manager("desk", "Desk", "");
+        let refused = d.handoff(a, &agreed, boss.clone()).await.unwrap_err();
+        assert!(matches!(refused, DeskError::Conflict(_)), "{refused:?}");
+
+        // Held only once the handoff was checked: its start asks again.
+        let new = || session(dir.path(), Some(Some(next)));
+        let words = || By::you().in_desks_words();
+        let late = d
+            .start_handed_on(new(), Uuid::new_v4(), words(), false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(late, DeskError::AtLimit(_)), "{late:?}");
+        let late = d
+            .start_handed_on(new(), Uuid::new_v4(), boss, false, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(late, DeskError::Conflict(_)), "{late:?}");
+        assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+
+        let done = d.handoff(a, &agreed, By::you()).await.unwrap();
+        assert_eq!(done.session.account.map(|x| x.id), Some(next));
+    })
+    .await;
+}
+
+/// On a hub that keeps no accounts, a handoff naming no login runs on this
+/// computer's own sign-in: its preview warns of that one's hold.
+#[tokio::test]
+async fn a_handoffs_preview_warns_of_the_sign_ins_own_hold_on_a_hub_with_no_accounts() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let to = |engine| crate::handoff::Ask {
+            engine: Some(engine),
+            source: Some(crate::handoff::After::Keep),
+            goal_only: true,
+            ..Default::default()
+        };
+        let ask = to(Engine::Claude);
+        let warned = async |ask: &crate::handoff::Ask| {
+            d.handoff_preview(a, ask, false).await.unwrap().may_charge
+        };
+        assert_eq!(warned(&ask).await, None);
+        {
+            let mut st = d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds = vec![held_for_fable()];
+        }
+        let said = warned(&ask).await.unwrap();
+        assert!(
+            said.contains("sign-in is held for Fable until ") && said.ends_with(Desk::MAY_CHARGE),
+            "{said}"
+        );
+        // What a suggestion of it says is the same.
+        assert_eq!(d.handoff_may_charge(a, Engine::Claude, None), Some(said));
+        d.change(a, |r, _| r.model = Some("opus".into()));
+        assert_eq!(warned(&ask).await, None, "known to run another model");
+        d.change(a, |r, _| r.model = None);
+
+        let refused = d.handoff(a, &ask, By::you()).await.unwrap_err();
+        assert!(matches!(refused, DeskError::AtLimit(_)), "{refused:?}");
+        assert!(
+            refused.to_string().contains("choose another engine, or"),
+            "there is no other login: {refused}"
+        );
+        assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+    })
+    .await;
+}
+
+/// An app that can't ask for the person's yes gets the refusal too, in words
+/// that say what became of the handoff and what else they can do. One that
+/// can asks again with it, which only the person's own Desk may say.
+#[tokio::test]
+async fn an_app_that_sends_no_yes_is_told_nothing_was_started_and_what_to_do_instead() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        assert!(d.hub_model_held(next, held_for_fable()));
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let uri = format!("/api/desk/sessions/{a}/handoff");
+        let asked = serde_json::json!({
+            "engine": "claude", "account": next, "source": "keep", "goalOnly": true,
+        });
+        let mut agreed = asked.clone();
+        agreed["mayCost"] = true.into();
+
+        let (code, said) = api(&app, "POST", &uri, Some(asked)).await;
+        assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+        let why = said["error"].as_str().unwrap();
+        assert!(why.starts_with("Next is held for Fable until "), "{why}");
+        for part in [
+            Desk::MAY_CHARGE,
+            "Nothing was started.",
+            "choose another login or engine",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        // Nor does a yes from anyone but the person's own Desk.
+        let (code, said) = api(&app, "POST", &uri, Some(agreed.clone())).await;
+        assert_eq!(code, 401, "{said}");
+        assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
+
+        let (code, said) = api(&person, "POST", &uri, Some(agreed)).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(d.0.state.lock().records.len(), 3);
     })
     .await;
 }

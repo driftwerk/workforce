@@ -75,8 +75,8 @@ pub struct Ask {
     /// the source's group asks each time.
     #[serde(default)]
     pub egress_confirmed: bool,
-    /// The person, told that a turn there may be charged, hands the work back
-    /// all the same.
+    /// The person, told that a turn there may be charged, hands the work on
+    /// (or back) all the same.
     #[serde(default)]
     pub may_cost: bool,
     /// Continue on one of the person's machines, as Desk names it: the

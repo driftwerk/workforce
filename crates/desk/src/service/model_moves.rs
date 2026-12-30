@@ -77,16 +77,33 @@ impl Desk {
         engine: Engine,
         named: Option<Option<Uuid>>,
     ) -> Option<String> {
-        let side = named.filter(|_| engine == Engine::Claude)?;
-        let hold = {
+        // The model it ran on, on the same engine.
+        let model = {
             let st = self.0.state.lock();
-            // The model it ran on, on the same engine.
-            let model = st.records.get(&id).filter(|r| r.engine == engine);
-            let runs = RunsOn::starting(model.and_then(|r| r.model.as_deref()));
-            Self::held_on_login(&st, side, runs)?
+            let source = st.records.get(&id).filter(|r| r.engine == engine);
+            source.and_then(|r| r.model.clone())
         };
-        let whoever = Self::yes_for_whoever(&self.0.state.lock(), side);
-        Some(format!("{whoever}{}", self.held_warning(hold)))
+        self.start_may_charge(engine, named, model.as_deref())
+    }
+
+    /// What the person is told before a session of `engine` starts on `model`
+    /// on the login `named` ([`Self::login_named`]): that it is held for that
+    /// model, or may be.
+    pub(super) fn start_may_charge(
+        &self,
+        engine: Engine,
+        named: Option<Option<Uuid>>,
+        model: Option<&str>,
+    ) -> Option<String> {
+        let side = self
+            .login_named(named)
+            .filter(|_| engine == Engine::Claude)?;
+        let (whoever, held) = {
+            let st = self.0.state.lock();
+            let held = Self::held_on_login(&st, side, RunsOn::starting(model))?;
+            (Self::yes_for_whoever(&st, side), held)
+        };
+        Some(format!("{whoever}{}", self.held_warning(held)))
     }
 
     /// What the person is told before session `id`, its own login held for

@@ -813,7 +813,9 @@ impl Desk {
                 self.hear_model(s.id, None).await;
                 self.back_may_charge(s)
             }
-            None => self.handoff_may_charge(id, c.target, c.ask.account),
+            // On a machine, it runs on that machine's own sign-in.
+            None if c.ask.machine.is_some() => None,
+            None => self.start_may_charge(c.target, c.ask.account, c.model_kept()),
         };
         let back = match &c.back {
             Some(s) => Some(self.hop(s.id, None).await),
@@ -876,18 +878,20 @@ impl Desk {
         self.own_read_first(Some(&words), engine, ask.account.flatten())
             .await;
         let _one = self.0.handoff.write.lock().await;
-        let c = self.handoff_checked(id, ask).await?;
+        let mut c = self.handoff_checked(id, ask).await?;
+        // Only the person's own yes to a charge is one.
+        c.ask.may_cost &= by.party.kind == crate::crew::PartyKind::You;
         // Before its brief is written or a worktree made for it.
         if let Some(s) = &c.back {
             self.hear_model(s.id, None).await;
-            let yes = c.ask.may_cost && by.party.kind == crate::crew::PartyKind::You;
-            self.may_hand_back(s, yes)?;
+            self.may_hand_back(s, c.ask.may_cost)?;
         } else {
-            self.only_the_person_starts_on_held(
+            self.hands_on_to_held(
                 Some(&by),
                 c.target,
                 c.ask.account,
                 c.model_kept(),
+                c.ask.may_cost,
             )?;
         }
         let group = c.facts.source_group.clone();
@@ -1032,13 +1036,12 @@ impl Desk {
             review_of: None,
         };
         let started = self
-            .start_session(
+            .start_handed_on(
                 new,
-                Some(id),
-                None,
-                Some(by.clone().in_desks_words()),
+                id,
+                by.clone().in_desks_words(),
                 r.folder_chosen,
-                false,
+                c.ask.may_cost,
             )
             .await;
         match started {

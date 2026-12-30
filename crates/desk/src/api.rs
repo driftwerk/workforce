@@ -127,7 +127,7 @@ pub struct TokenQuery {
 
 /// The `code` of a 409 that only a move may get past (`DeskError::CrossesBoss`).
 pub const CROSSES_BOSS: &str = "crosses_boss";
-/// The `code` of a 409 for a move to a login at its limit
+/// The `code` of a 409 for a move or a handoff to a login at its limit
 /// (`DeskError::AtLimit`): asked again with `mayCost`, it goes ahead.
 pub const AT_LIMIT: &str = "at_limit";
 /// The `code` of a 400 for a grant asking to last longer than the engine
@@ -2583,6 +2583,9 @@ async fn machine_handoff(
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if ask.may_cost {
+        holder_only!(s, h, q, ONLY_YOU_SPEND);
+    }
     s.desk
         .handoff_from_machine(&machine, id, &ask, By::you())
         .await

@@ -2308,6 +2308,7 @@ impl Crew for CrewHub {
         };
         let order = assignments::Order {
             only_turn,
+            may_cost: actions::said_a_charge(&suggestion.text),
             ..Default::default()
         };
         Box::pin(self.me().perform_with(&action, by, &order))

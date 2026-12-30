@@ -214,6 +214,8 @@ pub(crate) struct Order {
     /// A request allowed with this allows what is like it for the rest of
     /// its session, where its engine offers that.
     pub always: bool,
+    /// The person said yes to a card that told them it may be charged.
+    pub may_cost: bool,
 }
 
 impl Order {
