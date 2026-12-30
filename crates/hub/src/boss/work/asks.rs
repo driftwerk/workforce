@@ -241,17 +241,19 @@ pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str
 /// to `item` ([`replied`]): one of the person's words to `c` said there,
 /// or anywhere for no `place`, that no child of `c` has.
 pub(super) fn counts(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
-    (c.child.is_some() || item.held_by.is_none())
-        && asked_of(c, item).is_some_and(|via| place.is_none_or(|p| via.said_in(p)))
+    unheld(c, item) && asked_of(c, item).is_some_and(|via| place.is_none_or(|p| via.said_in(p)))
 }
 
 /// Whether a word of `c`'s where it landed, `place`, naming nothing, is
 /// one on `item`: an ask it [`counts`], or other work no child of `c` has.
 pub(super) fn counts_unnamed(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
-    match is_ask(item) {
-        true => counts(c, place, item),
-        false => c.child.is_some() || item.held_by.is_none(),
-    }
+    unheld(c, item) && (!is_ask(item) || counts(c, place, item))
+}
+
+/// Whether `item` is `c`'s to answer: no child of it has it, or `c` is a
+/// child itself.
+fn unheld(c: &Conversation, item: &WorkItem) -> bool {
+    c.child.is_some() || item.held_by.is_none()
 }
 
 /// Has the boss replied to the person now on those of the asks `named` that

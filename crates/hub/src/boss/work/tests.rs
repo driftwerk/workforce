@@ -2333,7 +2333,7 @@ pub(super) async fn main_telling_unnamed_of_its_own_tasks_work_tells_it(store: A
     let session = Uuid::new_v4().to_string();
     let now = store.now().await.unwrap();
     let task = store
-        .add_item(&crate::boss::work::blank(Uuid::new_v4(), c.id, now, now))
+        .add_item(&blank(Uuid::new_v4(), c.id, now, now))
         .await
         .unwrap();
     let waiting = waits::waiting_on(
@@ -2352,9 +2352,11 @@ pub(super) async fn main_telling_unnamed_of_its_own_tasks_work_tells_it(store: A
     .await;
     let told = store.item(task.id).await.unwrap().unwrap();
     assert!(
-        told.work
-            .iter()
-            .all(|w| w.ended.is_some() && w.told.is_some()),
+        !told.work.is_empty()
+            && told
+                .work
+                .iter()
+                .all(|w| w.ended.is_some() && w.told.is_some()),
         "its own work's outcome is told: {told:?}"
     );
 }

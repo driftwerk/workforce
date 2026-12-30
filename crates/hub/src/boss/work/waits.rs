@@ -1170,8 +1170,8 @@ pub(crate) async fn told(
 /// `c`'s answering `answers`, `about` what it is about, tells of but is
 /// no reply on: when it is main's, those it didn't name among `named` that
 /// a word of it where it landed, `place`, is none on
-/// ([`asks::counts_unnamed`]), and any that can't be read. Told of their work, they come back for it
-/// to name them.
+/// ([`asks::counts_unnamed`]), and any that can't be read. Told of their
+/// work, they come back for it to name them.
 async fn uncounted(
     store: &dyn BossStore,
     c: &Conversation,
