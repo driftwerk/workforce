@@ -5592,6 +5592,15 @@ async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
         d.started_afresh(own);
         assert_eq!(boss_refused(&d, own), None);
         assert_eq!(d.0.state.lock().own_keys[&own], star().key);
+
+        // The person's yes to going on there is to the one it runs on.
+        d.0.state.lock().live.get_mut(&own).unwrap().own_key = Some(gmail().key);
+        assert!(boss_refused(&d, own).is_some());
+        let yes = super::MayCost::PersonSaidYes;
+        d.switch_account_as(own, None, Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!(boss_refused(&d, own), None);
     })
     .await;
 }

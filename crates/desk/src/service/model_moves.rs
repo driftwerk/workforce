@@ -185,6 +185,18 @@ impl Desk {
         Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold)
     }
 
+    /// The hold where session `id` runs now for a model it may run on: on the
+    /// sign-in it was started on, though the CLI has another since. Said
+    /// whatever the person said yes to.
+    pub(super) fn held_where_it_runs(st: &State, id: Uuid) -> Option<ModelHold> {
+        let runs = Self::runs_on(st, id);
+        let on = st
+            .live
+            .contains_key(&id)
+            .then(|| Self::on_session(st, id))?;
+        Self::hold_on(st, on, Utc::now(), |h| !runs.on_another(&h.model)).map(|(_, hold)| hold)
+    }
+
     /// Refuses words that aren't the person's own for session `id` while its
     /// login is held for the model it runs on, or may: they would start a turn
     /// that may be charged. Only one known to run another now takes them. No

@@ -2177,8 +2177,13 @@ impl Desk {
                 if let Some(full) = self.limit_on(to) {
                     kept = self.past_limit(to, full, may).await?;
                 }
-                let held = Self::held_from(&self.0.state.lock(), id, r.engine, to);
-                kept = kept.max(held.map(|h| h.bars_until()));
+                let st = self.0.state.lock();
+                let held = [
+                    Self::held_from(&st, id, r.engine, to),
+                    Self::held_where_it_runs(&st, id),
+                ];
+                let until = held.iter().flatten().map(ModelHold::bars_until).max();
+                kept = kept.max(until);
             }
         }
         let tried = {
