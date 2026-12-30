@@ -414,7 +414,7 @@ impl Desk {
         };
         for id in ids {
             // One closed isn't shown: told of, it would be again.
-            let open = st.records.get(&id).map(|r| r.state) != Some(SessionState::Closed);
+            let open = (st.records.get(&id)).is_none_or(|r| r.state != SessionState::Closed);
             let held = open.then(|| Self::model_held(st, id, now)).flatten();
             if st.held_shown.get(&id) == held.as_ref() {
                 continue;
