@@ -14,7 +14,7 @@ use workforce_agent::runner::{
 };
 use workforce_agent::tools::image_gen::parse_generated_images;
 use workforce_agent::tools::ToolResult;
-use workforce_agent::turn_journal::{ToolCall, TurnJournal};
+use workforce_agent::turn_journal::{ends_within, ToolCall, TurnJournal};
 
 use super::*;
 use crate::adapters::media::account::Net;
@@ -411,6 +411,57 @@ async fn a_turn_resumed_after_a_partial_set_is_told_what_is_missing() {
     assert!(midway.contains("The rest may have been made"), "{midway}");
 }
 
+/// The person stops the turn with one image here and another on its way.
+#[tokio::test]
+async fn a_set_stopped_partway_leaves_what_it_kept_in_the_turns_record() {
+    let f = Fake::new().await;
+    let slow = ResponseTemplate::new(200).set_body_bytes(PNG);
+    Mock::given(path("/files/1"))
+        .respond_with(slow.set_delay(Duration::from_secs(60)))
+        .mount(&f.server)
+        .await;
+    let input = a_set_of(&f, &[Some(PNG), Some(PNG)], 1).await;
+    let marks = Arc::new(Marks::default());
+    let call = ToolCall::new(Some(marks.clone()), input.clone());
+    let running = call.scope(f.call("seedream.image", input.clone()));
+    let one_kept = async {
+        while marks.0.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        done = running => panic!("{:?}", done.output),
+        () = one_kept => {}
+    }
+    let marks = marks.0.lock().clone();
+    let mark: Value = serde_json::from_str(&marks[0]).unwrap();
+    // What a stopped call is closed with names the files under `made`.
+    let made = mark["made"].as_array().unwrap();
+    assert_eq!(made.len(), 1, "{mark}");
+    assert!(ArtifactId::parse(made[0].as_str().unwrap()).is_ok());
+    assert_eq!(mark["more"], true);
+    let again = error(&f.call("seedream.image", input).await);
+    assert!(again.contains("wasn't sent again"), "{again}");
+}
+
+/// A sub-agent's job ends after ten minutes, whoever called.
+#[tokio::test]
+async fn a_set_is_not_sent_from_a_job_that_ends_before_it_could_be_had() {
+    let f = Fake::new().await;
+    let set = a_set_of(&f, &[Some(PNG), Some(PNG)], 1).await;
+    for (minutes, sent) in [(10, false), (16, true)] {
+        let job = async {
+            let call = ToolCall::new(None, set.clone());
+            call.scope(f.call("seedream.image", set.clone())).await
+        };
+        let done = ends_within(Duration::from_secs(minutes * 60), job).await;
+        assert_eq!(done.success, sent, "{minutes}: {:?}", done.error);
+        if !sent {
+            assert!(error(&done).contains("nothing was sent"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_second_account_is_charged_on_its_own_key() {
     let f = Fake::new().await;
@@ -454,6 +505,8 @@ async fn a_models_published_default_named_is_the_same_request() {
         ("seedream-4-0-250828", "size", "2048x2048", true),
         ("seedream-4-0-250828", "format", "jpeg", false),
         ("seedream-9", "size", "2K", false),
+        ("dola-seedream-5-5-270101", "size", "2K", false),
+        ("seedream-5-5-261028", "size", "2K", false),
     ] {
         let f = Fake::new().await;
         f.answers(ResponseTemplate::new(500), if same { 1 } else { 2 })

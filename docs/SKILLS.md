@@ -507,7 +507,7 @@ The same request is one that sends the same: the same account, address, model an
 
 With Postgres the record covers every hub instance; in files, the hubs that share the data folder.
 
-Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music, or a set of Seedream images, asked for where the caller gives up in under 15 minutes, such as a Codex coding round. One Seedream image needs 5.
+Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music, or a set of Seedream images, asked for where the caller gives up in under 15 minutes, such as a Codex coding round. One Seedream image needs 5. The limit of the job around the call counts too: a sub-agent's (10 minutes unless set) and a scheduled run's. A Claude Code coding round's own limit isn't known to that check, so what is asked for late in one can be sent, cut off and still charged for; the same request is then refused for the day.
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
 

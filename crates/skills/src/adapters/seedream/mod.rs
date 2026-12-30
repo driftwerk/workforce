@@ -162,28 +162,24 @@ async fn image(access: Access, input: Value) -> Result<Order> {
     })
 }
 
-/// What ByteDance publishes that leaving a setting out means, by model
-/// (https://docs.byteplus.com/docs/en/modelark/image-generation-api.md),
-/// under the ids it gives them there
-/// (https://docs.byteplus.com/docs/en/modelark/image-generation-tutorial.md):
-/// `dola-seedream-5-0-pro-260628`, and `seedream-5-0-260128` for 5.0-lite.
-/// Nothing for any other id.
+/// What ByteDance publishes that leaving a setting out means
+/// (https://docs.byteplus.com/docs/en/modelark/image-generation-api.md), by
+/// the ids it publishes
+/// (https://docs.byteplus.com/docs/en/modelark/image-generation-tutorial.md).
+/// Nothing for any other: another date may mean others.
 fn usual(model: &str) -> Value {
-    let id = model.strip_prefix("dola-").unwrap_or(model);
-    let Some(version) = id.strip_prefix("seedream-") else {
-        return Value::Null;
-    };
-    let version = match version.rsplit_once('-') {
-        Some((version, date)) if date.len() == 6 && date.parse::<u32>().is_ok() => version,
-        _ => version,
-    };
-    let body = match version {
-        "5-5" => json!({ "size": "2K", "output_format": "png", "background": "auto" }),
-        "5-0-pro" | "5-0-flash" => {
+    let body = match model {
+        "dola-seedream-5-5-261028" => {
+            json!({ "size": "2K", "output_format": "png", "background": "auto" })
+        }
+        "dola-seedream-5-0-pro-260628" | "dola-seedream-5-0-flash-260915" => {
             json!({ "size": "2K", "output_format": "jpeg", "background": "opaque" })
         }
-        "5-0" | "5-0-lite" => json!({ "size": "2048x2048", "output_format": "jpeg" }),
-        "4-5" | "4-0" => json!({ "size": "2048x2048" }),
+        // Both 5.0-lite.
+        "seedream-5-0-260128" | "seedream-5-0-lite-260128" => {
+            json!({ "size": "2048x2048", "output_format": "jpeg" })
+        }
+        "seedream-4-5-251128" | "seedream-4-0-250828" => json!({ "size": "2048x2048" }),
         _ => return Value::Null,
     };
     json!({ "body": body })
