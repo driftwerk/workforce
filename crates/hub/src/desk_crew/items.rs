@@ -35,6 +35,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::oversight::Oversight;
 use workforce_desk::crew::By;
 use workforce_desk::crew::{self, Card, Extras, ItemRefused, MentionedApproval};
+use workforce_desk::given::Giver;
 use workforce_desk::line::{Asked, Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
 use workforce_desk::needs_you::approvals::{decided_only, Decided, DECIDED_ONLY};
@@ -1490,24 +1491,27 @@ impl CrewHub {
         }
         match (text("answer"), text("why")) {
             // A session's question: the person's answer goes on to it, as
-            // theirs, and that closes the item.
+            // theirs, and that closes the item. The words are the boss's to
+            // Desk, which can't tell that the person said them: on a login
+            // held for the session's model they wait.
             (Some(answer), _) if waiting::is_waiting(&item.dedupe_key) => {
-                self.answer_wait(&item, answer).await?;
+                self.answer_wait(&item, answer, Some(Giver::Agent)).await?;
                 Ok(json!(
-                    "Their answer went to the session, and the item is closed."
+                    "Their answer goes to the session, and the item is closed. On a login held for the session's model it waits there."
                 ))
             }
             (Some(answer), _) if item.line_message.is_some() => {
                 let ask = item.line_message.unwrap_or_default();
+                let by = workforce_desk::LineSender::Person.in_words_of(Some(Giver::Agent));
                 self.desk
-                    .line_answer(ask, workforce_desk::LineSender::Person, answer.to_string())
+                    .line_answer(ask, by, answer.to_string())
                     .await
                     .map_err(|e| match e {
                         workforce_desk::LineError::Refused(r) => r.to_string(),
                         workforce_desk::LineError::Desk(e) => Self::item_err(eyre::eyre!("{e}")),
                     })?;
                 Ok(json!(
-                    "Their answer went to the session, and the item is closed."
+                    "Their answer goes to the session, and the item is closed. On a login held for the session's model it waits there."
                 ))
             }
             (Some(answer), _) => {
@@ -1755,7 +1759,7 @@ impl CrewHub {
             Does::Decides(decided) => return self.decide_item(decided, answer, seen).await,
             // The answer goes to it, and closes it.
             Does::AnswersWait => {
-                self.answer_wait(&item, answer)
+                self.answer_wait(&item, answer, None)
                     .await
                     .map_err(ItemRefused::Cant)?;
                 return Ok("Sent.".into());
