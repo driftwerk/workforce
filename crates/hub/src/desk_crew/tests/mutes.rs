@@ -742,3 +742,48 @@ async fn no_morning_roundup_comes_for_what_was_asked_while_muted_alone() {
         .await;
     }
 }
+
+/// What a session asked while it was muted reminds them one at a time
+/// after the mute, not all together an hour on.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_asked_while_muted_reminds_them_one_at_a_time() {
+    use super::super::needs_nudge::QUIET_APART;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let at_any_hour = format!("{ACT}[oversight.updates]\nquiet_hours = \"\"\n");
+        let (_overseer, crew, d, _llm) =
+            overseeing(dir.path(), pool, "ok", &at_any_hour, &[]).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let mut ids = Vec::new();
+        for q in [
+            "May I erase the staging records?",
+            "May I rotate the preview keys?",
+            "May I archive the old invoices?",
+        ] {
+            ids.push(given(&crew, &d, s.id, q).await.id);
+        }
+        mute(&d, s.id, MuteFor::Off).await;
+        let mut items = Vec::new();
+        for id in ids {
+            // Put to them, in the same look.
+            let mut i = d.store().open_item(id).await.unwrap().unwrap();
+            assert!(i.next_nudge_at.is_none(), "none while its card is held");
+            i.anchor.get_or_insert_with(|| "row".into());
+            items.push(i);
+        }
+        crew.nudge_needs(&items, &crew.needs_sources_now().await)
+            .await;
+        let mut at = Vec::new();
+        for i in &items {
+            let kept = d.store().open_item(i.id).await.unwrap().unwrap();
+            at.push(kept.next_nudge_at.expect("a reminder is planned"));
+        }
+        at.sort();
+        assert!(
+            at.windows(2).all(|w| w[1] - w[0] >= QUIET_APART),
+            "{at:?}"
+        );
+    })
+    .await;
+}

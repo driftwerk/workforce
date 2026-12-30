@@ -22,6 +22,10 @@ const NUDGE_LEASE: Duration = Duration::minutes(5);
 /// The most due items one look takes.
 const NUDGES_AT_ONCE: i64 = 20;
 
+/// How far apart the first nudges come of what sessions asked while the
+/// person had them muted, all put to them at once when the mute is over.
+pub(super) const QUIET_APART: Duration = Duration::minutes(10);
+
 /// The effective cadence of each boss a look meets, read once a look.
 pub(super) type Cadences = HashMap<String, Option<Cadence>>;
 
@@ -56,11 +60,13 @@ impl CrewHub {
     }
 
     /// Plans the first nudge of each of `items` that has none, then nudges
-    /// the due ones this replica takes: how many popped up.
+    /// the due ones this replica takes: how many popped up. What came while
+    /// muted is nudged one by one, [`QUIET_APART`].
     pub(crate) async fn nudge_needs(&self, items: &[OpenItem], sources: &[SourceSetting]) -> usize {
         let now = Utc::now();
         let tz = self.desk.timezone();
         let mut seen = Cadences::new();
+        let mut apart = Duration::zero();
         for item in items
             .iter()
             .filter(|i| i.needs.is_some() && i.next_nudge_at.is_none())
@@ -68,10 +74,16 @@ impl CrewHub {
             let Some(c) = self.cadence_seen(&mut seen, &item.boss).await else {
                 continue;
             };
-            let Some(next) = planned(item, loudness_of(sources, &item.dedupe_key), &c, &tz, now)
+            let Some(mut next) =
+                planned(item, loudness_of(sources, &item.dedupe_key), &c, &tz, now)
             else {
                 continue;
             };
+            // What they snoozed wakes when they said.
+            if item.snoozed_until.is_none() && self.item_quiet(item) {
+                next += apart;
+                apart += QUIET_APART;
+            }
             if let Err(e) = self
                 .desk
                 .store()
