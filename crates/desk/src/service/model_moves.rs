@@ -623,7 +623,8 @@ impl Desk {
     }
 
     /// How the person ends a hold on login `side`, called `name`, that is
-    /// wrong: only what they can do today, and what a turn may cost then.
+    /// wrong, and what a turn may cost then. For an app that doesn't offer to
+    /// sign in to a kept account again, what it does offer is said after.
     fn hold_way_out(st: &State, side: Option<Uuid>, name: &str) -> String {
         let again = |who: String| {
             format!(

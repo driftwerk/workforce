@@ -4435,7 +4435,6 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
         ] {
             assert!(said[0].contains(says), "{says}: {said:?}");
         }
-        assert!(!said[0].contains("Sign in again"), "{said:?}");
         // One on that model there since is told of alone, once.
         d.change(late, |r, _| r.model = Some("fable".into()));
         settled(&d).await;
