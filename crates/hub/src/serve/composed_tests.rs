@@ -506,6 +506,31 @@ fn render_loadable_skills_badges_come_from_credentials_only() {
 }
 
 #[test]
+fn the_connectors_that_make_media_share_a_line_for_each_badge() {
+    let catalog = crate::skill_loader::builtin_skill_catalog();
+    let lines = |ready: &[&str]| -> Vec<String> {
+        let ready = ready.iter().map(|name| (name.to_string(), true)).collect();
+        render_loadable_skills(&catalog, &ready)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("fish_audio") || line.contains("seedream"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        lines(&[]),
+        ["- **elevenlabs, fish_audio**: audio, **seedream**: images [not configured]"]
+    );
+    assert_eq!(
+        lines(&["fish_audio"]),
+        [
+            "- **fish_audio**: audio [ready]",
+            "- **elevenlabs**: audio, **seedream**: images [not configured]",
+        ]
+    );
+}
+
+#[test]
 fn render_loaded_skills_lists_catalog_skills_in_name_order_with_shared_hints_only() {
     use crate::skill_loader::{builtin_skill_catalog, CredManaged, CredScope};
 

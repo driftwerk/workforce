@@ -21,6 +21,7 @@ pub mod know_how;
 pub mod lessons;
 pub mod llm_route;
 pub mod memory;
+pub mod my_media;
 pub mod my_settings;
 pub mod owned_skills;
 pub mod permissions;

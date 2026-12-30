@@ -3465,12 +3465,9 @@ async fn run_capped<F: std::future::Future>(turn: F, minutes: u32) -> Option<F::
     if minutes == 0 {
         return Some(turn.await);
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(u64::from(minutes) * 60),
-        turn,
-    )
-    .await
-    .ok()
+    let limit = std::time::Duration::from_secs(u64::from(minutes) * 60);
+    let turn = workforce_agent::turn_journal::ends_within(limit, turn);
+    tokio::time::timeout(limit, turn).await.ok()
 }
 
 #[cfg(all(test, feature = "postgres"))]

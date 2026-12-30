@@ -18,6 +18,9 @@ pub const ADAPTERS: &[&str] = &[
     "freeagent",
     "postmark",
     "sendgrid",
+    "elevenlabs",
+    "fish_audio",
+    "seedream",
     "hubspot",
     "notion",
     "browser",
@@ -211,6 +214,14 @@ const NAMED: &[(&str, bool)] = &[
     ("freeagent.profit_and_loss_summary", true),
     ("freeagent.journal_set_get", true),
     ("email.unsubscribe_lists", true),
+    ("elevenlabs.workspaces", true),
+    ("elevenlabs.models", true),
+    ("elevenlabs.voices", true),
+    ("fish_audio.workspaces", true),
+    ("fish_audio.models", true),
+    ("fish_audio.voices", true),
+    ("seedream.workspaces", true),
+    ("seedream.models", true),
 ];
 
 /// Whether connector `tool` only reads. Its name after the connector, split
@@ -348,6 +359,8 @@ mod tests {
             "grafana.dashboards_search",
             "grafana.dashboard_get",
             "grafana.annotations_list",
+            "elevenlabs.models",
+            "fish_audio.voices",
         ] {
             assert!(is_read(read), "{read} reads");
         }
@@ -380,6 +393,12 @@ mod tests {
             "datadog.monitors_mute",
             "metabase.dataset_query_native",
             "jira.transition_issue",
+            // They spend the account's money.
+            "elevenlabs.speech",
+            "elevenlabs.sound_effect",
+            "elevenlabs.music",
+            "fish_audio.speech",
+            "seedream.image",
             "nameless",
         ] {
             assert!(!is_read(write), "{write} writes");
