@@ -1401,6 +1401,32 @@ async fn an_answer_taken_back_has_no_line() {
     }
 }
 
+/// An answer whose taking back didn't take stands: it has its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_not_taken_back_after_all_has_its_line() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main) = started(dir.path(), pool, &kept).await;
+        let held = unheard(&hub, &main).await;
+        let (item, notice) = answered(&hub, &main, None).await;
+        let sql = async |sql: &str| {
+            let rows = kept.rows.get().await.unwrap();
+            rows.batch_execute(sql).await.unwrap();
+        };
+        sql("ALTER TABLE inbox RENAME TO inbox_away").await;
+        let undo = workforce_desk::crew::NeedsAct::Undo;
+        assert!(hub.crew.needs_act(item, undo, None).await.is_err());
+        sql("ALTER TABLE inbox_away RENAME TO inbox").await;
+        assert!(!is_open(&hub, item).await, "closed again");
+        write_config(&hub.overseer, CLASSIC);
+        held.release().await;
+        assert_eq!(done(&hub, &kept, &notice).await.as_deref(), Some(TOLD));
+        assert_eq!(told(&hub, &["Which bucket is it?"]), 1);
+        assert!(is_open(&hub, item).await);
+    })
+    .await;
+}
+
 /// An answer that stands has one line, its question open again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_left_open_is_asked_for_again_once() {
