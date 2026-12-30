@@ -14,7 +14,7 @@ use crate::desk_crew::deliver::theirs_mark;
 use crate::turn_loop::kept_if::{kept_if, Look};
 use crate::turn_loop::next_turn::{answer_left, NextTurn};
 use crate::turn_loop::{sent_again_in, unanswered_question};
-use crate::turn_prompt::TURN_CONTEXT_HEADER;
+use crate::turn_prompt::{TURN_CONTEXT_FOOTER, TURN_CONTEXT_HEADER};
 use workforce_common::channels::desk::{DeskMark, DeskTurn, DeskTurnContext};
 use workforce_common::session::{MessageRole, SessionMessage, SessionStore};
 
@@ -71,14 +71,16 @@ const NEW: &str = "[Notices since your last look, oldest first]";
 
 /// Whether `content`, a message's, has `text` as something new to answer:
 /// not in the hub's own context, nor among what a round is given again
-/// before its new notices.
+/// before its new notices. A provider may join the two in one string.
 fn asks_anew(content: &Value, text: &str) -> bool {
     let anew = |said: &str| {
-        !said.starts_with(TURN_CONTEXT_HEADER)
-            && said
-                .split_once(NEW)
-                .map_or(said, |(_, new)| new)
-                .contains(text)
+        let asked = said
+            .rsplit_once(TURN_CONTEXT_FOOTER)
+            .map_or(said, |(_, asked)| asked);
+        asked
+            .split_once(NEW)
+            .map_or(asked, |(_, new)| new)
+            .contains(text)
     };
     match content {
         Value::String(said) => anew(said),
@@ -94,10 +96,18 @@ fn asks_anew(content: &Value, text: &str) -> bool {
 #[test]
 fn only_what_is_new_is_asked_anew() {
     let block = |text: String| serde_json::json!({ "type": "text", "text": text });
-    let context = block(format!("{TURN_CONTEXT_HEADER}\n\nThey said: {SAID}"));
+    let quoted = format!("{TURN_CONTEXT_HEADER}\n\nThey said: {SAID}\n\n{TURN_CONTEXT_FOOTER}");
+    let context = block(quoted.clone());
     let again = format!("{OWN_AGAIN_HEAD}\n- {SAID}\n\n{NEW}\n\n1. ");
     for (content, anew) in [
         (serde_json::json!(SAID), true),
+        (serde_json::json!(format!("{quoted}\n{LATER}")), false),
+        (serde_json::json!(format!("{quoted}\n{SAID}")), true),
+        (
+            serde_json::json!(format!("{quoted}\n{again}{LATER}")),
+            false,
+        ),
+        (serde_json::json!(format!("{quoted}\n{again}{SAID}")), true),
         (serde_json::json!([context, block(LATER.into())]), false),
         (serde_json::json!([context, block(SAID.into())]), true),
         (serde_json::json!([block(format!("{again}{LATER}"))]), false),
