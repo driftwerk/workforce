@@ -5502,6 +5502,45 @@ async fn a_handoffs_preview_warns_of_the_sign_ins_own_hold_on_a_hub_with_no_acco
     .await;
 }
 
+/// A yes counts only with the person's own start: one that comes with work
+/// handed on, or with a review's start, is none, and nothing starts on a held
+/// login.
+#[tokio::test]
+async fn a_yes_counts_only_with_the_persons_own_start() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        d.hold_own_sign_in(held_for_fable());
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let agreed = |field: &str, value: serde_json::Value| {
+            let mut start = serde_json::json!({
+                "engine": "claude", "name": "web", "cwd": dir.path(), "goal": "Fix it",
+                "mayCost": true,
+            });
+            start[field] = value;
+            start
+        };
+        let review = serde_json::json!({
+            "owner": "acme", "repo": "web", "number": 7,
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+        });
+        for start in [agreed("handed", true.into()), agreed("reviewOf", review)] {
+            let (code, said) = api(&app, "POST", "/api/desk/sessions", Some(start)).await;
+            assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+            let why = said["error"].as_str().unwrap();
+            assert!(why.contains("Nothing was started."), "{why}");
+        }
+        assert!(d.0.state.lock().records.is_empty(), "nothing was started");
+        assert!(d.store().all().await.unwrap().is_empty(), "nor kept");
+        let warned = d.start_may_charge(Engine::Claude, None, None);
+        assert!(warned.is_some(), "the login is held as before");
+    })
+    .await;
+}
+
 /// Work handed to this computer, as a machine, starts on its own sign-in: not
 /// while that is held, as nobody is asked here.
 #[tokio::test]

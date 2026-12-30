@@ -1197,7 +1197,9 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
         && start.outside.is_none()
         && !start.handed
         && start.new.review_of.is_none();
-    let only_yes = match yes_guard(&*s.auth, &h, &q, own && start.may_cost).await {
+    // Counted below only where the person was asked for here.
+    let said_yes = own && start.may_cost;
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
         Ok(only_yes) => only_yes,
         Err(r) => return r,
     };
@@ -1236,7 +1238,7 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
         }
         (None, None) => s
             .desk
-            .create_asked(start.new, false, start.may_cost)
+            .create_asked(start.new, false, said_yes)
             .await
             .map_err(match s.auth.phone().is_some() {
                 true => or_at_desk,
