@@ -5,14 +5,18 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use eyre::{bail, Result};
-use futures::FutureExt;
+use futures::stream::{self, StreamExt as _};
+use futures::FutureExt as _;
 use serde_json::{json, Value};
+use tokio::time::{timeout_at, Instant};
 use workforce_agent::security::external_content::wrap_external_content;
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::order::Order;
-use super::media::stage::Media;
-use super::media::tools::{finish_all, given, needed, object, text, Connector, Does, Spec};
+use super::media::stage::{stage, Media, Staged};
+use super::media::tools::{
+    answered, given, kept_so_far, needed, object, stem, text, Connector, Does, Spec, LOST, REFUSED,
+};
 use super::media::Kind;
 use super::model_ark::{self, Family};
 use crate::definition::SkillDefinition;
@@ -57,6 +61,12 @@ pub fn definition() -> SkillDefinition {
 const PATIENCE: Duration = Duration::from_secs(300);
 /// A set is one held-open request too, and all its images are made in it.
 const SET_PATIENCE: Duration = Duration::from_secs(600);
+/// How long bringing in the images of a set may take after it, all together,
+/// and how many are fetched at once.
+const FETCHING: Duration = Duration::from_secs(300);
+const AT_ONCE: usize = 4;
+/// What a request for a set has in its body.
+const SET: &str = "sequential_image_generation";
 /// The most images any model takes to work from, and makes at once.
 const MAX_INPUTS: usize = 14;
 const MAX_SET: u64 = 15;
@@ -95,6 +105,7 @@ async fn image(access: Access, input: Value) -> Result<Order> {
     let images = model_ark::images(&ids)?;
     let model = access.choose("images", text(&input, "model")).await?;
 
+    let usual = usual(&model);
     let mut body = given(&input, &["size", "background"]);
     body.insert("model".into(), json!(model));
     body.insert("prompt".into(), json!(prompt));
@@ -117,7 +128,7 @@ async fn image(access: Access, input: Value) -> Result<Order> {
         }
     }
     if let Some(set) = set {
-        body.insert("sequential_image_generation".into(), json!("auto"));
+        body.insert(SET.into(), json!("auto"));
         body.insert(
             "sequential_image_generation_options".into(),
             json!({ "max_images": set.min(MAX_SET) }),
@@ -136,64 +147,171 @@ async fn image(access: Access, input: Value) -> Result<Order> {
         query: Default::default(),
         body,
         // How many and the watermark are always as asked in the body.
-        usual: Value::Null,
+        usual,
         patience,
         asked: prompt,
         send: |order, input| send(order, input).boxed(),
     })
 }
 
+/// What ByteDance publishes that leaving a setting out means
+/// (https://docs.byteplus.com/docs/en/modelark/image-generation-api.md), by
+/// the ids it publishes
+/// (https://docs.byteplus.com/docs/en/modelark/image-generation-tutorial.md).
+/// Nothing for any other: another date may mean others.
+fn usual(model: &str) -> Value {
+    let body = match model {
+        "dola-seedream-5-5-261028" => {
+            json!({ "size": "2K", "output_format": "png", "background": "auto" })
+        }
+        "dola-seedream-5-0-pro-260628" | "dola-seedream-5-0-flash-260915" => {
+            json!({ "size": "2K", "output_format": "jpeg", "background": "opaque" })
+        }
+        // Both 5.0-lite.
+        "seedream-5-0-260128" | "seedream-5-0-lite-260128" => {
+            json!({ "size": "2048x2048", "output_format": "jpeg" })
+        }
+        "seedream-4-5-251128" | "seedream-4-0-250828" => json!({ "size": "2048x2048" }),
+        _ => return Value::Null,
+    };
+    json!({ "body": body })
+}
+
 async fn send(order: Order, input: Value) -> Result<Value> {
     let access = &order.access;
+    if order.body.contains_key(SET) {
+        access.waits(order.patience + FETCHING)?;
+    }
     let answer = access.make_json(order.request(), order.patience).await?;
-    let (made, failed) = files(access, &answer).await?;
-    let mut out = finish_all(&order, &input, made)?;
-    if !failed.is_empty() {
-        // The provider's words, some of them.
-        let fenced = |why: &String| wrap_external_content(why, SERVICE.id).wrapped_content;
-        out["not_made"] = json!(failed.iter().map(fenced).collect::<Vec<_>>());
+    let mut arrived = brought_in(&order, &input, &answer).await;
+    arrived.kept.sort_by_key(|(place, _)| *place);
+    arrived.refused.sort();
+    arrived.lost.sort();
+    let Arrived {
+        kept,
+        refused,
+        lost,
+    } = arrived;
+    if kept.is_empty() {
+        // One that was charged for comes first: the request is then held,
+        // and told of in this connector's own words.
+        return Err(match (lost.first(), refused.into_iter().next()) {
+            (Some((_, why)), _) => Trouble::Unclear(format!(
+                "Seedream made {}, but none could be brought in: {why}",
+                match lost.len() {
+                    1 => "an image".to_string(),
+                    n => format!("{n} images"),
+                }
+            )),
+            (None, Some((_, why))) => Trouble::Refused {
+                status: 200,
+                code: None,
+                message: format!("Seedream made no image: {why}"),
+            },
+            (None, None) => Trouble::Unclear("Seedream's answer held no image".to_string()),
+        }
+        .into());
+    }
+    let kept: Vec<Staged> = kept.into_iter().map(|(_, file)| file).collect();
+    let mut out = answered(&order, &input, &kept);
+    if !refused.is_empty() {
+        // The provider's words.
+        let fenced = |why: &str| wrap_external_content(why, SERVICE.id).wrapped_content;
+        out[REFUSED] = refused
+            .iter()
+            .map(|(place, why)| json!({ "image": place, "why": fenced(why) }))
+            .collect();
+    }
+    if !lost.is_empty() {
+        out[LOST] = lost
+            .iter()
+            .map(|(place, why)| json!({ "image": place, "why": why }))
+            .collect();
+        out["charged"] = json!(
+            "The images under `lost` were made and charged for, but couldn't be brought in. Tell \
+             the person. Asking again makes the whole set again and charges for every image of \
+             it, so ask them first; this same request is refused for a day."
+        );
     }
     Ok(out)
 }
 
-/// The images `answer` carries, and why each other one of a set isn't here.
-async fn files(access: &Access, answer: &Value) -> Result<(Vec<Media>, Vec<String>)> {
-    let mut made = Vec::new();
-    let mut missing = Vec::new();
-    // One that was made, and charged for, and can't be used.
-    let mut lost = false;
+/// The images of one answer, each by its place in it from 1, which is also
+/// in its file's name.
+#[derive(Default)]
+struct Arrived {
+    kept: Vec<(usize, Staged)>,
+    /// Not made, and why, in the provider's words.
+    refused: Vec<(usize, String)>,
+    /// Made and charged for, and why it isn't here, in this connector's.
+    lost: Vec<(usize, String)>,
+}
+
+/// Why an image isn't here.
+enum Missing {
+    Refused(String),
+    Lost(String),
+}
+
+/// Keeps each image `answer` carries as it arrives, so that one that fails,
+/// or a hub that goes down, loses no other.
+async fn brought_in(order: &Order, input: &Value, answer: &Value) -> Arrived {
+    let until = Instant::now() + FETCHING;
+    let mut coming = Vec::new();
     for one in answer["data"].as_array().into_iter().flatten() {
-        let got = match (one["b64_json"].as_str(), one["url"].as_str()) {
-            (Some(b64), _) => Some(decoded(b64)),
-            (None, Some(url)) => Some(access.net.files.fetch(url, Kind::Image).await),
-            (None, None) => None,
+        coming.push(fetched(&order.access, coming.len() + 1, one, until));
+    }
+    let several = coming.len() > 1;
+    let stem = stem(input, &order.asked);
+    let mut arrived = Arrived::default();
+    let mut ids = Vec::new();
+    let mut coming = stream::iter(coming).buffer_unordered(AT_ONCE);
+    while let Some((place, got)) = coming.next().await {
+        let name = match several {
+            true => format!("{stem}-{place}"),
+            false => stem.clone(),
         };
-        match got {
-            Some(Ok(media)) => made.push(media),
-            Some(Err(why)) => {
-                lost = true;
-                missing.push(format!("made, but {why}"));
+        let kept = got.and_then(|media| {
+            stage(order.tool, &name, media).map_err(|e| Missing::Lost(e.to_string()))
+        });
+        match kept {
+            Ok(file) => {
+                ids.push(file.id.clone());
+                arrived.kept.push((place, file));
+                if several {
+                    kept_so_far(&ids).await;
+                }
             }
-            None => {
-                let why = one["error"]["message"].as_str();
-                let why = access.hidden(why.unwrap_or("no reason given"));
-                missing.push(why.chars().take(400).collect());
-            }
+            Err(Missing::Refused(why)) => arrived.refused.push((place, why)),
+            Err(Missing::Lost(why)) => arrived.lost.push((place, why)),
         }
     }
-    if !made.is_empty() {
-        return Ok((made, missing));
-    }
-    Err(match missing.first() {
-        Some(why) if !lost => Trouble::Refused {
-            status: 200,
-            code: None,
-            message: format!("Seedream made no image: {why}"),
-        },
-        Some(why) => Trouble::Unclear(format!("Seedream: {why}")),
-        None => Trouble::Unclear("Seedream's answer held no image".to_string()),
-    }
-    .into())
+    arrived
+}
+
+/// The image `one` of an answer says is at `place` in it, had by `until`.
+async fn fetched(
+    access: &Access,
+    place: usize,
+    one: &Value,
+    until: Instant,
+) -> (usize, Result<Media, Missing>) {
+    let got = match (one["b64_json"].as_str(), one["url"].as_str()) {
+        (Some(b64), _) => decoded(b64),
+        (None, Some(url)) => {
+            let fetch = access.net.files.fetch(url, Kind::Image);
+            timeout_at(until, fetch)
+                .await
+                .unwrap_or_else(|_| Err(eyre::eyre!("it couldn't be fetched in time")))
+        }
+        (None, None) => {
+            let why = one["error"]["message"].as_str();
+            let why = access.hidden(why.unwrap_or("no reason given"));
+            let why = why.chars().take(400).collect();
+            return (place, Err(Missing::Refused(why)));
+        }
+    };
+    (place, got.map_err(|e| Missing::Lost(e.to_string())))
 }
 
 fn decoded(b64: &str) -> Result<Media> {

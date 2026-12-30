@@ -274,6 +274,16 @@ pub(crate) fn render_available_skills(
     })
 }
 
+/// What the media connector `name` makes, in a word.
+fn media_word(name: &str) -> &'static str {
+    let makes = workforce_skills::adapters::media_connector(name).map(|c| c.service.makes);
+    match makes.and_then(|makes| makes.first()) {
+        Some(("images", _)) => "images",
+        Some(("video", _)) => "video",
+        _ => "audio",
+    }
+}
+
 /// The catalogue of built-in skills with what the vault says about their
 /// credentials. Deliberately takes no runtime state: this block lives in the
 /// most-cached prefix and must not move when a skill loads.
@@ -296,14 +306,22 @@ pub(crate) fn render_loadable_skills(
         // but is not advertised so agents don't auto-discover it.
         .filter(|meta| meta.name != "obscura")
         .partition(|meta| workforce_skills::adapters::media_connector(meta.name).is_some());
-    // The connectors that make media share a line: every opening carries it.
+    // The connectors that make media share a line, each beside what it makes:
+    // every opening carries it.
     let shared = ["ready", "not configured"].into_iter().filter_map(|word| {
-        let names: Vec<&str> = media
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for meta in media.iter().filter(|meta| status(meta) == word) {
+            let makes = media_word(meta.name);
+            match groups.iter_mut().find(|(of, _)| *of == makes) {
+                Some((_, names)) => names.push(meta.name),
+                None => groups.push((makes, vec![meta.name])),
+            }
+        }
+        let groups: Vec<String> = groups
             .iter()
-            .filter(|meta| status(meta) == word)
-            .map(|meta| meta.name)
+            .map(|(makes, names)| format!("**{}**: {makes}", names.join(", ")))
             .collect();
-        (!names.is_empty()).then(|| format!("- **{}**: Make media [{word}]\n", names.join(", ")))
+        (!groups.is_empty()).then(|| format!("- {} [{word}]\n", groups.join(", ")))
     });
     let lines: String = others
         .iter()
@@ -320,7 +338,7 @@ pub(crate) fn render_loadable_skills(
     (!lines.is_empty()).then(|| {
         format!(
             "\n\n## Loadable Skills\n\n\
-             Load a built-in skill with `system.enable_skill` when you need it.\n\n\
+             Load one with `system.enable_skill` when you need it.\n\n\
              {lines}\n\
              **A skill marked [ready] already has valid credentials.** If it is listed under \
              \"Loaded Skills\" below, its tools are active — call them directly; otherwise call \

@@ -11,6 +11,7 @@ use workforce_agent::runner::{
 };
 use workforce_agent::tools::ToolResult;
 use workforce_agent::turn_journal::{ToolCall, TurnJournal};
+use workforce_common::settings::SecretStore;
 
 use super::*;
 use crate::adapters::media::account::Net;
@@ -714,6 +715,20 @@ async fn a_request_is_told_from_others_by_what_is_sent() {
     ] {
         let refused = error(&f.call("seedance.video", with(key, value)).await);
         assert!(refused.contains("nothing was sent"), "{key}: {refused}");
+    }
+}
+
+/// The account's name may be given to one kept in another region.
+#[tokio::test]
+async fn the_same_video_asked_of_another_region_is_another_request() {
+    let f = Fake::new().await;
+    f.answers(ResponseTemplate::new(500), 2).await;
+    for (word, again) in [("asia", false), ("eu", false), ("asia", true)] {
+        f.store
+            .set("skills/seedance/workspaces/studio/region", word)
+            .unwrap();
+        let said = error(&f.call("seedance.video", ask()).await);
+        assert_eq!(said.contains("wasn't sent again"), again, "{word}: {said}");
     }
 }
 

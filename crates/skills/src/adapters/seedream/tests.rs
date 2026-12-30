@@ -1,16 +1,24 @@
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+
 use base64::Engine as _;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-use workforce_agent::runner::{CURRENT_AGENT_ID, CURRENT_USER_ID};
+use workforce_agent::artifacts::{
+    global_store, ArtifactBody, ArtifactDescriptor, ArtifactHandle, ArtifactId, ArtifactStore,
+};
+use workforce_agent::runner::{
+    ToolInvocation, CURRENT_AGENT_ID, CURRENT_ARTIFACT_STORE, CURRENT_USER_ID,
+};
 use workforce_agent::tools::image_gen::parse_generated_images;
 use workforce_agent::tools::ToolResult;
-use workforce_agent::turn_journal::ToolCall;
+use workforce_agent::turn_journal::{ends_within, ToolCall, TurnJournal};
 
 use super::*;
 use crate::adapters::media::account::Net;
 use crate::adapters::media::ledger::{OnDisk, LEDGER};
-use crate::adapters::media::stage::stage;
 use crate::adapters::media::tools::{tool_names, MediaSkill};
 use crate::adapters::test_support::{assert_read_write_partition, fresh_agent_id, People};
 
@@ -72,7 +80,7 @@ impl Fake {
         let tools = self.skill.tools();
         let tool = tools.iter().find(|t| t.name() == tool).unwrap();
         let run = CURRENT_USER_ID.scope("robin".to_string(), tool.execute(input));
-        let run = LEDGER.scope(std::sync::Arc::new(OnDisk::at(self.paid.path())), run);
+        let run = LEDGER.scope(Arc::new(OnDisk::at(self.paid.path())), run);
         CURRENT_AGENT_ID
             .scope(self.agent.clone(), run)
             .await
@@ -179,7 +187,7 @@ async fn only_seedreams_image_models_are_listed() {
         .map(|m| m["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["seedream-9", "seedream-1", "bare-seedream-8"]);
-    assert!(listed["models"][1]["about"]
+    assert!(listed["models"][1]["note"]
         .as_str()
         .unwrap()
         .contains("retired"));
@@ -196,48 +204,324 @@ async fn an_account_with_no_default_is_told_the_models_and_nothing_is_sent() {
     assert!(why.contains("seedream-9"), "{why}");
 }
 
-#[tokio::test]
-async fn a_set_keeps_what_was_made_and_says_what_was_not() {
-    let f = Fake::new().await;
-    for (at, bytes) in [
-        ("/files/1", PNG),
-        ("/files/2", &b"<html>"[..]),
-        ("/files/3", PNG),
-    ] {
-        Mock::given(path(at))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
-            .mount(&f.server)
-            .await;
-    }
-    let url = |n: u8| json!({ "url": format!("{}/files/{n}", f.server.uri()) });
-    let answer = json!({ "data": [
-        url(1),
-        { "error": { "code": "OutputImageSensitiveContentDetected", "message": format!("not allowed: {ONE}") } },
-        url(2),
-        url(3),
-    ]});
-    f.answers(ResponseTemplate::new(200).set_body_json(answer), 1)
+/// What ByteDance said of an image it wouldn't make.
+const WORDS: &str = "not allowed";
+
+/// One image of an answer: at an address that serves `bytes`, or, with
+/// none, refused.
+async fn one_of(f: &Fake, n: usize, bytes: Option<&[u8]>) -> Value {
+    let Some(bytes) = bytes else {
+        return json!({ "error": {
+            "code": "OutputImageSensitiveContentDetected", "message": format!("{WORDS}: {ONE}"),
+        }});
+    };
+    Mock::given(path(format!("/files/{n}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&f.server)
         .await;
-    let mut input = ask();
-    input["set"] = json!(4);
-    let done = f.call("seedream.image", input).await;
-    assert!(done.success, "{:?}", done.error);
-    assert_eq!(parse_generated_images(&done.output).len(), 2);
-    let missing = done.output["not_made"].to_string();
-    assert_eq!(done.output["not_made"].as_array().unwrap().len(), 2);
-    assert!(missing.contains("not allowed") && !missing.contains(ONE));
-    for why in done.output["not_made"].as_array().unwrap() {
-        let why = why.as_str().unwrap();
-        assert!(why.contains("EXTERNAL_UNTRUSTED_CONTENT"), "{why}");
+    json!({ "url": format!("{}/files/{n}", f.server.uri()) })
+}
+
+/// The provider answers each request, `times` of them, with `images`.
+async fn a_set_of(f: &Fake, images: &[Option<&[u8]>], times: u64) -> Value {
+    let mut data = Vec::new();
+    for (n, bytes) in images.iter().enumerate() {
+        data.push(one_of(f, n, *bytes).await);
     }
-    assert!(
-        !missing.contains("/files/"),
-        "no address is shown: {missing}"
+    let answer = ResponseTemplate::new(200).set_body_json(json!({ "data": data }));
+    f.answers(answer, times).await;
+    let mut input = ask();
+    input["set"] = json!(images.len().max(2));
+    input
+}
+
+/// Bytes that are no image, so what was made is lost.
+const BROKEN: &[u8] = b"<html>";
+
+#[tokio::test]
+async fn a_set_keeps_what_was_made_and_says_which_it_lost_and_which_were_refused() {
+    let f = Fake::new().await;
+    let input = a_set_of(&f, &[Some(PNG), None, Some(BROKEN), Some(PNG)], 1).await;
+    let done = f.call("seedream.image", input.clone()).await;
+    assert!(done.success, "{:?}", done.error);
+    let shown = parse_generated_images(&done.output);
+    let names: Vec<_> = shown.iter().filter_map(|i| i.filename.as_deref()).collect();
+    assert_eq!(
+        names,
+        ["a-red-kite-over-hills-1.png", "a-red-kite-over-hills-4.png"]
     );
+
+    let refused = &done.output["refused"];
+    assert_eq!(refused.as_array().unwrap().len(), 1);
+    assert_eq!(refused[0]["image"], 2);
+    let why = refused[0]["why"].as_str().unwrap();
+    assert!(why.contains("EXTERNAL_UNTRUSTED_CONTENT") && why.contains(WORDS));
+    let lost = &done.output["lost"];
+    assert_eq!(lost.as_array().unwrap().len(), 1);
+    assert_eq!(lost[0]["image"], 3);
+    let charged = done.output["charged"].as_str().unwrap();
+    assert!(charged.contains("charges for every image"), "{charged}");
+    let said = done.output.to_string();
+    assert!(!said.contains(ONE) && !said.contains("/files/"), "{said}");
+
     let sent = f.sent().await;
     assert_eq!(sent["response_format"], "url");
     assert_eq!(sent["sequential_image_generation"], "auto");
     assert_eq!(sent["sequential_image_generation_options"]["max_images"], 4);
+
+    // Asked again to fill the gap, all four would be paid for again.
+    let again = error(&f.call("seedream.image", input).await);
+    assert!(again.contains("wasn't sent again"), "{again}");
+}
+
+/// Nothing was paid for that isn't there, so nothing is held.
+#[tokio::test]
+async fn a_set_that_only_had_refusals_can_be_asked_for_again() {
+    let f = Fake::new().await;
+    let input = a_set_of(&f, &[Some(PNG), None], 2).await;
+    for _ in 0..2 {
+        let done = f.call("seedream.image", input.clone()).await;
+        assert!(done.success, "{:?}", done.error);
+        assert!(done.output.get("lost").is_none() && done.output.get("charged").is_none());
+    }
+}
+
+/// With no image to show, the one that was paid for is what is told of, and
+/// the provider's words about another aren't passed off as this hub's.
+#[tokio::test]
+async fn a_set_with_nothing_usable_is_held_for_the_image_it_lost() {
+    let f = Fake::new().await;
+    let input = a_set_of(&f, &[None, Some(BROKEN)], 1).await;
+    let why = error(&f.call("seedream.image", input.clone()).await);
+    assert!(why.contains("made an image, but none could be"), "{why}");
+    assert!(why.contains("may have been made and charged for"), "{why}");
+    assert!(!why.contains(WORDS), "{why}");
+    let again = error(&f.call("seedream.image", input).await);
+    assert!(again.contains("wasn't sent again"), "{again}");
+}
+
+/// Keeps so many files and no more.
+struct Filling {
+    store: Arc<dyn ArtifactStore>,
+    room: AtomicUsize,
+}
+
+impl ArtifactStore for Filling {
+    fn write(
+        &self,
+        agent: &str,
+        descriptor: ArtifactDescriptor,
+        body: ArtifactBody,
+    ) -> Result<ArtifactHandle> {
+        let taken = |room: usize| room.checked_sub(1);
+        if self.room.fetch_update(SeqCst, SeqCst, taken).is_err() {
+            bail!("the disk is full");
+        }
+        self.store.write(agent, descriptor, body)
+    }
+
+    fn read(&self, agent: &str, id: &ArtifactId) -> Result<ArtifactBody> {
+        self.store.read(agent, id)
+    }
+
+    fn metadata(&self, agent: &str, id: &ArtifactId) -> Result<Option<ArtifactDescriptor>> {
+        self.store.metadata(agent, id)
+    }
+
+    fn purge_expired(&self) -> Result<usize> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn an_image_that_cant_be_kept_loses_no_other() {
+    let f = Fake::new().await;
+    let input = a_set_of(&f, &[Some(PNG), Some(PNG), Some(PNG)], 1).await;
+    let filling: Arc<dyn ArtifactStore> = Arc::new(Filling {
+        store: global_store().unwrap(),
+        room: AtomicUsize::new(2),
+    });
+    let done = CURRENT_ARTIFACT_STORE.scope(filling, f.call("seedream.image", input));
+    let done = done.await;
+    assert!(done.success, "{:?}", done.error);
+    assert_eq!(parse_generated_images(&done.output).len(), 2);
+    let lost = done.output["lost"].as_array().unwrap();
+    assert_eq!(lost.len(), 1);
+    assert!(lost[0]["why"]
+        .as_str()
+        .unwrap()
+        .contains("couldn't be kept"));
+}
+
+/// A turn's record, by the marks it was given.
+#[derive(Default)]
+struct Marks(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl TurnJournal for Marks {
+    async fn pending(&self, _: &str, _: &str, _: &Value, _: Value) -> Result<()> {
+        Ok(())
+    }
+
+    async fn checkpoint(&self, _: &str, mark: &str) -> Result<()> {
+        self.0.lock().push(mark.to_string());
+        Ok(())
+    }
+
+    async fn finished(&self, _: &str, _: &ToolInvocation) {}
+}
+
+#[tokio::test]
+async fn a_turn_resumed_after_a_partial_set_is_told_what_is_missing() {
+    let f = Fake::new().await;
+    let input = a_set_of(&f, &[Some(PNG), None, Some(BROKEN), Some(PNG)], 1).await;
+    let marks = Arc::new(Marks::default());
+    let call = ToolCall::new(Some(marks.clone()), input.clone());
+    let done = call.scope(f.call("seedream.image", input.clone())).await;
+    assert!(done.success, "{:?}", done.error);
+    let ids: Vec<&str> = done.output["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["artifact_id"].as_str().unwrap())
+        .collect();
+
+    let marks = marks.0.lock().clone();
+    // One as each image was kept, and the end.
+    assert_eq!(marks.len(), 3, "{marks:?}");
+    let told = |mark: &str| {
+        let tools = f.skill.tools();
+        let tool = tools.iter().find(|t| t.name() == "seedream.image").unwrap();
+        let tool = Arc::clone(tool);
+        let (input, mark) = (input.clone(), mark.to_string());
+        async move {
+            let plan = json!({ "account": "studio" });
+            error(&tool.collect(input, plan, Some(mark)).await.unwrap())
+        }
+    };
+    let ended = told(&marks[2]).await;
+    assert!(ids.iter().all(|id| ended.contains(id)), "{ended}");
+    assert!(ended.contains("isn't complete: 1 more"), "{ended}");
+    assert!(ended.contains("refused for a day"), "{ended}");
+    assert!(ended.contains("wouldn't make 1 more"), "{ended}");
+    // The hub went down with only the first here.
+    let midway = told(&marks[0]).await;
+    let named = ids.iter().filter(|id| midway.contains(**id)).count();
+    assert_eq!(named, 1, "{midway}");
+    assert!(midway.contains("The rest may have been made"), "{midway}");
+}
+
+/// The person stops the turn with one image here and another on its way.
+#[tokio::test]
+async fn a_set_stopped_partway_leaves_what_it_kept_in_the_turns_record() {
+    let f = Fake::new().await;
+    let slow = ResponseTemplate::new(200).set_body_bytes(PNG);
+    Mock::given(path("/files/1"))
+        .respond_with(slow.set_delay(Duration::from_secs(60)))
+        .mount(&f.server)
+        .await;
+    let input = a_set_of(&f, &[Some(PNG), Some(PNG)], 1).await;
+    let marks = Arc::new(Marks::default());
+    let call = ToolCall::new(Some(marks.clone()), input.clone());
+    let running = call.scope(f.call("seedream.image", input.clone()));
+    let one_kept = async {
+        while marks.0.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        done = running => panic!("{:?}", done.output),
+        () = one_kept => {}
+    }
+    let marks = marks.0.lock().clone();
+    let mark: Value = serde_json::from_str(&marks[0]).unwrap();
+    // What a stopped call is closed with names the files under `made`.
+    let made = mark["made"].as_array().unwrap();
+    assert_eq!(made.len(), 1, "{mark}");
+    assert!(ArtifactId::parse(made[0].as_str().unwrap()).is_ok());
+    assert_eq!(mark["more"], true);
+    let again = error(&f.call("seedream.image", input).await);
+    assert!(again.contains("wasn't sent again"), "{again}");
+}
+
+/// A sub-agent's job ends after ten minutes, whoever called.
+#[tokio::test]
+async fn a_set_is_not_sent_from_a_job_that_ends_before_it_could_be_had() {
+    let f = Fake::new().await;
+    let set = a_set_of(&f, &[Some(PNG), Some(PNG)], 1).await;
+    for (minutes, sent) in [(10, false), (16, true)] {
+        let job = async {
+            let call = ToolCall::new(None, set.clone());
+            call.scope(f.call("seedream.image", set.clone())).await
+        };
+        let done = ends_within(Duration::from_secs(minutes * 60), job).await;
+        assert_eq!(done.success, sent, "{minutes}: {:?}", done.error);
+        if !sent {
+            assert!(error(&done).contains("nothing was sent"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_account_is_charged_on_its_own_key() {
+    let f = Fake::new().await;
+    f.answers(made(&[PNG]), 2).await;
+    for (account, key) in [("studio", ONE), ("games", TWO)] {
+        let input = json!({
+            "workspace": account, "model": "seedream-9", "prompt": "A red kite over hills",
+        });
+        let done = f.call("seedream.image", input).await;
+        assert!(done.success, "{:?}", done.error);
+        assert_eq!(done.output["workspace"], account);
+        let all = f.server.received_requests().await.unwrap();
+        let last = all.iter().rfind(|r| r.method.as_str() == "POST").unwrap();
+        assert_eq!(
+            last.headers["authorization"].to_str().unwrap(),
+            format!("Bearer {key}")
+        );
+    }
+}
+
+/// What ByteDance publishes as a model's defaults is the same as leaving
+/// them out; another model's is not, nor any for an id it doesn't publish.
+#[tokio::test]
+async fn a_models_published_default_named_is_the_same_request() {
+    for (model, key, value, same) in [
+        ("dola-seedream-5-5-261028", "size", "2K", true),
+        ("dola-seedream-5-5-261028", "format", "png", true),
+        ("dola-seedream-5-5-261028", "background", "auto", true),
+        ("dola-seedream-5-5-261028", "format", "jpeg", false),
+        ("dola-seedream-5-0-pro-260628", "format", "jpeg", true),
+        (
+            "dola-seedream-5-0-flash-260915",
+            "background",
+            "opaque",
+            true,
+        ),
+        ("seedream-5-0-260128", "size", "2048x2048", true),
+        ("seedream-5-0-lite-260128", "format", "jpeg", true),
+        ("seedream-5-0-lite-260128", "size", "2K", false),
+        ("seedream-4-5-251128", "size", "2048x2048", true),
+        ("seedream-4-0-250828", "size", "2048x2048", true),
+        ("seedream-4-0-250828", "format", "jpeg", false),
+        ("seedream-9", "size", "2K", false),
+        ("dola-seedream-5-5-270101", "size", "2K", false),
+        ("seedream-5-5-261028", "size", "2K", false),
+    ] {
+        let f = Fake::new().await;
+        f.answers(ResponseTemplate::new(500), if same { 1 } else { 2 })
+            .await;
+        let mut input = ask();
+        input["model"] = json!(model);
+        error(&f.call("seedream.image", input.clone()).await);
+        input[key] = json!(value);
+        let again = error(&f.call("seedream.image", input).await);
+        assert_eq!(
+            again.contains("wasn't sent again"),
+            same,
+            "{model} {key} {value}: {again}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -324,20 +608,28 @@ async fn a_request_is_told_from_others_by_what_is_sent() {
 }
 
 /// Codex waits ten minutes for a coding round's call: enough for one image,
-/// and not for a set.
+/// and not for a set, whose images are fetched once they are made.
 #[tokio::test]
-async fn a_set_is_not_sent_for_a_caller_that_gives_up_before_it_could_be_made() {
+async fn a_set_is_not_sent_for_a_caller_that_gives_up_before_it_could_be_had() {
     let f = Fake::new().await;
-    f.answers(made(&[PNG]), 1).await;
-    let within = |input: Value| {
+    let set = a_set_of(&f, &[Some(PNG), Some(PNG)], 1).await;
+    let within = |minutes: u64, input: Value| {
         ToolCall::new(None, input.clone())
-            .given_up_after(Duration::from_secs(600))
+            .given_up_after(Duration::from_secs(minutes * 60))
             .scope(f.call("seedream.image", input))
     };
-    let mut set = ask();
-    set["set"] = json!(4);
-    let refused = within(set).await;
-    assert!(error(&refused).contains("nothing was sent"));
-    let one = within(ask()).await;
+    for minutes in [10, 14] {
+        let refused = within(minutes, set.clone()).await;
+        assert!(error(&refused).contains("nothing was sent"), "{minutes}");
+    }
+    let had = within(16, set).await;
+    assert!(had.success, "{:?}", had.error);
+
+    let f = Fake::new().await;
+    f.answers(made(&[PNG]), 1).await;
+    let one = ToolCall::new(None, ask())
+        .given_up_after(Duration::from_secs(600))
+        .scope(f.call("seedream.image", ask()))
+        .await;
     assert!(one.success, "{:?}", one.error);
 }

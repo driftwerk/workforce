@@ -11,6 +11,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
+use workforce_agent::artifacts::ArtifactId;
 use workforce_agent::llm::environment::{resolve_instance, InstanceSource};
 use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::arguments::{check_arguments, summarise_argument_problems};
@@ -21,8 +22,9 @@ use workforce_common::settings::SecretStore;
 use super::account::{Access, Account, Net, Service, Trouble};
 use super::jobs::{self, Planned};
 use super::ledger::{self, Begun, Ledger};
+use super::models;
 use super::order::{self, Order};
-use super::stage::{self, Media};
+use super::stage::{self, Media, Staged};
 use crate::adapters::utils::{
     unknown_instance, wrap_fields_in_place, LiveInstances, WorkspacesTool,
     LIVE_INSTANCE_DESCRIPTION,
@@ -147,19 +149,46 @@ fn specs(connector: &'static Connector) -> Vec<Spec> {
     std::iter::once(models).chain((connector.specs)()).collect()
 }
 
-/// The account's live models and its defaults.
+/// The account's live models and its defaults, as an agent is told them:
+/// without the provider's names and descriptions, whose words would put the
+/// rest of its turn under the outside-content guard.
 pub async fn models_answer(access: &Access, refresh: bool) -> Result<Value> {
     let listed = access.models(refresh).await?;
-    let mut out = serde_json::to_value(&listed)?;
+    let from = access.service.id;
+    let models: Vec<Value> = listed
+        .models
+        .iter()
+        .map(|m| {
+            let mut model = json!({ "id": models::told(&m.id, from), "makes": m.makes });
+            if let Some(note) = m.note {
+                model["note"] = json!(note);
+            }
+            model
+        })
+        .collect();
     let chosen: Map<String, Value> = access
         .service
         .makes
         .iter()
-        .map(|(makes, _)| (makes.to_string(), json!(access.default_model(makes))))
+        .map(|(makes, _)| {
+            let id = access.default_model(makes);
+            (
+                makes.to_string(),
+                json!(id.map(|id| models::told(id, from))),
+            )
+        })
         .collect();
-    out["defaults"] = Value::Object(chosen);
-    // It may quote the provider.
-    wrap_fields_in_place(&mut out, &["stale"], access.service.id);
+    let mut out = json!({
+        "models": models, "defaults": chosen, "read_at": listed.read_at,
+    });
+    if !listed.notes.is_empty() {
+        out["notes"] = json!(listed.notes);
+    }
+    if let Some(why) = &listed.stale {
+        out["stale"] = json!(why);
+        // It may quote the provider.
+        wrap_fields_in_place(&mut out, &["stale"], from);
+    }
     Ok(out)
 }
 
@@ -265,26 +294,43 @@ pub fn stem(input: &Value, asked: &str) -> String {
 /// Keeps what was just made and answers for it. A file that can't be kept
 /// was still paid for, and says so.
 pub fn finish(order: &Order, input: &Value, media: Media) -> Result<Value> {
-    finish_all(order, input, vec![media])
+    let staged = stage::stage(order.tool, &stem(input, &order.asked), media)
+        .map_err(|e| Trouble::Unclear(format!("It was made, but {e}")))?;
+    Ok(answered(order, input, &[staged]))
 }
 
-/// [`finish`] for several files made by one request.
-pub fn finish_all(order: &Order, input: &Value, made: Vec<Media>) -> Result<Value> {
-    let stem = stem(input, &order.asked);
-    let several = made.len() > 1;
-    let staged = made
-        .into_iter()
-        .enumerate()
-        .map(|(i, media)| match several {
-            true => stage::stage(order.tool, &format!("{stem}-{}", i + 1), media),
-            false => stage::stage(order.tool, &stem, media),
-        })
-        .collect::<Result<Vec<_>>>()
-        .map_err(|e| Trouble::Unclear(format!("It was made, but {e}")))?;
-    let mut out = stage::answer(&staged, input["deliver"] != false);
+/// What a tool answers for the files `order` made. A tool whose one request
+/// makes several says beside them which it doesn't have: under [`LOST`] and
+/// [`REFUSED`], one entry each.
+pub fn answered(order: &Order, input: &Value, kept: &[Staged]) -> Value {
+    let mut out = stage::answer(kept, input["deliver"] != false);
     out["model"] = json!(order.model);
     out["workspace"] = json!(order.access.account);
-    Ok(out)
+    out
+}
+
+/// Where an answer lists what was made, and so charged for, and couldn't be
+/// brought in or kept. Its request stays held, as asking again would pay for
+/// all of it again.
+pub const LOST: &str = "lost";
+/// Where an answer lists what the provider wouldn't make.
+pub const REFUSED: &str = "refused";
+
+/// Puts the files `kept` so far in the turn's own record while the rest of
+/// one request's are brought in, so that a hub that goes down meanwhile can
+/// still name them.
+pub async fn kept_so_far(kept: &[ArtifactId]) {
+    let Some(call) = ToolCall::current() else {
+        return;
+    };
+    let so_far = Ended {
+        made: kept.iter().map(|id| id.as_str().to_string()).collect(),
+        more: true,
+        ..Ended::default()
+    };
+    if let Err(e) = so_far.journal(&call).await {
+        tracing::warn!(error = %format!("{e:#}"), "the files kept so far weren't journalled");
+    }
 }
 
 /// `spec`'s inputs with the ones every tool of its kind has.
@@ -316,14 +362,74 @@ fn whole_schema(service: &Service, spec: &Spec) -> Value {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Ended {
     made: Vec<String>,
+    /// How many were charged for and aren't here ([`LOST`]).
+    #[serde(default)]
+    lost: usize,
+    /// How many the provider wouldn't make ([`REFUSED`]).
+    #[serde(default)]
+    refused: usize,
+    /// It hadn't ended: more were still being brought in.
+    #[serde(default)]
+    more: bool,
 }
 
-/// The artifact ids in a tool's answer ([`stage::answer`]).
-fn made(answer: &Value) -> Vec<String> {
-    let files = answer["files"].as_array().into_iter().flatten();
-    files
-        .filter_map(|f| f["artifact_id"].as_str().map(str::to_string))
-        .collect()
+impl Ended {
+    /// What a tool's answer ([`answered`]) says of it.
+    fn of(answer: &Value) -> Self {
+        let listed = |key: &str| answer[key].as_array().into_iter().flatten();
+        Self {
+            made: listed("files")
+                .filter_map(|f| f["artifact_id"].as_str().map(str::to_string))
+                .collect(),
+            lost: listed(LOST).count(),
+            refused: listed(REFUSED).count(),
+            more: false,
+        }
+    }
+
+    async fn journal(&self, call: &ToolCall) -> Result<()> {
+        call.checkpoint(&serde_json::to_string(self)?).await
+    }
+
+    /// What a turn taken up again after the hub went down is told.
+    fn told(&self, name: &str, account: &str) -> String {
+        if self.made.is_empty() {
+            return format!(
+                "{name} ended this on account '{account}' with no file just before the hub \
+                 restarted, and why is no longer known. It isn't known to have been charged for."
+            );
+        }
+        let kept = format!(
+            "kept as {}, and may not have been shown yet: messaging.send_file sends it",
+            self.made.join(", ")
+        );
+        if self.more {
+            return format!(
+                "The hub restarted while what {name} made on account '{account}' was being \
+                 brought in. What had arrived is {kept}. The rest may have been made and charged \
+                 for too, and is lost. The same request is refused for a day, and asking in other \
+                 words makes and charges for all of it again: tell the person, and ask them first."
+            );
+        }
+        let mut told = format!(
+            "{name} made this, and charged account '{account}' for it, just before the hub \
+             restarted. It is {kept}. Making it again would be charged for again."
+        );
+        if self.lost > 0 {
+            told.push_str(&format!(
+                " It isn't complete: {} more were made and charged for but couldn't be brought \
+                 in, and the same request is refused for a day.",
+                self.lost
+            ));
+        }
+        if self.refused > 0 {
+            told.push_str(&format!(
+                " {name} wouldn't make {} more of what was asked for.",
+                self.refused
+            ));
+        }
+        told
+    }
 }
 
 struct MediaTool {
@@ -378,7 +484,9 @@ impl MediaTool {
         stage::ready()?;
         let planned = plan(access, input.clone()).await?;
         let account = &planned.access.account;
-        let sent = json!({ "model": planned.model, "body": planned.body });
+        let sent = json!({
+            "region": planned.access.region(), "model": planned.model, "body": planned.body,
+        });
         let print = order::print_of(self.spec.name, account, sent, &planned.usual);
         let stem = stem(&input, &planned.asked);
         let deliver = input["deliver"] != false;
@@ -426,7 +534,9 @@ impl MediaTool {
         let unclear = done
             .as_ref()
             .is_err_and(|e| matches!(e.downcast_ref(), Some(Trouble::Unclear(_))));
-        if !unclear && self.record(&done).await {
+        let ended = done.as_ref().map(Ended::of).unwrap_or_default();
+        // What was paid for and lost keeps it held, as if unclear.
+        if !unclear && self.record(&ended).await && ended.lost == 0 {
             self.settle(ledger.as_ref(), &print, mark).await;
         }
         done
@@ -435,21 +545,17 @@ impl MediaTool {
     /// Puts how a request ended in the turn's own record, before it is let
     /// go of: a hub that goes down between the two still says it ended.
     /// Whether it may be let go of.
-    async fn record(&self, done: &Result<Value>) -> bool {
+    async fn record(&self, ended: &Ended) -> bool {
         let Some(call) = ToolCall::current() else {
             return true;
         };
-        let ended = Ended {
-            made: done.as_ref().map(made).unwrap_or_default(),
-        };
-        let kept = match serde_json::to_string(&ended) {
-            Ok(mark) => call.checkpoint(&mark).await,
-            Err(e) => Err(e.into()),
-        };
-        kept.inspect_err(|e| {
-            tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't journalled, so it stays held");
-        })
-        .is_ok()
+        ended
+            .journal(&call)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(tool = self.spec.name, error = %format!("{e:#}"), "a paid request's end wasn't journalled, so it stays held");
+            })
+            .is_ok()
     }
 
     async fn settle(&self, ledger: &dyn Ledger, print: &str, mark: Uuid) {
@@ -544,16 +650,7 @@ impl Tool for MediaTool {
                  request is refused for a day. Tell the person, and ask them before making it in \
                  other words."
             ),
-            Some(Ended { made }) if made.is_empty() => format!(
-                "{name} ended this on account '{account}' with no file just before the hub \
-                 restarted, and why is no longer known. It isn't known to have been charged for."
-            ),
-            Some(Ended { made }) => format!(
-                "{name} made this, and charged account '{account}' for it, just before the hub \
-                 restarted. It is kept as {}, and may not have been shown yet: \
-                 messaging.send_file sends it. Making it again would be charged for again.",
-                made.join(", ")
-            ),
+            Some(ended) => ended.told(name, account),
         };
         Ok(ToolResult::failure(told, 0))
     }

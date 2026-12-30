@@ -14,13 +14,12 @@ use eyre::{eyre, Result};
 use futures::future::BoxFuture;
 use reqwest::{Method, RequestBuilder, Response};
 use serde_json::Value;
-use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::RateLimitedError;
 use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::download::Downloader;
-use super::models::{Catalogue, Listed, Read};
+use super::models::{told, Catalogue, Listed, Read};
 use super::stage::Media;
 use super::{scrub, Kind};
 use crate::adapters::auth::{companion_for, field_paths, resolve_credential};
@@ -403,18 +402,17 @@ impl Access {
         }
     }
 
-    /// The models `listed` that make `makes`, as an agent may read them: the
-    /// provider named them, so they are fenced as anything from outside is.
+    /// The models `listed` that make `makes`, as an agent is told them.
     fn ids(&self, listed: &Listed, makes: &str) -> String {
-        let ids: Vec<&str> = listed
+        let ids: Vec<String> = listed
             .models
             .iter()
             .filter(|m| m.makes(makes))
-            .map(|m| m.id.as_str())
+            .map(|m| told(&m.id, self.service.id))
             .collect();
         match ids.is_empty() {
             true => format!("none listed ({}).", listed.notes.join(" ")),
-            false => wrap_external_content(&ids.join(", "), self.service.id).wrapped_content,
+            false => format!("{}.", ids.join(", ")),
         }
     }
 
@@ -446,24 +444,32 @@ impl Access {
         serde_json::from_slice(&bytes).map_err(|_| unread("its answer couldn't be read".into()))
     }
 
-    /// Sends a request that costs money, once; and not at all when whoever
-    /// made the call would stop waiting before `patience` is up, as what is
-    /// made then may reach no one.
+    /// Refuses when whoever made the call would stop waiting before `needed`
+    /// is up, as what is made then may reach no one. Asked before anything
+    /// is sent.
+    pub fn waits(&self, needed: Duration) -> Result<(), Trouble> {
+        let left = ToolCall::current().and_then(|call| call.time_left());
+        match left {
+            Some(left) if left < needed => Err(Trouble::Unreached(format!(
+                "{} can take up to {} minutes over this, and this call would be given up on \
+                 before then, so nothing was sent or charged for. Ask for it in an ordinary \
+                 conversation with the agent.",
+                self.service.name,
+                needed.as_secs() / 60
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends a request that costs money, once; and not at all when the
+    /// caller doesn't wait `patience` ([`Self::waits`]).
     pub async fn make(
         &self,
         request: RequestBuilder,
         patience: Duration,
     ) -> Result<Response, Trouble> {
         let name = self.service.name;
-        let left = ToolCall::current().and_then(|call| call.time_left());
-        if left.is_some_and(|left| left < patience) {
-            return Err(Trouble::Unreached(format!(
-                "{name} can take up to {} minutes over this, and this call would be given up on \
-                 before then, so nothing was sent or charged for. Ask for it in an ordinary \
-                 conversation with the agent.",
-                patience.as_secs() / 60
-            )));
-        }
+        self.waits(patience)?;
         let response = request.timeout(patience).send().await.map_err(|e| {
             match e.is_connect() || e.is_builder() {
                 true => Trouble::Unreached(format!(
