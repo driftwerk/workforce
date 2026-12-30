@@ -248,9 +248,9 @@ impl DeskStore {
             .transpose()
     }
 
-    /// The first word on `ask` a call waiting on it takes: its answer, or
-    /// a message to who asked it in reply to it, which leaves it open (a
-    /// boss's "wait" on what waits for the person).
+    /// The word on `ask` a call waiting on it takes: its answer, or with
+    /// none yet the first message to who asked it in reply to it, which
+    /// leaves it open (a boss's "wait" on what waits for the person).
     pub async fn line_word_on(&self, ask: Uuid) -> Result<Option<LineMessage>> {
         let client = self.pool().get().await?;
         client
@@ -258,7 +258,8 @@ impl DeskStore {
                 &format!(
                     "SELECT {COLUMNS} FROM line_messages \
                      WHERE in_reply_to = $1 AND kind IN ('answer', 'tell') \
-                     AND delivery <> 'withdrawn' ORDER BY at LIMIT 1"
+                     AND delivery <> 'withdrawn' \
+                     ORDER BY (kind = 'answer') DESC, at LIMIT 1"
                 ),
                 &[&ask],
             )
@@ -1369,6 +1370,33 @@ mod tests {
                 Err(NotAnswered::NoSuchAsk)
             );
             assert!(s.line_open_asks(None).await.unwrap().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_taken_over_an_earlier_word_that_answers_nothing() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let s = DeskStore::with_pool(pool).await.unwrap();
+            let asker = session_party(Uuid::new_v4());
+            let boss = Party::manager("sarah", "Sarah");
+            let q = ask(asker.clone(), boss.clone());
+            s.put_line(&q).await.unwrap();
+            let said = |kind, text: &str, after: i64| {
+                let mut m =
+                    LineMessage::new(boss.clone(), asker.clone(), kind, text.into(), 1);
+                m.in_reply_to = Some(q.id);
+                m.at = q.at + chrono::Duration::seconds(after);
+                m
+            };
+            let wait = said(LineKind::Tell, "Wait.", 1);
+            s.put_line(&wait).await.unwrap();
+            let word = s.line_word_on(q.id).await.unwrap().unwrap();
+            assert_eq!(word.id, wait.id, "with no answer yet");
+            let answer = said(LineKind::Answer, "5433", 2);
+            s.line_answer(q.id, &answer).await.unwrap().unwrap();
+            let word = s.line_word_on(q.id).await.unwrap().unwrap();
+            assert_eq!(word.id, answer.id);
         })
         .await;
     }
