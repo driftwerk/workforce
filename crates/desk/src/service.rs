@@ -4364,6 +4364,7 @@ impl Desk {
             ));
         }
         let model = session_model(new.engine, new.model.as_deref())?;
+        let named_login = new.account.is_some();
         let account = self.account_for(new.engine, new.account)?;
         if new.engine == Engine::Claude {
             self.started_on(account);
@@ -4572,6 +4573,9 @@ impl Desk {
             Some(by) => by.event(Kind::Started, Some(me), format!("started {}", view.label())),
             None => Event::new(Kind::Started, me.clone(), Some(me), "started"),
         });
+        if named_login {
+            self.started_on_held(&view);
+        }
         if let Some(boss) = boss {
             self.started_note(&view, boss).await;
         }

@@ -4040,6 +4040,102 @@ async fn a_check_of_a_login_says_whether_its_extra_usage_is_on() {
     .await;
 }
 
+/// A new session passes over a login held for one model, as moves do: it may
+/// ask for that model. One whose starter names the login runs there, and the
+/// person is told what it may cost.
+#[tokio::test]
+async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named() {
+    use workforce_common::model_limit::{ModelHold, INCLUDED_WINDOW};
+    // By the default's order, and in place of a sign-in the CLI hasn't.
+    for asked in [None, Some(None)] {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(
+                pool,
+                signed_out_options(dir.path(), Arc::new(MemoryKeys::default())),
+            )
+            .await;
+            let work = paste(&d, "Work", GOOD, true).await;
+            let next = paste(&d, "Next", OTHER, false).await;
+            let now = chrono::Utc::now();
+            let hold = ModelHold {
+                model: "fable".into(),
+                window: Some(INCLUDED_WINDOW.into()),
+                until: now + chrono::Duration::days(3),
+                said: true,
+                at: now,
+                over_at: None,
+            };
+            assert!(d.hub_model_held(work, hold.clone()));
+            let s = d.create(session(dir.path(), asked), None).await.unwrap();
+            assert_eq!(s.account.map(|a| a.id), Some(next), "{asked:?}");
+
+            // Each held: nothing starts, and it says for which model.
+            assert!(d.hub_model_held(next, hold));
+            let refused = d
+                .create(session(dir.path(), asked), None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("Work (held for Fable, resets "),
+                "{refused}"
+            );
+
+            let mut events = d.events();
+            let s = d
+                .create(session(dir.path(), Some(Some(work))), None)
+                .await
+                .unwrap();
+            assert_eq!(s.account.map(|a| a.id), Some(work));
+            let said = warnings(&mut events);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].contains("started on Work, which is held for Fable")
+                    && said[0].contains("which is charged"),
+                "{said:?}"
+            );
+        })
+        .await;
+    }
+}
+
+/// A stop on one model's window that gives no reset: 16 minutes on, the hub
+/// may try the model again, and still no session is moved or started there.
+#[tokio::test]
+async fn a_models_stop_with_no_reset_said_still_bars_moves_after_sixteen_minutes() {
+    use workforce_common::model_limit::{ModelHold, INCLUDED_WINDOW};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, _] = two_idle(&d, dir.path()).await;
+        let at = chrono::Utc::now() - chrono::Duration::minutes(16);
+        let hold = ModelHold {
+            model: "fable".into(),
+            window: Some(INCLUDED_WINDOW.into()),
+            until: at + chrono::Duration::minutes(15),
+            said: false,
+            at,
+            over_at: None,
+        };
+        assert!(d.hub_model_held(next, hold.clone()));
+        assert!(d.pool_models(next).0.is_empty(), "the hub tries it again");
+        let before = probes_on(dir.path(), USAGE);
+        let moved = d.switch_account(a, Some(next), None).await;
+        assert!(matches!(moved, Err(DeskError::AtLimit(_))), "{moved:?}");
+        assert_eq!(probes_on(dir.path(), USAGE), before);
+        assert!(d.hub_model_held(work, hold));
+        assert!(d.create(session(dir.path(), None), None).await.is_err());
+    })
+    .await;
+}
+
 /// Changes what is kept of login `id`.
 fn work_standing_mut(
     d: &Desk,

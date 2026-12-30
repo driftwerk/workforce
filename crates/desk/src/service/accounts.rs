@@ -15,7 +15,7 @@ use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
 use super::failover::Probing;
 use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
-use crate::crew::By;
+use crate::crew::{By, Event, Kind, Party};
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
     self as accounts, Account, AccountPatch, AccountRef, AccountToken, AccountView, AccountsVia,
@@ -430,6 +430,20 @@ impl Desk {
         Self::standing_of(st, Self::canonical(st, side)).full(Utc::now())
     }
 
+    /// The one model `side` is held for now, where a hold keeps new sessions
+    /// off it as it does moves ([`accounts::Standing::model_bar`]).
+    fn model_barred(st: &super::State, side: Option<Uuid>) -> Option<ModelHold> {
+        Self::standing_of(st, Self::canonical(st, side))
+            .model_bar(Utc::now())
+            .cloned()
+    }
+
+    /// Whether a new session naming no account may start on `side`: not
+    /// known to be full, nor held for one model, as a start may ask for it.
+    fn starts_on(st: &super::State, side: Option<Uuid>) -> bool {
+        Self::full_now(st, side).is_none() && Self::model_barred(st, side).is_none()
+    }
+
     /// Whether the provider turned `account` away and it isn't due to be
     /// tried again yet: no move or start goes onto it.
     pub(super) fn refused_now(
@@ -452,9 +466,9 @@ impl Desk {
     }
 
     /// What a new session of `engine` naming no account starts on: the
-    /// default (else the CLI's own sign-in), unless it is known to be full,
-    /// then the next account with room, in the order a switch takes them.
-    /// Every one full: said plainly, and nothing starts.
+    /// default (else the CLI's own sign-in), unless it is known to be full or
+    /// is held for one model, then the next account with room, in the order a
+    /// switch takes them. None left: said plainly, and nothing starts.
     fn with_room(st: &super::State, engine: Engine) -> Result<Option<Uuid>, DeskError> {
         let mut ordered: Vec<&Account> =
             st.accounts.iter().filter(|a| a.engine == engine).collect();
@@ -470,7 +484,7 @@ impl Desk {
         let now = Utc::now();
         let room: Vec<Option<Uuid>> = sides
             .iter()
-            .filter(|s| Self::full_now(st, **s).is_none())
+            .filter(|s| Self::starts_on(st, **s))
             .filter(|s| s.is_none_or(|id| !Self::refused_now(st, id, now)))
             .copied()
             .collect();
@@ -478,7 +492,7 @@ impl Desk {
             if *side != first {
                 tracing::info!(
                     engine = engine.as_str(),
-                    "a new session starts on the next account: the first is at its limit"
+                    "a new session starts on the next account: the first is at its limit, or held for one model"
                 );
             }
             return Ok(*side);
@@ -488,10 +502,11 @@ impl Desk {
 
     /// "Every Claude account here is at its plan limit: Work (its 5-hour
     /// limit, resets 12 Nov 09:00 UTC), Personal (its weekly limit, resets
-    /// …)". Names the window each is full on, and says that extra usage and
-    /// one model's own limit aren't what stops a session starting.
+    /// …)". Names the window each is full on, or the one model it is held
+    /// for, and never extra usage.
     fn all_full(st: &super::State, engine: Engine, sides: &[Option<Uuid>]) -> DeskError {
         let now = Utc::now();
+        let mut held = false;
         let until: Vec<String> = sides
             .iter()
             .map(|s| {
@@ -505,15 +520,70 @@ impl Desk {
                         ),
                         None => format!("{name} (its {}, no reset time yet)", f.window_name()),
                     },
-                    None => format!("{name} (no reset time yet)"),
+                    None => match Self::model_barred(st, *s) {
+                        Some(hold) => {
+                            held = true;
+                            format!("{name} ({})", Self::held_words(&hold))
+                        }
+                        None => format!("{name} (no reset time yet)"),
+                    },
                 }
             })
             .collect();
         DeskError::Conflict(format!(
-            "every {} account here is at its plan limit: {}",
+            "every {} account here is at its plan limit{}: {}{}",
             engine.title(),
-            until.join(", ")
+            if held { " or held for one model" } else { "" },
+            until.join(", "),
+            if held {
+                ". The person can choose one held for a model they don't need"
+            } else {
+                ""
+            }
         ))
+    }
+
+    /// "held for Fable, resets 12 Nov 09:00 UTC".
+    fn held_words(hold: &ModelHold) -> String {
+        let model = model_limit::family_name(&hold.model);
+        match hold.said {
+            true => format!(
+                "held for {model}, resets {}",
+                hold.until.format("%-d %b %H:%M UTC")
+            ),
+            false => format!("held for {model}, no reset time yet"),
+        }
+    }
+
+    /// `session` started on the login its starter named (its account, or the
+    /// CLI's own sign-in): where that is held for one model, the person is
+    /// told what it may cost, as they are of a move by hand there.
+    pub(super) fn started_on_held(&self, session: &SessionView) {
+        if session.engine != Engine::Claude {
+            return;
+        }
+        let account = session.account.as_ref().map(|a| a.id);
+        let (name, hold) = {
+            let st = self.0.state.lock();
+            let Some(hold) = Self::model_barred(&st, account) else {
+                return;
+            };
+            (Self::login_called(&st, account), hold)
+        };
+        let text = format!(
+            "{} started on {name}, which is {}: what runs on {} there may use extra usage, \
+             which is charged.",
+            session.label(),
+            Self::held_words(&hold),
+            model_limit::family_name(&hold.model),
+        );
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": account, "name": name },
+                "sessions": [session.id],
+                "why": "started_there",
+            })),
+        );
     }
 
     /// A session was started on `account` (`None`: the CLI's own sign-in)
@@ -1057,12 +1127,13 @@ impl Desk {
             return Ok(None);
         }
         ordered.sort_by_key(|a| !a.is_default);
-        // One known to be full is passed over for the next with room.
+        // One known to be full, or held for one model, is passed over for the
+        // next with room.
         let (room, full): (Vec<Account>, Vec<Account>) = {
             let st = self.0.state.lock();
             ordered
                 .into_iter()
-                .partition(|a| Self::full_now(&st, Some(a.id)).is_none())
+                .partition(|a| Self::starts_on(&st, Some(a.id)))
         };
         if room.is_empty() {
             let st = self.0.state.lock();
