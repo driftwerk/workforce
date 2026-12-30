@@ -66,6 +66,7 @@ const ALLOWED_PREFIXES: &[&str] = &[
     "skills/metabase/",
     "skills/notion/",
     "skills/postmark/",
+    "skills/seedream/",
     "skills/sendgrid/",
     "skills/slack/",
     // Speech (TTS): per-user provider API key + voice, e.g.

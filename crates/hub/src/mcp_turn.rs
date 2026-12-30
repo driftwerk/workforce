@@ -171,6 +171,7 @@ impl RoundTools {
             approvals: current_turn_approvals(),
             patience: timeout.patience(),
             client: timeout.client,
+            ends_at: workforce_agent::turn_journal::ends_at(),
             writer: service.permission_writer.read().clone(),
             routed: service
                 .agent_registry

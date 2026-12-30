@@ -1576,6 +1576,16 @@ After adding or changing credentials, call system.enable_skill('sendgrid') to re
             "https://fish.audio/app/api-keys",
             [("speech_model", "Default speech model (an id from fish_audio.models)")]
         ),
+        media_skill!(
+            "seedream",
+            "Seedream",
+            "Make and edit images with ByteDance's Seedream, on several accounts",
+            "https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey",
+            [
+                ("region", "Where the key was made: asia (the usual), eu or china"),
+                ("image_model", "Default image model (an id from seedream.models)"),
+            ]
+        ),
         BuiltinSkillMeta {
             name: "hubspot",
             description: "Manage HubSpot CRM contacts, companies, deals, tickets and custom objects; notes, tasks, calls, emails and meetings; associations, pipelines, owners and properties; plus any other endpoint through hubspot.api — across multiple portals",
@@ -2167,6 +2177,11 @@ const DEFAULT_SELECTORS: &[(&str, &str, &str)] = &[
     (
         "fish_audio",
         "skills/fish_audio/default_workspace",
+        "Default account name",
+    ),
+    (
+        "seedream",
+        "skills/seedream/default_workspace",
         "Default account name",
     ),
     (
@@ -5670,6 +5685,7 @@ mod tests {
             ("sendgrid", "workspaces"),
             ("elevenlabs", "workspaces"),
             ("fish_audio", "workspaces"),
+            ("seedream", "workspaces"),
             ("hubspot", "portals"),
             ("notion", "workspaces"),
         ];
@@ -6465,6 +6481,7 @@ mod tests {
             ("sendgrid", "sendgrid."),
             ("elevenlabs", "elevenlabs."),
             ("fish_audio", "fish_audio."),
+            ("seedream", "seedream."),
             ("hubspot", "hubspot."),
             ("notion", "notion."),
             ("browser", "browser."),
