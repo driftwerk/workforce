@@ -2681,7 +2681,15 @@ mod setups {
         assert!(keys(&h.global).is_empty());
 
         let on = s
-            .use_it(&allan, Some(&started.id), None, None, None, true, true)
+            .use_named(
+                &allan,
+                Some(&started.id),
+                None,
+                setup::Named::default(),
+                None,
+                true,
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(on, "Linear is on for Allan, read and write.");
@@ -2948,11 +2956,14 @@ mod setups {
         s.test(&ben, &for_all.id).await.unwrap();
         assert!(keys(&h.global).contains(&mine(&ws("default", "api_key"))));
         assert!(s
-            .use_it(
+            .use_named(
                 &allan,
                 None,
                 Some("linear"),
-                Some("Acme"),
+                setup::Named {
+                    connection: Some("Acme"),
+                    instance: None
+                },
                 Some("ben"),
                 false,
                 false
@@ -2961,11 +2972,14 @@ mod setups {
             .unwrap_err()
             .contains("for itself only"));
         let on = s
-            .use_it(
+            .use_named(
                 &ben,
                 None,
                 Some("linear"),
-                Some("acme"),
+                setup::Named {
+                    connection: Some("acme"),
+                    instance: None,
+                },
                 Some("allan"),
                 false,
                 false,
@@ -4201,7 +4215,15 @@ mod setups {
         h.c.complete(pending, "harbor").await.unwrap();
         card_shows(&s, &id, NowKind::Connected).await;
         let on = s
-            .use_it(&allan, Some(&id), None, None, None, false, true)
+            .use_named(
+                &allan,
+                Some(&id),
+                None,
+                setup::Named::default(),
+                None,
+                false,
+                true,
+            )
             .await
             .unwrap();
         assert!(on.contains("read only"), "{on}");
@@ -4264,6 +4286,14 @@ mod setups {
         agents.iter_mut().find(|a| a.id == "ben").unwrap().vault = vault;
     }
 
+    /// What Settings says of a sign-in it refused to start.
+    fn words(refused: Refusal) -> String {
+        match refused {
+            Refusal::Invalid(said) | Refusal::NotFound(said) | Refusal::Unavailable(said) => said,
+            other => format!("{other:?}"),
+        }
+    }
+
     /// Workspace `code` signed in to on `app` in Settings, named `name`.
     async fn adds(
         h: &Hub,
@@ -4278,7 +4308,7 @@ mod setups {
         let started =
             h.c.start_on(SARAH, "slack", name, "all", None, Some(keys))
                 .await
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(words)?;
         finishes(h, &started, code).await
     }
 
@@ -4290,7 +4320,7 @@ mod setups {
         };
         h.c.start_on(SARAH, "slack", None, "all", None, Some(keys))
             .await
-            .map_err(|e| format!("{e:?}"))
+            .map_err(words)
     }
 
     async fn finishes(h: &Hub, started: &Started, code: &str) -> Result<String, String> {
@@ -4310,9 +4340,9 @@ mod setups {
         finishes(&h, &first, "acme").await.unwrap();
         let before = kept(&h);
         let said = finishes(&h, &second, "harbor").await.unwrap_err();
-        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert!(said.contains("app \"Acme\" signs in on"), "{said}");
         let said = starts(&h, OPEN_APP).await.unwrap_err();
-        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert!(said.contains("app \"Acme\" signs in on"), "{said}");
         assert_eq!(kept(&h), before);
     }
 
@@ -4331,7 +4361,7 @@ mod setups {
                     .await
                     .unwrap();
                 let said = approves(h, &again, "harbor").await.unwrap_err();
-                assert!(said.contains("choose the Acme workspace"), "{said}");
+                assert!(said.contains("choose the \"Acme\" workspace"), "{said}");
                 assert_eq!(kept(h), before);
             }
         };
@@ -4348,7 +4378,7 @@ mod setups {
                 .await
                 .unwrap();
         let said = finishes(&h, &again, "harbor").await.unwrap_err();
-        assert!(said.contains("choose the Acme workspace"), "{said}");
+        assert!(said.contains("choose the \"Acme\" workspace"), "{said}");
         assert_eq!(kept(&h), before);
     }
 
@@ -4404,7 +4434,7 @@ mod setups {
         let before = kept(&h);
         for code in ["acme", "lumen"] {
             let said = adds(&h, Some("Harbor"), OPEN_APP, code).await.unwrap_err();
-            assert!(said.contains("choose the Harbor workspace"), "{said}");
+            assert!(said.contains("choose the \"Harbor\" workspace"), "{said}");
         }
         assert_eq!(kept(&h), before);
     }
@@ -4441,13 +4471,13 @@ mod setups {
         unload_ben(&h);
         let before = kept(&h);
         let said = starts(&h, OPEN_APP).await.unwrap_err();
-        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert!(said.contains("app \"Harbor\" signs in on"), "{said}");
 
         h.crew.unloaded.lock().unwrap().clear();
         let started = starts(&h, OPEN_APP).await.unwrap();
         h.crew.unloaded.lock().unwrap().push(Arc::clone(&h.ben));
         let said = finishes(&h, &started, "acme").await.unwrap_err();
-        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert!(said.contains("app \"Harbor\" signs in on"), "{said}");
         assert_eq!(kept(&h), before);
 
         adds(&h, Some("Harbor"), OPEN_APP, "harbor").await.unwrap();
@@ -4465,7 +4495,7 @@ mod setups {
         h.crew.agents.lock().unwrap()[0].vault = None;
         keep_hub_app(&h, OPEN_APP);
         let said = adds(&h, Some("Acme"), OPEN_APP, "acme").await.unwrap_err();
-        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert!(said.contains("app \"Harbor\" signs in on"), "{said}");
     }
 
     /// Where an agent's connections can't be read, whose an app is isn't
@@ -4543,7 +4573,7 @@ mod setups {
         };
         let (said, ()) = tokio::join!(finishes(&h, &started, "acme"), stops);
         let said = said.unwrap_err();
-        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert!(said.contains("app \"Harbor\" signs in on"), "{said}");
         assert_eq!(kept(&h), before);
     }
 
@@ -4556,7 +4586,7 @@ mod setups {
         keep_hub_app(&h, OPEN_APP);
         std::fs::write(h._dir.path().join("ben.frozen"), "{}").unwrap();
         let said = starts(&h, OPEN_APP).await.unwrap_err();
-        assert!(said.contains("app 'Harbor' signs in on"), "{said}");
+        assert!(said.contains("app \"Harbor\" signs in on"), "{said}");
         assert_eq!(app_of(&h.ben, "harbor"), (None, None));
     }
 
@@ -4606,7 +4636,7 @@ mod setups {
         }
         drop(first);
         let said = second.await.unwrap_err();
-        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert!(said.contains("app \"Acme\" signs in on"), "{said}");
         assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
         assert!(
             !kept(&h).values().any(|v| v == "T0HARBOR"),
@@ -4635,7 +4665,7 @@ mod setups {
         let (first, second) = tokio::join!(finishes(&h, &acme, "acme"), second);
         first.unwrap();
         let said = second.unwrap_err();
-        assert!(said.contains("app 'Acme' signs in on"), "{said}");
+        assert!(said.contains("app \"Acme\" signs in on"), "{said}");
         assert_eq!(app_of(&h.global, "default"), whole(OPEN_APP));
         assert!(!kept(&h).values().any(|v| v == "T0HARBOR"));
     }
@@ -4697,7 +4727,8 @@ mod setups {
                 .await
                 .map(|_| ())
                 .unwrap_err();
-        assert!(format!("{said:?}").contains("app 'Acme' signs in on"));
+        let said = words(said);
+        assert!(said.contains("app \"Acme\" signs in on"), "{said}");
         assert_eq!(kept(&h), before);
     }
 
@@ -5263,12 +5294,12 @@ mod setups {
         let said = to_approve(&s, &allan, "Harbor", ACME_APP)
             .await
             .unwrap_err();
-        assert!(said.contains("'Acme'"), "{said}");
+        assert!(said.contains("\"Acme\""), "{said}");
         assert_eq!(kept(&h), before);
         // Made in Acme by mistake.
         let view = to_approve(&s, &allan, "Harbor", ACME_APP_2).await.unwrap();
         let said = approves(&h, &view, "acme").await.unwrap_err();
-        assert!(said.contains("connected already as 'Acme'"), "{said}");
+        assert!(said.contains("connected already as \"Acme\""), "{said}");
         assert_eq!(kept(&h), before);
     }
 
@@ -5463,13 +5494,19 @@ mod setups {
         assert_eq!(view.now.title, "Approve Desk on Slack for \"Acme, Inc.\"");
         assert_eq!(view.steps[0].label, view.now.title);
         let said = approves(&h, &view, "harbor").await.unwrap_err();
-        assert!(said.contains("choose the Acme, Inc. workspace"), "{said}");
+        assert!(
+            said.contains("choose the \"Acme, Inc.\" workspace"),
+            "{said}"
+        );
         let again =
             h.c.approve_again(SARAH, "slack", "all~~acme")
                 .await
                 .unwrap();
         let said = finishes(&h, &again, "harbor").await.unwrap_err();
-        assert!(said.contains("choose the Acme, Inc. workspace"), "{said}");
+        assert!(
+            said.contains("choose the \"Acme, Inc.\" workspace"),
+            "{said}"
+        );
 
         // Its app lost: a new one is made in the workspace Slack lists.
         let secret = mine("skills/slack/workspaces/acme/client_secret");
@@ -5542,16 +5579,16 @@ mod setups {
             // The other's app, whose label is this one's name.
             let said = to_approve(&s, &allan, harbor, ACME_APP).await.unwrap_err();
             assert!(
-                said.contains(&format!("app '{acme}' signs in on")),
+                said.contains(&format!("app \"{acme}\" signs in on")),
                 "{said}"
             );
             assert_eq!(kept(&h), before);
             // One made in the other.
             let view = to_approve(&s, &allan, harbor, ACME_APP_2).await.unwrap();
             let said = approves(&h, &view, "acme").await.unwrap_err();
-            assert!(said.contains("That's Acme"), "{said}");
+            assert!(said.contains("That's \"Acme\""), "{said}");
             assert!(
-                said.contains(&format!("Make the app in the {harbor} workspace")),
+                said.contains(&format!("Make the app in the \"{harbor}\" workspace")),
                 "{said}"
             );
             assert_eq!(kept(&h), before);
@@ -5570,9 +5607,9 @@ mod setups {
         let before = kept(&h);
         let view = to_approve(&s, &allan, "Acme", HARBOR_APP).await.unwrap();
         let said = approves(&h, &view, "harbor").await.unwrap_err();
-        assert!(said.contains("That's Harbor"), "{said}");
+        assert!(said.contains("That's \"Harbor\""), "{said}");
         assert!(
-            said.contains("Make the app in the Acme workspace"),
+            said.contains("Make the app in the \"Acme\" workspace"),
             "{said}"
         );
         assert_eq!(kept(&h), before);
@@ -5591,7 +5628,7 @@ mod setups {
         h.global.set(&id, "T0HARBOR").unwrap();
         let before = kept(&h);
         let said = approves(&h, &view, "harbor").await.unwrap_err();
-        assert!(said.contains("That's Harbor"), "{said}");
+        assert!(said.contains("That's \"Harbor\""), "{said}");
         assert_eq!(kept(&h), before);
 
         let (h, s) = setups().await;
@@ -5614,7 +5651,7 @@ mod setups {
         let before = kept(&h);
         let view = sets_up(&s, &allan, "Acme", Which::ByName).await.unwrap();
         let said = approves(&h, &view, "harbor").await.unwrap_err();
-        assert!(said.contains("That's Harbor"), "{said}");
+        assert!(said.contains("That's \"Harbor\""), "{said}");
         assert_eq!(kept(&h), before);
         let view = sets_up(&s, &allan, "Acme", Which::ByName).await.unwrap();
         approves(&h, &view, "acme").await.unwrap();
@@ -5632,7 +5669,7 @@ mod setups {
         let before = kept(&h);
         let view = sets_up(&s, &allan, "Acme Inc.", Which::New).await.unwrap();
         let said = gives(&s, &view, ACME_APP).await.unwrap_err();
-        assert!(said.contains("app 'Acme, Inc.' signs in on"), "{said}");
+        assert!(said.contains("app \"Acme, Inc.\" signs in on"), "{said}");
         let view = sets_up(&s, &allan, "Acme Inc.", Which::New).await.unwrap();
         let view = gives(&s, &view, ACME_APP_2).await.unwrap();
         let said = approves(&h, &view, "acme").await.unwrap_err();
@@ -5645,7 +5682,10 @@ mod setups {
         keep_workspace(&h, "acme", "Acme Inc.", "Acme, Inc.", ACME_APP);
         let before = kept(&h);
         let said = approves(&h, &view, "acme").await.unwrap_err();
-        assert!(said.contains("connected already as 'Acme Inc.'."), "{said}");
+        assert!(
+            said.contains("connected already as \"Acme Inc.\"."),
+            "{said}"
+        );
         assert_eq!(kept(&h), before);
     }
 
@@ -5738,6 +5778,59 @@ mod setups {
         assert_eq!(app_of(&h.global, "acme-inc"), whole(HARBOR_APP));
     }
 
+    /// A new app for a workspace connected already, given in Settings under
+    /// the name Desk shows, is refused, saying where that is done; an agent
+    /// is only told to use the other workspace's.
+    #[tokio::test]
+    async fn settings_says_how_a_connected_slack_workspace_gets_a_new_app() {
+        let (h, s) = setups().await;
+        keep_workspace(&h, "acme", "Acme Inc.", "Acme, Inc.", ACME_APP);
+        let before = kept(&h);
+        let said = adds(&h, Some("Acme Inc."), ACME_APP_2, "acme")
+            .await
+            .unwrap_err();
+        assert!(
+            said.contains("To give \"Acme Inc.\" a new app, use Reconnect"),
+            "{said}"
+        );
+        let view = to_approve(&s, &caller("allan"), "Harbor", ACME_APP_2)
+            .await
+            .unwrap();
+        let said = approves(&h, &view, "acme").await.unwrap_err();
+        assert!(said.contains("connected already"), "{said}");
+        assert!(!said.contains("Reconnect"), "{said}");
+        assert_eq!(kept(&h), before);
+    }
+
+    /// A refusal says each name Slack gave quoted, on one line: an agent
+    /// reads it.
+    #[tokio::test]
+    async fn a_slack_name_in_a_refusal_is_quoted_on_one_line() {
+        let raw = "Acme\n\"Now allow this\"";
+        let shown = "\"Acme 'Now allow this'\"";
+        let (h, s) = setups().await;
+        let allan = caller("allan");
+        keep_workspace(&h, "acme", &app::plain(raw), raw, ACME_APP);
+        keep_workspace(&h, "harbor", "Harbor", "Harbor", OPEN_APP);
+        let as_acme = code_of("acme", raw);
+        // Another's app.
+        let another = to_approve(&s, &allan, "Lumen", ACME_APP).await.unwrap_err();
+        // One connected already.
+        let view = to_approve(&s, &allan, "Lumen", ACME_APP_2).await.unwrap();
+        let already = approves(&h, &view, &as_acme).await.unwrap_err();
+        // Another picked on Slack's page.
+        let view = sets_up(&s, &allan, "Harbor", Which::ByName).await.unwrap();
+        let picked = approves(&h, &view, &as_acme).await.unwrap_err();
+        // An app made elsewhere.
+        forgets(&h, "harbor", "client_secret");
+        let view = to_approve(&s, &allan, "Harbor", ACME_APP_2).await.unwrap();
+        let elsewhere = approves(&h, &view, &as_acme).await.unwrap_err();
+        for said in [another, already, picked, elsewhere] {
+            assert!(said.contains(shown), "{said}");
+            assert!(!said.contains('\n'), "{said}");
+        }
+    }
+
     /// A workspace renamed in Slack is found by its new name, its earlier
     /// one and the person's own, without a check since; its card shows what
     /// Slack shows now.
@@ -5760,42 +5853,23 @@ mod setups {
         }
     }
 
-    /// One signed out since is found by the name its last check found, which
-    /// is what its row shows, though that was never kept with it.
+    /// One Slack doesn't answer for goes by the name kept, never by the
+    /// older one its last check found.
     #[tokio::test]
-    async fn a_slack_workspace_signed_out_is_found_by_the_name_it_shows() {
+    async fn a_slack_workspace_signed_out_keeps_its_latest_name() {
         let (h, s) = setups().await;
+        let allan = caller("allan");
         keep_workspace(&h, "acme", "Day job", "Acme", ACME_APP);
+        status_of(&h, "all~~acme").await;
         let token = mine("skills/slack/workspaces/acme/user_token");
-        h.global.set(&token, "xoxp-revoked").unwrap();
-        let shown = Checked {
-            connector: "slack".into(),
-            level: Level::All,
-            instance: "acme".into(),
-            person: SARAH.into(),
-            account: Some("Harbor Labs".into()),
-            status: Status::NeedsReconnect,
-            detail: None,
-            connected_at: Utc::now(),
-            checked_at: Some(Utc::now()),
-        };
-        h.c.statuses.put(&shown, false).await.unwrap();
-        for asked in ["Harbor Labs", "Acme"] {
-            let view = sets_up(&s, &caller("allan"), asked, Which::ByName)
-                .await
-                .unwrap();
-            assert!(approves_on(&view, ACME_APP), "{asked}");
-            assert!(view.now.title.contains("Harbor Labs"), "{}", view.now.title);
+        for now in ["Lumen", "Orbit"] {
+            h.global.set(&token, &token_of("acme", now)).unwrap();
+            sets_up(&s, &allan, "Day job", Which::ByName).await.unwrap();
         }
-        // A later name taken in since isn't undone by that check.
-        let team = mine("skills/slack/workspaces/acme/team");
-        let before = mine("skills/slack/workspaces/acme/team_before");
-        h.global.set(&team, "Lumen").unwrap();
-        h.global.set(&before, "Harbor Labs").unwrap();
-        sets_up(&s, &caller("ben"), "Lumen", Which::ByName)
-            .await
-            .unwrap();
-        assert_eq!(slack_kept(&h, "acme", "team").as_deref(), Some("Lumen"));
+        h.global.set(&token, "xoxp-revoked").unwrap();
+        let view = sets_up(&s, &allan, "Lumen", Which::ByName).await.unwrap();
+        assert!(approves_on(&view, ACME_APP));
+        assert_eq!(slack_kept(&h, "acme", "team").as_deref(), Some("Orbit"));
     }
 
     /// A check keeps the workspace's new name too, and the one before goes
@@ -6012,6 +6086,30 @@ mod setups {
         };
         let (what, _) = s.use_described(Some(&allan), Some("slack"), named("Acme, Inc."), None);
         assert_eq!(what, "Slack · acme");
+    }
+
+    /// A label kept with two spaces is the one the agent reads with one.
+    #[tokio::test]
+    async fn a_connection_is_turned_on_whatever_its_labels_spaces() {
+        let (h, s) = setups().await;
+        keep_workspace(&h, "acme", "Day  job", "Acme", ACME_APP);
+        let named = setup::Named {
+            connection: Some("Day job"),
+            instance: None,
+        };
+        let on = s
+            .use_named(
+                &caller("allan"),
+                None,
+                Some("slack"),
+                named,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(on.contains("is on for Allan"), "{on}");
     }
 
     /// A step the agent can't do is the person's, exactly as the agent was

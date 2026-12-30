@@ -2201,7 +2201,7 @@ impl Setups {
             return;
         }
         if let Err(e) = self
-            .use_it(caller, Some(id), None, None, None, write, false)
+            .use_named(caller, Some(id), None, Named::default(), None, write, false)
             .await
         {
             let note: String = e.chars().take(200).collect();
@@ -3504,27 +3504,8 @@ impl Setups {
         })
     }
 
-    /// Turns connection `which` on for `agent` (the caller where none).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn use_it(
-        &self,
-        caller: &Caller,
-        setup: Option<&str>,
-        service: Option<&str>,
-        connection: Option<&str>,
-        agent: Option<&str>,
-        write: bool,
-        default: bool,
-    ) -> Result<String, String> {
-        let named = Named {
-            connection,
-            instance: None,
-        };
-        self.use_named(caller, setup, service, named, agent, write, default)
-            .await
-    }
-
-    /// [`Self::use_it`], for a connection by its name or its instance.
+    /// Turns the setup's connection, or the one that is `named`, on for
+    /// `agent` (the caller where none).
     #[allow(clippy::too_many_arguments)]
     pub async fn use_named(
         &self,
@@ -3671,7 +3652,7 @@ impl Setups {
                 }
                 let (name, _) = self.connections.named_at(c, &level, &key, tier, person);
                 let team = self.connections.team_at(c, &level, &key, tier, person);
-                if name.is_some_and(|n| n.to_lowercase() == wanted) {
+                if name.is_some_and(|name| super::app::same_name(&name, said)) {
                     found.push(id);
                 } else if team.is_some_and(|team| super::app::same_name(&team, said)) {
                     teams.push(id);

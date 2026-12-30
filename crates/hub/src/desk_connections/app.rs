@@ -44,7 +44,7 @@ use crate::vault::{Vault, VaultOp};
 const VAULTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long Slack is waited for, for what it now calls the workspaces
-/// connected, before a setup goes by the names it knows.
+/// connected, before a setup goes by the names kept.
 const TEAMS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What Slack called a connection's workspace before it was renamed there.
@@ -876,14 +876,26 @@ impl App {
     }
 
     /// The words for a new connection's app that opened a workspace
-    /// connected already as `name`, on it or on `other_app`.
-    fn connected_already(&self, account: &str, name: &str, other_app: bool) -> String {
+    /// connected already as `name`, on it or on `other_app`. The person may
+    /// have meant that one, in Settings.
+    fn connected_already(
+        &self,
+        account: &str,
+        name: &str,
+        other_app: bool,
+        settings: bool,
+    ) -> String {
+        let (account, name) = (quoted(account), quoted(name));
         let on = match other_app {
             true => format!(" on another {} app", self.service().name),
             false => String::new(),
         };
+        let or = match settings {
+            true => format!(" To give {name} a new app, use Reconnect on that connection."),
+            false => String::new(),
+        };
         format!(
-            "That's {account}, which is connected already as '{name}'{on}. Make the app in the workspace you're adding, and sign in to that one."
+            "That's {account}, which is connected already as {name}{on}. Make the app in the workspace you're adding, and sign in to that one.{or}"
         )
     }
 
@@ -891,8 +903,9 @@ impl App {
     /// another workspace.
     fn anothers_app(&self, other: &str) -> String {
         format!(
-            "That's the {} app '{other}' signs in on. Each workspace needs an app of its own, made in that workspace.",
-            self.service().name
+            "That's the {} app {} signs in on. Each workspace needs an app of its own, made in that workspace.",
+            self.service().name,
+            quoted(other)
         )
     }
 
@@ -900,8 +913,10 @@ impl App {
     /// another workspace: an app opens the one it was made in.
     fn made_elsewhere(&self, account: &str, name: &str, team: Option<&str>) -> String {
         format!(
-            "That's {account}, but this connection is '{name}'. Make the app in the {} workspace, and sign in to that one.",
-            team.unwrap_or(name)
+            "That's {}, but this connection is {}. Make the app in the {} workspace, and sign in to that one.",
+            quoted(account),
+            quoted(name),
+            quoted(team.unwrap_or(name))
         )
     }
 
@@ -916,8 +931,10 @@ impl App {
                 "That's {account}, but this connection is '{name}'. On FreeAgent's page, sign in as {name}, then approve."
             ),
             Kind::Slack => format!(
-                "That's {account}, but this connection is '{name}'. On Slack's page, choose the {} workspace, then allow.",
-                team.unwrap_or(name)
+                "That's {}, but this connection is {}. On Slack's page, choose the {} workspace, then allow.",
+                quoted(account),
+                quoted(name),
+                quoted(team.unwrap_or(name))
             ),
         }
     }
@@ -1086,12 +1103,9 @@ impl Connections {
 
     /// Takes in what Slack now calls each workspace reached at `level`, so
     /// one renamed there is found by its new name, and its card shows that.
-    /// For one it doesn't say, in time or any more, that is the name its
-    /// last check that worked found.
+    /// One it doesn't say, in time or any more, goes by the name kept.
     pub(super) async fn refresh_teams(&self, c: &Connector, level: &Level, person: &str) {
         let Some(app) = of(c.id) else { return };
-        let checks = self.statuses.all(person).await.unwrap_or_default();
-        let checks = &checks;
         let each = self
             .reached(c, level, person)
             .into_iter()
@@ -1100,22 +1114,9 @@ impl Connections {
                 let at = key_at(tier, person, &c.at(&conn.key, c.primary_sub));
                 let token = self.vault_at(tier, &conn.level).ok()?.get(&at)?;
                 let asked = app.account(&self.services, &token);
-                let (name, id) = match tokio::time::timeout(TEAMS_WITHIN, asked).await {
-                    Ok(Ok(account)) => (account.name, account.identity),
-                    _ => {
-                        let checked = checks.iter().find(|k| {
-                            k.connector == c.id && k.level == conn.level && k.instance == conn.key
-                        })?;
-                        // Where a later one was taken in since, it is the
-                        // earlier name.
-                        let name = checked.account.clone();
-                        (
-                            name.filter(|name| called.before.as_ref() != Some(name))?,
-                            called.identity.clone()?,
-                        )
-                    }
-                };
-                self.keep_team(c, conn, tier, person, &token, &name, &id)
+                let answer = tokio::time::timeout(TEAMS_WITHIN, asked).await;
+                let Account { name, identity, .. } = answer.ok()?.ok()?;
+                self.keep_team(c, conn, tier, person, &token, &name, &identity)
                     .await;
                 Some(())
             });
@@ -1810,7 +1811,12 @@ impl Connections {
                         return self
                             .sign_in_failed(
                                 &p.flow,
-                                app.connected_already(&account.name, &kept, other_app),
+                                app.connected_already(
+                                    &account.name,
+                                    &kept,
+                                    other_app,
+                                    p.meant == Meant::Typed,
+                                ),
                             )
                             .await;
                     }
