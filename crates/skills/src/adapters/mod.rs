@@ -59,8 +59,10 @@ pub mod outbound_mail;
 #[cfg(feature = "postmark")]
 pub mod postmark;
 
-#[cfg(feature = "seedream")]
+#[cfg(any(feature = "seedance", feature = "seedream"))]
 mod model_ark;
+#[cfg(feature = "seedance")]
+pub mod seedance;
 #[cfg(feature = "seedream")]
 pub mod seedream;
 #[cfg(feature = "sendgrid")]
@@ -179,6 +181,8 @@ pub fn media_connectors() -> impl Iterator<Item = &'static media::tools::Connect
         &elevenlabs::CONNECTOR,
         #[cfg(feature = "fish_audio")]
         &fish_audio::CONNECTOR,
+        #[cfg(feature = "seedance")]
+        &seedance::CONNECTOR,
         #[cfg(feature = "seedream")]
         &seedream::CONNECTOR,
     ];
@@ -219,6 +223,8 @@ pub fn definitions() -> Vec<crate::definition::SkillDefinition> {
         email::EmailSkill::definition,
         #[cfg(feature = "postmark")]
         postmark::PostmarkSkill::definition,
+        #[cfg(feature = "seedance")]
+        seedance::definition,
         #[cfg(feature = "seedream")]
         seedream::definition,
         #[cfg(feature = "sendgrid")]

@@ -10380,6 +10380,7 @@ pub const DEFAULT_CHAT_EXPOSED_TOOLS: &[&str] = &[
     "sendgrid.*",
     "elevenlabs.*",
     "fish_audio.*",
+    "seedance.*",
     "seedream.*",
     "hubspot.*",
     "notion.*",

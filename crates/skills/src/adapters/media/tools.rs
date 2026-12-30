@@ -20,9 +20,10 @@ use workforce_agent::turn_journal::ToolCall;
 use workforce_common::settings::SecretStore;
 
 use super::account::{Access, Account, Net, Service, Trouble};
+use super::jobs::{self, Planned};
 use super::ledger::{self, Begun, Ledger};
 use super::models;
-use super::order::Order;
+use super::order::{self, Order};
 use super::stage::{self, Media, Staged};
 use crate::adapters::utils::{
     unknown_instance, wrap_fields_in_place, LiveInstances, WorkspacesTool,
@@ -35,6 +36,7 @@ use crate::definition::{
 type Accounts = Arc<LiveInstances<Account>>;
 type Handler = fn(Access, Value) -> BoxFuture<'static, Result<Value>>;
 type Plan = fn(Access, Value) -> BoxFuture<'static, Result<Order>>;
+type JobPlan = fn(Access, Value) -> BoxFuture<'static, Result<Planned>>;
 
 /// What a tool does, which says what it costs and how it is kept from being
 /// paid for twice.
@@ -42,14 +44,18 @@ type Plan = fn(Access, Value) -> BoxFuture<'static, Result<Order>>;
 pub enum Does {
     /// Reads, at no cost.
     Reads(Handler),
+    /// Reads what the hub keeps, with no account needed.
+    ReadsHere(fn(Value) -> BoxFuture<'static, Result<Value>>),
     /// Makes something the account is charged for, while the call waits: it
     /// is planned at no cost, then sent once.
     Makes(Plan),
+    /// Plans a job the account is charged for, which goes on after the call.
+    Starts(JobPlan),
 }
 
 impl Does {
     fn is_paid(self) -> bool {
-        matches!(self, Does::Makes(_))
+        matches!(self, Does::Makes(_) | Does::Starts(_))
     }
 }
 
@@ -330,9 +336,12 @@ pub async fn kept_so_far(kept: &[ArtifactId]) {
 /// `spec`'s inputs with the ones every tool of its kind has.
 fn whole_schema(service: &Service, spec: &Spec) -> Value {
     let mut schema = spec.schema.clone();
-    let mut also = json!({
-        "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
-    });
+    let mut also = match spec.does {
+        Does::ReadsHere(_) => json!({}),
+        _ => json!({
+            "workspace": { "type": "string", "description": LIVE_INSTANCE_DESCRIPTION },
+        }),
+    };
     if spec.does.is_paid() {
         also["model"] = json!({ "type": "string", "description": format!(
             "Model id for this call only, from {}.models. Omit for the account's default.",
@@ -446,8 +455,10 @@ impl MediaTool {
 
     async fn run(&self, input: Value) -> Result<Value> {
         match self.spec.does {
+            Does::ReadsHere(run) => run(input).await,
             Does::Reads(run) => run(self.account(&input)?.access()?, input).await,
             Does::Makes(plan) => self.make(plan, input).await,
+            Does::Starts(plan) => self.start(plan, input).await,
         }
     }
 
@@ -464,6 +475,22 @@ impl MediaTool {
                 summarise_argument_problems(problems)
             ),
         }
+    }
+
+    /// Starts a job that is charged for and goes on after the call, once.
+    async fn start(&self, plan: JobPlan, input: Value) -> Result<Value> {
+        self.check(&input)?;
+        let access = self.account(&input)?.access()?;
+        stage::ready()?;
+        let planned = plan(access, input.clone()).await?;
+        let account = &planned.access.account;
+        let sent = json!({
+            "region": planned.access.region(), "model": planned.model, "body": planned.body,
+        });
+        let print = order::print_of(self.spec.name, account, sent, &planned.usual);
+        let stem = stem(&input, &planned.asked);
+        let deliver = input["deliver"] != false;
+        jobs::start(planned, self.spec.name, print, stem, deliver).await
     }
 
     /// Makes something that is charged for while the call waits, once.
@@ -591,13 +618,28 @@ impl Tool for MediaTool {
 
     /// A restart ended the call after its request was written down, and so
     /// perhaps after it was sent; `checkpoint` is its end, where it had one.
-    /// Nothing is sent here.
+    /// Nothing is sent here; a job goes on without the call.
     async fn collect(
         &self,
         _input: Value,
         plan: Value,
         checkpoint: Option<String>,
     ) -> Result<ToolResult> {
+        if let Some(job) = plan["job"].as_str() {
+            let service = self.service;
+            let comes = match plan["deliver"] == false {
+                true => "It isn't shown when it is done.",
+                false => "What comes of it is told in this conversation by itself.",
+            };
+            return Ok(ToolResult::failure(
+                format!(
+                    "The hub restarted while {} was being asked for this. It is job {job}. \
+                     {comes} Don't ask for it again: {}.status says where it stands.",
+                    service.name, service.id,
+                ),
+                0,
+            ));
+        }
         let name = self.service.name;
         let account = plan["account"].as_str().unwrap_or("unknown");
         let ended = checkpoint.and_then(|mark| serde_json::from_str::<Ended>(&mark).ok());
