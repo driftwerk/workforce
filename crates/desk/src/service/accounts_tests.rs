@@ -4158,13 +4158,13 @@ async fn only_the_person_starts_a_session_on_a_login_held_for_its_model() {
         }
         assert!(d.0.state.lock().records.is_empty(), "nothing was started");
 
+        let mut events = d.events();
         let opus = d
             .create(on(work, Some("opus")), Some(agent.clone()))
             .await
             .unwrap();
         assert_eq!(opus.account.map(|a| a.id), Some(work), "another family");
-        // On a login with no hold: as before, and nothing is said of it.
-        let mut events = d.events();
+        // On a login with no hold: as before. Nothing is said of either.
         let s = d.create(on(next, None), Some(agent)).await.unwrap();
         assert_eq!(s.account.map(|a| a.id), Some(next));
         assert!(warnings(&mut events).is_empty());

@@ -589,18 +589,24 @@ impl Desk {
 
     /// `session` started on the login its starter named (its account, or the
     /// CLI's own sign-in): where that is held for one model, the person is
-    /// told what it may cost, as they are of a move by hand there.
+    /// told what it may cost, as they are of a move by hand there. Nothing
+    /// is said of one known to run a model of another family.
     pub(super) fn started_on_held(&self, session: &SessionView) {
         if session.engine != Engine::Claude {
             return;
         }
         let account = session.account.as_ref().map(|a| a.id);
+        let family = session
+            .model
+            .as_deref()
+            .and_then(model_limit::claude_family);
         let (name, hold) = {
             let st = self.0.state.lock();
-            let Some(hold) = Self::model_barred(&st, account) else {
+            let standing = Self::standing_of(&st, Self::canonical(&st, account));
+            let Some(hold) = standing.model_bar_for(family, Utc::now()) else {
                 return;
             };
-            (Self::login_called(&st, account), hold)
+            (Self::login_called(&st, account), hold.clone())
         };
         let text = format!(
             "{} started on {name}, which is {}: what runs on {} there may use extra usage, \
