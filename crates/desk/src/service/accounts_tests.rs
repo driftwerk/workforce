@@ -5582,6 +5582,44 @@ async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
     .await;
 }
 
+/// On a hub that keeps no accounts, a start naming no login runs on this
+/// computer's own sign-in, and goes by its hold as one naming it does.
+#[tokio::test]
+async fn a_start_on_a_hub_with_no_accounts_goes_by_the_sign_ins_own_hold() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        {
+            let mut st = d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds = vec![held_for_fable()];
+        }
+        let on = |model: Option<&str>| NewSession {
+            model: model.map(str::to_string),
+            ..session(dir.path(), None)
+        };
+        let boss = By::manager("desk", "Desk", "");
+        for by in [Some(boss.clone()), None] {
+            let refused = d.create(on(None), by).await.unwrap_err().to_string();
+            assert!(
+                refused.contains("is held for Fable")
+                    && refused.contains("Name a model of another family"),
+                "{refused}"
+            );
+        }
+        assert!(d.0.state.lock().records.is_empty(), "nothing was started");
+        let mut events = d.events();
+        d.create(on(Some("opus")), Some(boss)).await.unwrap();
+        assert!(warnings(&mut events).is_empty());
+        d.create(on(None), Some(By::you())).await.unwrap();
+        assert_eq!(warnings(&mut events).len(), 1);
+    })
+    .await;
+}
+
 /// A handoff naming no login while every one is held says so, and for which
 /// model: told to sign in again, the person would end the hold. Logins the
 /// provider turned away do need that.

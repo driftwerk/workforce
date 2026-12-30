@@ -621,8 +621,9 @@ impl Desk {
     }
 
     /// Refuses a start of `engine` on `model` that names its login (`named`:
-    /// an account, or the CLI's own sign-in) while that login is held for one
-    /// model, unless the person themself asks for it: what runs
+    /// an account, or the CLI's own sign-in, which is also what one naming
+    /// none runs on where this hub keeps no accounts) while that login is
+    /// held for one model, unless the person themself asks for it: what runs
     /// on that model there may be charged, and only they say yes to that. One
     /// known to run a model of another family goes ahead; one that doesn't
     /// say which it runs is refused.
@@ -634,16 +635,22 @@ impl Desk {
         model: Option<&str>,
     ) -> Result<(), DeskError> {
         let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
-        let Some(side) = named.filter(|_| engine == Engine::Claude && !theirs) else {
+        let no_accounts = self.0.opts.account_keys.is_none();
+        let side = named.or(no_accounts.then_some(None));
+        let Some(side) = side.filter(|_| engine == Engine::Claude && !theirs) else {
             return Ok(());
         };
         let st = self.0.state.lock();
         let Some((on, hold)) = Self::held_on_login(&st, side, RunsOn::starting(model)) else {
             return Ok(());
         };
+        let other = match no_accounts {
+            true => "Name a model of another family, or the person can start it",
+            false => "Name another login, or the person can choose this one",
+        };
         Err(DeskError::Conflict(format!(
             "{} {} {}. What runs on {} there may use extra usage, which is charged, so nothing \
-             was started on it. Name another login, or the person can choose this one",
+             was started on it. {other}",
             super::failover::opening(&Self::called_on(&st, &on)),
             on.is(),
             Self::held_words(&hold),
