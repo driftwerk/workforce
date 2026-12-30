@@ -171,6 +171,10 @@ struct Kept {
     /// in them was held back too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     before: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    /// When the person turned it back on, before the latest change: a
+    /// session's, whose project's mute doesn't hold it from then on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    back: Vec<DateTime<Utc>>,
 }
 
 /// Whether `t` is from `from` on and before `end`, when there is one.
@@ -190,6 +194,12 @@ impl Kept {
     /// Whether it held at `t`, the times before it aside.
     fn held(&self, t: DateTime<Utc>) -> bool {
         within(self.from, self.end(), t)
+    }
+
+    /// Each time the person turned it back on, oldest first.
+    fn turned_back(&self) -> impl Iterator<Item = DateTime<Utc>> + '_ {
+        let now = (!self.on).then_some(self.at);
+        self.back.iter().copied().chain(now)
     }
 
     /// When it was on at `t`, now or before: since when.
@@ -254,13 +264,12 @@ impl Mutes {
     }
 
     /// The project's mute over the session `id` in `cwd`, unless the
-    /// person set the session's own since they set the project's.
+    /// person turned the session back on since they set the project's,
+    /// whatever they set its own to after.
     fn over(&self, id: Uuid, cwd: &str) -> Option<&Kept> {
-        self.project_of(cwd).filter(|p| {
-            self.sessions
-                .get(&id)
-                .is_none_or(|own| own.on || own.at < p.at)
-        })
+        let back = self.sessions.get(&id).and_then(|k| k.turned_back().last());
+        self.project_of(cwd)
+            .filter(|p| back.is_none_or(|back| back < p.at))
     }
 
     /// Whether the session `id` in `cwd` is muted at `now`, by the mute
@@ -291,12 +300,14 @@ impl Mutes {
     /// unless it was turned back on out of that by then.
     pub fn hushed(&self, id: Uuid, cwd: &str, t: DateTime<Utc>) -> bool {
         let own = self.sessions.get(&id);
-        let back = own.filter(|k| !k.on).map(|k| k.at);
+        let back_since = |from: DateTime<Utc>| {
+            own.is_some_and(|k| k.turned_back().any(|back| from <= back && back <= t))
+        };
         own.is_some_and(|k| k.on_since(t).is_some())
             || self
                 .project_of(cwd)
                 .and_then(|p| p.on_since(t))
-                .is_some_and(|from| !back.is_some_and(|back| from <= back && back <= t))
+                .is_some_and(|from| !back_since(from))
     }
 
     /// Everything muted at `now`, each session named by `name`; one it
@@ -347,6 +358,11 @@ impl Mutes {
             .map(|k| k.from)
             .min();
         let mut next = kept(own, held, how, now, tz)?;
+        next.back = own.map(|k| k.turned_back().collect()).unwrap_or_default();
+        // The latest stays however old, and the one that held a week ago.
+        while next.back.len() > 1 && now - next.back[1] > REMEMBERED {
+            next.back.remove(0);
+        }
         // Off already: it was turned back on when it first was, not now.
         if let Some(own) = own.filter(|k| how == MuteFor::Off && held.is_none() && !k.on) {
             next = own.clone();
@@ -399,6 +415,7 @@ fn kept(
         at: now,
         until: how.until(now, tz)?,
         before,
+        back: Vec::new(),
     })
 }
 
@@ -631,6 +648,34 @@ mod tests {
             assert_eq!(hushed_at(&m, id, minutes), was, "{minutes} minutes in");
         }
         assert!(hushed_at(&m, other, 12), "one never turned back on");
+    }
+
+    #[test]
+    fn an_hours_mute_in_a_muted_project_ends_for_a_session_turned_back_on() {
+        const DAY: i64 = 24 * 60;
+        let id = Uuid::new_v4();
+        let mut m = Mutes::default();
+        let muted = |m: &Mutes, minutes| {
+            let t = at(NOW) + Duration::minutes(minutes);
+            m.of(id, "/w/a", t).map(|muted| muted.by)
+        };
+        whole(&mut m, MuteFor::Always, 0);
+        own(&mut m, id, MuteFor::Off, 10);
+        own(&mut m, id, MuteFor::Hour, 30);
+        assert_eq!(muted(&m, 60), Some(MutedBy::Session));
+        assert_eq!(muted(&m, 91), None, "an hour is an hour");
+        assert!(hushed_at(&m, id, 60));
+        assert!(!hushed_at(&m, id, 91), "nor is it held back in silence");
+
+        // However long ago it was turned back on.
+        own(&mut m, id, MuteFor::Hour, 9 * DAY);
+        own(&mut m, id, MuteFor::Hour, 18 * DAY);
+        assert_eq!(muted(&m, 18 * DAY + 30), Some(MutedBy::Session));
+        assert_eq!(muted(&m, 18 * DAY + 61), None);
+        assert!(!hushed_at(&m, id, 18 * DAY + 61));
+
+        whole(&mut m, MuteFor::Always, 19 * DAY);
+        assert_eq!(muted(&m, 19 * DAY), Some(MutedBy::Project), "muted again");
     }
 
     #[test]
