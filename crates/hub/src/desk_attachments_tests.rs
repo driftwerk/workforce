@@ -671,9 +671,14 @@ async fn the_reported_conversation(
 /// before that turn has let the conversation go, is kept and answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_sent_just_as_a_reply_ends_is_kept_and_answered() {
-    // A turn's end runs this before it lets go.
+    // A turn's end runs this before it lets go. The frame that says it ended
+    // waits on this same worker, so what the worker holds is handed to the
+    // others first: the client hears of the end while the turn sleeps.
     workforce_hub_core::hub_core::live_turns::on_turn_end(Box::new(|_| {
-        std::thread::sleep(Duration::from_millis(300))
+        use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+        if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == MultiThread) {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(300)));
+        }
     }));
     let dir = tempfile::tempdir().unwrap();
     let (scout, _llm) = agent(dir.path(), "scout", "Seen.", Duration::ZERO).await;

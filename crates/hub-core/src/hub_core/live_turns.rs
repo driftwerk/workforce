@@ -531,11 +531,12 @@ impl LiveTurns {
             .await
     }
 
-    /// [`Self::begin`] for a message a person sent as a chat. A client is told
-    /// a turn has ended a moment before the turn lets the session go, so one
-    /// whose run is over is waited for, [`SETTLE_WAIT`] at most. One still
-    /// working refuses it at once, and so does whichever of several messages
-    /// waiting begins first.
+    /// [`Self::begin`] for a message a person sent as a chat. To a client a
+    /// turn has ended once its answer is out, or it is told so, and the turn
+    /// lets the session go only after that: such a turn is waited for,
+    /// [`SETTLE_WAIT`] at most. One still working on its answer refuses the
+    /// message at once, and so does whichever of several messages waiting
+    /// begins first.
     pub async fn begin_next(
         self: &Arc<Self>,
         session_id: &str,
@@ -547,7 +548,9 @@ impl LiveTurns {
             let turns = self.turns.lock();
             turns
                 .get(session_id)
-                .filter(|entry| entry.over.load(Ordering::Acquire))
+                .filter(|entry| {
+                    entry.over.load(Ordering::Acquire) || entry.answered.load(Ordering::Acquire)
+                })
                 .map(|entry| entry.settled.clone())
         };
         if let Some(settled) = ending {
@@ -1042,6 +1045,21 @@ mod tests {
         assert!(next.await.unwrap().is_ok());
     }
 
+    /// Web chat takes the answer's end for the turn's, which goes on to check
+    /// and save it.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_once_the_answer_is_out_begins_the_next_turn() {
+        let turns = LiveTurns::new("allan");
+        let (first, _inbox) = begin(&turns, "s1").await;
+        first.watch().note(&ProgressEvent::AnswerSettled);
+        let next = sent(&turns);
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        assert!(!first.is_cancelled(), "which is left to finish");
+        drop(first);
+        assert!(next.await.unwrap().is_ok());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_turn_still_working_refuses_a_message_at_once() {
         let turns = LiveTurns::new("allan");
@@ -1060,7 +1078,7 @@ mod tests {
         assert!(asked.elapsed() >= SETTLE_WAIT);
     }
 
-    /// Neither is lost: one begins, and the other is told the session is busy.
+    /// One begins, and the other is told the session is busy.
     #[tokio::test(start_paused = true)]
     async fn of_two_messages_waiting_one_begins_and_the_other_is_refused() {
         let turns = LiveTurns::new("allan");
