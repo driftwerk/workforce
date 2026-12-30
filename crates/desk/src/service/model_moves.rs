@@ -167,6 +167,7 @@ impl Desk {
         if ended {
             self.keep_standing();
             self.announce_accounts();
+            self.held_words_go();
         }
     }
 
@@ -423,6 +424,30 @@ impl Desk {
         };
         if news {
             self.fail_over_soon();
+        }
+    }
+
+    /// What a hold kept waiting for sessions that none keeps it from now goes
+    /// in, soon: as a hold ends, never only at the line's next look.
+    pub(super) fn held_words_go(&self) {
+        let kept: Vec<Uuid> = {
+            let st = self.0.state.lock();
+            st.held_waits.iter().copied().collect()
+        };
+        for id in kept {
+            self.held_words_go_to(id);
+        }
+    }
+
+    /// [`Self::held_words_go`], for session `id` alone. Told from wherever
+    /// its model is heard, which may have no runtime.
+    pub(super) fn held_words_go_to(&self, id: Uuid) {
+        let kept = self.0.state.lock().held_waits.contains(&id);
+        if kept
+            && self.held_model_refuses(id, None).is_ok()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.line_pump_later(id);
         }
     }
 

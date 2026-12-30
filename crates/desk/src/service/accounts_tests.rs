@@ -4819,6 +4819,69 @@ async fn words_wait_for_a_session_whose_model_isnt_known_on_a_held_login() {
     .await;
 }
 
+/// What waits for a hold goes in as the hold ends, or as its session is heard
+/// on another model: not at the line's next look, half a minute on.
+#[tokio::test]
+async fn what_a_hold_kept_waiting_goes_in_as_soon_as_it_ends() {
+    use crate::line::{Send, Target, Wait, When};
+    use crate::transcript::LastModel;
+    use workforce_common::model_limit::{ExtraUsage, ModelRoom, INCLUDED_WINDOW};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        for id in [a, b] {
+            d.change(id, |r, _| r.model = None);
+        }
+        assert!(d.hub_model_held(work, held_for_fable()));
+        settled(&d).await;
+        let mut sent = Vec::new();
+        for id in [a, b] {
+            let tell = Send::Tell {
+                to: Target::Session(id),
+                text: "carry on".into(),
+                when: When::Queue,
+            };
+            let boss = By::manager("desk", "Desk", "It should go on.");
+            let m = d
+                .line_send(super::line::Sender::Overseer(boss), tell)
+                .await
+                .unwrap();
+            d.line_pump(id).await;
+            assert_eq!(d.line_waits(&m).await, Some(Wait::HeldModel));
+            sent.push(m.id);
+        }
+        let gone_in = async |m: Uuid| {
+            for _ in 0..200 {
+                if !d.0.store.line_message(m).await.unwrap().unwrap().waits() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        };
+
+        d.model_heard(a, LastModel::On("opus"));
+        assert!(gone_in(sent[0]).await, "heard on another model");
+        let kept = d.0.store.line_message(sent[1]).await.unwrap().unwrap();
+        assert!(kept.waits(), "{kept:?}");
+
+        let room = [ModelRoom {
+            model: "fable",
+            window: INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        d.hub_reported(work, &room, None, chrono::Utc::now());
+        assert!(gone_in(sent[1]).await, "the hold ended");
+    })
+    .await;
+}
+
 /// The person's click to allow a refused tool has Desk type words that start
 /// a turn: refused on a login held for the session's model, and kept to be
 /// clicked again. With no hold, or on another model, it goes in.

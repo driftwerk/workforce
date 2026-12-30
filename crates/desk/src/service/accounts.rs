@@ -2188,6 +2188,7 @@ impl Desk {
         if tried {
             self.keep_standing();
             self.announce_accounts();
+            self.held_words_go();
         }
         self.drive_switch(id, by).await
     }
@@ -3142,6 +3143,7 @@ impl Desk {
     /// stands is forgotten, an account at its limit is switched off when the
     /// person said so, and every Desk is told.
     pub(super) async fn accounts_moved(&self) {
+        self.held_words_go();
         if self.0.opts.account_keys.is_none() {
             return;
         }

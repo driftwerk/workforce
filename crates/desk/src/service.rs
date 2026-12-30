@@ -9238,9 +9238,15 @@ impl Desk {
 
     /// The model session `id` last ran on, as its transcript just said.
     fn model_heard(&self, id: Uuid, model: transcript::LastModel) {
-        let mut st = self.0.state.lock();
-        if model != transcript::LastModel::Unsaid && st.records.contains_key(&id) {
-            st.last_models.insert(id, model);
+        let news = {
+            let mut st = self.0.state.lock();
+            model != transcript::LastModel::Unsaid
+                && st.records.contains_key(&id)
+                && st.last_models.insert(id, model) != Some(model)
+        };
+        // On another than its login is held for: what waited for that goes in.
+        if news {
+            self.held_words_go_to(id);
         }
     }
 
