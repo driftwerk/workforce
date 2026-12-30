@@ -359,7 +359,7 @@ mod tests {
             TurnFailure::Limit(LimitHit {
                 window: None,
                 resets_at: None,
-                at: None
+                at: None,
                 model: None,
             })
         );
