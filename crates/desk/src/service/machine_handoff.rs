@@ -453,15 +453,15 @@ impl Desk {
     ) -> Result<HandedOff, DeskError> {
         let folder = folder_of(ask.folder.as_deref(), "this computer")?;
         // As its start asks, with the brief for its first words.
+        let by = by.agreeing(ask.may_cost);
         let words = by.clone().in_desks_words();
         let engine = ask.engine.unwrap_or(Engine::Claude);
         self.own_read_first(Some(&words), engine, ask.account.flatten())
             .await;
         let _one = self.0.handoff.write.lock().await;
         let c = self.machine_handoff_checked(machine, id, ask).await?;
-        // Before its brief is written; only the person's own yes is one.
-        let yes = ask.may_cost && by.party.kind == crate::crew::PartyKind::You;
-        self.hands_on_to_held(Some(&by), c.target, ask.account, None, yes)?;
+        // Before its brief is written.
+        self.only_the_person_starts_on_held(Some(&by), c.target, ask.account, None)?;
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !ask.egress_confirmed {
@@ -530,7 +530,10 @@ impl Desk {
             group: group.clone(),
             review_of: None,
         };
-        let view = match self.start_handed_on(new, to, words, true, yes).await {
+        let view = match self
+            .start_session(new, Some(to), None, Some(words), true, false)
+            .await
+        {
             Ok(view) => view,
             Err(e) => {
                 if let Err(undo) = self.0.store.restore_lineage(to, None).await {

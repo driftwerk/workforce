@@ -122,7 +122,7 @@ const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
 pub struct TokenQuery {
-    token: Option<String>,
+    pub(crate) token: Option<String>,
 }
 
 /// The `code` of a 409 that only a move may get past (`DeskError::CrossesBoss`).
@@ -1050,6 +1050,10 @@ struct Start {
     /// computer, which keeps its brief for `id` ([`Desk::create_handed`]).
     #[serde(default)]
     handed: bool,
+    /// The person was warned that it may be charged, and said yes: for their
+    /// own start alone.
+    #[serde(default, rename = "mayCost")]
+    may_cost: bool,
 }
 
 /// What a start handed for a boss whose hub didn't say what it carries in
@@ -1069,6 +1073,8 @@ fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
         assigned,
         outside,
         handed,
+        // The hub's holder is asked for it, which a phone never is.
+        may_cost: _,
     } = start;
     let NewSession {
         engine: _,
@@ -1108,8 +1114,27 @@ fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
     }
 }
 
+/// What the person can do about a start refused on a phone, where they are
+/// never asked whether to go ahead all the same.
+fn or_at_desk(refused: DeskError) -> DeskError {
+    match refused {
+        DeskError::AtLimit(why) => DeskError::AtLimit(format!(
+            "{why}. To go ahead all the same, start it in Desk on your computer"
+        )),
+        refused => refused,
+    }
+}
+
 async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>) -> Response {
-    guarded!(s, h, q);
+    // The person's own start: any other names whose it is, or what it is of.
+    let own = start.boss.is_none()
+        && start.id.is_none()
+        && !start.deps
+        && start.outside.is_none()
+        && !start.handed;
+    if let Err(r) = yes_guard(&*s.auth, &h, &q, own && start.may_cost).await {
+        return r;
+    }
     if s.auth.phone().is_some() {
         if let Err(refused) = phone_may_start(&start) {
             return refused.into_response();
@@ -1138,7 +1163,14 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
                 .create_chosen_carrying(start.new, start.deps, start.outside.flatten())
                 .await
         }
-        (None, None) => s.desk.create_chosen(start.new, false).await,
+        (None, None) => s
+            .desk
+            .create_asked(start.new, false, start.may_cost)
+            .await
+            .map_err(match s.auth.phone().is_some() {
+                true => or_at_desk,
+                false => or_update,
+            }),
         (None, Some(id)) if start.handed => s.desk.create_handed(start.new, id).await,
         (None, Some(_)) => Err(DeskError::Invalid(
             "Only a plan's ticket started for its boss, or work handed on, names its session."
@@ -3228,6 +3260,24 @@ mod tests {
     use crate::service::NewTerminal;
     use crate::store::{build_pool, DeskStore};
     use crate::testing::{allow_all, options};
+
+    /// A phone isn't asked whether to go ahead, so it is told where that is
+    /// done; an app on the computer, to update.
+    #[test]
+    fn a_start_refused_on_a_held_login_says_what_to_do_where_it_was_asked() {
+        use crate::DeskError;
+        let held = || DeskError::AtLimit("Next is held. Nothing was started".into());
+        let on_phone = super::or_at_desk(held()).to_string();
+        assert!(on_phone.contains("Nothing was started. "), "{on_phone}");
+        assert!(on_phone.contains("in Desk on your computer"), "{on_phone}");
+        assert!(super::or_update(held())
+            .to_string()
+            .ends_with("update Desk"));
+        // Any other refusal is as it was.
+        for said in [super::or_at_desk, super::or_update] {
+            assert!(matches!(said(DeskError::NotFound), DeskError::NotFound));
+        }
+    }
 
     /// Going around a taken worktree is Desk's word, never a caller's.
     #[test]

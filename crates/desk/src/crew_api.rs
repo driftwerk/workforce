@@ -213,7 +213,8 @@ async fn answer(
     Path((id, what)): Path<(String, Answer)>,
 ) -> Response {
     // The hub's holder needn't be an administrator (the Desk paired with
-    // them isn't): let in as the holder, they may only say yes to a charge.
+    // them isn't): let in as the holder, they may only accept a card that
+    // warns of a charge ([`crate::crew::paired_desk_accepts`]).
     // Read from the header alone, never a token in the address.
     let holder = match what {
         Answer::Accept => s.auth.authorize_holder(&h, None).await.map(drop),
@@ -245,8 +246,10 @@ async fn answer(
             }
             Err(_) => return error(StatusCode::CONFLICT, ONLY_THEIR_YES),
         },
+        // Let in as an administrator, or as the holder for this card.
         false => {
-            if let Some(r) = not_let_in {
+            let theirs = holder.is_ok() && crate::crew::paired_desk_accepts(&suggestion);
+            if let Some(r) = not_let_in.filter(|_| !theirs) {
                 return r;
             }
         }
@@ -2349,10 +2352,17 @@ mod tests {
             let (status, _) = call(&app, "POST", &to(&dropped, "dismiss")).await;
             assert_eq!(status, StatusCode::OK);
 
-            // The Desk paired with the holder is no administrator: it says
-            // yes to a charge, and answers nothing else.
-            let refused = [card("crew.nudge", "Nudge web"), card("crew.handoff", plain)];
-            for s in &refused {
+            // The Desk paired with the holder is no administrator: it accepts
+            // the cards that warn of a charge, by their tool and not by their
+            // text alone, and answers nothing else.
+            let refused = [
+                card("crew.nudge", "Nudge web"),
+                card("crew.nudge", &warned),
+                card("crew.handoff", plain),
+                card("crew.switch_login", plain),
+            ];
+            let moved = card("crew.switch_login", &warned);
+            for s in refused.iter().chain([&moved]) {
                 d.store().put_suggestion(s).await.unwrap();
             }
             let paired = crew_router(d.clone(), crate::testing::paired_desk(), hub.clone());
@@ -2362,8 +2372,10 @@ mod tests {
             }
             let (status, _) = call(&paired, "POST", &to(&charged[0], "dismiss")).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
-            let (status, _) = call(&paired, "POST", &to(&charged[0], "accept")).await;
-            assert_eq!(status, StatusCode::OK);
+            for s in charged.iter().chain([&moved]) {
+                let (status, _) = call(&paired, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::OK, "{}", s.action);
+            }
         })
         .await;
     }

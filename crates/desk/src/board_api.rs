@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api::Authorize;
+use crate::api::{or_update, yes_guard, Authorize, TokenQuery};
 use crate::crew::By;
 use crate::service::{
     AssignTo, BoardPatch, Desk, DeskError, Move, NewBoard, NewTicket, TicketPatch, TicketQuery,
@@ -24,11 +24,6 @@ struct Api {
 }
 
 type S = State<Arc<Api>>;
-
-#[derive(Deserialize)]
-struct TokenQuery {
-    token: Option<String>,
-}
 
 type Q = Query<TokenQuery>;
 
@@ -162,9 +157,14 @@ async fn remove_need(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AssignBody {
     /// Whom to; `null` takes it off whoever has it.
     to: Option<AssignTo>,
+    /// The person was warned that the session it starts may be charged, and
+    /// said yes.
+    #[serde(default)]
+    may_cost: bool,
 }
 
 async fn assign(
@@ -174,8 +174,13 @@ async fn assign(
     Path(id): Path<Uuid>,
     Json(b): Json<AssignBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    reply(s.desk.assign_ticket(id, b.to, &By::you()).await)
+    let said_yes = b.may_cost && matches!(b.to, Some(AssignTo::NewSession(_)));
+    if let Err(r) = yes_guard(&*s.auth, &h, &q, said_yes).await {
+        return r;
+    }
+    let by = By::you().agreeing(said_yes);
+    let given = s.desk.assign_ticket(id, b.to, &by).await;
+    reply(given.map_err(or_update))
 }
 
 #[derive(Deserialize)]

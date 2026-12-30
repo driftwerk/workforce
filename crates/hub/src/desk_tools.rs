@@ -172,6 +172,7 @@ fn caller(id: &str) -> Option<By> {
         preference: None,
         outside: None,
         desks_words: false,
+        may_cost: false,
     })
 }
 

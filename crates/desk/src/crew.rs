@@ -405,6 +405,8 @@ pub struct By {
     /// What it tells a session is in Desk's own words, a board's or a plan's
     /// ticket or a handoff, whoever acts.
     pub desks_words: bool,
+    /// Its yes to what this may cost, once warned ([`By::agrees`]).
+    pub may_cost: bool,
 }
 
 /// The `why` of a [`Kind::LoginMoved`] that says a session's move wasn't
@@ -428,6 +430,7 @@ impl By {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         }
     }
 
@@ -440,6 +443,7 @@ impl By {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         }
     }
 
@@ -452,6 +456,7 @@ impl By {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         }
     }
 
@@ -461,6 +466,17 @@ impl By {
             desks_words: true,
             ..self
         }
+    }
+
+    /// The same, with whether the person said yes to what it may cost.
+    pub fn agreeing(self, may_cost: bool) -> Self {
+        Self { may_cost, ..self }
+    }
+
+    /// Whether the person said yes to what it may cost: nobody else's yes is
+    /// one. A route takes it from the hub's holder alone.
+    pub fn agrees(&self) -> bool {
+        self.may_cost && self.party.kind == PartyKind::You
     }
 
     /// The same, said or done in the boss's turn `turn`.
@@ -737,7 +753,17 @@ pub fn holder_only(suggestion: &Suggestion) -> bool {
 
 /// The tools whose cards say so where what they start may run on a held
 /// login.
-pub const STARTS_TOOLS: [&str; 1] = ["crew.handoff"];
+pub const STARTS_TOOLS: [&str; 3] = ["crew.handoff", "crew.start_session", "crew.assign_ticket"];
+
+/// Whether the hub's holder may accept `suggestion` through the Desk paired
+/// with them, which is no administrator: a card that warns of a charge, and
+/// starts work or moves a session to another login. No other card is let in
+/// for what its text says.
+pub fn paired_desk_accepts(suggestion: &Suggestion) -> bool {
+    may_charge(suggestion)
+        || (suggestion.action["tool"].as_str() == Some("crew.switch_login")
+            && suggestion.text.contains(crate::Desk::MAY_CHARGE))
+}
 
 /// Whether accepting `suggestion` says yes to a charge its card warns of:
 /// work started on a held login. Only the hub's holder says that yes; anyone
@@ -946,6 +972,10 @@ pub enum MachineRefused {
     /// ([`crate::worktree::TAKEN`]), by the session there it names, if any:
     /// nothing was done, and no retry changes it.
     WorktreeTaken(String, Option<uuid::Uuid>),
+    /// It refused a start on a login held for the model it may run on
+    /// ([`crate::api::AT_LIMIT`]), where nobody is asked: nothing was done,
+    /// and no retry changes it while that login is held.
+    AtLimit(String),
     /// It may have had it, but no answer came: what it did isn't known.
     Unknown(String),
 }
@@ -957,6 +987,7 @@ impl std::fmt::Display for MachineRefused {
             | Self::Refused(w)
             | Self::NotHeld(w)
             | Self::WorktreeTaken(w, _)
+            | Self::AtLimit(w)
             | Self::Unknown(w) => f.write_str(w),
         }
     }

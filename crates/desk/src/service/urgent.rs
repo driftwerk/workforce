@@ -742,6 +742,7 @@ impl Desk {
                 preference: None,
                 outside: None,
                 desks_words: false,
+                may_cost: false,
             };
             let (engine, dialog, mark) = {
                 let st = self.0.state.lock();

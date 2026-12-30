@@ -98,7 +98,7 @@ impl Desk {
     /// What the person is told before a session of `engine` starts on `model`
     /// on the login `named` ([`Self::sure_login`]): that it is held for that
     /// model, or may be.
-    pub(super) fn start_may_charge(
+    pub fn start_may_charge(
         &self,
         engine: Engine,
         named: Option<Option<Uuid>>,

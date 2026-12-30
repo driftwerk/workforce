@@ -4093,11 +4093,13 @@ async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named
                 "{refused}"
             );
 
+            // The person is warned, and starts it on their yes.
+            let mine = || session(dir.path(), Some(Some(work)));
+            let refused = d.create(mine(), Some(By::you())).await.unwrap_err();
+            assert!(matches!(refused, DeskError::AtLimit(_)), "{refused:?}");
             let mut events = d.events();
-            let s = d
-                .create(session(dir.path(), Some(Some(work))), Some(By::you()))
-                .await
-                .unwrap();
+            let agreed = By::you().agreeing(true);
+            let s = d.create(mine(), Some(agreed)).await.unwrap();
             assert_eq!(s.account.map(|a| a.id), Some(work));
             let said = warnings(&mut events);
             assert_eq!(said.len(), 1, "{said:?}");
@@ -5297,9 +5299,26 @@ async fn only_the_person_starts_a_session_on_a_login_held_for_its_model() {
         let s = d.create(on(next, None), Some(agent)).await.unwrap();
         assert_eq!(s.account.map(|a| a.id), Some(next));
         assert!(warnings(&mut events).is_empty());
-        // The person's own goes ahead, on the held model too.
+        // The person's own waits for their yes, and nobody else's is one.
+        let had = d.0.state.lock().records.len();
+        let boss = By::manager("desk", "Desk", "").agreeing(true);
+        let refused = d.create(on(work, None), Some(boss)).await.unwrap_err();
+        assert!(matches!(refused, DeskError::Conflict(_)), "{refused:?}");
+        for model in [None, Some("fable")] {
+            let refused = d.create(on(work, model), Some(By::you())).await;
+            let Err(DeskError::AtLimit(why)) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert!(
+                why.starts_with("Work is held for Fable until ")
+                    && why.contains("Nothing was started. Choose another login or engine"),
+                "{why}"
+            );
+        }
+        assert_eq!(d.0.state.lock().records.len(), had, "nothing was started");
+        let agreed = By::you().agreeing(true);
         let s = d
-            .create(on(work, Some("fable")), Some(By::you()))
+            .create(on(work, Some("fable")), Some(agreed))
             .await
             .unwrap();
         assert_eq!(s.account.map(|a| a.id), Some(work));
@@ -5416,15 +5435,15 @@ async fn a_handoff_whose_login_is_held_since_its_preview_waits_for_the_persons_y
         // Held only once the handoff was checked: its start asks again.
         let new = || session(dir.path(), Some(Some(next)));
         let words = || By::you().in_desks_words();
-        let late = d
-            .start_handed_on(new(), Uuid::new_v4(), words(), false, false)
-            .await
-            .unwrap_err();
+        let start = async |by: By| {
+            let id = Some(Uuid::new_v4());
+            d.start_session(new(), id, None, Some(by), false, false)
+                .await
+                .unwrap_err()
+        };
+        let late = start(words()).await;
         assert!(matches!(late, DeskError::AtLimit(_)), "{late:?}");
-        let late = d
-            .start_handed_on(new(), Uuid::new_v4(), boss, false, true)
-            .await
-            .unwrap_err();
+        let late = start(boss.agreeing(true)).await;
         assert!(matches!(late, DeskError::Conflict(_)), "{late:?}");
         assert_eq!(d.0.state.lock().records.len(), 2, "nothing was started");
 
@@ -5522,6 +5541,142 @@ async fn work_handed_here_starts_nothing_while_this_computers_sign_in_is_held() 
         }
         let (code, said) = api(&app, "POST", uri, Some(handed(None))).await;
         assert_eq!(code, 200, "{said}");
+    })
+    .await;
+}
+
+/// What the person starts by hand on a held login waits for their yes, which
+/// only their own Desk gives; on one that isn't held it starts as before.
+#[tokio::test]
+async fn a_start_by_hand_on_a_held_login_waits_for_the_yes_of_the_persons_own_desk() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", OTHER, false).await;
+        assert!(d.hub_model_held(next, held_for_fable()));
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let uri = "/api/desk/sessions";
+        let new = |account: Uuid, yes: bool| {
+            serde_json::json!({
+                "engine": "claude", "name": "web", "cwd": dir.path(), "goal": "Fix it",
+                "account": account, "mayCost": yes,
+            })
+        };
+        let count = || d.0.state.lock().records.len();
+
+        // An app that sends nothing of a yes is told what to do instead.
+        let mut silent = new(next, false);
+        silent.as_object_mut().unwrap().remove("mayCost");
+        for ask in [silent, new(next, false)] {
+            let (code, said) = api(&app, "POST", uri, Some(ask)).await;
+            assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+            let why = said["error"].as_str().unwrap();
+            for part in [Desk::MAY_CHARGE, "Nothing was started.", "update Desk"] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+        }
+        let (code, said) = api(&app, "POST", uri, Some(new(next, true))).await;
+        assert_eq!(code, 401, "{said}");
+        let (code, said) = api(&person, "POST", uri, Some(new(next, false))).await;
+        assert_eq!(code, 403, "{said}");
+        // The yes lets in the person's own start alone: not what a plan's
+        // ticket, or work handed on, carries.
+        let mut carried = new(next, true);
+        carried["deps"] = true.into();
+        let (code, said) = api(&person, "POST", uri, Some(carried.clone())).await;
+        assert_eq!(code, 403, "{said}");
+        let (code, said) = api(&app, "POST", uri, Some(carried)).await;
+        assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+        assert_eq!(count(), 0, "nothing was started");
+
+        let (code, said) = api(&person, "POST", uri, Some(new(next, true))).await;
+        assert_eq!(code, 200, "{said}");
+        // Not held: nobody is asked.
+        let (code, said) = api(&app, "POST", uri, Some(new(work, false))).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(count(), 2);
+    })
+    .await;
+}
+
+/// A ticket the person gives to a new session on a held login stays where it
+/// is, with no one, until they say yes.
+#[tokio::test]
+async fn a_ticket_given_to_a_new_session_on_a_held_login_waits_for_the_persons_yes() {
+    use crate::board::TicketState;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
+        o.account_keys = None;
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let board = d
+            .create_board(crate::NewBoard {
+                name: "Web".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let ticket = async |title: &str| {
+            let new = crate::NewTicket {
+                board: board.id,
+                title: title.into(),
+                body: String::new(),
+                state: Some(TicketState::Todo),
+                needs: vec![],
+            };
+            d.create_ticket(new, &By::you()).await.unwrap().ticket.id
+        };
+        let app = crate::api::sessions_router(d.clone(), crate::testing::hub_token_alone());
+        let person = crate::api::sessions_router(d.clone(), crate::testing::paired_desk());
+        let to_new = |yes: bool| {
+            serde_json::json!({
+                "to": { "newSession": { "path": dir.path(), "engine": "claude" } },
+                "mayCost": yes,
+            })
+        };
+        let give = |id: Uuid| format!("/api/desk/tickets/{id}/assign");
+
+        // Not held: nobody is asked.
+        let free = ticket("Before the hold").await;
+        let (code, said) = api(&app, "POST", &give(free), Some(to_new(false))).await;
+        assert_eq!(code, 200, "{said}");
+        assert_eq!(d.0.state.lock().records.len(), 1);
+
+        d.hold_own_sign_in(held_for_fable());
+        let id = ticket("Under the hold").await;
+        let (code, said) = api(&app, "POST", &give(id), Some(to_new(false))).await;
+        assert_eq!((code, &said["code"]), (409, &"at_limit".into()), "{said}");
+        let why = said["error"].as_str().unwrap();
+        for part in [Desk::MAY_CHARGE, "Nothing was started.", "update Desk"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let (code, said) = api(&app, "POST", &give(id), Some(to_new(true))).await;
+        assert_eq!(code, 401, "{said}");
+        let (code, said) = api(&person, "POST", &give(id), Some(to_new(false))).await;
+        assert_eq!(code, 403, "{said}");
+        // A yes that goes with no new session lets nobody in.
+        let off = serde_json::json!({ "to": null, "mayCost": true });
+        let (code, said) = api(&person, "POST", &give(id), Some(off)).await;
+        assert_eq!(code, 403, "{said}");
+        let kept = d.ticket(id).await.unwrap().ticket;
+        assert_eq!(kept.state, TicketState::Todo);
+        assert!(kept.assignee.is_none());
+        assert_eq!(d.0.state.lock().records.len(), 1, "nothing was started");
+
+        let (code, said) = api(&person, "POST", &give(id), Some(to_new(true))).await;
+        assert_eq!(code, 200, "{said}");
+        let given = d.ticket(id).await.unwrap().ticket;
+        assert_eq!(given.state, TicketState::Doing);
+        assert!(given.assignee.is_some());
+        assert_eq!(d.0.state.lock().records.len(), 2);
     })
     .await;
 }
@@ -5829,10 +5984,12 @@ async fn a_sign_in_elsewhere_leaves_the_hold_of_the_one_a_session_started_on() {
     .await;
 }
 
-/// A session on this computer's own sign-in as it is now, on Fable.
+/// A session on this computer's own sign-in as it is now, on Fable, whether
+/// or not that is held.
 async fn own_on_fable(d: &Desk, dir: &Path) -> Uuid {
     let new = session(dir, Some(None));
-    let id = d.create(new, Some(By::you())).await.unwrap().id;
+    let agreed = By::you().agreeing(true);
+    let id = d.create(new, Some(agreed)).await.unwrap().id;
     started(dir, id, 0).await;
     d.change(id, |r, _| {
         r.state = SessionState::Idle;
@@ -6734,7 +6891,13 @@ async fn a_start_on_a_hub_with_no_accounts_goes_by_the_sign_ins_own_hold() {
         let mut events = d.events();
         d.create(on(Some("opus")), Some(boss)).await.unwrap();
         assert!(warnings(&mut events).is_empty());
-        d.create(on(None), Some(By::you())).await.unwrap();
+        let refused = d.create(on(None), Some(By::you())).await.unwrap_err();
+        assert!(
+            matches!(&refused, DeskError::AtLimit(why) if why.contains("Choose another engine, or")),
+            "{refused:?}"
+        );
+        let agreed = By::you().agreeing(true);
+        d.create(on(None), Some(agreed)).await.unwrap();
         assert_eq!(warnings(&mut events).len(), 1);
     })
     .await;

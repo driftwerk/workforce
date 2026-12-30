@@ -623,10 +623,12 @@ impl Desk {
     /// Refuses a start of `engine` on `model` that names its login (`named`:
     /// an account, or the CLI's own sign-in, which is also what one naming
     /// none runs on where this hub keeps no accounts) while that login is
-    /// held for one model, unless the person themself asks for it: what runs
-    /// on that model there may be charged, and only they say yes to that. One
-    /// known to run a model of another family goes ahead; one that doesn't
-    /// say which it runs is refused.
+    /// held for one model: what runs on that model there may be charged. The
+    /// person is warned, and it goes ahead once they say yes to that
+    /// ([`By::agrees`]); for anyone else it doesn't. One known to run a model
+    /// of another family goes ahead; one that doesn't say which it runs is
+    /// refused. What the person is told is what else they can do: an app
+    /// that can't ask for their yes shows it.
     pub(super) fn only_the_person_starts_on_held(
         &self,
         by: Option<&By>,
@@ -634,10 +636,25 @@ impl Desk {
         named: Option<Option<Uuid>>,
         model: Option<&str>,
     ) -> Result<(), DeskError> {
-        let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
+        if by.is_some_and(By::agrees) {
+            return Ok(());
+        }
         let no_accounts = self.0.opts.account_keys.is_none();
+        if by.is_some_and(|by| by.party.kind == PartyKind::You) {
+            let Some(warning) = self.start_may_charge(engine, named, model) else {
+                return Ok(());
+            };
+            let instead = match no_accounts {
+                true => "another engine",
+                false => "another login or engine",
+            };
+            return Err(DeskError::AtLimit(format!(
+                "{warning} Nothing was started. Choose {instead}, or wait until this login is no \
+                 longer held"
+            )));
+        }
         let side = self.sure_login(named);
-        let Some(side) = side.filter(|_| engine == Engine::Claude && !theirs) else {
+        let Some(side) = side.filter(|_| engine == Engine::Claude) else {
             return Ok(());
         };
         let st = self.0.state.lock();
@@ -663,33 +680,6 @@ impl Desk {
     pub(super) fn sure_login(&self, named: Option<Option<Uuid>>) -> Option<Option<Uuid>> {
         let no_accounts = self.0.opts.account_keys.is_none();
         named.or(no_accounts.then_some(None))
-    }
-
-    /// [`Self::only_the_person_starts_on_held`], for work handed on: the
-    /// person too is warned first, and it goes ahead only once they `said_yes`
-    /// to what it may cost. Nobody else's yes counts. What is said here is
-    /// what else they can do: an app that can't ask for their yes shows it.
-    pub(super) fn hands_on_to_held(
-        &self,
-        by: Option<&By>,
-        engine: Engine,
-        named: Option<Option<Uuid>>,
-        model: Option<&str>,
-        said_yes: bool,
-    ) -> Result<(), DeskError> {
-        self.only_the_person_starts_on_held(by, engine, named, model)?;
-        let warning = self.start_may_charge(engine, named, model);
-        let Some(warning) = warning.filter(|_| !said_yes) else {
-            return Ok(());
-        };
-        let instead = match self.0.opts.account_keys.is_none() {
-            true => "another engine",
-            false => "another login or engine",
-        };
-        Err(DeskError::AtLimit(format!(
-            "{warning} Nothing was started. Choose {instead}, or wait until this login is no \
-             longer held"
-        )))
     }
 
     /// `session` started on the login its starter named (its account, or the

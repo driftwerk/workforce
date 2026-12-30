@@ -4059,6 +4059,62 @@ async fn a_machine_ticket_whose_worktree_there_is_taken_pauses_its_plan_once() {
     .await;
 }
 
+/// A machine whose login is held refuses a plan's ticket: it goes back to To
+/// do with why, its boss is told once, and its plan runs on without starting
+/// it again until someone moves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_ticket_refused_on_a_held_login_waits_in_to_do_until_it_is_moved() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let held = "Its login is held for Fable. Nothing was started";
+        let (poller, starts) = refusing_devbox(
+            &crew,
+            json!({ "error": held, "code": workforce_desk::api::AT_LIMIT }),
+        );
+        let (id, key) = approved_on_devbox(&overseer, &d).await;
+        let told = format!("devbox didn't start {key}: {held}");
+        eventually("the boss told", async || {
+            (said(&llm, &told).await >= 1).then_some(())
+        })
+        .await;
+        let refused = async |times: usize| {
+            // Longer than the waits after a few starts that failed.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(starts.lock().len(), times, "not tried again by itself");
+            let p = d.plan(id).await.unwrap();
+            assert_eq!(p.summary.plan.paused, None, "its plan runs on");
+            let t = &p.tickets[0].ticket.ticket;
+            assert_eq!(t.state, TicketState::Todo);
+            assert!(t.assignee.is_none());
+            let runs = d.store().plan_runs(id).await.unwrap();
+            let why = runs[0].1.held_back.clone().unwrap_or_default();
+            assert!(why.contains(held), "{why}");
+            t.id
+        };
+        let ticket = refused(1).await;
+        assert_eq!(said(&llm, &told).await, 1);
+
+        // Moved off To do and back, it is started once more.
+        for state in [TicketState::Backlog, TicketState::Todo] {
+            let mv = workforce_desk::Move {
+                state,
+                before: None,
+                after: None,
+            };
+            d.move_ticket(ticket, mv, &By::you()).await.unwrap();
+        }
+        eventually("tried once more", async || {
+            (starts.lock().len() == 2).then_some(())
+        })
+        .await;
+        refused(2).await;
+        poller.abort();
+    })
+    .await;
+}
+
 /// At Act fully a ticket whose worktree on its machine is held by
 /// something else doesn't pause its plan: it is tried again later like any
 /// start that failed, and only the fifth refusal pauses it.

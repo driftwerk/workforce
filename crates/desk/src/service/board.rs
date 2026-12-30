@@ -2004,6 +2004,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         let why = format!("pull request #{} {}", pr.number, pr.state.as_str());
         match board::follows_pr(t.state, pr.state) {
@@ -2224,6 +2225,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         let say = |e: DeskError| match e {
             DeskError::NotFound => "That ticket is gone.".to_string(),

@@ -880,18 +880,18 @@ impl Desk {
         let _one = self.0.handoff.write.lock().await;
         let mut c = self.handoff_checked(id, ask).await?;
         // Only the person's own yes to a charge is one.
-        c.ask.may_cost &= by.party.kind == crate::crew::PartyKind::You;
+        let by = by.agreeing(c.ask.may_cost);
+        c.ask.may_cost = by.agrees();
         // Before its brief is written or a worktree made for it.
         if let Some(s) = &c.back {
             self.hear_model(s.id, None).await;
             self.may_hand_back(s, c.ask.may_cost)?;
         } else {
-            self.hands_on_to_held(
+            self.only_the_person_starts_on_held(
                 Some(&by),
                 c.target,
                 c.ask.account,
                 c.model_kept(),
-                c.ask.may_cost,
             )?;
         }
         let group = c.facts.source_group.clone();
@@ -1036,12 +1036,13 @@ impl Desk {
             review_of: None,
         };
         let started = self
-            .start_handed_on(
+            .start_session(
                 new,
-                id,
-                by.clone().in_desks_words(),
+                Some(id),
+                None,
+                Some(by.clone().in_desks_words()),
                 r.folder_chosen,
-                c.ask.may_cost,
+                false,
             )
             .await;
         match started {

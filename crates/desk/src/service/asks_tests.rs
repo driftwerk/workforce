@@ -954,6 +954,7 @@ async fn only_its_own_boss_clears_a_prompt_its_terminal_shows() {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         d.interrupt(s.id, Some(agent.clone()))
             .expect_err("an agent clears nothing");

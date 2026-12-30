@@ -47,6 +47,7 @@ fn agent() -> By {
         preference: None,
         outside: None,
         desks_words: false,
+        may_cost: false,
     }
 }
 
@@ -437,6 +438,7 @@ async fn no_one_but_the_person_resumes_or_restarts_a_held_session() {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         assert!(matches!(
             d.restart(id, None, crew.clone()).await,

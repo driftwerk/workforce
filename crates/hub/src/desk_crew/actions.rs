@@ -1680,9 +1680,63 @@ impl CrewHub {
                 engine,
                 account,
             } => self.desk.handoff_may_charge(*session, *engine, *account),
+            // On the engine and model filled in by [`Self::as_it_starts`].
+            Action::StartSession {
+                engine: Some(engine),
+                model,
+                ..
+            }
+            | Action::AssignTicket {
+                to:
+                    Handout::NewSession {
+                        engine: Some(engine),
+                        model,
+                        ..
+                    },
+                ..
+            } => {
+                let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+                self.desk.start_may_charge(*engine, None, model)
+            }
             Action::SwitchLogin { session, login } => self.desk.switch_may_charge(*session, *login),
             _ => None,
         }
+    }
+
+    /// `action` with the engine and model the session it starts runs on
+    /// filled in, for the boss `by` acts for: what [`Self::charge_warning`]
+    /// goes by. As it is where it starts none, or can't.
+    pub(super) async fn as_it_starts(&self, action: &Action, by: &By) -> Action {
+        let mut starts = action.clone();
+        if !matches!(
+            &starts,
+            Action::StartSession { .. }
+                | Action::AssignTicket {
+                    to: Handout::NewSession { .. },
+                    ..
+                }
+        ) {
+            return starts;
+        }
+        // A plan's ticket runs as its plan says.
+        if self.resolve_ticket(&mut starts, None, None).await.is_err() {
+            return action.clone();
+        }
+        let Some((_, o)) = self.boss_for(by).await else {
+            return starts;
+        };
+        if let Action::StartSession { engine, model, .. }
+        | Action::AssignTicket {
+            to: Handout::NewSession { engine, model, .. },
+            ..
+        } = &mut starts
+        {
+            if let Ok((runs, on)) = self.runs_on(*engine, model.as_deref(), &o) {
+                *engine = Some(runs);
+                *model = Some(on.unwrap_or_default());
+            }
+        }
+        starts
     }
 
     /// Refuses the person's yes to a card that `said` nothing of a charge
@@ -1708,6 +1762,11 @@ impl CrewHub {
             self.charge_warning(action)
                 .map(|said| format!(" {said}"))
                 .unwrap_or_default()
+        };
+        // The same, after words that end no sentence.
+        let then_warned = || match self.charge_warning(action) {
+            Some(said) => format!(". {said}"),
+            None => String::new(),
         };
         match action {
             Action::Nudge {
@@ -1772,7 +1831,11 @@ impl CrewHub {
                 None => format!("Restart {}", self.session_name(*session)),
             },
             Action::StartSession { folder, goal, .. } => {
-                format!("Start a session in {folder} to {}", crew::clip(goal, 200))
+                format!(
+                    "Start a session in {folder} to {}{}",
+                    crew::clip(goal, 200),
+                    then_warned()
+                )
             }
             Action::Assign { agent, task } => {
                 format!(
@@ -1785,7 +1848,7 @@ impl CrewHub {
                 Handout::Session(s) => format!("Give {ticket} to {}", self.session_name(*s)),
                 Handout::Agent(a) => format!("Give {ticket} to {}", self.agent_name(a)),
                 Handout::NewSession { folder, .. } => {
-                    format!("Start a session in {folder} for {ticket}")
+                    format!("Start a session in {folder} for {ticket}{}", then_warned())
                 }
             },
             Action::MoveTicket { ticket, state, .. } => {
@@ -2771,7 +2834,7 @@ impl CrewHub {
                     egress_confirmed: true,
                     // Held only since the card was made: refused, as they
                     // weren't told.
-                    may_cost: order.may_cost,
+                    may_cost: by.agrees(),
                     ..Default::default()
                 };
                 let done = apart(|| d.handoff(*session, &ask, by))
@@ -3813,7 +3876,7 @@ impl CrewHub {
         let suggestion = crew::Suggestion {
             id: crew::new_id(),
             at: crew::now(),
-            text: self.describe(action),
+            text: self.describe(&self.as_it_starts(action, by).await),
             action: kept,
             state: crew::SuggestionState::Open,
             subject: self.subject_of(action),

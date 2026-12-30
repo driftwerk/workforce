@@ -902,6 +902,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         let mut said = Vec::new();
         for effect in crate::scope::move_effects(from, to, &ids, charged, &bossed) {

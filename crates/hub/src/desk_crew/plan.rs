@@ -3108,6 +3108,13 @@ impl CrewHub {
         scope: i32,
         e: workforce_desk::DeskError,
     ) {
+        // Held back in To do, so nothing tries it again: no failure to count.
+        if let workforce_desk::DeskError::AtLimit(why) = &e {
+            self.plan_failed.lock().remove(&t.id);
+            self.keep_plan_failed().await;
+            self.tell_refused_on_held(p.id, &t.name(), why);
+            return;
+        }
         let again = self.desk.acts_fully(&p.boss)
             || !matches!(e, workforce_desk::DeskError::WorktreeTaken { .. });
         let why = plain(e);
@@ -3150,6 +3157,20 @@ impl CrewHub {
             self.plan_failed.lock().remove(&ticket);
         }
         self.keep_plan_failed().await;
+    }
+
+    /// Tells the boss of plan `plan` that its ticket `key` was refused on a
+    /// held login, as `why` says, and how it starts again.
+    fn tell_refused_on_held(&self, plan: Uuid, key: &str, why: &str) {
+        tracing::info!(%plan, key, why, "a plan's ticket was refused on a held login: it waits in To do");
+        self.plan_failures.lock().push((
+            plan,
+            format!(
+                "{why}. {key} is back in To do, and its plan won't start it \
+                 again by itself: once that login is no longer held, move it to Backlog and back \
+                 to To do with crew.move_ticket and its plan starts it, or tell the person."
+            ),
+        ));
     }
 
     /// What failed to start before a restart, as [`Self::keep_plan_failed`]
@@ -3406,8 +3427,16 @@ impl CrewHub {
         };
         let party = Party::manager(service.agent_id.as_str(), &name_of(&service));
         let by = By::manager(&party.id, &party.name, why);
+        let ticket = s.ticket;
         if let Err(e) = self.desk.plan_restart_start(s, Some(&party), &by).await {
-            tracing::info!(ticket = %s.ticket, error = %e, "a start cut off wasn't finished");
+            tracing::info!(%ticket, error = %e, "a start cut off wasn't finished");
+            if let (workforce_desk::DeskError::AtLimit(why), Some(p)) = (&e, &plan) {
+                let key = match self.desk.ticket(ticket).await {
+                    Ok(t) => t.key.unwrap_or_else(|| ticket.to_string()),
+                    Err(_) => ticket.to_string(),
+                };
+                self.tell_refused_on_held(p.id, &key, why);
+            }
         }
     }
 
