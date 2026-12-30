@@ -11,7 +11,7 @@ use eyre::{bail, Result};
 use futures::FutureExt;
 use reqwest::header::HeaderMap;
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
@@ -300,8 +300,11 @@ async fn send(order: Order, input: Value) -> Result<Value> {
     Ok(out)
 }
 
-fn cost(headers: &HeaderMap) -> Option<&str> {
-    headers.get("character-cost")?.to_str().ok()
+/// The credits a request took. Only a number is taken for them, as whatever
+/// else the header held would reach the agent as this connector's word.
+fn cost(headers: &HeaderMap) -> Option<Number> {
+    let said = headers.get("character-cost")?.to_str().ok()?;
+    said.trim().parse().ok()
 }
 
 // The usual values below are the `default`s of ElevenLabs' published API

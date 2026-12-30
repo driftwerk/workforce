@@ -67,11 +67,15 @@ async fn list(access: &Access) -> Result<Read> {
             // The list names them `fish-audio/s3-pro`, a request `s3-pro`.
             let id = m["id"].as_str()?;
             let id = id.strip_prefix("fish-audio/").unwrap_or(id);
+            let about = m["description"].as_str();
             Some(Model {
                 id: id.to_string(),
                 name: m["name"].as_str().unwrap_or(id).to_string(),
-                about: m["description"].as_str().map(str::to_string),
-                note: None,
+                about: about.map(str::to_string),
+                // Its list says so only there, in its first word.
+                note: about
+                    .is_some_and(|words| words.trim_start().starts_with("Deprecated"))
+                    .then_some("Deprecated by Fish Audio"),
                 makes: vec!["speech".to_string()],
             })
         })
