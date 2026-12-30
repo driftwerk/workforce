@@ -25,8 +25,8 @@ use crate::runs_on::RunsOn;
 pub(super) const HELD_TOLD: &str = "accounts.heldModelsTold";
 
 /// The sessions the person was told of, by login, model and reset, then by
-/// what they were told: that they may move them ("offer"), or that no login
-/// has room ("none").
+/// what they were told: that they may move them ("offer"), that no login
+/// has room ("none"), or that a message waits for them ("waits").
 pub(super) type HeldTold = BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>;
 
 /// The sessions that run on a model their login is held for.
@@ -34,6 +34,8 @@ struct Stuck {
     /// Known to run on it. Else what waits for them does because that isn't
     /// known.
     known: bool,
+    /// Said for a message that waits for them, not for the hold itself.
+    waits: bool,
     from: Option<Uuid>,
     hold: ModelHold,
     sessions: Vec<Uuid>,
@@ -361,6 +363,7 @@ impl Desk {
                 if sessions.iter().any(|id| st.live.contains_key(id)) {
                     stuck.push(Stuck {
                         known: true,
+                        waits: false,
                         from,
                         hold: hold.clone(),
                         sessions,
@@ -369,6 +372,11 @@ impl Desk {
             }
         }
         stuck
+    }
+
+    /// Whether words wait for session `id`, running, for a hold on its login.
+    fn held_words_wait(st: &State, id: Uuid) -> bool {
+        st.live.contains_key(&id) && st.held_waits.contains(&id) && Self::line_has_waiting(st, id)
     }
 
     /// The running sessions that words wait for on a login held for a model
@@ -380,15 +388,14 @@ impl Desk {
                 let mut sessions = Self::moving_off(st, Engine::Claude, from);
                 sessions.retain(|id| {
                     let runs = Self::runs_on(st, *id);
-                    st.live.contains_key(id)
-                        && st.held_waits.contains(id)
-                        && Self::line_has_waiting(st, *id)
+                    Self::held_words_wait(st, *id)
                         && !runs.on(&hold.model)
                         && !runs.now_on_another(&hold.model)
                 });
                 if !sessions.is_empty() {
                     stuck.push(Stuck {
                         known: false,
+                        waits: false,
                         from,
                         hold: hold.clone(),
                         sessions,
@@ -486,7 +493,8 @@ impl Desk {
 
     /// Tells the person of the sessions that stay on a login held for their
     /// model: that they may move them, and what that may cost, or that no
-    /// login has room. Of each session once for as long as the hold stands.
+    /// login has room. Of each session once for as long as the hold stands,
+    /// and once more when a first message waits for it.
     fn tell_held_models(&self) {
         let now = Utc::now();
         let own = self.sign_ins().of(Engine::Claude).on_plan();
@@ -501,31 +509,69 @@ impl Desk {
             st.held_told.retain(|key, _| stand.contains(key));
             let mut all = Self::stuck_on_models(&st, now);
             all.extend(Self::waited_on_unknown(&st, now));
-            for mut stuck in all {
+            for stuck in all {
                 let ways = Self::ways_on(&st, &stuck, own, now);
                 let kind = match ways.is_empty() {
                     true => "none",
                     false => "offer",
                 };
                 let key = Self::held_key(stuck.from, &stuck.hold);
-                let told = st.held_told.get(&key).and_then(|t| t.get(kind));
-                stuck
+                let told = |kind: &str| -> BTreeSet<Uuid> {
+                    let told = st.held_told.get(&key).and_then(|t| t.get(kind));
+                    told.cloned().unwrap_or_default()
+                };
+                let (told, told_waits) = (told(kind), told("waits"));
+                let (seen, mut fresh): (Vec<Uuid>, Vec<Uuid>) = stuck
                     .sessions
-                    .retain(|id| told.is_none_or(|told| !told.contains(id)));
+                    .iter()
+                    .copied()
+                    .partition(|id| told.contains(id));
                 // Of one that isn't running once it is, or with one that is.
-                if stuck.sessions.iter().any(|id| st.live.contains_key(id)) {
-                    st.held_told
-                        .entry(key)
-                        .or_default()
-                        .entry(kind.to_string())
-                        .or_default()
-                        .extend(stuck.sessions.iter().copied());
-                    let from = Self::login_called(&st, stuck.from);
-                    let ways: Vec<(String, ByItself)> = ways
-                        .into_iter()
-                        .map(|(to, by_itself)| (Self::login_called(&st, to), by_itself))
-                        .collect();
-                    news.push((stuck, from, ways));
+                if !fresh.iter().any(|id| st.live.contains_key(id)) {
+                    fresh.clear();
+                }
+                let waiting: Vec<Uuid> = stuck
+                    .sessions
+                    .iter()
+                    .copied()
+                    .filter(|id| Self::held_words_wait(&st, *id))
+                    .collect();
+                let first: Vec<Uuid> = waiting
+                    .iter()
+                    .copied()
+                    .filter(|id| seen.contains(id) && !told_waits.contains(id))
+                    .collect();
+                if fresh.is_empty() && first.is_empty() {
+                    continue;
+                }
+                let now_told = st.held_told.entry(key).or_default();
+                now_told
+                    .entry(kind.to_string())
+                    .or_default()
+                    .extend(fresh.iter().copied());
+                now_told
+                    .entry("waits".to_string())
+                    .or_default()
+                    .extend(waiting);
+                let from = Self::login_called(&st, stuck.from);
+                let way_out = Self::hold_way_out(&st, stuck.from, &from);
+                let ways: Vec<(String, ByItself)> = ways
+                    .into_iter()
+                    .map(|(to, by_itself)| (Self::login_called(&st, to), by_itself))
+                    .collect();
+                for (sessions, waits) in [(fresh, false), (first, true)] {
+                    if sessions.is_empty() {
+                        continue;
+                    }
+                    let stuck = Stuck {
+                        known: stuck.known,
+                        waits,
+                        from: stuck.from,
+                        hold: stuck.hold.clone(),
+                        sessions,
+                    };
+                    let text = (from.clone(), ways.clone(), way_out.clone());
+                    news.push((stuck, text));
                 }
             }
             (st.held_told != before).then(|| st.held_told.clone())
@@ -533,8 +579,8 @@ impl Desk {
         if let Some(told) = kept {
             self.keep_state(HELD_TOLD, serde_json::json!(told));
         }
-        for (stuck, from, ways) in news {
-            let text = self.held_text(&stuck, &from, &ways);
+        for (stuck, (from, ways, way_out)) in news {
+            let text = self.held_text(&stuck, &from, &ways, &way_out);
             self.note(
                 Event::new(Kind::LoginsFull, Party::desk(), None, text).detail(serde_json::json!({
                     "from": { "id": stuck.from, "name": from },
@@ -545,22 +591,53 @@ impl Desk {
         }
     }
 
+    /// How the person ends a hold on login `side`, called `name`, that is
+    /// wrong: only what they can do today.
+    fn hold_way_out(st: &State, side: Option<Uuid>, name: &str) -> String {
+        let how = match side {
+            None => {
+                "type /login in one of these sessions and sign in as the same account".to_string()
+            }
+            Some(_) if Self::own_account(st) == side => {
+                format!("type /login in one of these sessions and sign in as the account {name} is")
+            }
+            Some(_) => format!(
+                "remove {name} in Settings and add it again. Its sessions then move to another \
+                 login, where a turn may be charged as extra usage"
+            ),
+        };
+        format!("If the hold is wrong, you can end it: {how}.")
+    }
+
     /// What the person is told of `stuck` on login `from`, which may go to
-    /// `ways`.
-    fn held_text(&self, stuck: &Stuck, from: &str, ways: &[(String, ByItself)]) -> String {
+    /// `ways`, and whose hold ends by `way_out`.
+    fn held_text(
+        &self,
+        stuck: &Stuck,
+        from: &str,
+        ways: &[(String, ByItself)],
+        way_out: &str,
+    ) -> String {
         let model = family_name(&stuck.hold.model);
         let until = match stuck.hold.said {
             true => format!("until {}", when(stuck.hold.until, self.timezone())),
             false => "and no reset was said".into(),
         };
         let names = and_list(&self.labels(&stuck.sessions));
+        let waiting = match stuck.waits || !stuck.known {
+            true => ", with a message waiting",
+            false => "",
+        };
         let there = match stuck.known {
-            true => format!("On {model} there: {names}."),
+            true => format!("On {model} there{waiting}: {names}."),
             false => format!(
-                "What Desk or a boss wrote waits there, as Desk doesn't know which model they \
-                 run on: {names}."
+                "Desk doesn't know which model these run on, so it may be {model}{waiting}: \
+                 {names}."
             ),
         };
+        let held = "Messages from Desk, bosses and agents to these sessions wait until the hold \
+                    ends. Your own words still go in, but a turn there may be charged as extra \
+                    usage.";
         let stay = format!(
             "{} is at its limit for {model}, {until}. {there}",
             opening(from)
@@ -592,8 +669,9 @@ impl Desk {
             ));
         }
         format!(
-            "{stay} {} You can also pick another model in a session and type to it: once it has \
-             replied on that one, what waits for it goes in. Desk never changes the model.",
+            "{stay} {held} {} You can also pick another model in a session and type to it: once \
+             it has replied on that one, what waits for it goes in. Desk never changes the model. \
+             {way_out}",
             offers.join(" ")
         )
     }

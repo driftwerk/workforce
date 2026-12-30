@@ -4426,6 +4426,14 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
                 && said[0].contains("You can move them to Next, but a turn there may be charged"),
             "{said:?}"
         );
+        for says in [
+            "Messages from Desk, bosses and agents to these sessions wait until the hold ends.",
+            "Your own words still go in, but a turn there may be charged",
+            "remove Work in Settings and add it again",
+        ] {
+            assert!(said[0].contains(says), "{says}: {said:?}");
+        }
+        assert!(!said[0].contains("Sign in again"), "{said:?}");
         // One on that model there since is told of alone, once.
         d.change(late, |r, _| r.model = Some("fable".into()));
         settled(&d).await;
@@ -4439,6 +4447,26 @@ async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cos
             }
         }
         assert_eq!(told, [serde_json::json!([late])]);
+        // A first message that waits for one told of is said too, once.
+        for text in ["carry on", "then run the tests"] {
+            let tell = crate::line::Send::Tell {
+                to: crate::line::Target::Session(b),
+                text: text.into(),
+                when: crate::line::When::Queue,
+            };
+            let boss = By::manager("desk", "Desk", "It should go on.");
+            d.line_send(super::line::Sender::Overseer(boss), tell)
+                .await
+                .unwrap();
+            d.line_pump(b).await;
+            settled(&d).await;
+        }
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("On Fable there, with a message waiting: "),
+            "{said:?}"
+        );
         // The other login is held for it too: none is left.
         assert!(d.hub_model_held(next, held_for_fable()));
         settled(&d).await;
