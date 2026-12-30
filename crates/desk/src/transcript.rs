@@ -189,17 +189,20 @@ fn absorb(mut tail: Tail, v: &Value) -> Tail {
         Some("assistant") => {
             // Only the turn it ends on: a later reply or error clears it.
             tail.failure = crate::limit::in_transcript_line(v);
+            // A sub-agent's call may run on another model.
+            let aside = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
             match &mut tail.failure {
-                // The message names no model: the last reply's is the one
-                // the refused call ran on.
-                Some(crate::limit::TurnFailure::Limit(hit)) => {
-                    if let (None, LastModel::On(family)) = (hit.model, tail.model) {
+                Some(crate::limit::TurnFailure::Limit(hit)) => match (hit.model, tail.model) {
+                    // The refused call ran on the model its message names.
+                    (Some(named), _) if !aside => tail.model = LastModel::On(named.family()),
+                    // It names none: the last reply's is the one.
+                    (None, LastModel::On(family)) => {
                         hit.model = Some(ModelNotice::Limit(family));
                     }
-                }
+                    _ => {}
+                },
                 Some(crate::limit::TurnFailure::Failed(_)) => {}
-                // A sub-agent's reply may come from another model.
-                None if v.get("isSidechain").and_then(Value::as_bool) == Some(true) => {}
+                None if aside => {}
                 None => {
                     if let Some(family) = v
                         .pointer("/message/model")
@@ -763,6 +766,11 @@ mod tests {
         );
         assert_eq!(read(&[fable, switched]).model, LastModel::Changed);
         assert_eq!(read(&[stopped]).model, LastModel::Unsaid);
+        // Changed, and refused at once: the message says to what.
+        assert_eq!(
+            read(&[fable, switched, &named]).model,
+            LastModel::On("opus")
+        );
     }
 
     #[test]

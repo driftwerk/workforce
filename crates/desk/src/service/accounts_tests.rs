@@ -4514,8 +4514,18 @@ async fn the_persons_yes_to_a_held_model_ends_its_hold_until_it_is_refused_again
             .unwrap();
         assert_eq!(login_of(&d, b), Some(next));
         assert_eq!(held(next), 0);
+        settled(&d).await;
+        let mut events = d.events();
         stops_on_fable(&d, b).await;
         assert_eq!(held(next), 1);
+        // Its yes is spent: it is told of again, as one stopped there anew.
+        settled(&d).await;
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("Next is at its limit for Fable, until "),
+            "{said:?}"
+        );
     })
     .await;
 }
