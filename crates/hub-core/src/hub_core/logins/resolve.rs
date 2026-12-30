@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use workforce_common::model_limit::{
-    claude_model_notice, family_name, stop_reach, ClaudeReport, ModelHold, ModelNotice,
+    claude_model_notice, family_name, stop_reach, ClaudeReport, ExtraUsage, ModelHold, ModelNotice,
     CREDITS_HOLD,
 };
 use workforce_common::settings::{LoginPolicy, SecretStore};
@@ -646,7 +646,13 @@ pub fn resolve(
             Err(miss)
                 if tier == CredentialTier::SystemShared && kind == SubscriptionKind::Claude =>
             {
-                pooled(vaults, asks, &miss, payer, owner, cooldowns, now).unwrap_or(Err(miss))
+                let passed = misses
+                    .iter()
+                    .map(|(_, earlier)| earlier)
+                    .chain([&miss])
+                    .any(|m| matches!(m, Miss::Held { .. }));
+                pooled(vaults, asks, passed, &miss, payer, owner, cooldowns, now)
+                    .unwrap_or(Err(miss))
             }
             found => found,
         };
@@ -671,9 +677,16 @@ pub fn resolve(
 /// when it was refused. A refusal from before the account's last sign-in
 /// or success no longer cools it. One held for the model asked for is passed
 /// over too, whether Desk keeps that hold or this hub does.
+///
+/// Once a login was passed over for the model asked for (`passed`: one before
+/// the pool), the call leaves the login it would have run on for that model's
+/// limit, and extra usage could charge for it on the next. So one known to
+/// have extra usage off comes first; with none, the first usable serves, as
+/// it does for any other call.
 fn pooled(
     vaults: &Vaults<'_>,
     asks: Asks,
+    mut passed: bool,
     miss: &Miss,
     payer: &Payer,
     owner: &AgentOwner,
@@ -685,6 +698,7 @@ fn pooled(
     if !pool_serves(pool.as_ref(), miss, payer, owner) {
         return None;
     }
+    let mut usable: Option<Login> = None;
     let mut soonest: Option<Miss> = None;
     let mut unreadable: Option<DateTime<Utc>> = None;
     let mut refused = false;
@@ -718,6 +732,7 @@ fn pooled(
         .into_iter()
         .flatten()
         .max_by_key(|h| h.until);
+        passed |= held.is_some();
         if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
                 if let Some(to) = cooldowns.cools_to(key) {
@@ -737,6 +752,12 @@ fn pooled(
             soonest = sooner(soonest, at_limit(held, None));
             continue;
         }
+        if !passed || account.extra_usage == ExtraUsage::Off {
+            return Some(Ok(login));
+        }
+        usable.get_or_insert(login);
+    }
+    if let Some(login) = usable {
         return Some(Ok(login));
     }
     // An account passed over only for a sign-in that couldn't be read is
@@ -1085,7 +1106,7 @@ mod tests {
     use crate::hub_core::logins::test_support::{login as chatgpt_login, member_login};
     use std::collections::BTreeSet;
     use uuid::Uuid;
-    use workforce_common::model_limit::{ExtraUsage, ModelRoom, INCLUDED_WINDOW};
+    use workforce_common::model_limit::{ModelRoom, INCLUDED_WINDOW};
 
     const ALICE: &str = "6f1c1c3e-2a51-4a8e-9a57-0d6b1c9f2b11";
     const BOB: &str = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
@@ -2478,6 +2499,66 @@ mod tests {
         assert_eq!(err.cooling_until(), Some(sooner), "{err}");
         assert!(err.to_string().contains("Fable limit"), "{err}");
         assert_eq!(on(opus), "held-one");
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
+    fn past_a_held_login_one_known_to_have_extra_usage_off_comes_first() {
+        let f = Fixture::new();
+        let ids = ["extra-held", "extra-second", "extra-third"];
+        let pool = Pool::of(ids.map(|id| (id, "sk-ant-oat01-extra", None)).to_vec());
+        super::super::install_pool::set(
+            &f.global,
+            Some(Arc::clone(&pool) as Arc<dyn super::super::install_pool::InstallPool>),
+        );
+        let hold = ModelHold {
+            model: "fable".into(),
+            window: Some(INCLUDED_WINDOW.into()),
+            until: Utc::now() + chrono::Duration::days(3),
+            said: true,
+            at: Utc::now(),
+            over_at: None,
+        };
+        pool.held.lock().push(("extra-held".into(), hold.clone()));
+        let cooldowns = CooldownStore::default();
+        let on = |model: &str| {
+            let login = f
+                .resolve_asking(
+                    SubscriptionKind::Claude,
+                    Asks::of(Some(model)),
+                    &alice(),
+                    &AgentOwner::Unowned,
+                    &install_policy(),
+                    &cooldowns,
+                )
+                .unwrap();
+            token(&login).to_string()
+        };
+        use ExtraUsage::{Off, On, Unknown};
+        // A reading too old to trust reaches here as unknown: Desk says so.
+        for (second, third, fable) in [
+            (Off, Off, "extra-second"),
+            (On, Off, "extra-third"),
+            (Unknown, Off, "extra-third"),
+            (Off, Unknown, "extra-second"),
+            // None known to be off: on to the next, as for any call.
+            (On, Unknown, "extra-second"),
+            (Unknown, On, "extra-second"),
+        ] {
+            *pool.extra.lock() = [("extra-second", second), ("extra-third", third)]
+                .map(|(id, extra)| (id.to_string(), extra))
+                .into();
+            assert_eq!(on("fable"), fable, "{second:?}, {third:?}");
+            assert_eq!(on("opus"), "extra-held", "no login is passed over for it");
+        }
+        // The same past the hub's own login, held for it before the pool.
+        pool.held.lock().clear();
+        *pool.extra.lock() = [("extra-third".to_string(), Off)].into();
+        f.global.set(CLAUDE, "sk-ant-oat01-own-held").unwrap();
+        let own = LoginKey::of(&Credential::Token("sk-ant-oat01-own-held".into())).unwrap();
+        cooldowns.note_model(&own, hold, Utc::now());
+        assert_eq!(on("fable"), "extra-third");
+        assert_eq!(on("opus"), "sk-ant-oat01-own-held");
         super::super::install_pool::set(&f.global, None);
     }
 
