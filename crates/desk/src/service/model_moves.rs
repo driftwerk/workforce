@@ -212,6 +212,41 @@ impl Desk {
         }
     }
 
+    /// Refuses the person's click to allow what session `id` was refused while
+    /// its login is held for a model it isn't known to be off: Desk would type
+    /// words of its own that start a turn there, and nothing told them it may
+    /// be charged.
+    pub(super) fn held_model_refuses_allow(&self, id: Uuid) -> Result<(), DeskError> {
+        let (side, hold) = {
+            let st = self.0.state.lock();
+            let claude = st
+                .records
+                .get(&id)
+                .is_some_and(|r| r.engine == Engine::Claude);
+            let Some(side) = Self::side_of_session(&st, id).filter(|_| claude) else {
+                return Ok(());
+            };
+            let runs = Self::runs_on(&st, id);
+            let standing = Self::standing_of(&st, side);
+            let hold = standing
+                .model_bars(Utc::now())
+                .find(|h| !runs.now_on_another(&h.model))
+                .cloned();
+            (side, hold)
+        };
+        let Some(hold) = hold else {
+            return Ok(());
+        };
+        let model = family_name(&hold.model);
+        Err(DeskError::Conflict(format!(
+            "{} To allow this, Desk would type words into the session that start a turn there, so \
+             nothing was allowed yet. You can type in the session yourself, pick another model in \
+             it, or choose to try {model} there all the same. While the session still asks for \
+             this, you can click again later",
+            self.held_warning(side, hold)
+        )))
+    }
+
     /// Whether session `id`, its own login held for the model it runs on, may
     /// go to `to` only if the person says so: a turn there may be charged.
     pub(super) fn persons_to_move(st: &State, id: Uuid, to: Option<Uuid>) -> bool {

@@ -4599,6 +4599,83 @@ async fn only_the_persons_words_go_into_a_session_on_a_login_held_for_its_model(
     .await;
 }
 
+/// The person's click to allow a refused tool has Desk type words that start
+/// a turn: refused on a login held for the session's model, and kept to be
+/// clicked again. With no hold, or on another model, it goes in.
+#[tokio::test]
+async fn a_refused_tool_is_not_allowed_on_a_login_held_for_the_sessions_model() {
+    use super::MayCost;
+    use crate::asking::{Asked, Denied};
+    use crate::transcript::LastModel;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [a, b, opus]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let asks = |id| {
+            let call = serde_json::json!({ "command": "make release" });
+            let denied = Denied::new("Bash", Some(&call), "[Made Up Rule]", true, false);
+            d.change(id, |r, _| {
+                r.state = SessionState::Asking;
+                r.asked = Asked::refused(&[denied]);
+            });
+        };
+        let click = |id| d.allow_asked(id, Some(By::you()));
+        let allowed = |id| d.0.state.lock().live[&id].allowed.len();
+
+        // No hold.
+        asks(a);
+        click(a).unwrap();
+        assert_eq!(allowed(a), 1);
+        d.0.state.lock().live.get_mut(&a).unwrap().allowed.clear();
+
+        stops_on_fable(&d, a).await;
+        settled(&d).await;
+        asks(a);
+        for _ in 0..2 {
+            let refused = click(a).unwrap_err().to_string();
+            for said in [
+                "Work is held for Fable until ",
+                Desk::MAY_CHARGE,
+                "Desk would type words into the session that start a turn there",
+                "type in the session yourself, pick another model in it, or choose to try Fable",
+                "you can click again later",
+            ] {
+                assert!(refused.contains(said), "{said}: {refused}");
+            }
+            // Nothing was allowed, and it is still theirs to allow.
+            let view = d.view(a).unwrap();
+            assert_eq!(view.state, SessionState::Asking);
+            assert!(view.asked.unwrap().denied.unwrap().allowable);
+            assert_eq!(allowed(a), 0);
+        }
+
+        // Known to run another model, by its record or by its last reply.
+        asks(opus);
+        click(opus).unwrap();
+        assert_eq!(allowed(opus), 1);
+        asks(b);
+        d.model_heard(b, LastModel::Changed);
+        assert!(click(b).is_err(), "not known counts as held");
+        d.model_heard(b, LastModel::On("opus"));
+        click(b).unwrap();
+
+        // The person tries the held model: the same click goes in.
+        let yes = MayCost::PersonSaidYes;
+        d.switch_account_as(a, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        click(a).unwrap();
+        assert_eq!(allowed(a), 1);
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

@@ -5892,7 +5892,8 @@ impl Desk {
     }
 
     /// [`Self::type_prompt`] for what the person themself asked for, though
-    /// the words are Desk's: a login held for its model doesn't keep it out.
+    /// the words are Desk's: whether a login held for its model keeps it out
+    /// is its caller's to check.
     pub(super) fn type_asked(
         &self,
         id: Uuid,
@@ -6130,8 +6131,18 @@ impl Desk {
     /// Allows the tool call auto mode refused, that its turn stopped on, for
     /// the rest of the session, and tells it to carry on. Desk's PreToolUse
     /// hook answers the same call `allow` from then on, which runs it
-    /// without the classifier. The person's alone to do.
+    /// without the classifier. The person's alone to do. Refused, and still
+    /// theirs to allow later, while its login is held for its model.
     pub fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        let r = self.record(id)?;
+        let offered = r.state == SessionState::Asking
+            && (r.asked.as_ref())
+                .and_then(|a| a.denied.as_ref())
+                .is_some_and(|d| d.allowable);
+        if offered {
+            // Before it is taken, so nothing they may allow is lost.
+            self.held_model_refuses_allow(id)?;
+        }
         let mut denied = None;
         let mut refusal = None;
         self.change(id, |r, l| {

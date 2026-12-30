@@ -50,6 +50,16 @@ impl RunsOn {
         }
     }
 
+    /// Whether it is known to run on a model other than `family` now, whatever
+    /// a start of it would ask for: what a message typed in goes by.
+    pub fn now_on_another(self, family: &str) -> bool {
+        match self.last {
+            LastModel::On(last) => last != family,
+            LastModel::Unsaid => matches!(self.asks, Asks::Family(asked) if asked != family),
+            LastModel::Changed => false,
+        }
+    }
+
     /// Whether a start of it may well run on `family`, as far as is known: a
     /// start goes by its record, else its conversation's last model.
     pub fn starts_on(self, family: &str) -> bool {
@@ -106,6 +116,25 @@ mod tests {
             let runs = RunsOn::new(record, last);
             assert_eq!(runs.on("fable"), fable, "{record:?} {last:?}");
             assert_eq!(runs.on_another("fable"), another, "{record:?} {last:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_session_runs_on_now_is_its_last_replys_model_else_its_records() {
+        use LastModel::{Changed, On, Unsaid};
+        for (record, last, another) in [
+            (Some("fable"), On("opus"), true),
+            (Some("opusplan"), On("opus"), true),
+            (Some("opus"), Unsaid, true),
+            (Some("opus"), On("fable"), false),
+            (Some("fable"), Unsaid, false),
+            // Not known.
+            (Some("opus"), Changed, false),
+            (Some("opusplan"), Unsaid, false),
+            (None, Unsaid, false),
+        ] {
+            let runs = RunsOn::new(record, last);
+            assert_eq!(runs.now_on_another("fable"), another, "{record:?} {last:?}");
         }
     }
 
