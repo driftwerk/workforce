@@ -28,6 +28,9 @@ pub struct MemoryBossStore {
     /// written to would.
     #[cfg(test)]
     failing: std::sync::atomic::AtomicUsize,
+    /// The start of the keys whose records go unanswered, and how.
+    #[cfg(test)]
+    unanswered: Mutex<Option<(String, Unanswered)>>,
     /// Whether a person's conversations can't be read, as a store that is
     /// down can't.
     #[cfg(test)]
@@ -242,6 +245,18 @@ impl MemoryBossStore {
     }
 }
 
+/// What becomes of a record whose reply never comes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// It is kept.
+    Kept,
+    /// It is kept, and can't be read back.
+    KeptUnread,
+    /// It isn't kept.
+    Lost,
+}
+
 /// Fails a write while `failing` counts any down, one each time.
 #[cfg(test)]
 fn spend(failing: &std::sync::atomic::AtomicUsize) -> Result<()> {
@@ -269,6 +284,18 @@ impl MemoryBossStore {
     /// Fails the next `n` records.
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Leaves the records of keys that start with `prefix` unanswered from
+    /// now on, as `how` says.
+    pub(crate) fn unanswer(&self, prefix: &str, how: Unanswered) {
+        *self.unanswered.lock() = Some((prefix.to_string(), how));
+    }
+
+    fn unanswered(&self, dedupe: &str) -> Option<Unanswered> {
+        let unanswered = self.unanswered.lock();
+        let (prefix, how) = unanswered.as_ref()?;
+        dedupe.starts_with(prefix.as_str()).then_some(*how)
     }
 
     /// Fails the next `n` settles.
@@ -1291,6 +1318,13 @@ impl BossStore for MemoryBossStore {
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
         self.recordable()?;
+        #[cfg(test)]
+        if let Some(how) = self.unanswered(&notice.dedupe) {
+            if how != Unanswered::Lost {
+                self.rows.lock().record(notice)?;
+            }
+            return Err(eyre!("no reply came"));
+        }
         self.rows.lock().record(notice)
     }
 
@@ -1311,6 +1345,10 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {
+        #[cfg(test)]
+        if self.unanswered(dedupe) == Some(Unanswered::KeptUnread) {
+            return Err(eyre!("the store can't be read"));
+        }
         Ok(self
             .rows
             .lock()

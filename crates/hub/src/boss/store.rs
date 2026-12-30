@@ -31,6 +31,8 @@ pub mod postgres;
 mod tests;
 
 pub use memory::MemoryBossStore;
+#[cfg(test)]
+pub(crate) use memory::Unanswered;
 
 text_enum!(PauseWhy {
     Stop => "stop",

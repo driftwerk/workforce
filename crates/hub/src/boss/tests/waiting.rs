@@ -8,7 +8,7 @@ use crate::boss::conversation::{switched_off, HANDED_BACK};
 use crate::boss::person::{Via, UNKEPT};
 use crate::boss::resent::{resent, Resent, RESENT, TOLD};
 use crate::boss::runner::OWN_AGAIN_HEAD;
-use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy, LEFT};
+use crate::boss::store::{MemoryBossStore, Notice, NoticeState, PauseWhy, Unanswered, LEFT};
 use crate::boss::turns_claim::TurnsClaim;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::turn_loop::kept_if::{kept_if, Look};
@@ -1380,6 +1380,38 @@ async fn undated(kept: &Kept, notice: NewNotice) -> NewNotice {
 async fn is_open(hub: &Hub, id: Uuid) -> bool {
     let item = hub.d.store().open_item(id).await.unwrap().unwrap();
     item.state == workforce_desk::open_item::OpenState::Open
+}
+
+/// An answer kept with no reply is kept: its question stays closed, and one
+/// round has it. Not found, or not to be read, it is asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_kept_with_no_reply_is_not_asked_for_again() {
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    for how in [Unanswered::Kept, Unanswered::KeptUnread, Unanswered::Lost] {
+        on_postgres(|pool, mut kept| async move {
+            let memory = Arc::new(MemoryBossStore::default());
+            kept.store = memory.clone();
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, _main) = started(dir.path(), pool, &kept).await;
+            let ask = NewItem::ask(BOSS, OpenKind::Ask, None, "Which bucket is it?");
+            let item = hub.d.store().item_open(&ask).await.unwrap().item().id;
+            memory.unanswer(&format!("item:{item}:answered:"), how);
+            let answer = hub.crew.answer_item(item, SAID).await;
+            let there = how == Unanswered::Kept;
+            assert_eq!(answer.is_ok(), there, "{how:?}: {answer:?}");
+            assert_eq!(is_open(&hub, item).await, !there, "{how:?}");
+            if there {
+                assert!(hub.crew.answer_item(item, SAID).await.is_err(), "closed");
+                eventually("a round has it", async || {
+                    (rounds_on(&hub, SAID).await == 1).then_some(())
+                })
+                .await;
+                hub.ready().await;
+                assert_eq!(rounds_on(&hub, SAID).await, 1, "once");
+            }
+        })
+        .await;
+    }
 }
 
 /// An answer taken back is closed with no line; the same one given anew has
