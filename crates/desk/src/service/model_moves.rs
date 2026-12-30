@@ -12,9 +12,10 @@ use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
 use super::identities::Raw;
 use super::{Desk, DeskError, State};
-use crate::crew::{By, Event, Kind, Party, PartyKind};
+use crate::crew::{By, Event, Kind, Party};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
+use crate::given::Giver;
 use crate::model::SessionRecord;
 use crate::runs_on::RunsOn;
 
@@ -182,7 +183,8 @@ impl Desk {
         by: Option<&By>,
         runs_on: fn(RunsOn, &str) -> bool,
     ) -> Result<(), DeskError> {
-        let theirs = by.is_some_and(|by| by.party.kind == PartyKind::You);
+        // Nor what Desk or a boss wrote and the person only set going.
+        let theirs = Giver::of(by) == Giver::Person;
         let Some(side) = side.filter(|_| !theirs) else {
             return Ok(());
         };

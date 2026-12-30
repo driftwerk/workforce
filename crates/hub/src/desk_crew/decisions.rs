@@ -878,7 +878,8 @@ impl CrewHub {
                 }
             }
         };
-        self.perform(&action, by).await
+        // What it is told to go on is Desk's, not the person's own words.
+        self.perform(&action, by.in_desks_words()).await
     }
 
     /// `crew.decisions` for `boss`: its decisions since `input.since`.

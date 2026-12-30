@@ -4558,7 +4558,13 @@ async fn only_the_persons_words_go_into_a_session_on_a_login_held_for_its_model(
             let m = LineMessage::new(from, to, LineKind::Tell, "carry on".into(), 0);
             d.line_gate(&view, &m)
         };
-        for by in [None, Some(boss())] {
+        // Nor Desk's or a boss's words that the person only set going.
+        let accepted = By {
+            suggestion_id: Some("s1".into()),
+            ..By::you()
+        };
+        let desks = By::you().in_desks_words();
+        for by in [None, Some(boss()), Some(desks), Some(accepted)] {
             let refused = d.prompt(a, "carry on", by).unwrap_err().to_string();
             assert!(
                 refused.starts_with("Work is held for Fable until ")
@@ -4568,6 +4574,11 @@ async fn only_the_persons_words_go_into_a_session_on_a_login_held_for_its_model(
         }
         assert_eq!(waits(a, Party::desk()), Some(Wait::HeldModel));
         assert_eq!(waits(a, boss().party), Some(Wait::HeldModel));
+        let view = d.view(a).unwrap();
+        let to = Party::session(&view);
+        let mut undone = LineMessage::new(Party::you(), to, LineKind::Tell, "go ahead".into(), 0);
+        undone.words = Some(crate::given::Giver::Desk);
+        assert_eq!(d.line_gate(&view, &undone), Some(Wait::HeldModel));
         let go_on = Some("carry on".to_string());
         let refused = d.restart(a, go_on, By::desk("it stopped")).await;
         let refused = refused.unwrap_err().to_string();

@@ -2286,14 +2286,18 @@ impl Desk {
 
     /// Why `m` mustn't go into `view` now, whatever its engine could take:
     /// a session Desk's breaker paused, or on a login held for its model,
-    /// takes only the person's own messages; one the person drives, none of its boss's; one whose turn
-    /// ended asking the person something, only theirs, a boss's that runs
-    /// it, or a boss's answer ([`Send::Answer`]), which goes in as the
+    /// takes only the person's own messages; one the person drives, none of
+    /// its boss's; one whose turn ended asking the person something, only
+    /// theirs, a boss's that runs it, or a boss's answer ([`Send::Answer`]), which goes in as the
     /// answer. A dialog on its screen holds every message earlier, in
     /// [`line::deliverable`], until it is answered and its turn ends.
     pub(super) fn line_gate(&self, view: &SessionView, m: &LineMessage) -> Option<Wait> {
         if m.from.kind == PartyKind::You {
-            return None;
+            // Words of Desk's or a boss's, sent on the person's click, said
+            // nothing of a charge.
+            let theirs = m.words.unwrap_or(Giver::Person) == Giver::Person;
+            let held = !theirs && self.held_model_refuses(view.id, None).is_err();
+            return held.then_some(Wait::HeldModel);
         }
         if self.breaker_refuses_prompt(view.id, None).is_err() {
             return Some(Wait::Paused);
