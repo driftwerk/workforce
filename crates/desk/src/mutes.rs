@@ -11,14 +11,14 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveTime, Utc};
 use chrono_tz::Tz;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::needs_you::{snoozed_till, Snooze};
+use crate::needs_you::{at_local, MORNING};
 
 /// What a hub that keeps mutes says it has.
 pub const FEATURE: &str = "desk.mutes";
@@ -30,13 +30,20 @@ const SESSION: &str = "mute.session.";
 const PROJECT: &str = "mute.project.";
 /// The longest mute named in minutes: a year.
 const MOST_MINUTES: i64 = 366 * 24 * 60;
+/// Before this hour a night is still the day before's: "tomorrow" is the
+/// morning it ends in.
+const NIGHT_ENDS: NaiveTime = match NaiveTime::from_hms_opt(4, 0, 0) {
+    Some(t) => t,
+    None => NaiveTime::MIN,
+};
 
 /// How long a mute is for, or that it is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MuteFor {
     Hour,
-    /// Until tomorrow morning, the person's time.
+    /// Until 08:30 the next day, the person's time; chosen before 04:00,
+    /// 08:30 the same day.
     Tomorrow,
     /// Until they turn it back on.
     Always,
@@ -51,7 +58,7 @@ impl MuteFor {
     fn until(self, now: DateTime<Utc>, tz: &Tz) -> Result<Option<DateTime<Utc>>, String> {
         match self {
             Self::Hour => Ok(Some(now + Duration::hours(1))),
-            Self::Tomorrow => Ok(Some(snoozed_till(Snooze::Tomorrow, now, tz))),
+            Self::Tomorrow => Ok(Some(tomorrow(now, tz))),
             Self::Always | Self::Off => Ok(None),
             Self::Minutes(m) if (1..=MOST_MINUTES).contains(&m) => {
                 Ok(Some(now + Duration::minutes(m)))
@@ -59,6 +66,17 @@ impl MuteFor {
             Self::Minutes(_) => Err("A mute is for between a minute and a year.".into()),
         }
     }
+}
+
+/// When a mute "until tomorrow" chosen at `now` ends, in the person's `tz`:
+/// the next day's morning, or this one's while it is still night.
+fn tomorrow(now: DateTime<Utc>, tz: &Tz) -> DateTime<Utc> {
+    let local = now.with_timezone(tz);
+    let day = match local.time() < NIGHT_ENDS {
+        true => local.date_naive(),
+        false => local.date_naive() + Duration::days(1),
+    };
+    at_local(tz, day, MORNING)
 }
 
 /// What a mute is of.
@@ -387,6 +405,25 @@ mod tests {
         let change = m_session(&m, id, MuteFor::Off, now);
         set(&mut m, change);
         assert_eq!(until(&m, now), None);
+    }
+
+    #[test]
+    fn until_tomorrow_is_the_next_morning_but_the_same_one_before_four() {
+        // Berlin is an hour ahead of UTC on these days.
+        for (chosen, ends) in [
+            ("2026-03-01T23:30:00Z", "2026-03-02T07:30:00Z"), // 00:30
+            ("2026-03-02T02:59:00Z", "2026-03-02T07:30:00Z"), // 03:59
+            ("2026-03-02T03:00:00Z", "2026-03-03T07:30:00Z"), // 04:00
+            ("2026-03-02T06:00:00Z", "2026-03-03T07:30:00Z"), // 07:00
+            ("2026-03-02T10:00:00Z", "2026-03-03T07:30:00Z"), // 11:00
+            ("2026-03-02T22:00:00Z", "2026-03-03T07:30:00Z"), // 23:00
+        ] {
+            assert_eq!(
+                MuteFor::Tomorrow.until(at(chosen), &TZ),
+                Ok(Some(at(ends))),
+                "chosen at {chosen}"
+            );
+        }
     }
 
     fn m_session(m: &Mutes, id: Uuid, how: MuteFor, now: DateTime<Utc>) -> Result<Change, String> {
