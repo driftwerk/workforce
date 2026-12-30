@@ -4702,6 +4702,90 @@ async fn the_model_is_read_again_before_a_turn_starts_on_a_login_held_for_one() 
     .await;
 }
 
+/// A session whose model isn't known may run on the one its login is held
+/// for: words wait, and the person is told, until it replies on another. The
+/// person's yes to what it may cost there lets them in, though its model
+/// still isn't known.
+#[tokio::test]
+async fn words_wait_for_a_session_whose_model_isnt_known_on_a_held_login() {
+    use super::MayCost;
+    use crate::crew::Party;
+    use crate::line::{LineKind, LineMessage, Send, Target, Wait, When};
+    use crate::transcript::LastModel;
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        for id in [a, b] {
+            d.change(id, |r, _| r.model = None);
+        }
+        let waits = |id, from| {
+            let view = d.view(id).unwrap();
+            let to = Party::session(&view);
+            let m = LineMessage::new(from, to, LineKind::Tell, "carry on".into(), 0);
+            d.line_gate(&view, &m)
+        };
+        let boss = || By::manager("desk", "Desk", "It should go on.");
+        assert_eq!(waits(a, Party::desk()), None, "no hold");
+        assert!(d.hub_model_held(work, held_for_fable()));
+        settled(&d).await;
+        let mut events = d.events();
+
+        assert_eq!(waits(a, Party::desk()), Some(Wait::HeldModel));
+        assert_eq!(waits(a, boss().party), Some(Wait::HeldModel));
+        assert_eq!(waits(a, Party::you()), None);
+        assert!(d.prompt(a, "carry on", Some(boss())).is_err());
+        let go_on = Some("carry on".to_string());
+        assert!(d.restart(a, go_on, boss()).await.is_err());
+        assert!(d.view(a).unwrap().live, "refused before it was stopped");
+        settled(&d).await;
+        assert!(told_full(&mut events).is_empty(), "nothing waits yet");
+        let tell = Send::Tell {
+            to: Target::Session(a),
+            text: "carry on".into(),
+            when: When::Queue,
+        };
+        d.line_send(super::line::Sender::Overseer(boss()), tell)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            d.line_pump(a).await;
+            settled(&d).await;
+        }
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("Desk doesn't know which model"),
+            "{said:?}"
+        );
+
+        // It replied on another model.
+        d.model_heard(a, LastModel::On("opus"));
+        assert_eq!(waits(a, Party::desk()), None);
+
+        // The person's yes: words go in, and the hold stands for the rest.
+        assert_eq!(waits(b, Party::desk()), Some(Wait::HeldModel));
+        let yes = MayCost::PersonSaidYes;
+        d.switch_account_as(b, Some(work), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!(waits(b, Party::desk()), None);
+        d.prompt(b, "carry on", Some(boss())).unwrap();
+        let now = chrono::Utc::now();
+        assert_eq!(work_standing(&d, work).model_bars(now).count(), 1);
+        // A refusal there spends it.
+        stops_on_fable(&d, b).await;
+        assert_eq!(waits(b, Party::desk()), Some(Wait::HeldModel));
+    })
+    .await;
+}
+
 /// The person's click to allow a refused tool has Desk type words that start
 /// a turn: refused on a login held for the session's model, and kept to be
 /// clicked again. With no hold, or on another model, it goes in.

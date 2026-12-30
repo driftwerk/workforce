@@ -1099,6 +1099,9 @@ struct State {
     /// What they were told of sessions left on a login held for their model
     /// (kept).
     held_told: model_moves::HeldTold,
+    /// The sessions whose line words a hold on their login's model kept when
+    /// last looked at.
+    held_waits: HashSet<Uuid>,
     /// Each turned-away account's refusal the person was told of: its
     /// reason and when it was found, kept so a restart (which forgets what
     /// the hub's calls were told) doesn't tell it again as news.
@@ -5345,6 +5348,7 @@ impl Desk {
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
             st.last_models.remove(&id);
+            st.held_waits.remove(&id);
             st.state_since.remove(&id);
             st.attention.remove(&id);
             st.working_noted.remove(&id);

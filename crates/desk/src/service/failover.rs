@@ -621,11 +621,7 @@ impl Desk {
         }
         let now = Utc::now();
         let side = Self::canonical(st, to);
-        // Until the limit they knew of is over, as `at_limit` counts it.
-        let said_yes = st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
-            now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
-        });
-        if said_yes {
+        if Self::said_yes(st, id, side, now) {
             return None;
         }
         let past_limit = st.older_moves.get(&id) == Some(&to);
@@ -641,6 +637,19 @@ impl Desk {
                     .is_some_and(|by| by.party.kind == PartyKind::You);
                 (!theirs && Self::persons_to_move(st, id, to)).then_some(Bar::MayCharge)
             })
+    }
+
+    /// Whether the person said yes to what session `id` may cost on the login
+    /// `side`: until the limit they knew of is over, as `at_limit` counts it.
+    pub(super) fn said_yes(
+        st: &super::State,
+        id: Uuid,
+        side: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
+            now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
+        })
     }
 
     /// Another Claude login for session `id`, whose own was removed, when the

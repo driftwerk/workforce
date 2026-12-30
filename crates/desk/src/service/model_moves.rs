@@ -12,10 +12,11 @@ use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 use super::failover::{and_list, opening, told_apart, when, Bar, Probing, MOVES_AT_MOST};
 use super::identities::Raw;
 use super::{Desk, DeskError, State};
-use crate::crew::{By, Event, Kind, Party};
+use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
 use crate::given::Giver;
+use crate::line::{LineMessage, Wait};
 use crate::model::SessionRecord;
 use crate::runs_on::RunsOn;
 
@@ -30,6 +31,9 @@ pub(super) type HeldTold = BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>;
 
 /// The sessions that run on a model their login is held for.
 struct Stuck {
+    /// Known to run on it. Else what waits for them does because that isn't
+    /// known.
+    known: bool,
     from: Option<Uuid>,
     hold: ModelHold,
     sessions: Vec<Uuid>,
@@ -131,12 +135,18 @@ impl Desk {
     }
 
     /// `r` is about to go on where it ran, on the person's yes to what that
-    /// may cost: what its login is held for of its model ends.
+    /// may cost: what its login is held for of its model ends, and the yes is
+    /// kept, as a move's is, for what isn't known to be its model.
     pub(super) fn hands_back_all_the_same(&self, r: &SessionRecord) {
-        let Some((runs, _)) = self.resumes_on_held(r) else {
+        let Some((runs, hold)) = self.resumes_on_held(r) else {
             return;
         };
-        let ended = Self::try_held_model(&mut self.0.state.lock(), runs, r.account);
+        let ended = {
+            let mut st = self.0.state.lock();
+            st.kept_at_limit
+                .insert(r.id, (r.account, hold.bars_until()));
+            Self::try_held_model(&mut st, runs, r.account)
+        };
         if ended {
             self.keep_standing();
             self.announce_accounts();
@@ -153,11 +163,12 @@ impl Desk {
     }
 
     /// Refuses words that aren't the person's own for session `id` while its
-    /// login is held for the model it runs on: they would start a turn that
-    /// may be charged. No one named is not the person.
+    /// login is held for the model it runs on, or may: they would start a turn
+    /// that may be charged. Only one known to run another now takes them. No
+    /// one named is not the person.
     pub(super) fn held_model_refuses(&self, id: Uuid, by: Option<&By>) -> Result<(), DeskError> {
         let side = Self::side_of_session(&self.0.state.lock(), id);
-        self.held_refuses(id, side, by, RunsOn::on)
+        self.held_refuses(id, side, by, RunsOn::now_on_another)
     }
 
     /// [`Self::held_model_refuses`], for session `id` started again with
@@ -173,7 +184,32 @@ impl Desk {
             let login = st.records.get(&id).map(|r| r.account);
             login.map(|login| Self::canonical(&st, login))
         };
-        self.held_refuses(id, side, by, RunsOn::starts_on)
+        self.held_refuses(id, side, by, RunsOn::on_another)
+    }
+
+    /// The hold on `side` that keeps session `id` from a turn there no one
+    /// said yes to: for any model it isn't known to be off, as `off` tells.
+    fn holds_back(
+        &self,
+        id: Uuid,
+        side: Option<Uuid>,
+        off: fn(RunsOn, &str) -> bool,
+    ) -> Option<ModelHold> {
+        let now = Utc::now();
+        let st = self.0.state.lock();
+        let claude = st.records.get(&id)?.engine == Engine::Claude;
+        // Their yes counts for one whose model isn't known too, whose hold it
+        // couldn't end.
+        if !claude || Self::said_yes(&st, id, side, now) {
+            return None;
+        }
+        let runs = Self::runs_on(&st, id);
+        let standing = Self::standing_of(&st, side);
+        let hold = standing
+            .model_bars(now)
+            .find(|h| !off(runs, &h.model))
+            .cloned();
+        hold
     }
 
     /// `side`: the login its turn would run on; none when that is nobody's.
@@ -182,27 +218,14 @@ impl Desk {
         id: Uuid,
         side: Option<Option<Uuid>>,
         by: Option<&By>,
-        runs_on: fn(RunsOn, &str) -> bool,
+        off: fn(RunsOn, &str) -> bool,
     ) -> Result<(), DeskError> {
         // Nor what Desk or a boss wrote and the person only set going.
         let theirs = Giver::of(by) == Giver::Person;
         let Some(side) = side.filter(|_| !theirs) else {
             return Ok(());
         };
-        let hold = {
-            let st = self.0.state.lock();
-            let claude = st
-                .records
-                .get(&id)
-                .is_some_and(|r| r.engine == Engine::Claude);
-            let runs = Self::runs_on(&st, id);
-            let standing = Self::standing_of(&st, side);
-            let hold = standing
-                .model_bars(Utc::now())
-                .find(|h| claude && runs_on(runs, &h.model))
-                .cloned();
-            hold
-        };
+        let hold = self.holds_back(id, side, off);
         match hold {
             Some(hold) => Err(DeskError::Conflict(format!(
                 "{} Only the person's own messages go in until the hold ends, or they move it or \
@@ -218,24 +241,12 @@ impl Desk {
     /// words of its own that start a turn there, and nothing told them it may
     /// be charged.
     pub(super) fn held_model_refuses_allow(&self, id: Uuid) -> Result<(), DeskError> {
-        let (side, hold) = {
-            let st = self.0.state.lock();
-            let claude = st
-                .records
-                .get(&id)
-                .is_some_and(|r| r.engine == Engine::Claude);
-            let Some(side) = Self::side_of_session(&st, id).filter(|_| claude) else {
-                return Ok(());
-            };
-            let runs = Self::runs_on(&st, id);
-            let standing = Self::standing_of(&st, side);
-            let hold = standing
-                .model_bars(Utc::now())
-                .find(|h| !runs.now_on_another(&h.model))
-                .cloned();
-            (side, hold)
-        };
-        let Some(hold) = hold else {
+        let side = Self::side_of_session(&self.0.state.lock(), id);
+        let held = side.and_then(|side| {
+            self.holds_back(id, side, RunsOn::now_on_another)
+                .map(|hold| (side, hold))
+        });
+        let Some((side, hold)) = held else {
             return Ok(());
         };
         let model = family_name(&hold.model);
@@ -305,6 +316,7 @@ impl Desk {
                 sessions.retain(|id| Self::runs_on(st, *id).on(&hold.model));
                 if sessions.iter().any(|id| st.live.contains_key(id)) {
                     stuck.push(Stuck {
+                        known: true,
                         from,
                         hold: hold.clone(),
                         sessions,
@@ -313,6 +325,54 @@ impl Desk {
             }
         }
         stuck
+    }
+
+    /// The running sessions that words wait for on a login held for a model
+    /// they aren't known to be on or off, by login and model.
+    fn waited_on_unknown(st: &State, now: DateTime<Utc>) -> Vec<Stuck> {
+        let mut stuck = Vec::new();
+        for (from, standing) in Self::effective_standing(st) {
+            for hold in standing.model_bars(now) {
+                let mut sessions = Self::moving_off(st, Engine::Claude, from);
+                sessions.retain(|id| {
+                    let runs = Self::runs_on(st, *id);
+                    st.live.contains_key(id)
+                        && st.held_waits.contains(id)
+                        && Self::line_waits(st, *id)
+                        && !runs.on(&hold.model)
+                        && !runs.now_on_another(&hold.model)
+                });
+                if !sessions.is_empty() {
+                    stuck.push(Stuck {
+                        known: false,
+                        from,
+                        hold: hold.clone(),
+                        sessions,
+                    });
+                }
+            }
+        }
+        stuck
+    }
+
+    /// `m` for session `id` is kept on its line by `hold`, or goes in. The
+    /// first a hold on its login keeps has the person told; what is their own
+    /// goes in all the same, and says nothing of the rest.
+    pub(super) fn held_waits(&self, id: Uuid, m: &LineMessage, hold: Option<Wait>) {
+        let news = {
+            let mut st = self.0.state.lock();
+            match hold {
+                Some(Wait::HeldModel) => st.held_waits.insert(id),
+                None if m.from.kind != PartyKind::You => {
+                    st.held_waits.remove(&id);
+                    false
+                }
+                _ => false,
+            }
+        };
+        if news {
+            self.fail_over_soon();
+        }
     }
 
     /// The logins with room for what `stuck` runs on, and whether Desk may
@@ -395,7 +455,9 @@ impl Desk {
                 .flat_map(|(from, s)| s.model_bars(now).map(move |h| Self::held_key(*from, h)))
                 .collect();
             st.held_told.retain(|key, _| stand.contains(key));
-            for mut stuck in Self::stuck_on_models(&st, now) {
+            let mut all = Self::stuck_on_models(&st, now);
+            all.extend(Self::waited_on_unknown(&st, now));
+            for mut stuck in all {
                 let ways = Self::ways_on(&st, &stuck, own, now);
                 let kind = match ways.is_empty() {
                     true => "none",
@@ -447,10 +509,17 @@ impl Desk {
             true => format!("until {}", when(stuck.hold.until, self.timezone())),
             false => "and no reset was said".into(),
         };
+        let names = and_list(&self.labels(&stuck.sessions));
+        let there = match stuck.known {
+            true => format!("On {model} there: {names}."),
+            false => format!(
+                "What Desk or a boss wrote waits there, as Desk doesn't know which model they \
+                 run on: {names}."
+            ),
+        };
         let stay = format!(
-            "{} is at its limit for {model}, {until}. On {model} there: {}.",
-            opening(from),
-            and_list(&self.labels(&stuck.sessions))
+            "{} is at its limit for {model}, {until}. {there}",
+            opening(from)
         );
         let named = |free: bool| -> Vec<String> {
             ways.iter()

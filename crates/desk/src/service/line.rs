@@ -2302,8 +2302,8 @@ impl Desk {
         if self.breaker_refuses_prompt(view.id, None).is_err() {
             return Some(Wait::Paused);
         }
-        // Its login is held for the model it runs on: a turn there may be
-        // charged, which only the person says yes to.
+        // Its login is held for the model it runs on, as far as is known: a
+        // turn there may be charged, which only the person says yes to.
         if self.held_model_refuses(view.id, None).is_err() {
             return Some(Wait::HeldModel);
         }
@@ -2429,6 +2429,11 @@ impl Desk {
         })
     }
 
+    /// Whether anything waits on session `id`'s line.
+    pub(super) fn line_waits(st: &super::State, id: Uuid) -> bool {
+        st.lines.pending.contains(&id)
+    }
+
     async fn line_next_now(&self, caller: Uuid) -> Result<Option<Value>, LineError> {
         let inbox = self.0.store.line_inbox(&caller.to_string()).await?;
         if !inbox.is_empty() {
@@ -2438,7 +2443,9 @@ impl Desk {
         let mut kept = HashMap::new();
         let mut next = None;
         for m in inbox.iter().filter(|m| m.delivery != Delivery::Handed) {
-            if let Some(why) = self.line_hold(&at, m) {
+            let hold = self.line_hold(&at, m);
+            self.held_waits(caller, m, hold);
+            if let Some(why) = hold {
                 kept.insert(m.id, why);
                 continue;
             }
@@ -2865,7 +2872,12 @@ impl Desk {
                     None => continue,
                 }
             }
-            if now != Ok(Deliver::Paste) || typed_in || self.line_hold(&at, &m).is_some() {
+            if now != Ok(Deliver::Paste) || typed_in {
+                continue;
+            }
+            let hold = self.line_hold(&at, &m);
+            self.held_waits(id, &m, hold);
+            if hold.is_some() {
                 continue;
             }
             // In once it is shown to be, as a hand-off to Desk's plugin is

@@ -537,6 +537,10 @@ async fn work_is_handed_back_to_the_session_it_came_from_with_only_what_is_new()
         let ask = Ask { may_cost: true, ..ask };
         let back = w.d.handoff(codex, &ask, By::you()).await.unwrap();
         assert_eq!(held(), 0, "the yes ended the hold");
+        assert!(
+            Desk::said_yes(&w.d.0.state.lock(), w.acme, None, chrono::Utc::now()),
+            "and is kept for a model that isn't known"
+        );
         assert_eq!(back.session.id, w.acme, "resumed, not started afresh");
         until("claude resumed", async || !started_with(dir.path(), "claude").is_empty()).await;
         let args = started_with(dir.path(), "claude");
