@@ -1102,8 +1102,8 @@ struct State {
     /// The sessions whose line words a hold on their login's model kept when
     /// last looked at.
     held_waits: HashSet<Uuid>,
-    /// What each session's view last said of its login's hold for its model,
-    /// where [`Desk::tell_model_held`] looked.
+    /// What each open session's view last told of its login's hold for its
+    /// model, as it changed or by [`Desk::tell_model_held`].
     held_shown: HashMap<Uuid, crate::model::ModelHeld>,
     /// Each turned-away account's refusal the person was told of: its
     /// reason and when it was found, kept so a restart (which forgets what
@@ -2974,6 +2974,11 @@ impl Desk {
             self.keep_state(identities::RELOGGED, serde_json::json!(ids));
         }
         let view = Self::view_of(st, &r);
+        // Told below: [`Self::tell_model_held`] goes by what was last said.
+        match view.model_held.clone() {
+            Some(held) if r.state != SessionState::Closed => st.held_shown.insert(r.id, held),
+            _ => st.held_shown.remove(&r.id),
+        };
         if before.as_ref().is_none_or(|b| b.state != view.state) {
             st.state_since.insert(r.id, view.updated_at);
         }

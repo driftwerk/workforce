@@ -5039,13 +5039,19 @@ async fn a_sessions_view_says_while_a_message_to_it_may_be_charged() {
         work_standing_mut(&d, work, |s| s.model_holds[0].said = false);
         d.tell_model_held(None);
         assert_eq!(told().get(&unknown), Some(&fable(None)));
+        // Moved back there: said with that change, not by a look.
+        d.change(on, |r, _| r.account = Some(work));
+        assert_eq!(told().get(&on), Some(&fable(None)));
         work_standing_mut(&d, work, |s| {
             s.model_holds[0].said = true;
             s.model_holds[0].until = chrono::Utc::now() - chrono::Duration::hours(1);
         });
         d.tell_model_held(None);
-        assert_eq!(held(unknown), None);
-        assert_eq!(told().get(&unknown), Some(&None));
+        let last = told();
+        for id in [on, unknown] {
+            assert_eq!(held(id), None);
+            assert_eq!(last.get(&id), Some(&None));
+        }
     })
     .await;
 }
