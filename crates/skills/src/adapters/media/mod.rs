@@ -1,6 +1,7 @@
 //! What the connectors that make media share: their accounts and the
 //! requests made on them ([`account`]), their tools' common shape
-//! ([`tools`]), the provider's own list of models, read live ([`models`]), a
+//! ([`tools`]), a paid request made ready ([`order`]) and the record that keeps
+//! it from being paid for twice ([`ledger`]), the provider's own list of models, read live ([`models`]), a
 //! guarded download of what it made ([`download`]) and the file that becomes
 //! in the conversation ([`stage`]).
 
@@ -9,6 +10,7 @@ pub mod choice;
 pub mod download;
 pub mod ledger;
 pub mod models;
+pub mod order;
 pub mod stage;
 pub mod tools;
 

@@ -241,6 +241,15 @@ async fn naming_a_usual_value_sends_nothing_more() {
         let again = said(ask(usual.clone()).await.unwrap());
         assert!(again.contains("wasn't sent again"), "{usual}: {again}");
     }
+    // One it would pass over unseen is refused, and not sent as another.
+    for wrong in [
+        json!({ "speed": "1" }),
+        json!({ "format": 3 }),
+        json!({ "voice_id": 7 }),
+    ] {
+        let refused = said(ask(wrong.clone()).await.unwrap());
+        assert!(refused.contains("nothing was sent"), "{wrong}: {refused}");
+    }
     let other = said(ask(json!({ "format": "wav" })).await.unwrap());
     assert!(!other.contains("wasn't sent again"), "{other}");
 }

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 
 use super::media::account::{Access, Service, Trouble};
 use super::media::models::{Model, Read};
-use super::media::tools::{finish, given, needed, object, text, Connector, Spec};
+use super::media::order::Order;
+use super::media::tools::{finish, given, needed, object, text, Connector, Does, Spec};
 use super::media::{speech_fits, Kind};
 use super::utils::wrap_fields_in_place;
 use crate::definition::SkillDefinition;
@@ -116,8 +117,7 @@ fn specs() -> Vec<Spec> {
                 }),
                 &[],
             ),
-            paid: false,
-            run: |a, i| voices(a, i).boxed(),
+            does: Does::Reads(|a, i| voices(a, i).boxed()),
         },
         Spec {
             name: "fish_audio.speech",
@@ -127,19 +127,18 @@ fn specs() -> Vec<Spec> {
                 json!({
                     "text": { "type": "string", "description": "What to say" },
                     "voice_id": { "type": "string", "description": "From fish_audio.voices; omit for Fish's own voice" },
-                    "format": { "type": "string", "enum": ["mp3", "wav"], "default": "mp3" },
-                    "speed": { "type": "number", "default": 1, "minimum": 0.5, "maximum": 2, "description": "1 is normal" },
-                    "temperature": { "type": "number", "default": 0.7, "minimum": 0, "maximum": 1, "description": "Higher is more varied" },
+                    "format": { "type": "string", "enum": ["mp3", "wav"], "description": "Default mp3" },
+                    "speed": { "type": "number", "minimum": 0.5, "maximum": 2, "description": "1 is normal" },
+                    "temperature": { "type": "number", "minimum": 0, "maximum": 1, "description": "Higher is more varied" },
                 }),
                 &["text"],
             ),
-            paid: true,
-            run: |a, i| speech(a, i).boxed(),
+            does: Does::Makes(|a, i| speech(a, i).boxed()),
         },
     ]
 }
 
-async fn speech(access: Access, input: Value) -> Result<Value> {
+async fn speech(access: Access, input: Value) -> Result<Order> {
     let said = needed(&input, "text")?.to_string();
     let format = text(&input, "format").unwrap_or("mp3");
     if !["mp3", "wav"].contains(&format) {
@@ -159,12 +158,29 @@ async fn speech(access: Access, input: Value) -> Result<Value> {
     if let Some(speed) = input["speed"].as_f64() {
         body.insert("prosody".into(), json!({ "speed": speed }));
     }
-    let request = access
-        .request(Method::POST, "/v1/tts")
-        .header("model", &model)
-        .json(&body);
-    let (media, _) = access.make_file(request, PATIENCE, Kind::Audio).await?;
-    finish(&access, "fish_audio.speech", &model, &input, &said, media)
+    Ok(Order {
+        access,
+        tool: "fish_audio.speech",
+        model,
+        path: "/v1/tts".into(),
+        query: Default::default(),
+        body,
+        // From Fish's published API description,
+        // https://docs.fish.audio/api-reference/openapi.json. The format is always sent.
+        usual: json!({ "body": { "temperature": 0.7, "prosody": { "speed": 1 } } }),
+        patience: PATIENCE,
+        asked: said,
+        send: |order, input| send(order, input).boxed(),
+    })
+}
+
+async fn send(order: Order, input: Value) -> Result<Value> {
+    let request = order.request().header("model", &order.model);
+    let (media, _) = order
+        .access
+        .make_file(request, order.patience, Kind::Audio)
+        .await?;
+    finish(&order, &input, media)
 }
 
 async fn voices(access: Access, input: Value) -> Result<Value> {

@@ -237,6 +237,7 @@ pub mod mcp_serving;
 pub mod mcp_session;
 pub mod mcp_turn;
 pub use hub_core::memory;
+pub mod media_requests;
 #[cfg(feature = "postgres")]
 pub mod media_store;
 pub mod memory_cc;
