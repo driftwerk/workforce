@@ -85,7 +85,8 @@ impl Desk {
             let runs = RunsOn::starting(model.and_then(|r| r.model.as_deref()));
             Self::held_on_login(&st, side, runs)?
         };
-        Some(self.held_warning(hold))
+        let whoever = Self::yes_for_whoever(&self.0.state.lock(), side);
+        Some(format!("{whoever}{}", self.held_warning(hold)))
     }
 
     /// What the person is told before session `id`, its own login held for
@@ -140,7 +141,8 @@ impl Desk {
     /// on where it ran.
     pub(super) fn back_may_charge(&self, r: &SessionRecord) -> Option<String> {
         let (_, held) = self.resumes_on_held(r)?;
-        Some(self.held_warning(held))
+        let whoever = Self::yes_for_whoever(&self.0.state.lock(), r.account);
+        Some(format!("{whoever}{}", self.held_warning(held)))
     }
 
     /// Refuses to hand work back to `r` while its login is held for a model
@@ -227,12 +229,101 @@ impl Desk {
         self.held_refuses(id, by, Self::held_at_start)
     }
 
+    /// The hold on the sign-in this computer has now, for the model session
+    /// `id` runs on now or may, where that one runs on another of its own, or
+    /// it can't be told that it doesn't. Whether a running Claude Code takes
+    /// up a sign-in made since isn't known, so a turn may be charged there
+    /// too. Whatever the person said yes to.
+    pub(super) fn other_held(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
+        let claude = st.records.get(&id)?.engine == Engine::Claude;
+        let own = claude && st.live.contains_key(&id) && Self::running_on(st, id).is_none();
+        if !own || Self::runs_as(st, id) == Self::login_as(st, None) {
+            return None;
+        }
+        let runs = Self::runs_on(st, id);
+        Self::hold_on(st, Self::on_login(st, None), now, |h| {
+            !runs.now_on_another(&h.model)
+        })
+    }
+
+    /// Why the person's yes for session `id` to go on isn't enough: it would
+    /// cover the sign-in the session runs on, and the one there is now is
+    /// `held` too, or may be ([`Self::other_held`]). What restarting it does.
+    pub(super) fn restart_first(&self, id: Uuid, (_, hold): HeldOn) -> DeskError {
+        let tz = self.timezone();
+        let st = self.0.state.lock();
+        let held = Bar::Model(hold.clone()).what();
+        let until = match hold.said {
+            true => format!(" until {}", when(hold.until, tz)),
+            false => String::new(),
+        };
+        let record = st.records.get(&id);
+        let account = record.and_then(|r| r.account);
+        let why = match st.own_known {
+            true => format!(
+                "This session was started on another sign-in than this computer has now, and that \
+                 one is {held}{until}. Desk can't tell which of the two a turn would use, so a \
+                 yes for one isn't enough, and none was kept."
+            ),
+            false => format!(
+                "Claude Code doesn't say who this computer is signed in as, and a Claude login is \
+                 {held}{until}. A yes now would be for the sign-in this session was started on, so \
+                 it wouldn't be enough, and none was kept. Desk keeps trying to read it."
+            ),
+        };
+        let then = match (account, st.own_known) {
+            (Some(_), _) => format!(
+                "it then runs on {} again, and on that login alone",
+                Self::login_called(&st, account)
+            ),
+            (None, true) => {
+                "it then runs on the present sign-in, and you can say yes to that".into()
+            }
+            (None, false) => {
+                "you can then say yes for whoever this computer is signed in as".into()
+            }
+        };
+        // Only that one is held: a restart takes it there.
+        let onto = account.is_none() && Self::held_where_it_runs(&st, id).is_none();
+        let onto = match onto {
+            true => {
+                " The sign-in it runs on now isn't held, so a restart takes it onto one that \
+                     is or may be: moving it to another login may be better."
+            }
+            false => "",
+        };
+        let model = match record.and_then(|r| r.model.as_deref()) {
+            Some(model) => format!(" It will start on the model {model}."),
+            None => String::new(),
+        };
+        DeskError::Conflict(format!(
+            "{why} Restart the session: {then}. Its conversation is kept; a turn in progress is \
+             stopped, and messages that wait for it may go in soon after.{onto}{model}"
+        ))
+    }
+
+    /// What a yes to a start on login `side` is for, where the person has to
+    /// be told: nothing says who this computer is signed in as.
+    pub(super) fn yes_for_whoever(st: &State, side: Option<Uuid>) -> &'static str {
+        match side.is_none() && !st.own_known {
+            true => {
+                "Claude Code doesn't say who this computer is signed in as, so a yes is for \
+                 whoever that is. "
+            }
+            false => "",
+        }
+    }
+
     /// What session `id` runs on, and the hold there that keeps words
-    /// typed into it now from starting a turn.
+    /// typed into it now from starting a turn: on the sign-in it was started
+    /// on, and on the one this computer has now. Each takes a yes of its own.
     fn held_now(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<HeldOn> {
         let on = Self::on_session(st, id);
         let runs = Self::runs_as(st, id);
-        Self::holds_back(st, id, (on, runs), RunsOn::now_on_another, now)
+        Self::holds_back(st, id, (on, runs), RunsOn::now_on_another, now).or_else(|| {
+            let present = Self::login_as(st, None);
+            Self::other_held(st, id, now).filter(|_| !Self::said_yes(st, id, present.as_ref(), now))
+        })
     }
 
     /// The same for session `id` started again with words to go on: on the

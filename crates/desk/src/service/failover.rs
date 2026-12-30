@@ -252,7 +252,7 @@ pub(super) enum Bar {
 
 impl Bar {
     /// "at its 5-hour limit", "held for Fable".
-    fn what(&self) -> String {
+    pub(super) fn what(&self) -> String {
         match self {
             Self::Plan(full) => format!("at its {}", full.window_name()),
             Self::Model(hold) => format!("held for {}", family_name(&hold.model)),
@@ -502,8 +502,9 @@ impl Desk {
             Bar::Plan(_) | Bar::MayCharge => ": only the person can choose to",
         };
         DeskError::AtLimit(format!(
-            "{} is {}{until}. {}. A move there may use extra usage, which is charged, \
+            "{}{} is {}{until}. {}. A move there may use extra usage, which is charged, \
              so nothing was moved to it{choose}",
+            Self::yes_for_whoever(&st, side),
             opening(&Self::login_called(&st, side)),
             bar.what(),
             last_heard(&standing, tz)

@@ -2200,6 +2200,14 @@ impl Desk {
         }
         let tried = {
             let mut st = self.0.state.lock();
+            // Not enough to go on where it runs: nothing is kept, and a yes
+            // from before stands.
+            if may == MayCost::PersonSaidYes && r.account == to {
+                if let Some(held) = Self::other_held(&st, id, Utc::now()) {
+                    drop(st);
+                    return Err(self.restart_first(id, held));
+                }
+            }
             let still = Self::yes_is_for(&st, id, to) == of;
             // One given while that wasn't known is over once it is.
             match kept.filter(|_| still || of.is_some()) {

@@ -9446,6 +9446,10 @@ impl Desk {
             Some(Self::on_session(&st, id)),
             Some(Self::on_login(&st, r.account)),
             to.map(|to| Self::on_login(&st, to)),
+            // Signed in again inside, it may be on the one there is now.
+            Self::running_on(&st, id)
+                .is_none()
+                .then(|| Self::on_login(&st, None)),
         ];
         let held = ons
             .into_iter()
