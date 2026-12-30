@@ -512,6 +512,7 @@ mod tests {
                 failure: None,
                 ok_at: None,
                 last_login: None,
+                model: LastModel::Unsaid,
                 pending_login: None,
             }
         );

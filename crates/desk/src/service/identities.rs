@@ -634,7 +634,7 @@ impl Desk {
     /// The hold among those `counts` takes that is the last to end on `on`,
     /// and what it is on. While it isn't known who the CLI is signed in as, a
     /// hold on any login may be on it.
-    pub(super) fn hold_on(
+    pub(super) fn model_hold_on(
         st: &State,
         on: On,
         now: DateTime<Utc>,
@@ -683,7 +683,7 @@ impl Desk {
     pub(super) fn holds_wait_on_sign_in(&self) -> bool {
         let st = self.0.state.lock();
         let unread = st.own_read && !st.own_known;
-        unread && Self::hold_on(&st, On::Unread, Utc::now(), |_| true).is_some()
+        unread && Self::model_hold_on(&st, On::Unread, Utc::now(), |_| true).is_some()
     }
 
     /// The standing kept for `raw` alone, to write to.

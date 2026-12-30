@@ -9478,7 +9478,7 @@ impl Desk {
         let held = ons
             .into_iter()
             .flatten()
-            .any(|on| Self::hold_on(&st, on, now, |_| true).is_some());
+            .any(|on| Self::model_hold_on(&st, on, now, |_| true).is_some());
         let path = r.transcript.clone().filter(|_| held)?;
         Some((path, st.last_models.get(&id).copied()))
     }

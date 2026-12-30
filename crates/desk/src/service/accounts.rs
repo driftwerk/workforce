@@ -450,7 +450,7 @@ impl Desk {
         side: Option<Uuid>,
         runs: RunsOn,
     ) -> Option<(On, ModelHold)> {
-        Self::hold_on(st, Self::on_login(st, side), Utc::now(), |h| {
+        Self::model_hold_on(st, Self::on_login(st, side), Utc::now(), |h| {
             !runs.on_another(&h.model)
         })
     }

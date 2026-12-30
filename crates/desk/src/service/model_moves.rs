@@ -186,7 +186,8 @@ impl Desk {
     /// The hold on the login session `id` runs on for the model it runs on.
     fn held_there(st: &State, id: Uuid, now: DateTime<Utc>) -> Option<ModelHold> {
         let runs = Self::runs_on(st, id);
-        let held = |on| Self::hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold);
+        let held =
+            |on| Self::model_hold_on(st, on, now, |h| runs.on(&h.model)).map(|(_, hold)| hold);
         let kept = st.live.get(&id).and_then(|l| l.own_key.clone());
         match (Self::on_session(st, id), kept) {
             // Another login's isn't known to be on it: only what goes in
@@ -208,7 +209,8 @@ impl Desk {
             .live
             .contains_key(&id)
             .then(|| Self::on_session(st, id))?;
-        Self::hold_on(st, on, Utc::now(), |h| !runs.on_another(&h.model)).map(|(_, hold)| hold)
+        Self::model_hold_on(st, on, Utc::now(), |h| !runs.on_another(&h.model))
+            .map(|(_, hold)| hold)
     }
 
     /// Refuses words that aren't the person's own for session `id` while its
@@ -241,7 +243,7 @@ impl Desk {
             return None;
         }
         let runs = Self::runs_on(st, id);
-        Self::hold_on(st, Self::on_login(st, None), now, |h| {
+        Self::model_hold_on(st, Self::on_login(st, None), now, |h| {
             !runs.now_on_another(&h.model)
         })
     }
@@ -365,7 +367,7 @@ impl Desk {
             return None;
         }
         let runs = Self::runs_on(st, id);
-        Self::hold_on(st, on, now, |h| !off(runs, &h.model))
+        Self::model_hold_on(st, on, now, |h| !off(runs, &h.model))
     }
 
     /// Whether any Claude login Desk knows of is held for a model now.
