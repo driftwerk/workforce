@@ -4371,6 +4371,103 @@ async fn a_move_for_a_model_stays_when_extra_usage_is_on_as_it_lands() {
     .await;
 }
 
+/// What Desk told the person of logins without room, of those `events`
+/// holds.
+fn told_full(
+    events: &mut tokio::sync::broadcast::Receiver<crate::model::DeskEvent>,
+) -> Vec<String> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut said = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(crate::model::DeskEvent::Activity { event })
+                if event.kind == crate::crew::Kind::LoginsFull =>
+            {
+                said.push(event.text.clone())
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(_) => return said,
+        }
+    }
+}
+
+/// Where Desk doesn't move them by itself, it says once that the person may
+/// and what it may cost; and once, when no login is left, that they can pick
+/// another model. The sessions' own models stay as they are.
+#[tokio::test]
+async fn sessions_left_on_a_held_login_are_told_of_once_with_what_a_move_may_cost() {
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, next, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::On, ago).await;
+        let mut events = d.events();
+        stops_on_fable(&d, a).await;
+        settled(&d).await;
+        settled(&d).await;
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("Work is at its limit for Fable, until ")
+                && said[0].contains("You can move them to Next, but a turn there may be charged"),
+            "{said:?}"
+        );
+        // The other login is held for it too: none is left.
+        assert!(d.hub_model_held(next, held_for_fable()));
+        settled(&d).await;
+        settled(&d).await;
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("no other login with room for Fable")
+                && said[0].contains("pick another model")
+                && said[0].contains("until "),
+            "{said:?}"
+        );
+        for (id, model) in [(a, "fable"), (b, "claude-fable-5-2")] {
+            assert_eq!(login_of(&d, id), Some(work));
+            assert_eq!(d.view(id).unwrap().model.as_deref(), Some(model));
+        }
+    })
+    .await;
+}
+
+/// With Desk's own moves turned off it moves nothing, a login where nothing
+/// can be charged included, and says the person can.
+#[tokio::test]
+async fn with_its_own_moves_off_desk_only_offers_a_login_with_extra_usage_off() {
+    use workforce_common::model_limit::ExtraUsage;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let ago = chrono::Duration::minutes(1);
+        let (work, _, [a, b, _]) = three_on_work(&d, dir.path(), ExtraUsage::Off, ago).await;
+        d.set_auto_switch(false).await.unwrap();
+        let mut events = d.events();
+        stops_on_fable(&d, a).await;
+        settled(&d).await;
+        let said = told_full(&mut events);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("You can move them to Next, where extra usage is off."),
+            "{said:?}"
+        );
+        for id in [a, b] {
+            assert_eq!(login_of(&d, id), Some(work));
+        }
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

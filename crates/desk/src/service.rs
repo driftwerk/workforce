@@ -1096,6 +1096,9 @@ struct State {
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
     no_room_told: Option<String>,
+    /// What they were told of sessions left on a login held for their model
+    /// (kept).
+    held_told: model_moves::HeldTold,
     /// Each turned-away account's refusal the person was told of: its
     /// reason and when it was found, kept so a restart (which forgets what
     /// the hub's calls were told) doesn't tell it again as news.
@@ -2219,6 +2222,8 @@ impl Desk {
             serde_json::from_value(kept(accounts::REFUSED_TOLD).await).unwrap_or_default();
         let no_room_told: Option<String> =
             serde_json::from_value(kept(failover::NO_ROOM_TOLD).await).unwrap_or_default();
+        let held_told: model_moves::HeldTold =
+            serde_json::from_value(kept(model_moves::HELD_TOLD).await).unwrap_or_default();
         let profiles: HashMap<String, crate::engine::ClaudeProfile> =
             serde_json::from_value(kept(identities::PROFILES).await).unwrap_or_default();
         let prints: HashMap<identities::Raw, crate::identity::Prints> =
@@ -2360,6 +2365,7 @@ impl Desk {
                 put_off,
                 refused_told,
                 no_room_told,
+                held_told,
                 profiles,
                 ..State::default()
             }),

@@ -1,17 +1,27 @@
 //! Sessions whose model their login is held for: what becomes of them. Desk
 //! moves one by itself only onto a login where a turn can't be charged
-//! ([`accounts::Standing::by_itself`]); else the person decides. It never
-//! changes a session's model.
+//! ([`accounts::Standing::by_itself`]); else it says so once, and the
+//! person decides. It never changes a session's model.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use workforce_common::model_limit::{family_name, ExtraUsage, ModelHold};
 
-use super::failover::{and_list, told_apart, when, Probing, MOVES_AT_MOST};
+use super::failover::{and_list, opening, told_apart, when, Probing, MOVES_AT_MOST};
 use super::{Desk, State};
 use crate::crew::{By, Event, Kind, Party};
 use crate::engine::Engine;
 use crate::engine_accounts::{self as accounts, ByItself};
+
+/// Where what the person was told of sessions left on a login held for their
+/// model is kept, so each is said once, a restart too.
+pub(super) const HELD_TOLD: &str = "accounts.heldModelsTold";
+
+/// What the person was told of, by login, model and reset: that they may move
+/// the sessions ("offer"), that no login has room ("none").
+pub(super) type HeldTold = BTreeMap<String, BTreeSet<String>>;
 
 /// The sessions that run on a model their login is held for.
 struct Stuck {
@@ -94,7 +104,7 @@ impl Desk {
     }
 
     /// Moves the sessions whose login is held for their model, where Desk may
-    /// by itself. A login whose reading is too old to go by is checked first,
+    /// by itself, and tells the person of the rest. A login whose reading is too old to go by is checked first,
     /// at most once in as long as a reading stands, and only while Desk is in
     /// front of the person.
     pub(super) async fn leave_held_models(&self) {
@@ -116,6 +126,115 @@ impl Desk {
                 None => break,
             }
         }
+        self.tell_held_models();
+    }
+
+    /// What the person is told of a hold by: a reset said anew is news.
+    fn held_key(from: Option<Uuid>, hold: &ModelHold) -> String {
+        let from = from.map_or_else(|| "own".to_string(), |id| id.to_string());
+        let reset = match hold.said {
+            true => hold.until.to_rfc3339(),
+            false => String::new(),
+        };
+        format!("{from}|{}|{reset}", hold.model)
+    }
+
+    /// Tells the person of the sessions that stay on a login held for their
+    /// model: that they may move them, and what that may cost, or that no
+    /// login has room. Each once for as long as the hold stands.
+    fn tell_held_models(&self) {
+        let now = Utc::now();
+        let own = self.sign_ins().of(Engine::Claude).on_plan();
+        let mut news = Vec::new();
+        let kept = {
+            let mut st = self.0.state.lock();
+            let before = st.held_told.clone();
+            let stand: BTreeSet<String> = Self::effective_standing(&st)
+                .iter()
+                .flat_map(|(from, s)| s.model_bars(now).map(|h| Self::held_key(*from, h)))
+                .collect();
+            st.held_told.retain(|key, _| stand.contains(key));
+            for stuck in Self::stuck_on_models(&st, now) {
+                let ways = Self::ways_on(&st, &stuck, own, now);
+                let kind = match ways.is_empty() {
+                    true => "none",
+                    false => "offer",
+                };
+                let key = Self::held_key(stuck.from, &stuck.hold);
+                if st
+                    .held_told
+                    .entry(key)
+                    .or_default()
+                    .insert(kind.to_string())
+                {
+                    let from = Self::login_called(&st, stuck.from);
+                    let ways: Vec<(String, ByItself)> = ways
+                        .into_iter()
+                        .map(|(to, by_itself)| (Self::login_called(&st, to), by_itself))
+                        .collect();
+                    news.push((stuck, from, ways));
+                }
+            }
+            (st.held_told != before).then(|| st.held_told.clone())
+        };
+        if let Some(told) = kept {
+            self.keep_state(HELD_TOLD, serde_json::json!(told));
+        }
+        for (stuck, from, ways) in news {
+            let text = self.held_text(&stuck, &from, &ways);
+            self.note(
+                Event::new(Kind::LoginsFull, Party::desk(), None, text).detail(serde_json::json!({
+                    "from": { "id": stuck.from, "name": from },
+                    "sessions": stuck.sessions,
+                    "model": stuck.hold.model,
+                })),
+            );
+        }
+    }
+
+    /// What the person is told of `stuck` on login `from`, which may go to
+    /// `ways`.
+    fn held_text(&self, stuck: &Stuck, from: &str, ways: &[(String, ByItself)]) -> String {
+        let model = family_name(&stuck.hold.model);
+        let until = match stuck.hold.said {
+            true => format!("until {}", when(stuck.hold.until, self.timezone())),
+            false => "and no reset was said".into(),
+        };
+        let stay = format!(
+            "{} is at its limit for {model}, {until}. On {model} there: {}.",
+            opening(from),
+            and_list(&self.labels(&stuck.sessions))
+        );
+        let named = |free: bool| -> Vec<String> {
+            ways.iter()
+                .filter(|(_, by_itself)| (*by_itself == ByItself::Moves) == free)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let (free, charged) = (named(true), named(false));
+        let mut offers = Vec::new();
+        if !free.is_empty() {
+            offers.push(format!(
+                "You can move them to {}, where extra usage is off.",
+                and_list(&free)
+            ));
+        }
+        if !charged.is_empty() {
+            offers.push(format!(
+                "You can move them to {}, but a turn there may be charged as extra usage, so \
+                 Desk doesn't by itself.",
+                and_list(&charged)
+            ));
+        }
+        if offers.is_empty() {
+            offers.push(format!(
+                "Desk knows of no other login with room for {model}."
+            ));
+        }
+        format!(
+            "{stay} {} You can also pick another model for them: Desk never changes it.",
+            offers.join(" ")
+        )
     }
 
     fn next_leave(&self, tried: &[(Option<Uuid>, String, Option<Uuid>)]) -> Option<Leave> {
