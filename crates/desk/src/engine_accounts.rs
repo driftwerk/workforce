@@ -25,6 +25,7 @@ use workforce_common::model_limit::{
 use workforce_common::usage;
 
 use crate::engine::Engine;
+use crate::runs_on::RunsOn;
 
 /// What `claude setup-token` runs with so that it shows its sign-in page's
 /// whole address: Claude Code 2.1.330 shows a shortened one otherwise.
@@ -839,26 +840,43 @@ impl Standing {
             .collect()
     }
 
-    /// The one model's hold that keeps sessions off the account `now`: the
-    /// last to end, until its reset has passed by [`usage::RESET_GRACE`]. It
-    /// ends sooner only by a new sign-in or a report of room for that model:
-    /// a call on another that served, and room in the plan's own windows, say
-    /// nothing of it. Which model a session runs on isn't asked here
-    /// ([`Self::model_bar_for`]).
-    pub fn model_bar(&self, now: DateTime<Utc>) -> Option<&ModelHold> {
-        self.model_bar_for(None, now)
+    /// The holds that keep what runs on their model off the account `now`,
+    /// each until its reset has passed by [`usage::RESET_GRACE`]. One ends
+    /// sooner only by a new sign-in, a report of room for that model, or the
+    /// person's choice to try it: a call on another that served, and room in
+    /// the plan's own windows, say nothing of it.
+    pub fn model_bars(&self, now: DateTime<Utc>) -> impl Iterator<Item = &ModelHold> {
+        self.model_holds.iter().filter(move |h| {
+            h.bars(now - usage::RESET_GRACE) && self.signed_in_at.is_none_or(|s| h.at >= s)
+        })
     }
 
-    /// [`Self::model_bar`] for a session known to ask for `family`'s models
-    /// (`None`: any): a hold for another family doesn't count.
-    pub fn model_bar_for(&self, family: Option<&str>, now: DateTime<Utc>) -> Option<&ModelHold> {
-        self.model_holds
-            .iter()
-            .filter(|h| family.is_none_or(|f| f == h.model))
-            .filter(|h| {
-                h.bars(now - usage::RESET_GRACE) && self.signed_in_at.is_none_or(|s| h.at >= s)
-            })
+    /// The hold that keeps what runs on `runs` off the account `now`, the
+    /// last to end: any whose model it isn't known to be other than.
+    pub fn model_bar(&self, runs: RunsOn, now: DateTime<Utc>) -> Option<&ModelHold> {
+        self.model_bars(now)
+            .filter(|h| !runs.on_another(&h.model))
             .max_by_key(|h| h.bars_until())
+    }
+
+    /// "held for Fable until Tue 09:00 and for Opus": the models it is held
+    /// for `now`, each reset that was said as `when` writes it.
+    pub fn held_said(
+        &self,
+        now: DateTime<Utc>,
+        when: impl Fn(DateTime<Utc>) -> String,
+    ) -> Option<String> {
+        let held: Vec<String> = self
+            .model_bars(now)
+            .map(|h| {
+                let until = match h.said {
+                    true => format!(" until {}", when(h.until)),
+                    false => String::new(),
+                };
+                format!("for {}{until}", model_limit::family_name(&h.model))
+            })
+            .collect();
+        (!held.is_empty()).then(|| format!("held {}", held.join(" and ")))
     }
 
     /// Keeps what a report read at `at` said of extra usage, where later.
@@ -915,6 +933,10 @@ impl Standing {
         self.hit_at.filter(|at| self.counts(*at))
     }
 }
+
+/// The model Desk's own checks and reads of a login run on: its family's own
+/// name.
+pub const PROBE_MODEL: &str = "haiku";
 
 /// How near a reading's reset must be to the one a stop said to be the same
 /// window, not yet begun again.
@@ -982,9 +1004,7 @@ impl Standing {
 
     /// [`Self::full`], with the window it is full on. Only the plan's own
     /// windows (5-hour, weekly) count: a longer one is extra usage, and a
-    /// model's own weekly stop holds that model alone, which
-    /// Desk can't tell at a start (a session has no model of its own here),
-    /// so it fills nothing.
+    /// model's own weekly stop holds that model alone, so it fills nothing.
     pub fn full_by(&self, now: DateTime<Utc>) -> Option<Full> {
         // A reading taken before the last session started here can't say
         // alone that the account is full now.
@@ -1074,7 +1094,9 @@ impl Standing {
     /// that served, or a session started, since ends neither: extra usage
     /// may have paid for it. A later reading with room does. An account
     /// passed over for a refusal of another kind is held until it is tried
-    /// again. One held for a single model counts too ([`Self::model_bar`]).
+    /// again. One held for a single model isn't at its limit: whether a
+    /// session may go there is asked of that session ([`Self::model_bar`]).
+    /// But held for the model Desk's own checks run on, it isn't called.
     pub fn at_limit(&self, now: DateTime<Utc>) -> Option<Full> {
         let since_sign_in = |at: &DateTime<Utc>| self.signed_in_at.is_none_or(|s| *at >= s);
         let latest = |from: DateTime<Utc>, minutes: u32| {
@@ -1103,10 +1125,13 @@ impl Standing {
         let hit_at = self
             .hit_at
             .filter(|hit| since_sign_in(hit) && !room_since(*hit));
-        let one_model = self.model_bar(now).map(|h| Full {
-            until: h.said.then_some(h.until),
-            minutes: None,
-        });
+        let unchecked = self
+            .model_bars(now)
+            .find(|h| h.model == PROBE_MODEL)
+            .map(|h| Full {
+                until: h.said.then_some(h.until),
+                minutes: None,
+            });
         let known = Standing {
             read_at: self.read_at,
             hit_at,
@@ -1118,7 +1143,7 @@ impl Standing {
             ..Default::default()
         };
         let Some(full) = known.full_by(now - usage::RESET_GRACE) else {
-            return one_model.or_else(|| {
+            return unchecked.or_else(|| {
                 self.passed_over_until(now).map(|until| Full {
                     until: Some(until),
                     minutes: None,
@@ -1574,7 +1599,17 @@ pub fn needs(
                         engine,
                         resets: sides
                             .iter()
-                            .map(|s| (Side::of(accounts, *s), held(s).and_then(|f| f.until)))
+                            .map(|s| {
+                                let until = match held(s) {
+                                    Some(full) => full.until,
+                                    // Room, but only for other models.
+                                    None => standing.get(s).and_then(|s| {
+                                        let said = s.model_bars(now).filter(|h| h.said);
+                                        said.map(|h| h.until).max()
+                                    }),
+                                };
+                                (Side::of(accounts, *s), until)
+                            })
                             .collect(),
                     });
                 }
@@ -2634,24 +2669,33 @@ mod tests {
     }
 
     #[test]
-    fn an_account_held_for_one_model_is_not_full_but_nothing_moves_onto_it() {
+    fn an_account_held_for_one_model_has_room_for_what_is_known_to_run_another() {
         let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let opus = RunsOn::starting(Some("opus"));
+        let fable = RunsOn::starting(Some("fable"));
+        let unknown = RunsOn::default();
+        let barred = |s: &Standing, m: i64| s.model_bar(fable, at(m)).is_some();
         let mut s = plan_with(None);
         s.model_holds = vec![fable_hold(at(110), at(5_000))];
         assert_eq!(s.full(at(200)), None, "nobody is moved off it");
-        let bar = s.at_limit(at(200)).unwrap();
-        assert_eq!((bar.until, bar.minutes), (Some(at(5_000)), None));
-        assert!(s.held(at(200)).is_some());
-        assert_eq!(s.at_limit(at(5_002)), None, "its reset passed");
+        assert_eq!(s.held(at(200)), None, "and its plan has room");
+        assert_eq!(s.model_bar(opus, at(200)), None);
+        for runs in [fable, unknown] {
+            assert!(s.model_bar(runs, at(200)).is_some(), "{runs:?}");
+            assert!(s.model_bar(runs, at(5_002)).is_none(), "its reset passed");
+        }
+        assert_eq!(
+            s.held_said(at(200), |u| u.format("%d %b").to_string()),
+            Some("held for Fable until 04 Jan".into())
+        );
         // An Opus call served, and room in the plan's windows, say nothing of
         // Fable's: the bar stays as long as the model is held.
         let mut served = s.clone();
         served.ok_at = Some(at(150));
         served.read_at = Some(at(151));
         assert!(served.plan_has_room(None));
-        assert_eq!(served.at_limit(at(200)).map(|f| f.until), Some(bar.until));
+        assert!(barred(&served, 200));
         assert_eq!(served.held_models(at(200)).len(), 1);
-        assert_eq!(served.at_limit(at(5_002)), None, "its reset passed");
         // A report of room for Fable ends both.
         let room = [model_limit::ModelRoom {
             model: "fable",
@@ -2663,10 +2707,10 @@ mod tests {
             &room,
             at(160)
         ));
-        assert_eq!(served.at_limit(at(200)), None);
+        assert!(!barred(&served, 200));
         // A new sign-in ends both.
         s.signed_in_at = Some(at(160));
-        assert_eq!(s.at_limit(at(200)), None);
+        assert!(!barred(&s, 200));
         assert!(s.held_models(at(200)).is_empty());
         // Until a day no provider said: held, and no reset is told.
         let unsaid = Standing {
@@ -2677,7 +2721,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(unsaid.at_limit(at(200)).map(|f| f.until), Some(None));
+        assert_eq!(
+            unsaid.held_said(at(200), |u| u.to_string()),
+            Some("held for Fable".into())
+        );
         // A window with no reset said: the hub tries the model again after
         // 15 minutes, and nothing is moved on for as long as it could last.
         let mut tried = Standing {
@@ -2688,14 +2735,23 @@ mod tests {
             ..Default::default()
         };
         assert!(tried.held_models(at(126)).is_empty(), "the hub may call it");
-        assert_eq!(tried.at_limit(at(126)).map(|f| f.until), Some(None));
+        assert!(barred(&tried, 126));
         let week = 7 * 24 * 60;
-        assert!(tried.at_limit(at(109 + week)).is_some());
-        assert_eq!(tried.at_limit(at(112 + week)), None);
+        assert!(barred(&tried, 109 + week));
+        assert!(!barred(&tried, 112 + week));
         let seen = tried.as_seen(chrono::Duration::zero(), at(126)).unwrap();
         assert_eq!(seen.model_holds, tried.model_holds, "on another computer");
         tried.signed_in_at = Some(at(120));
-        assert_eq!(tried.at_limit(at(126)), None);
+        assert!(!barred(&tried, 126));
+        // Held for the model Desk's own checks run on: not called.
+        let probed = Standing {
+            model_holds: vec![ModelHold {
+                model: PROBE_MODEL.into(),
+                ..fable_hold(at(110), at(5_000))
+            }],
+            ..Default::default()
+        };
+        assert!(probed.at_limit(at(200)).is_some());
     }
 
     #[test]

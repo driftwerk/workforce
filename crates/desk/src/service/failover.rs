@@ -12,12 +12,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use workforce_common::model_limit::{family_name, ModelHold};
 
 use super::{identities, Desk, DeskError, MayCost};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::Engine;
-use crate::engine_accounts::{self as accounts, AccountNeed, AccountToken, Probe, Side};
+use crate::engine_accounts::{
+    self as accounts, AccountNeed, AccountToken, Probe, Side, PROBE_MODEL,
+};
 use crate::model::SessionState;
+use crate::runs_on::RunsOn;
+use crate::transcript::LastModel;
 
 /// How long a login the provider turned away is left out of moves before
 /// it is tried again (with a probe): the hub's own calls re-check as often.
@@ -38,8 +43,6 @@ const MOVES_AT_MOST: usize = 8;
 /// Where what the person was last told of no login having room is kept,
 /// so it is said once until it changes, a restart too.
 pub(super) const NO_ROOM_TOLD: &str = "accounts.noRoomTold";
-/// The model a probe runs on.
-const PROBE_MODEL: &str = "haiku";
 /// The call a probe makes: one word, on the cheapest model, with no tools,
 /// hooks, MCP servers or saved session, streamed so the plan's limits Claude
 /// Code reports come with its answer.
@@ -231,6 +234,33 @@ impl NoAnswer {
         Self {
             why: why.into(),
             called: false,
+        }
+    }
+}
+
+/// What keeps a session off a Claude login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Bar {
+    /// The login may be at its plan's limit.
+    Plan(accounts::Full),
+    /// It is held for a model the session may run on.
+    Model(ModelHold),
+}
+
+impl Bar {
+    /// "at its 5-hour limit", "held for Fable".
+    fn what(&self) -> String {
+        match self {
+            Self::Plan(full) => format!("at its {}", full.window_name()),
+            Self::Model(hold) => format!("held for {}", family_name(&hold.model)),
+        }
+    }
+
+    /// When it ends, where that was said.
+    fn until(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Plan(full) => full.until,
+            Self::Model(hold) => hold.said.then_some(hold.until),
         }
     }
 }
@@ -435,7 +465,7 @@ impl Desk {
     ) -> Result<Option<DateTime<Utc>>, DeskError> {
         let now = Utc::now();
         if may != MayCost::PersonSaidYes {
-            return Err(self.at_limit_said(side, full));
+            return Err(self.at_limit_said(side, &Bar::Plan(full)));
         }
         if let Some(id) = side {
             let a = self.account_on(id, Engine::Claude)?;
@@ -450,36 +480,80 @@ impl Desk {
         Ok(Some(full.until.unwrap_or(now + KEPT_AT_LIMIT_FOR)))
     }
 
-    /// Why nothing moves to Claude login `side`, at its limit as `full`
-    /// says, and when it was last read.
-    pub(super) fn at_limit_said(&self, side: Option<Uuid>, full: accounts::Full) -> DeskError {
+    /// Why nothing moves to Claude login `side`, kept off it by `bar`, and
+    /// when it was last read.
+    pub(super) fn at_limit_said(&self, side: Option<Uuid>, bar: &Bar) -> DeskError {
         let tz = self.timezone();
         let st = self.0.state.lock();
         let standing = Self::standing_of(&st, Self::canonical(&st, side));
-        let until = full
-            .until
+        let until = bar
+            .until()
             .map(|u| format!(" until {}", when(u, tz)))
             .unwrap_or_default();
         DeskError::AtLimit(format!(
-            "{} is at its {}{until}. {}. A move there may use extra usage, which is charged, \
+            "{} is {}{until}. {}. A move there may use extra usage, which is charged, \
              so nothing was moved to it: only the person can choose to",
             opening(&Self::login_called(&st, side)),
-            full.window_name(),
+            bar.what(),
             last_heard(&standing, tz)
         ))
     }
 
     /// "Extra is at its 5-hour limit until 9:00": why nothing lands on `side`.
-    pub(super) fn full_said(&self, side: Option<Uuid>, full: accounts::Full) -> String {
-        let until = full
-            .until
+    pub(super) fn bar_said(&self, side: Option<Uuid>, bar: &Bar) -> String {
+        let until = bar
+            .until()
             .map(|u| format!(" until {}", when(u, self.timezone())))
             .unwrap_or_default();
         format!(
-            "{} is at its {}{until}",
+            "{} is {}{until}",
             Self::login_called(&self.0.state.lock(), side),
-            full.window_name()
+            bar.what()
         )
+    }
+
+    /// What is known of the model session `id` runs on: the one its last
+    /// turn was refused for, where it was for one alone, else as its record
+    /// and its last reply say.
+    pub(super) fn runs_on(st: &super::State, id: Uuid) -> RunsOn {
+        let refused = st
+            .turn_failures
+            .get(&id)
+            .and_then(|f| match f.limit()?.reach() {
+                crate::limit::Reach::Model(model) => Some(LastModel::On(model)),
+                _ => None,
+            });
+        let last = refused
+            .or_else(|| st.last_models.get(&id).copied())
+            .unwrap_or_default();
+        let model = st.records.get(&id).and_then(|r| r.model.as_deref());
+        RunsOn::new(model, last)
+    }
+
+    /// The hold for one model that keeps session `id` off `engine`'s login
+    /// `to`.
+    pub(super) fn held_from(
+        st: &super::State,
+        id: Uuid,
+        engine: Engine,
+        to: Option<Uuid>,
+    ) -> Option<ModelHold> {
+        (engine == Engine::Claude)
+            .then(|| Self::model_barred(st, to, Self::runs_on(st, id)))
+            .flatten()
+    }
+
+    /// The sessions of `engine` on `from` a move to `to` would take:
+    /// [`Self::moving_off`], less those `to` is held from.
+    pub(super) fn moving_to(
+        st: &super::State,
+        engine: Engine,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+    ) -> Vec<Uuid> {
+        let mut moving = Self::moving_off(st, engine, from);
+        moving.retain(|id| Self::held_from(st, *id, engine, to).is_none());
+        moving
     }
 
     /// Session `id` wasn't moved to `to`, as `text` tells the person: one
@@ -495,16 +569,45 @@ impl Desk {
         );
     }
 
-    /// The limit that keeps session `id` from being carried over to `to`
-    /// now, whatever was so when the move was asked for: what runs there may
-    /// be charged. None when the person's own yes was to this login, or
-    /// their move by hand there went past its limit, as an older app's does.
+    /// The person moved every session to `to`, and `held` stayed: each with
+    /// the hold that kept it off. They are told once, for them all.
+    pub(super) fn tell_held_back(&self, to: Option<Uuid>, held: Vec<(ModelHold, Uuid)>) {
+        let Some((hold, _)) = held.first().cloned() else {
+            return;
+        };
+        let ids: Vec<Uuid> = held.into_iter().map(|(_, id)| id).collect();
+        let labels: Vec<(Uuid, String)> = ids
+            .iter()
+            .filter_map(|id| self.view(*id).ok())
+            .map(|v| (v.id, v.label().to_string()))
+            .collect();
+        let text = format!(
+            "Not moved as you asked: {}. {}, and Desk doesn't know of another model they run. \
+             What runs on {} there may use extra usage, which is charged.",
+            and_list(&told_apart(&labels)),
+            opening(&self.bar_said(to, &Bar::Model(hold.clone()))),
+            family_name(&hold.model),
+        );
+        self.note(
+            Event::new(Kind::LoginMoved, Party::desk(), None, text).detail(serde_json::json!({
+                "to": { "id": to },
+                "sessions": ids,
+                "why": crate::crew::NOT_MOVED,
+            })),
+        );
+    }
+
+    /// What keeps session `id` from being carried over to `to` now, whatever
+    /// was so when the move was asked for: what runs there may be charged.
+    /// None when the person's own yes was to this login. A move by hand from
+    /// an older app goes past its plan's limit, never past a hold on the
+    /// session's model: such an app can't say first what that may cost.
     pub(super) fn bars_landing(
         st: &super::State,
         id: Uuid,
         engine: Engine,
         to: Option<Uuid>,
-    ) -> Option<accounts::Full> {
+    ) -> Option<Bar> {
         if engine != Engine::Claude {
             return None;
         }
@@ -514,18 +617,29 @@ impl Desk {
         let said_yes = st.kept_at_limit.get(&id).is_some_and(|(yes, until)| {
             now < *until + workforce_common::usage::RESET_GRACE && Self::canonical(st, *yes) == side
         });
-        if said_yes || st.older_moves.get(&id) == Some(&to) {
+        if said_yes {
             return None;
         }
-        Self::standing_of(st, side).at_limit(now)
+        let past_limit = st.older_moves.get(&id) == Some(&to);
+        Self::standing_of(st, side)
+            .at_limit(now)
+            .filter(|_| !past_limit)
+            .map(Bar::Plan)
+            .or_else(|| Self::held_from(st, id, engine, to).map(Bar::Model))
     }
 
-    /// Another Claude login for a session whose own was removed, when the
-    /// one it was to move to can't take it: with room, and found serving.
-    /// One that isn't is marked so, and the next is tried.
-    pub(super) async fn room_instead(&self) -> Option<Uuid> {
+    /// Another Claude login for session `id`, whose own was removed, when the
+    /// one it was to move to can't take it: with room for the model it runs
+    /// on, and found serving. One that isn't is marked so, and the next is
+    /// tried.
+    pub(super) async fn room_instead(&self, id: Uuid) -> Option<Uuid> {
         for _ in 0..MOVES_AT_MOST {
-            let to = Self::first_with_room(&self.0.state.lock(), None)?;
+            let to = {
+                let st = self.0.state.lock();
+                Self::first_with_room(&st, None, |to| {
+                    Self::held_from(&st, id, Engine::Claude, to).is_none()
+                })?
+            };
             match self.verify_for_desk(Engine::Claude, Some(to)).await {
                 Ok(()) => return Some(to),
                 Err(e) => {
@@ -1013,7 +1127,7 @@ impl Desk {
                 ..
             } if !tried.contains(id)
                 && !Self::unchecked_now(&st, to.id)
-                && !Self::moving_off(&st, *engine, from.id).is_empty() =>
+                && !Self::moving_to(&st, *engine, from.id, to.id).is_empty() =>
             {
                 let standing = Self::standing_of(&st, from.id);
                 let window = standing
@@ -1041,7 +1155,7 @@ impl Desk {
             } if !tried.contains(id)
                 && !Self::unchecked_now(&st, to.id)
                 && account.id.is_some_and(|a| Self::refused_now(&st, a, now))
-                && !Self::moving_off(&st, *engine, account.id).is_empty() =>
+                && !Self::moving_to(&st, *engine, account.id, to.id).is_empty() =>
             {
                 Some(Step {
                     need: id.clone(),
@@ -1107,7 +1221,10 @@ impl Desk {
                 ),
             ),
         };
-        let moving = Self::moving_off(&self.0.state.lock(), step.engine, step.from.id);
+        let moving = {
+            let st = self.0.state.lock();
+            Self::moving_to(&st, step.engine, step.from.id, step.to.id)
+        };
         if moving.is_empty() {
             return;
         }
@@ -1264,6 +1381,19 @@ impl Desk {
                                         f.window_name()
                                     ),
                                 },
+                            ),
+                            (None, None) if standing.model_bars(now).next().is_some() => (
+                                format!(
+                                    "held:{}",
+                                    standing
+                                        .held_said(now, |u| u.to_rfc3339())
+                                        .unwrap_or_default()
+                                ),
+                                format!(
+                                    "{} is {}",
+                                    a.name,
+                                    standing.held_said(now, |u| when(u, tz)).unwrap_or_default()
+                                ),
                             ),
                             (None, None) if Self::unchecked_now(&st, Some(a.id)) => (
                                 "unchecked".into(),

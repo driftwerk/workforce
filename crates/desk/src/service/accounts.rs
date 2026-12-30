@@ -13,7 +13,7 @@ use chrono::Utc;
 use uuid::Uuid;
 use workforce_common::model_limit::{self, ExtraUsage, ModelHold, ModelRoom};
 
-use super::failover::Probing;
+use super::failover::{Bar, Probing};
 use super::{Desk, DeskError, MayCost, SIGN_IN_WAIT};
 use crate::crew::{By, Event, Kind, Party, PartyKind};
 use crate::engine::{self, Engine};
@@ -23,6 +23,7 @@ use crate::engine_accounts::{
 };
 use crate::model::{DeskEvent, SessionRecord, SessionState, SessionView, View};
 use crate::pty::{Pty, Spawn};
+use crate::runs_on::RunsOn;
 
 /// How long signing in through the engine's command may take.
 const SIGN_IN_FOR: Duration = Duration::from_secs(10 * 60);
@@ -397,11 +398,12 @@ impl Desk {
         &self,
         engine: Engine,
         wanted: Option<Option<Uuid>>,
+        runs: RunsOn,
     ) -> Result<Option<Uuid>, DeskError> {
         let has_accounts = engine::caps(engine, View::Terminal).accounts == AccountsVia::Token;
         match wanted {
             None if !has_accounts || self.0.opts.account_keys.is_none() => Ok(None),
-            None => Self::with_room(&self.0.state.lock(), engine),
+            None => Self::with_room(&self.0.state.lock(), engine, runs),
             Some(None) => Ok(None),
             Some(Some(_)) if !has_accounts => Err(DeskError::Invalid(format!(
                 "{} sessions run on its own sign-in here",
@@ -430,18 +432,22 @@ impl Desk {
         Self::standing_of(st, Self::canonical(st, side)).full(Utc::now())
     }
 
-    /// The one model `side` is held for now, where a hold keeps new sessions
-    /// off it as it does moves ([`accounts::Standing::model_bar`]).
-    fn model_barred(st: &super::State, side: Option<Uuid>) -> Option<ModelHold> {
+    /// The hold that keeps what runs on `runs` off `side` now
+    /// ([`accounts::Standing::model_bar`]).
+    pub(super) fn model_barred(
+        st: &super::State,
+        side: Option<Uuid>,
+        runs: RunsOn,
+    ) -> Option<ModelHold> {
         Self::standing_of(st, Self::canonical(st, side))
-            .model_bar(Utc::now())
+            .model_bar(runs, Utc::now())
             .cloned()
     }
 
-    /// Whether a new session naming no account may start on `side`: not
-    /// known to be full, nor held for one model, as a start may ask for it.
-    fn starts_on(st: &super::State, side: Option<Uuid>) -> bool {
-        Self::full_now(st, side).is_none() && Self::model_barred(st, side).is_none()
+    /// Whether a new session on `runs` naming no account may start on
+    /// `side`: not known to be full, nor held for a model it may run on.
+    fn starts_on(st: &super::State, side: Option<Uuid>, runs: RunsOn) -> bool {
+        Self::full_now(st, side).is_none() && Self::model_barred(st, side, runs).is_none()
     }
 
     /// Whether the provider turned `account` away and it isn't due to be
@@ -467,14 +473,19 @@ impl Desk {
 
     /// What a new session of `engine` naming no account starts on: the
     /// default (else the CLI's own sign-in), unless it is known to be full or
-    /// is held for one model, then the next account with room, in the order a
-    /// switch takes them. None left: said plainly, and nothing starts.
-    fn with_room(st: &super::State, engine: Engine) -> Result<Option<Uuid>, DeskError> {
+    /// is held for a model it may run on (`runs`), then the next account with
+    /// room, in the order a switch takes them. None left: said plainly, and
+    /// nothing starts.
+    fn with_room(
+        st: &super::State,
+        engine: Engine,
+        runs: RunsOn,
+    ) -> Result<Option<Uuid>, DeskError> {
         let (first, sides) = Self::start_sides(st, engine);
         let now = Utc::now();
         let room: Vec<Option<Uuid>> = sides
             .iter()
-            .filter(|s| Self::starts_on(st, **s))
+            .filter(|s| Self::starts_on(st, **s, runs))
             .filter(|s| s.is_none_or(|id| !Self::refused_now(st, id, now)))
             .copied()
             .collect();
@@ -487,7 +498,7 @@ impl Desk {
             }
             return Ok(*side);
         }
-        Err(Self::all_full(st, engine, &sides))
+        Err(Self::all_full(st, engine, &sides, runs))
     }
 
     /// The side a new session of `engine` naming no account starts on first,
@@ -515,8 +526,9 @@ impl Desk {
         &self,
         engine: Engine,
         wanted: Option<Option<Uuid>>,
+        runs: RunsOn,
     ) -> (bool, Option<DeskError>) {
-        match self.account_for(engine, wanted) {
+        match self.account_for(engine, wanted, runs) {
             Ok(Some(a)) => (
                 self.accounts().iter().any(|v| v.id == a && v.signed_in),
                 None,
@@ -531,7 +543,7 @@ impl Desk {
                     && Self::start_sides(&st, engine)
                         .1
                         .into_iter()
-                        .any(|side| !Self::starts_on(&st, side));
+                        .any(|side| !Self::starts_on(&st, side, runs));
                 (false, no_room.then_some(e))
             }
         }
@@ -541,7 +553,12 @@ impl Desk {
     /// limit, resets 12 Nov 09:00 UTC), Personal (its weekly limit, resets
     /// …)". Names the window each is full on, or the one model it is held
     /// for, and never extra usage.
-    fn all_full(st: &super::State, engine: Engine, sides: &[Option<Uuid>]) -> DeskError {
+    fn all_full(
+        st: &super::State,
+        engine: Engine,
+        sides: &[Option<Uuid>],
+        runs: RunsOn,
+    ) -> DeskError {
         let now = Utc::now();
         let mut held = false;
         let until: Vec<String> = sides
@@ -557,7 +574,7 @@ impl Desk {
                         ),
                         None => format!("{name} (its {}, no reset time yet)", f.window_name()),
                     },
-                    None => match Self::model_barred(st, *s) {
+                    None => match Self::model_barred(st, *s, runs) {
                         Some(hold) => {
                             held = true;
                             format!("{name} ({})", Self::held_words(&hold))
@@ -611,8 +628,7 @@ impl Desk {
         };
         let st = self.0.state.lock();
         let standing = Self::standing_of(&st, Self::canonical(&st, side));
-        let family = model.and_then(model_limit::claude_family);
-        let Some(hold) = standing.model_bar_for(family, Utc::now()) else {
+        let Some(hold) = standing.model_bar(RunsOn::starting(model), Utc::now()) else {
             return Ok(());
         };
         Err(DeskError::Conflict(format!(
@@ -633,14 +649,11 @@ impl Desk {
             return;
         }
         let account = session.account.as_ref().map(|a| a.id);
-        let family = session
-            .model
-            .as_deref()
-            .and_then(model_limit::claude_family);
+        let runs = RunsOn::starting(session.model.as_deref());
         let (name, hold) = {
             let st = self.0.state.lock();
             let standing = Self::standing_of(&st, Self::canonical(&st, account));
-            let Some(hold) = standing.model_bar_for(family, Utc::now()) else {
+            let Some(hold) = standing.model_bar(runs, Utc::now()) else {
                 return;
             };
             (Self::login_called(&st, account), hold.clone())
@@ -1184,6 +1197,7 @@ impl Desk {
     pub(super) async fn instead_of_own(
         &self,
         engine: Engine,
+        runs: RunsOn,
     ) -> Result<Option<(Uuid, AccountToken)>, DeskError> {
         if engine::caps(engine, View::Terminal).accounts != AccountsVia::Token
             || self.0.opts.account_keys.is_none()
@@ -1202,18 +1216,18 @@ impl Desk {
             return Ok(None);
         }
         ordered.sort_by_key(|a| !a.is_default);
-        // One known to be full, or held for one model, is passed over for the
-        // next with room.
+        // One known to be full, or held for a model it may run on, is passed
+        // over for the next with room.
         let (room, full): (Vec<Account>, Vec<Account>) = {
             let st = self.0.state.lock();
             ordered
                 .into_iter()
-                .partition(|a| Self::starts_on(&st, Some(a.id)))
+                .partition(|a| Self::starts_on(&st, Some(a.id), runs))
         };
         if room.is_empty() {
             let st = self.0.state.lock();
             let sides: Vec<Option<Uuid>> = full.iter().map(|a| Some(a.id)).collect();
-            return Err(Self::all_full(&st, engine, &sides));
+            return Err(Self::all_full(&st, engine, &sides, runs));
         }
         for a in &room {
             if let Ok(token) = self.read_token(a).await {
@@ -2087,7 +2101,7 @@ impl Desk {
             )));
         }
         if let Some(to) = to {
-            self.account_for(r.engine, Some(Some(to)))?;
+            self.account_for(r.engine, Some(Some(to)), RunsOn::default())?;
         }
         if r.terminal_id.is_some() || r.origin == crate::model::Origin::External {
             return Err(DeskError::Conflict(
@@ -2100,7 +2114,14 @@ impl Desk {
         // own, its sign-in is still read.
         let mut kept = None;
         if r.account != to {
+            // Nor, but for their own yes, onto one held for its model.
+            let held = Self::held_from(&self.0.state.lock(), id, r.engine, to);
+            let over = held.as_ref().map(ModelHold::bars_until);
+            if let Some(hold) = held.filter(|_| may != MayCost::PersonSaidYes) {
+                return Err(self.at_limit_said(to, &Bar::Model(hold)));
+            }
             kept = self.verify_move(by.as_ref(), r.engine, to, may).await?;
+            kept = kept.max(over);
         } else {
             if let Some(to) = to {
                 let a = self.account(to)?;
@@ -2111,6 +2132,8 @@ impl Desk {
                 if let Some(full) = self.limit_on(to) {
                     kept = self.past_limit(to, full, may).await?;
                 }
+                let held = Self::held_from(&self.0.state.lock(), id, r.engine, to);
+                kept = kept.max(held.map(|h| h.bars_until()));
             }
         }
         {
@@ -2266,7 +2289,7 @@ impl Desk {
                 // Its limit is looked at again as the move is made: it may
                 // have filled up while the move waited.
                 match Self::bars_landing(&st, id, r.engine, to) {
-                    Some(full) => Err(full),
+                    Some(bar) => Err(bar),
                     // Only Desk's own move to where it now goes.
                     None => Ok(Self::forget_switch(&mut st, id)
                         .filter(|(for_to, _)| *for_to == to)
@@ -2275,9 +2298,9 @@ impl Desk {
             };
             let note = match landing {
                 Ok(note) => note,
-                Err(full) => {
-                    let refused = self.at_limit_said(to, full);
-                    let why = self.full_said(to, full);
+                Err(bar) => {
+                    let refused = self.at_limit_said(to, &bar);
+                    let why = self.bar_said(to, &bar);
                     if self.didnt_land(id, &r, to, &why, waited).await {
                         continue;
                     }
@@ -2379,7 +2402,7 @@ impl Desk {
             if r.engine != Engine::Claude {
                 return false;
             }
-            let other = self.room_instead().await;
+            let other = self.room_instead(id).await;
             {
                 let mut st = self.0.state.lock();
                 // Unless another was asked for meanwhile.
@@ -2459,8 +2482,12 @@ impl Desk {
 
     /// The first Claude account a move may go to now, the default before the
     /// rest and one well under its plan before one nearly full, `besides`
-    /// apart.
-    pub(super) fn first_with_room(st: &super::State, besides: Option<Uuid>) -> Option<Uuid> {
+    /// apart, of those that `takes` what moves.
+    pub(super) fn first_with_room(
+        st: &super::State,
+        besides: Option<Uuid>,
+        takes: impl Fn(Option<Uuid>) -> bool,
+    ) -> Option<Uuid> {
         let now = Utc::now();
         let mut ordered: Vec<&accounts::Account> = st
             .accounts
@@ -2477,6 +2504,7 @@ impl Desk {
                     && !Self::refused_now(st, a.id, now)
                     && !Self::unchecked_now(st, Some(a.id))
                     && Self::standing_of(st, Some(a.id)).held(now).is_none()
+                    && takes(Some(a.id))
             })
             .map(|a| Some(a.id))
             .collect();
@@ -2639,7 +2667,16 @@ fn refused_needs(st: &super::State) -> Vec<accounts::AccountNeed> {
         .iter()
         .filter_map(|(id, refused)| {
             let account = st.accounts.iter().find(|a| a.id == *id)?;
-            let using = Desk::first_with_room(st, Some(*id))
+            // One held for no model first: it takes every session. Else one
+            // that takes some of them.
+            let open = |to| Desk::model_barred(st, to, RunsOn::default()).is_none();
+            let takes_some = |to| {
+                let on = Desk::moving_off(st, Engine::Claude, Some(*id));
+                on.iter()
+                    .any(|s| Desk::held_from(st, *s, Engine::Claude, to).is_none())
+            };
+            let using = Desk::first_with_room(st, Some(*id), open)
+                .or_else(|| Desk::first_with_room(st, Some(*id), takes_some))
                 .and_then(|to| st.accounts.iter().find(|a| a.id == to))
                 .map(|a| accounts::Side {
                     id: Some(a.id),
@@ -2722,28 +2759,46 @@ impl Desk {
         }
         let now = Utc::now();
         let used = Self::plans_used(&standing, now);
-        let needs = accounts::needs(
-            Engine::Claude,
-            &st.accounts,
-            &standing,
-            &on,
-            &moved_off,
-            own_signed_in,
-            // A move goes to the CLI's own sign-in unless its probe didn't
-            // answer lately; what runs on it is moved off all the same.
-            own_signed_in && !Self::unchecked_now(&st, None),
-            // Never onto one the provider turns away until it is re-checked.
-            &st.signed_in_accounts
-                .iter()
-                .filter(|id| !st.sign_in_problems.contains_key(id))
-                .filter(|id| !Self::refused_now(&st, **id, now))
-                // Nor, for a while, onto one whose probe didn't answer.
-                .filter(|id| !Self::unchecked_now(&st, Some(**id)))
-                .copied()
-                .collect(),
-            &used,
-            now,
-        );
+        let held = |side: Option<Uuid>| {
+            standing
+                .get(&side)
+                .is_some_and(|s| s.model_bars(now).next().is_some())
+        };
+        // What moves may go to: the logins held for a model too, or not.
+        let needs_of = |held_too: bool| {
+            accounts::needs(
+                Engine::Claude,
+                &st.accounts,
+                &standing,
+                &on,
+                &moved_off,
+                own_signed_in,
+                // A move goes to the CLI's own sign-in unless its probe
+                // didn't answer lately; what runs on it is moved off all the
+                // same.
+                own_signed_in && !Self::unchecked_now(&st, None) && (held_too || !held(None)),
+                // Never onto one the provider turns away until it is
+                // re-checked.
+                &st.signed_in_accounts
+                    .iter()
+                    .filter(|id| !st.sign_in_problems.contains_key(id))
+                    .filter(|id| !Self::refused_now(&st, **id, now))
+                    // Nor, for a while, onto one whose probe didn't answer.
+                    .filter(|id| !Self::unchecked_now(&st, Some(**id)))
+                    .filter(|id| held_too || !held(Some(**id)))
+                    .copied()
+                    .collect(),
+                &used,
+                now,
+            )
+        };
+        // One held for no model first: it takes every session. Where only
+        // held ones have room, the sessions known to run another model go.
+        let needs = needs_of(false);
+        let needs = match standing.keys().any(|side| held(*side)) {
+            true => Self::with_held(&st, needs, needs_of(true)),
+            false => needs,
+        };
         // Those the person moved there knowing it is at its limit stay.
         let needs = needs
             .into_iter()
@@ -2767,6 +2822,54 @@ impl Desk {
             .filter(|n| put_off || !st.put_off.contains(n.id()))
             // One of each, whatever raised it twice.
             .filter(|n| seen.insert(n.id().to_string()))
+            .collect()
+    }
+
+    /// `needs`, asked with the logins held for a model left out, and what
+    /// `loose`, asked with them, adds: a move to one of them, of the sessions
+    /// known to run another model alone. With none left to move there, what
+    /// `needs` says stands.
+    fn with_held(
+        st: &super::State,
+        needs: Vec<accounts::AccountNeed>,
+        loose: Vec<accounts::AccountNeed>,
+    ) -> Vec<accounts::AccountNeed> {
+        use accounts::AccountNeed as N;
+        let moves_off = |n: &N| match n {
+            N::Limit { from, .. } => Some(from.id),
+            _ => None,
+        };
+        let known: Vec<String> = needs.iter().map(|n| n.id().to_string()).collect();
+        let off: Vec<Option<Uuid>> = needs.iter().filter_map(moves_off).collect();
+        let added: Vec<N> = loose
+            .into_iter()
+            .filter(|n| !known.iter().any(|id| id == n.id()))
+            .filter(|n| moves_off(n).is_none_or(|from| !off.contains(&from)))
+            .filter_map(|mut n| {
+                let (engine, to, sessions) = match &mut n {
+                    N::Limit {
+                        engine,
+                        to,
+                        sessions,
+                        ..
+                    } => (*engine, to.id, sessions),
+                    N::Reset {
+                        engine,
+                        account,
+                        sessions,
+                        ..
+                    } => (*engine, account.id, sessions),
+                    _ => return None,
+                };
+                sessions.retain(|id| Self::held_from(st, *id, engine, to).is_none());
+                (!sessions.is_empty()).then_some(n)
+            })
+            .collect();
+        let moves = added.iter().any(|n| moves_off(n).is_some());
+        needs
+            .into_iter()
+            .filter(|n| !(moves && matches!(n, N::AllFull { .. })))
+            .chain(added)
             .collect()
     }
 
@@ -3093,7 +3196,7 @@ impl Desk {
             return Err(DeskError::Invalid("they are the same account".into()));
         }
         if let Some(to) = to {
-            self.account_for(engine, Some(Some(to)))?;
+            self.account_for(engine, Some(Some(to)), RunsOn::default())?;
         }
         // It must serve before any session is stopped: probed first.
         self.verify_move(Some(&by), engine, to, may).await?;
@@ -3119,6 +3222,7 @@ impl Desk {
             (ids, full)
         };
         let mut done = SwitchedAll::default();
+        let mut held = Vec::new();
         for (id, own_terminal, live) in ids {
             if own_terminal {
                 done.in_terminals.push(id);
@@ -3127,7 +3231,7 @@ impl Desk {
             // Asked of each as its turn comes: the person may have moved it
             // while those before it did.
             if taking == Taking::MovingOff
-                && !Self::moving_off(&self.0.state.lock(), engine, from).contains(&id)
+                && !Self::moving_to(&self.0.state.lock(), engine, from, to).contains(&id)
             {
                 continue;
             }
@@ -3136,9 +3240,15 @@ impl Desk {
                 Ok(_) if live => done.now.push(id),
                 Ok(_) => done.next_start.push(id),
                 Err(e) => {
-                    tracing::warn!(session = %id, error = %e, "couldn't move a session to another account")
+                    tracing::warn!(session = %id, error = %e, "couldn't move a session to another account");
+                    held.extend(
+                        Self::held_from(&self.0.state.lock(), id, engine, to).zip(Some(id)),
+                    );
                 }
             }
+        }
+        if by.party.kind == PartyKind::You {
+            self.tell_held_back(to, held);
         }
         {
             let mut st = self.0.state.lock();

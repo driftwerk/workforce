@@ -4102,6 +4102,150 @@ async fn a_new_session_passes_over_a_login_held_for_one_model_unless_it_is_named
     }
 }
 
+/// The only login with room is held for one model: sessions known to run
+/// another go there, and the rest stay where they are, told of once.
+#[tokio::test]
+async fn a_full_logins_sessions_on_another_model_move_to_one_held_for_fable() {
+    use crate::engine_accounts::AccountNeed;
+    use crate::transcript::LastModel;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        // One whose record says Opus, and one on Claude Code's default whose
+        // replies do.
+        let [a, b] = two_idle(&d, dir.path()).await;
+        let [switched, unknown] = two_idle(&d, dir.path()).await;
+        d.change(a, |r, _| r.model = Some("opus".into()));
+        d.model_heard(b, LastModel::On("opus"));
+        // Started on Fable and on Opus since: a move starts it on Fable.
+        d.change(switched, |r, _| r.model = Some("fable".into()));
+        d.model_heard(switched, LastModel::On("opus"));
+        assert!(d.hub_model_held(next, held_for_fable()));
+        let now = chrono::Utc::now();
+        d.hub_cooling(work, now + chrono::Duration::hours(30), now);
+
+        let need = until_need(&d).await;
+        let AccountNeed::Limit { to, sessions, .. } = &need else {
+            panic!("{need:?}");
+        };
+        assert_eq!(to.id, Some(next));
+        let mut moves = sessions.clone();
+        moves.sort();
+        let mut expected = [a, b];
+        expected.sort();
+        assert_eq!(moves, expected);
+
+        d.set_auto_switch(true).await.unwrap();
+        until(|| (login_of(&d, a) == Some(next) && login_of(&d, b) == Some(next)).then_some(()))
+            .await;
+        until(|| matches!(d.account_needs()[..], [AccountNeed::AllFull { .. }]).then_some(()))
+            .await;
+        for id in [switched, unknown] {
+            assert_eq!(login_of(&d, id), Some(work));
+            let refused = d.switch_account(id, Some(next), None).await.unwrap_err();
+            assert!(matches!(refused, DeskError::AtLimit(_)), "{refused:?}");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("Next is held for Fable until ")
+                    && refused.to_string().contains("which is charged"),
+                "{refused}"
+            );
+        }
+        // Another login with room, held for nothing: it takes them all.
+        let third = paste(&d, "Third", OTHER, false).await;
+        d.accounts_moved().await;
+        for id in [switched, unknown] {
+            until(|| (login_of(&d, id) == Some(third)).then_some(())).await;
+        }
+    })
+    .await;
+}
+
+/// A move that waited for its turn to end is looked at again as it lands.
+#[tokio::test]
+async fn a_waiting_move_stays_when_its_login_was_held_for_its_model_meanwhile() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, b] = two_idle(&d, dir.path()).await;
+        for (id, model) in [(a, "fable"), (b, "opus")] {
+            d.change(id, |r, _| {
+                r.model = Some(model.into());
+                r.state = SessionState::Working;
+            });
+            let v = d.switch_account(id, Some(next), None).await.unwrap();
+            assert!(v.switching_to.is_some());
+        }
+        assert!(d.hub_model_held(next, held_for_fable()));
+        for id in [a, b] {
+            d.change(id, |r, _| r.state = SessionState::Idle);
+            let _ = d.drive_switch(id, None).await;
+        }
+        until(|| (login_of(&d, b) == Some(next)).then_some(())).await;
+        until(|| d.0.state.lock().switches.is_empty().then_some(())).await;
+        assert_eq!(login_of(&d, a), Some(work));
+    })
+    .await;
+}
+
+/// An app that can't show the warning never puts a session on a login held
+/// for its model; elsewhere its moves go on as before.
+#[tokio::test]
+async fn an_older_apps_move_onto_a_login_held_for_the_sessions_model_is_refused() {
+    use super::MayCost;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = reading_desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let work = paste(&d, "Work", GOOD, true).await;
+        let next = paste(&d, "Next", USAGE, false).await;
+        let [a, b] = two_idle(&d, dir.path()).await;
+        d.change(a, |r, _| r.model = Some("fable".into()));
+        d.change(b, |r, _| r.model = Some("opus".into()));
+        assert!(d.hub_model_held(next, held_for_fable()));
+        let mut events = d.events();
+        let older = MayCost::OlderApp;
+        let done = d
+            .switch_all_as(Engine::Claude, Some(work), Some(next), By::you(), older)
+            .await
+            .unwrap();
+        assert_eq!(done.now, [b]);
+        assert_eq!(login_of(&d, a), Some(work));
+        let said = warnings(&mut events);
+        assert!(
+            said.iter()
+                .any(|s| s.starts_with("Not moved as you asked: ") && s.contains("held for Fable")),
+            "{said:?}"
+        );
+        // The person's own yes takes it there.
+        let yes = MayCost::PersonSaidYes;
+        d.switch_account_as(a, Some(next), Some(By::you()), yes)
+            .await
+            .unwrap();
+        assert_eq!(login_of(&d, a), Some(next));
+    })
+    .await;
+}
+
 /// A hold on Fable, said to reset in three days.
 fn held_for_fable() -> workforce_common::model_limit::ModelHold {
     let now = chrono::Utc::now();

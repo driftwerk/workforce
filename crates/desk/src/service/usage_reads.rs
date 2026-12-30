@@ -102,9 +102,15 @@ fn standing_check(
         ),
         (None, None) => (
             CheckState::Room,
-            match accounts::windows_said(&windows) {
-                said if said.is_empty() => format!("{named} has room"),
-                said => format!("{named} has room: {said}"),
+            {
+                let room = match accounts::windows_said(&windows) {
+                    said if said.is_empty() => format!("{named} has room"),
+                    said => format!("{named} has room: {said}"),
+                };
+                match standing.held_said(now, |until| when(until, tz)) {
+                    Some(held) => format!("{room}. It is {held}"),
+                    None => room,
+                }
             },
             None,
         ),
@@ -908,6 +914,26 @@ mod tests {
         );
         assert_eq!(c.said, "This computer's sign-in has room");
         let resets = now + chrono::Duration::hours(2);
+        let held = Standing {
+            model_holds: vec![workforce_common::model_limit::ModelHold {
+                model: "fable".into(),
+                window: None,
+                until: resets,
+                said: false,
+                at: now,
+                over_at: None,
+            }],
+            ..room.clone()
+        };
+        let windows = room.windows.clone();
+        let c = standing_check(PlanKind::Claude, "Work", &held, None, windows, now, tz);
+        assert_eq!(
+            (c.state, c.said.as_str()),
+            (
+                CheckState::Room,
+                "Work has room: 5-hour 12%, weekly 40%. It is held for Fable"
+            )
+        );
         let full = Standing {
             windows: vec![window(100.0, 300, Some(resets))],
             read_at: Some(now),

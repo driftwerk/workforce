@@ -38,6 +38,7 @@ use crate::memory::brief::{
 use crate::memory::reach::{bound, may_see, Reach, Reader, Row};
 use crate::memory_store::group_key;
 use crate::model::{NewSession, SessionRecord, SessionState, SessionView};
+use crate::runs_on::RunsOn;
 
 /// The most exchanges a brief is written from: older ones are counted,
 /// and left to `recall`.
@@ -445,7 +446,10 @@ impl Desk {
         };
         let (signed_in, no_room) = match ask.back {
             true => (true, None),
-            false => self.handoff_sign_in(target, ask.account),
+            false => {
+                let model = r.model.as_deref().filter(|_| target == r.engine);
+                self.handoff_sign_in(target, ask.account, RunsOn::starting(model))
+            }
         };
         let in_terminal = self
             .0
@@ -970,7 +974,9 @@ impl Desk {
             }
         };
         let id = Uuid::new_v4();
-        let account = self.account_for(c.target, c.ask.account)?;
+        // As its start asks again, for the same model.
+        let runs = RunsOn::starting(c.model_kept());
+        let account = self.account_for(c.target, c.ask.account, runs)?;
         self.still_in_group(c, &[r.id])?;
         self.0
             .store

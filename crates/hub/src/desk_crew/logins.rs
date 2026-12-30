@@ -59,7 +59,10 @@ impl CrewHub {
                     _ if !a.signed_in => {
                         "its sign-in can't be read: the person signs it in again in Settings".into()
                     }
-                    _ => "has room".into(),
+                    _ => match standing.held_said(now, at) {
+                        Some(held) => format!("has room for other models, but is {held}"),
+                        None => "has room".into(),
+                    },
                 };
                 let windows: Vec<Value> = standing
                     .windows

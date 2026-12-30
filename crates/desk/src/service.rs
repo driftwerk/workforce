@@ -40,6 +40,7 @@ use crate::rooms::{
     Posted, Room, RoomMessage, RoomPatch, SearchFilters, SearchHit, Span, DESK, MAX_HOPS,
     THREAD_GONE, TURN_BUDGET, YOU,
 };
+use crate::runs_on::RunsOn;
 use crate::store::DeskStore;
 use crate::transcript;
 use crate::usage::{LocalPlan, PlanSink};
@@ -4382,7 +4383,8 @@ impl Desk {
         }
         let model = session_model(new.engine, new.model.as_deref())?;
         let named_login = new.account.is_some();
-        let account = self.account_for(new.engine, new.account)?;
+        let runs = RunsOn::starting(model.as_deref());
+        let account = self.account_for(new.engine, new.account, runs)?;
         self.only_the_person_starts_on_held(
             by.as_ref(),
             new.engine,
@@ -6660,7 +6662,13 @@ impl Desk {
             Some(_) => self.account_token(r.engine, r.account).await?,
             // No sign-in of the CLI's own here: on an account, kept as the
             // session's so its plan readings and switches are that account's.
-            None => match self.instead_of_own(r.engine).await? {
+            None => match self
+                .instead_of_own(r.engine, {
+                    let last = self.0.state.lock().last_models.get(&r.id).copied();
+                    RunsOn::new(model, last.unwrap_or_default())
+                })
+                .await?
+            {
                 Some((account, token)) => {
                     self.change(r.id, |r, _| r.account = Some(account));
                     Some(token)

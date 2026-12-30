@@ -33,6 +33,7 @@ use crate::handoff::{self as rules, After, Ask, Content, Facts, Link, Place};
 use crate::lineage_store::LineageWrite;
 use crate::memory::brief::{self, Included};
 use crate::model::NewSession;
+use crate::runs_on::RunsOn;
 
 /// How long a handoff to a machine waits for Desk to say its session
 /// started.
@@ -350,7 +351,7 @@ impl Desk {
                 )))
             }
         };
-        let (signed_in, no_room) = self.handoff_sign_in(target, ask.account);
+        let (signed_in, no_room) = self.handoff_sign_in(target, ask.account, RunsOn::default());
         let facts = Facts {
             machine: false,
             source_engine: engine,
@@ -480,7 +481,7 @@ impl Desk {
             included: b.included,
         };
         let to = Uuid::new_v4();
-        let account = self.account_for(c.target, ask.account)?;
+        let account = self.account_for(c.target, ask.account, RunsOn::default())?;
         // Read again just before it is kept.
         if self
             .machine_group(machine, id)
