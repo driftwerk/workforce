@@ -418,24 +418,32 @@ impl Access {
         serde_json::from_slice(&bytes).map_err(|_| unread("its answer couldn't be read".into()))
     }
 
-    /// Sends a request that costs money, once; and not at all when whoever
-    /// made the call would stop waiting before `patience` is up, as what is
-    /// made then may reach no one.
+    /// Refuses when whoever made the call would stop waiting before `needed`
+    /// is up, as what is made then may reach no one. Asked before anything
+    /// is sent.
+    pub fn waits(&self, needed: Duration) -> Result<(), Trouble> {
+        let left = ToolCall::current().and_then(|call| call.time_left());
+        match left {
+            Some(left) if left < needed => Err(Trouble::Unreached(format!(
+                "{} can take up to {} minutes over this, and this call would be given up on \
+                 before then, so nothing was sent or charged for. Ask for it in an ordinary \
+                 conversation with the agent.",
+                self.service.name,
+                needed.as_secs() / 60
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends a request that costs money, once; and not at all when the
+    /// caller doesn't wait `patience` ([`Self::waits`]).
     pub async fn make(
         &self,
         request: RequestBuilder,
         patience: Duration,
     ) -> Result<Response, Trouble> {
         let name = self.service.name;
-        let left = ToolCall::current().and_then(|call| call.time_left());
-        if left.is_some_and(|left| left < patience) {
-            return Err(Trouble::Unreached(format!(
-                "{name} can take up to {} minutes over this, and this call would be given up on \
-                 before then, so nothing was sent or charged for. Ask for it in an ordinary \
-                 conversation with the agent.",
-                patience.as_secs() / 60
-            )));
-        }
+        self.waits(patience)?;
         let response = request.timeout(patience).send().await.map_err(|e| {
             match e.is_connect() || e.is_builder() {
                 true => Trouble::Unreached(format!(
