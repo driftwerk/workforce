@@ -5691,6 +5691,7 @@ async fn words_wait_while_either_the_earlier_or_the_present_sign_in_is_held() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let (d, a) = held_on_own(pool, dir.path()).await;
+        let b = own_on_fable(&d, dir.path()).await;
         // Not stopped itself, so a yes starts nothing again.
         d.0.state.lock().turn_failures.remove(&a);
         cli_signs_in_as(&d, dir.path(), "star").await;
@@ -5699,7 +5700,15 @@ async fn words_wait_while_either_the_earlier_or_the_present_sign_in_is_held() {
         assert_eq!(restart_for(&d, a), None);
         says_yes(&d, a, None).await.unwrap();
         assert_eq!(boss_refused(&d, a), None);
+        assert!(boss_refused(&d, b).is_some(), "it is for that session");
         assert_eq!(own_bars(&d, &gmail()), 1);
+        // A refusal there spends it.
+        stops_on_fable(&d, a).await;
+        settled(&d).await;
+        assert!(boss_refused(&d, a).is_some());
+        d.0.state.lock().turn_failures.remove(&a);
+        says_yes(&d, a, None).await.unwrap();
+        assert_eq!(boss_refused(&d, a), None);
 
         // Both: that yes doesn't cover the present one, nor does another.
         own_held(&d, &star());
@@ -5715,7 +5724,7 @@ async fn words_wait_while_either_the_earlier_or_the_present_sign_in_is_held() {
             "a yes for one isn't enough",
             "Restart the session: it then runs on the present sign-in",
             "a turn in progress is stopped",
-            "messages that wait for it may go in soon after",
+            "messages that wait for it go in once you say yes",
             "It will start on the model fable.",
         ] {
             assert!(why.contains(says), "{says}: {why}");
@@ -6202,6 +6211,8 @@ async fn a_yes_on_an_account_goes_by_what_the_session_runs_on() {
         assert_eq!(restart_for(&d, inside), Some(other));
         let why = yes_refused(&d, inside, Some(work)).await;
         assert!(why.contains("it then runs on Work again"), "{why}");
+        // No yes is needed there.
+        assert!(why.contains("may go in soon after"), "{why}");
         assert_eq!(boss_refused(&d, stays), None);
     })
     .await;

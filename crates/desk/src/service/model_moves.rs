@@ -283,6 +283,11 @@ impl Desk {
                 "you can then say yes for whoever this computer is signed in as".into()
             }
         };
+        // That sign-in is held, or may be, so they wait for the yes to it.
+        let waiting = match account {
+            Some(_) => "may go in soon after",
+            None => "go in once you say yes",
+        };
         // Only that one is held: a restart takes it there.
         let onto = account.is_none() && Self::held_where_it_runs(&st, id).is_none();
         let onto = match onto {
@@ -298,7 +303,7 @@ impl Desk {
         };
         DeskError::Conflict(format!(
             "{why} Restart the session: {then}. Its conversation is kept; a turn in progress is \
-             stopped, and messages that wait for it may go in soon after.{onto}{model}"
+             stopped, and messages that wait for it {waiting}.{onto}{model}"
         ))
     }
 
