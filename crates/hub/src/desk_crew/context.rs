@@ -158,7 +158,7 @@ fn line(e: &Entry, short: bool, tz: chrono_tz::Tz) -> String {
     };
     let state = match &e.muted {
         Some(until) => format!(
-            "{state}, MUTED by the person {until}: don't tell them of it or put its questions to them"
+            "{state}, MUTED by the person {until}: don't tell them of it; what you ask them of it is held until then"
         ),
         None => state,
     };

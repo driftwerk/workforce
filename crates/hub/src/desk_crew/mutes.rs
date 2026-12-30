@@ -1,10 +1,12 @@
 //! What the person muted (DW-1303, [`workforce_desk::mutes`]), as the crew
 //! keeps to it: a muted session's cards wait, durably, until its mute is
-//! over; its popups never come; its boss is told, and refused when it puts
-//! the session's questions to them. Its boss still answers what it can.
+//! over; its popups never come; its boss is told, and what it asks them of
+//! the session is held the same. Its boss still answers what it can.
 //!
 //! `crew.mute` sets it from chat: the person says "mute acme-web until
 //! tomorrow" and the boss does, only in a turn answering their own words.
+
+use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
@@ -22,7 +24,7 @@ use crate::desk_surface::{Delivery, Stamp};
 
 pub const NAME: &str = "crew.mute";
 
-pub const DESCRIPTION: &str = "Mute a session for the person, or its whole project (its folder and every worktree and session in it, also those to come), or turn it back on, when they say so in their own message to you: session_id, project: true for the project, and for: hour, tomorrow (tomorrow morning), always (until they turn it back on) or off; or minutes for another time. Muted, nothing of it pops up, sounds, is said aloud or goes to their phone, and you don't put its questions to them. With nothing else it lists what is muted. It changes it only in a turn answering their own message; then tell them in one line what you changed.";
+pub const DESCRIPTION: &str = "Mute a session for the person, or its whole project (its folder and every worktree and session in it, also those to come), or turn it back on, when they say so in their own message to you: session_id, project: true for the project, and for: hour, tomorrow (tomorrow morning), always (until they turn it back on) or off; or minutes for another time. Muted, nothing of it pops up, sounds, is said aloud or goes to their phone; what you ask them of it is held and comes to them once the mute is over. With nothing else it lists what is muted. It changes it only in a turn answering their own message; then tell them in one line what you changed.";
 
 /// How long a held card is put off for at a time: it is looked at again
 /// then, so one whose mute was turned off early goes soon after.
@@ -75,10 +77,16 @@ pub(crate) fn session_muted(id: &str) -> bool {
 /// What a boss is told of a session the person muted `until` then.
 pub(crate) fn told(until: &str) -> String {
     format!(
-        "The person muted it {until}: don't tell them of it or put its questions to them. Answer \
-         what you may yourself; the rest waits."
+        "The person muted it {until}: don't tell them of it. Answer what you may yourself; what \
+         only they can decide, ask as ever: Desk holds it and puts it to them once the mute is over."
     )
 }
+
+/// What the boss is told of a question of a muted session's that waits for
+/// the mute to be over.
+pub(crate) const HELD: &str = "The person muted its session, so it is held, not lost: its card \
+     comes to your chat with them once, silently, when the mute is over. Don't ask it again or \
+     tell them of it, and carry on with what doesn't need them.";
 
 impl CrewHub {
     /// What the boss is told of session `id` when the person muted it.
@@ -100,6 +108,27 @@ impl CrewHub {
     pub(super) fn item_hushed(&self, item: &OpenItem) -> bool {
         item.session
             .is_some_and(|s| self.desk.hushed(s, item.opened_at))
+    }
+
+    /// The items that came while their session was muted and whose card is
+    /// still held: said by that card first, and by nothing before it.
+    pub(super) async fn held_by_mute(&self, items: &[OpenItem]) -> HashSet<Uuid> {
+        let hushed: Vec<&OpenItem> = items.iter().filter(|i| self.item_hushed(i)).collect();
+        let bosses: HashSet<&str> = hushed.iter().map(|i| i.boss.as_str()).collect();
+        let mut held = HashSet::new();
+        for boss in bosses {
+            match self.desk.store().cards_held_items(boss).await {
+                Ok(ids) => held.extend(ids),
+                Err(e) => {
+                    tracing::info!(%boss, error = %format!("{e:#}"), "the cards a mute holds couldn't be read");
+                }
+            }
+        }
+        hushed
+            .into_iter()
+            .map(|i| i.id)
+            .filter(|id| held.contains(id))
+            .collect()
     }
 
     /// Whether a line about the session `about` is only there to read: the

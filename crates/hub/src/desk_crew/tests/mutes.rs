@@ -163,10 +163,10 @@ async fn muting_a_session_takes_down_what_it_had_up_and_leaves_the_others() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_boss_is_told_what_is_muted_and_cant_put_it_to_the_person() {
+async fn the_boss_is_told_what_is_muted_and_what_it_asks_of_it_is_held() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
         let s = new_session(&d, dir.path(), "acme-web").await;
         let tool = |name: &str| {
             super::super::tools::CrewTool::for_level(&crew, "desk", &Default::default(), false)
@@ -198,13 +198,17 @@ async fn the_boss_is_told_what_is_muted_and_cant_put_it_to_the_person() {
         .await
         .unwrap();
         let said = asked.output.to_string();
-        assert!(said.contains("Not asked: The person muted it"), "{said}");
-        assert!(d
-            .store()
-            .items_not_closed(Some("desk"))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(said.contains(super::super::mutes::HELD), "{said}");
+        let open = d.store().items_not_closed(Some("desk")).await.unwrap();
+        assert_eq!(open.len(), 1, "kept, not refused");
+        let question = "May acme-web erase the staging records?";
+        a_minute_on(&crew, &d).await;
+        assert!(marked(&overseer, question).is_empty(), "not said yet");
+
+        mute(&d, s.id, MuteFor::Off).await;
+        a_minute_on(&crew, &d).await;
+        a_minute_on(&crew, &d).await;
+        assert_eq!(marked(&overseer, question), silent(), "once, silently");
     })
     .await;
 }
@@ -467,6 +471,153 @@ async fn a_boss_woken_by_a_muted_session_alone_says_nothing_in_the_chat() {
             assert!(crew.wake(service, o, vec![news]).await, "its turn ran");
             assert_eq!(marked(&overseer, said).len(), posts);
         }
+    })
+    .await;
+}
+
+/// The boss's "wait" to a muted session answers nothing: the question it
+/// gave the person stays theirs, past its session's call too, and comes to
+/// them once the mute is over, to answer. A real answer still settles one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_from_the_boss_doesnt_lose_a_muted_sessions_question() {
+    use workforce_desk::line::Asked;
+    use workforce_desk::open_item::OpenState;
+    use workforce_desk::LineSender;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        notices().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let boss = || LineSender::Overseer(By::manager("desk", "Desk", "They are out."));
+        let is = async |id: uuid::Uuid| d.store().open_item(id).await.unwrap().unwrap().state;
+
+        let kept = given(&crew, &d, s.id, "May I erase the staging records?").await;
+        let ask = kept.line_message.unwrap();
+        let wait = "Wait until they are back.";
+        d.line_answer(ask, boss(), wait.into()).await.unwrap();
+        let line = d.line_thread(s.id, None, None).await.unwrap();
+        assert!(line.iter().any(|m| m.text.contains(wait)), "it is told to wait");
+        let asked = async || d.store().line_message(ask).await.unwrap().unwrap().asked;
+        assert_eq!(asked().await, Some(Asked::Escalated), "and still asks");
+        crew.look_at_items().await;
+        assert_eq!(is(kept.id).await, OpenState::Open);
+
+        // Its call gives up on an answer, and the boss says it again.
+        d.store().line_went_ahead(ask, true).await.unwrap();
+        d.line_answer(ask, boss(), "Not yet.".into()).await.unwrap();
+        assert_eq!(asked().await, Some(Asked::Lapsed));
+        crew.look_at_items().await;
+        assert_eq!(is(kept.id).await, OpenState::Open);
+
+        let settled = given(&crew, &d, s.id, "May I archive the old invoices?").await;
+        d.line_answer(
+            settled.line_message.unwrap(),
+            boss(),
+            "Yes, archive them.".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(is(settled.id).await, OpenState::Closed);
+
+        mute(&d, s.id, MuteFor::Off).await;
+        a_minute_on(&crew, &d).await;
+        crew.look_at_items().await;
+        a_minute_on(&crew, &d).await;
+        assert_eq!(cards(&overseer), 1, "the one still asked, once");
+        assert_eq!(popups(&[kept.id]).await, 0);
+        crew.answer_item(kept.id, "Yes").await.unwrap();
+        assert_eq!(is(kept.id).await, OpenState::Closed);
+        assert_eq!(asked().await, Some(Asked::Answered));
+    })
+    .await;
+}
+
+/// So for what a muted session stopped on with no question on its line:
+/// told to wait, it waits on the person still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_from_the_boss_leaves_a_muted_sessions_silent_wait_open() {
+    use super::super::actions::{Action, Target};
+    use workforce_desk::open_item::{ClosedBy, OpenState};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let act = format!("{ACT}act = {{ nudge = true }}\nupdates = {{ enabled = false }}\n");
+        let (_overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", &act, &[]).await;
+        let (s, _) = super::silent_waits::stopped(&d, dir.path(), "acme-web").await;
+        mute(&d, s.id, MuteFor::Always).await;
+        let report = "Which way?\n(a) Upgrade staging.\n(b) Pin the drill.\nI need your decision.";
+        d.line_call(s.id, "tell", &json!({"to": "desk", "text": report}), None)
+            .await
+            .unwrap();
+        let wait = eventually("the wait given to the person", async || {
+            let open = d.store().items_not_closed(Some("desk")).await.unwrap();
+            open.into_iter()
+                .find(|i| i.dedupe_key.starts_with("waiting:"))
+        })
+        .await;
+        let says = async |text: &str| {
+            let nudge = Action::Nudge {
+                to: Target::Session(s.id),
+                message: text.into(),
+                reply_to: None,
+            };
+            let by = crew.by_overseer("They are out.").unwrap();
+            crew.perform(&nudge, by).await.unwrap();
+            let line = d.line_thread(s.id, None, None).await.unwrap();
+            let sent = line.into_iter().rfind(|m| m.text.contains(text)).unwrap();
+            let _ = d.store().line_went_in(sent.id).await;
+        };
+        says("Wait until they are back.").await;
+        assert_eq!(crew.waiting_past(&wait).await, None, "it waits still");
+        crew.look_at_items().await;
+        let now = d.store().open_item(wait.id).await.unwrap().unwrap();
+        assert_eq!(now.state, OpenState::Open);
+
+        says("Go with (b): pin it.").await;
+        let by = crew.waiting_past(&wait).await.map(|(by, _)| by);
+        assert_eq!(by, Some(ClosedBy::Boss), "an answer settles it");
+    })
+    .await;
+}
+
+/// Whatever the person's settings hold for a roundup, a muted session's
+/// question comes on its own when the mute is over, silently: in a roundup
+/// it would pop up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_bosss_held_question_comes_silently_and_not_in_a_roundup() {
+    use super::conversing::{conversing, with_stores, Boss};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let oversight = format!(
+            "{}updates = {{ needs_you = \"roundup\", quiet_hours = \"\", needs_you_roundup = \"\" }}\n",
+            conversing("act", "nudge = true")
+        );
+        let b = Boss::new(dir.path(), pool, store, &oversight).await;
+        b.open_dm();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        mute(&b.d, s.id, MuteFor::Always).await;
+        let text = "May acme-web erase the staging records?";
+        let ask = json!({ "text": text, "session_id": s.id, "kind": "ask", "options": ["Yes", "No"] });
+        let said = b.call("crew.ask_person", ask).await.unwrap().to_string();
+        assert!(said.contains("held, not lost"), "{said}");
+        a_minute_on(&b.crew, &b.d).await;
+        assert!(marked(&b.overseer, text).is_empty());
+
+        // A look that moves what is held to the roundup leaves it be.
+        for card in b.d.store().cards_held("desk").await.unwrap() {
+            let far = chrono::Utc::now() + chrono::Duration::hours(6);
+            b.d.store().card_put_off(card.id, far).await.unwrap();
+        }
+        let c = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let bosses = b.crew.bosses().unwrap();
+        b.crew.move_held_cards(bosses, &c).await;
+        assert!(b.store.held(b.conversation).await.unwrap().is_empty());
+
+        mute(&b.d, s.id, MuteFor::Off).await;
+        a_minute_on(&b.crew, &b.d).await;
+        a_minute_on(&b.crew, &b.d).await;
+        assert_eq!(marked(&b.overseer, text), silent(), "once, silently");
+        assert!(b.store.held(b.conversation).await.unwrap().is_empty());
     })
     .await;
 }

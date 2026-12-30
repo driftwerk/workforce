@@ -680,12 +680,7 @@ impl CrewHub {
             Some(s) => Some(workforce_desk::preference::PrefScope::parse(&s)?.text()),
             None => None,
         };
-        if let Some(why) = session.and_then(|s| self.muted_words(s)) {
-            return Ok(json!(format!(
-                "Not asked: {why} Its row says it waits. Ask it again once they turn it back on, \
-                 if it still needs them."
-            )));
-        }
+
         // The person is in that session themselves: it's theirs.
         if let Some(s) = session {
             // Only while they are at it (the wheel's hold): a later ask is
@@ -859,8 +854,11 @@ impl CrewHub {
                     None => i,
                 };
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
+                // Its session muted: held for that alone, and nowhere else.
+                let muted = self.item_muted(&i) && !delivered.is_some_and(Delivered::reaches);
                 let card = crate::boss::slack::Post::Card(&i);
                 let slack = match (classic, delivered, &asking) {
+                    _ if muted => None,
                     (true, ..) | (false, Some(Delivered::Held(_) | Delivered::Kept), _) => None,
                     (false, _, Some(c)) => crate::boss::slack::post(self, c, card).await,
                     (false, _, None) => crate::boss::slack::post_as(self, boss, card).await,
@@ -870,8 +868,10 @@ impl CrewHub {
                     (None | Some(Delivered::AfterTyping(_)), Some(Ok(()))) => Some(Delivered::Now),
                     (d, _) => d,
                 };
-                let (shown, on_card) =
-                    card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz);
+                let (shown, on_card) = match muted {
+                    true => (super::mutes::HELD.to_string(), false),
+                    false => card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz),
+                };
                 let asked = crate::boss::slack::said_with(
                     &format!("Asked, as item {}. {shown}", i.id),
                     slack,
@@ -2465,6 +2465,16 @@ impl CrewHub {
         if let Some(ask) = i.line_message {
             let name = view.as_ref().map_or("The session", |v| v.label());
             return match self.desk.store().line_message(ask).await {
+                // Asked while its session was muted, the person hadn't
+                // seen it when its call stopped waiting: it stays theirs,
+                // to answer late or drop.
+                Ok(Some(q))
+                    if q.kind == LineKind::Ask
+                        && q.asked == Some(Asked::Lapsed)
+                        && self.item_hushed(i) =>
+                {
+                    None
+                }
                 Ok(Some(q)) if q.kind == LineKind::Ask => self.question_closed(&q, name).await,
                 Ok(_) => Some((ClosedBy::Session, "Its question is gone.".into())),
                 Err(e) => {
@@ -2735,10 +2745,12 @@ impl CrewHub {
         };
         self.desk.set_asked_of_you(asks_of_sessions(&items));
         let sources = self.needs_sources_now().await;
-        // What is about a session the person muted isn't said again.
+        // What is about a session the person muted isn't said again, nor
+        // before the card that mute still holds.
+        let held = self.held_by_mute(&items).await;
         let heard: Vec<OpenItem> = items
             .iter()
-            .filter(|i| !self.item_muted(i))
+            .filter(|i| !self.item_muted(i) && !held.contains(&i.id))
             .cloned()
             .collect();
         self.resurface(&heard, &sources).await;

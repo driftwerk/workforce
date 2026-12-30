@@ -925,6 +925,54 @@ pub fn holds_session(text: &str) -> bool {
     said(&HOLDS_SESSION, false) || said(&HOLDS_IF_OPEN, true)
 }
 
+/// What, whole and alone in its clause, only puts a session off.
+const PUTS_OFF: [&str; 12] = [
+    "wait",
+    "please wait",
+    "just wait",
+    "wait here",
+    "wait a bit",
+    "wait a moment",
+    "wait a little",
+    "wait longer",
+    "keep waiting",
+    "not yet",
+    "not now",
+    "later",
+];
+
+/// What starts a clause that puts a session off to someone's word or a
+/// time, not to its work.
+const PUTS_OFF_TO: [&str; 9] = [
+    "wait for them",
+    "wait for the person",
+    "wait for the owner",
+    "wait until they",
+    "wait until the person",
+    "wait until the owner",
+    "wait until the mute",
+    "wait until tomorrow",
+    "wait until i",
+];
+
+/// Whether `text`, the boss `boss`'s words to a session that asked, puts it
+/// off with no answer: a hold ([`holds`], [`holds_for_person`],
+/// [`holds_session`]), or a bare "wait".
+pub fn puts_off(text: &str, boss: &str) -> bool {
+    let lower = plain(text);
+    let clauses = lower.split(['.', '!', '?', ';', ':', ',', '\n', '\u{2014}']);
+    holds(text, boss)
+        || holds_for_person(text)
+        || holds_session(text)
+        || clauses.map(str::trim).any(|c| {
+            PUTS_OFF.contains(&c)
+                || PUTS_OFF_TO.iter().any(|p| {
+                    c.strip_prefix(p)
+                        .is_some_and(|rest| whole_at("", rest))
+                })
+        })
+}
+
 /// Whether words found between `before` and `after` stand whole.
 fn whole_at(before: &str, after: &str) -> bool {
     !before
@@ -2216,7 +2264,7 @@ fn short_question(question: String) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{holds_for_person, holds_session, labelled, marker, unmarked, Giver};
+    use super::{holds_for_person, holds_session, labelled, marker, puts_off, unmarked, Giver};
 
     #[test]
     fn a_message_on_the_line_is_shown_without_its_marker() {
@@ -2285,6 +2333,31 @@ mod tests {
             "Yet another test failed: don't push the fix without it.",
         ] {
             assert!(!holds_session(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_wait_puts_a_question_off_and_an_answer_doesnt() {
+        for wait in [
+            "Wait.",
+            "Please wait, they're out.",
+            "Not yet.",
+            "Wait until they are back.",
+            "Wait for the person.",
+            "Hold until the person decides.",
+            "Hold off for now.",
+            "Wait for Desk's answer.",
+        ] {
+            assert!(puts_off(wait, "Desk"), "{wait}");
+        }
+        for answer in [
+            "Yes, erase them.",
+            "Use the second one.",
+            "Wait for CI to finish, then merge.",
+            "No: keep the records.",
+            "Do it later today, after the backup.",
+        ] {
+            assert!(!puts_off(answer, "Desk"), "{answer}");
         }
     }
 

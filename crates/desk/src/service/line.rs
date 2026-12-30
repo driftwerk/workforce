@@ -1511,12 +1511,52 @@ impl Desk {
         text: String,
     ) -> Result<LineMessage, LineError> {
         let by = by.into();
+        if let Some(asker) = self.puts_off_held(ask, &by.from, &text).await? {
+            tracing::info!(%ask, session = %asker, "a boss's wait goes as a message: the question is the person's, held by their mute");
+            let send = Send::Tell {
+                to: Target::Session(asker),
+                text,
+                when: When::Queue,
+            };
+            return Ok(
+                Box::pin(self.line_send_threaded(by, send, None, Some(ask)))
+                    .await?
+                    .0,
+            );
+        }
         match self.line_answer_ask(ask, by.clone(), text.clone()).await {
             Err(LineError::Refused(r)) if line::replies_as_message(&r, by.from.replier()) => {
                 self.line_reply_told(ask, by, text, r).await
             }
             answered => answered,
         }
+    }
+
+    /// The session that asked `ask`, when `text` is only its boss's wait on
+    /// a question given to the person while they had that session muted: it
+    /// answers nothing, and the question still waits for the person, who
+    /// hasn't seen it.
+    async fn puts_off_held(
+        &self,
+        ask: Uuid,
+        by: &Sender,
+        text: &str,
+    ) -> Result<Option<Uuid>, LineError> {
+        let Sender::Overseer(b) = by else {
+            return Ok(None);
+        };
+        if !line::puts_off(text, &b.party.name) {
+            return Ok(None);
+        }
+        let question = self.0.store.line_message(ask).await?;
+        Ok(question
+            .filter(|q| {
+                q.kind == LineKind::Ask
+                    && q.escalation.is_some()
+                    // Its call stopped waiting: the person may answer it yet.
+                    && matches!(q.asked, Some(Asked::Escalated | Asked::Lapsed))
+            })
+            .and_then(|q| q.from_session().filter(|s| self.hushed(*s, q.at))))
     }
 
     /// `by`'s reply to the line message `to`, that answered no question

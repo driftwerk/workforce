@@ -2,7 +2,8 @@
 //! its worktrees, with every session and branch to come in it), for an
 //! hour, until tomorrow or until they turn it back on. A muted session
 //! tells them nothing by pop-up, sound, voice or phone, and its boss
-//! doesn't put its questions to them; its row still says what it waits on.
+//! may ask them of it still: that is held until the mute is over; its row
+//! still says what it waits on.
 //!
 //! Each mute is one of the person's settings (`mute.session.<id>`,
 //! `mute.project.<folder>`). One that is over stays there, over, so what

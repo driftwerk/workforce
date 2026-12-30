@@ -414,19 +414,8 @@ impl CrewHub {
             // Posted before a restart cut it short.
             return done(true).await;
         }
-        // Held by a mute, now over, before the person's update settings
-        // were asked: they say now whether it goes or waits for a roundup.
-        if kept && hushed && !self.runs_classic(&card.boss) {
-            let carded = Carded::Posted {
-                kind,
-                item: card.item_id,
-                text: card.text.clone(),
-                extras: Box::new(card.extras.clone()),
-            };
-            if self.card_waits(&card.boss, &carded).await.is_some() {
-                return done(false).await;
-            }
-        }
+        // Held by a mute, now over, it goes at once and silently: held on
+        // for a roundup by their update settings, that would pop up.
         if self
             .deliver_card(
                 &card.boss,
@@ -438,6 +427,12 @@ impl CrewHub {
             )
             .await
         {
+            // Said now for the first time: said again only from here.
+            if let Some(id) = card.item_id.filter(|_| hushed) {
+                if let Err(e) = store.item_shown(id, Utc::now()).await {
+                    tracing::warn!(item = %id, error = %format!("{e:#}"), "when a muted session's card was put to the person wasn't kept");
+                }
+            }
             return done(true).await;
         }
         // Left taken: tried again once its minute is past.
@@ -473,6 +468,11 @@ impl CrewHub {
         };
         let typing_ends = Utc::now() + self.cap();
         for card in cards.into_iter().filter(|card| card.post_by > typing_ends) {
+            // Held by a mute: it goes silently when that is over, never in
+            // a roundup.
+            if self.card_hushed(card.item_id).await {
+                continue;
+            }
             let carded = Carded::Posted {
                 kind: DeliveryKind::Question,
                 item: card.item_id,

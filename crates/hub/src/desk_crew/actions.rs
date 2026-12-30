@@ -2459,7 +2459,12 @@ impl CrewHub {
                 draft,
             } => {
                 apart(|| self.escalate(*message, &by, why, options.clone(), draft.clone())).await?;
-                Ok("gave the question to the person".into())
+                let asked = d.store().line_message(*message).await.ok().flatten();
+                let muted = self.about_muted(asked.and_then(|q| q.from_session()));
+                Ok(match muted {
+                    true => format!("gave the question to the person. {}", super::mutes::HELD),
+                    false => "gave the question to the person".into(),
+                })
             }
             Action::Nudge {
                 to: Target::Agent(a),
