@@ -660,24 +660,25 @@ impl Hands for HubHands {
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         let boss = c.key.agent.as_str();
         let store = crew.desk().store();
-        let waiting = store
+        // What a muted session asks has a card of its own, put to them
+        // silently once the mute is over: in a roundup it would ring.
+        let (quiet, waiting): (Vec<_>, Vec<_>) = store
             .items_not_closed(Some(boss))
             .await?
             .into_iter()
             .filter(OpenItem::waits_on_answer)
             .filter(|i| i.said() && i.state == OpenState::Open)
-            // What a muted session asks has a card of its own, put to them
-            // silently once the mute is over: in a roundup it would ring.
-            .filter(|i| !crew.item_quiet(i))
-            .collect();
-        let decided = store.decisions_since(boss, since, DECIDED_MOST).await?;
+            .partition(|i| crew.item_quiet(i));
+        let (silent, decided): (Vec<_>, Vec<_>) = store
+            .decisions_since(boss, since, DECIDED_MOST)
+            .await?
+            .into_iter()
+            .partition(|d| d.session.is_some_and(|s| crew.desk().hushed(s, d.at)));
         Ok(Beside {
             waiting,
-            decided: decided
-                .into_iter()
-                .filter(|d| !d.session.is_some_and(|s| crew.desk().hushed(s, d.at)))
-                .collect(),
+            decided,
             full: crew.acts_fully(boss),
+            muted: !(quiet.is_empty() && silent.is_empty()),
         })
     }
 

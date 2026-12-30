@@ -212,6 +212,8 @@ struct Sifted {
     held: Vec<Held>,
     /// What came of a session while it was muted: folded in unsaid.
     unsaid: Vec<Uuid>,
+    /// The handles of all that is left out ([`held_handle`]).
+    quiet: HashSet<String>,
 }
 
 /// `held` of `c` without what is about sessions the person muted: a card
@@ -220,56 +222,62 @@ async fn sift(hands: &dyn Hands, c: &Conversation, held: Vec<Held>) -> Sifted {
     let mut sifted = Sifted {
         held: Vec::new(),
         unsaid: Vec::new(),
+        quiet: HashSet::new(),
     };
     for h in held {
         if session_of(h.about.as_deref()).is_some_and(|s| hands.hushed(c, s, h.at)) {
+            sifted.quiet.insert(held_handle(&h));
             sifted.unsaid.push(h.id);
             continue;
         }
         match h.about.as_deref() {
-            Some(about) if hands.muted(c, about).await => {}
+            Some(about) if hands.muted(c, about).await => {
+                sifted.quiet.insert(held_handle(&h));
+            }
             _ => sifted.held.push(h),
         }
     }
     sifted
 }
 
-/// `activity` of `c` without what came of sessions while the person had
-/// them muted, and the sessions only that is known of.
+/// `activity` of `c`: what is told, and apart, what came of sessions while
+/// the person had them muted.
 fn heard(
     hands: &dyn Hands,
     c: &Conversation,
     activity: Vec<Notice>,
-) -> (Vec<Notice>, HashSet<String>) {
-    let (quiet, heard): (Vec<Notice>, Vec<Notice>) = activity.into_iter().partition(|n| {
-        session_of(n.notice.about.as_deref())
+) -> (Vec<Notice>, Vec<Notice>) {
+    activity.into_iter().partition(|n| {
+        !session_of(n.notice.about.as_deref())
             .is_some_and(|s| hands.hushed(c, s, n.recorded_at) || hands.hushed(c, s, n.notice.at))
-    });
+    })
+}
+
+/// The sessions `quiet` is about that `told` isn't.
+fn quiet_alone(quiet: &[Notice], told: &[Notice]) -> HashSet<String> {
     let named = |ns: &[Notice]| -> HashSet<String> {
         ns.iter()
             .filter_map(|n| session_of(n.notice.about.as_deref()))
             .map(str::to_string)
             .collect()
     };
-    let still = named(&heard);
-    let only = named(&quiet)
+    let told = named(told);
+    named(quiet)
         .into_iter()
-        .filter(|s| !still.contains(s))
-        .collect();
-    (heard, only)
+        .filter(|s| !told.contains(s))
+        .collect()
 }
 
-/// `w` without its lines about the sessions `quiet`, which came of them
-/// while they were muted alone, or about one muted now: with any such
-/// line, its headline, which may say the same, is the hub's plain one.
+/// `w` without its lines about a session `muted` says is, or that cover
+/// anything of the handles `quiet`, which came of a muted one: what else
+/// such a line covers the hub says in its own words. With any such line,
+/// its headline, which may say the same, is the hub's plain one.
 fn unmuted(w: &Written, quiet: &HashSet<String>, muted: &dyn Fn(&str) -> bool) -> Written {
     let lines: Vec<Line> = w
         .lines
         .iter()
         .filter(|l| {
-            !l.session
-                .as_deref()
-                .is_some_and(|s| quiet.contains(s) || muted(s))
+            !l.session.as_deref().is_some_and(muted) && !l.covers.iter().any(|h| quiet.contains(h))
         })
         .cloned()
         .collect();
@@ -411,6 +419,8 @@ pub(crate) struct Beside {
     pub decided: Vec<BossDecision>,
     /// Whether it acts fully, so it recommends nothing.
     pub full: bool,
+    /// Whether any was left out, as of a session the person muted.
+    pub muted: bool,
 }
 
 /// [`Beside`] as a roundup says it: its lines, the routine decisions
@@ -425,6 +435,8 @@ pub(crate) struct Aside {
     pub closed: Option<ClosedLine>,
     /// How many things wait on the person.
     pub waiting: usize,
+    /// [`Beside::muted`].
+    pub muted: bool,
 }
 
 impl Aside {
@@ -493,6 +505,7 @@ impl Aside {
             decisions,
             closed: closed_line(&b.decided),
             waiting,
+            muted: b.muted,
         }
     }
 
@@ -835,16 +848,29 @@ async fn post(
         .map(|r| r.due_at)
         .find(|at| *at < slot.due_at);
     let since = since(slot, earlier, &cadence, &tz);
-    let all = store.activity(c.id, since, slot.due_at).await?;
-    let happened = all.len();
-    let (activity, quiet) = heard(hands, c, all);
+    let (activity, silent) = heard(
+        hands,
+        c,
+        store.activity(c.id, since, slot.due_at).await?,
+    );
     let now = store.now().await?;
-    let held = still_held(store, hands, c).await?;
-    let holding = held.len();
-    let Sifted { held, unsaid } = sift(hands, c, held).await;
-    let muted = activity.len() < happened || held.len() < holding;
-    let written = written.map(|w| unmuted(w, &quiet, &|s| hands.hushed(c, s, now)));
+    let Sifted {
+        held,
+        unsaid,
+        mut quiet,
+    } = sift(hands, c, still_held(store, hands, c).await?).await;
+    quiet.extend(silent.iter().map(notice_handle));
+    let alone = quiet_alone(&silent, &activity);
+    let boss_lines = written.map_or(0, |w| w.lines.len());
+    let written = written.map(|w| {
+        unmuted(w, &quiet, &|s| {
+            alone.contains(s) || hands.hushed(c, s, now)
+        })
+    });
     let g = gather(hands, c, (&cadence, &tz), since, now, held).await?;
+    let muted = g.aside.muted
+        || !quiet.is_empty()
+        || written.as_ref().is_some_and(|w| w.lines.len() < boss_lines);
     let a = assemble(
         since,
         &g.held,

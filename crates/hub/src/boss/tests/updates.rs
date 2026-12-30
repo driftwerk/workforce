@@ -1636,6 +1636,47 @@ async fn no_roundup_comes_for_what_a_muted_session_did_then_or_after() {
     }
 }
 
+/// A roundup already due when they mute the one session it is about is
+/// settled unposted, though a decision of its boss's is all it had to say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_roundup_due_as_its_session_is_muted_is_settled_unposted() {
+    use workforce_desk::mutes::{MuteFor, MuteOf};
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cadence = all_day(Cadence::default());
+        cadence.decisions = workforce_common::oversight::Decided::All;
+        let hub = Hub::start(dir.path(), pool, &kept, &written(&cadence)).await;
+        let c = hub.conversation().await;
+        let s = new_session(&hub.d, dir.path(), "acme-web").await;
+        let mut decided = workforce_desk::decision::BossDecision::new(
+            BOSS,
+            workforce_desk::decision::Need::Approval,
+            "allowed acme-web's test run",
+            "Because.",
+            workforce_desk::decision::How::Own,
+        );
+        decided.session = Some(s.id);
+        hub.d.store().decision_put(&decided).await.unwrap();
+        let late = late_roundup(&hub, &kept, &c).await;
+        hub.d
+            .mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        swept_twice(&hub).await;
+        eventually("it is settled", async || {
+            let slot = kept.store.roundup_at(c.id, &late).await.unwrap()?;
+            (slot.state == RoundupState::Told).then_some(())
+        })
+        .await;
+        let roundups = rows(&hub, "")
+            .into_iter()
+            .filter(|m| m.desk.as_ref().and_then(|d| d.said.as_deref()) == Some("roundup"))
+            .count();
+        assert_eq!(roundups, 0, "none, not an empty one either");
+    })
+    .await;
+}
+
 /// A card held for the roundup when its session is muted stays held: no
 /// roundup puts it before them until the mute is over.
 #[tokio::test(flavor = "multi_thread")]

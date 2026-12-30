@@ -499,28 +499,36 @@ fn a_roundup_asked_for_tells_since_the_one_before_or_the_time_before_it() {
     assert_eq!(since(&asked, Some(at(12, 0)), &c, &tz), at(12, 0));
 }
 
-/// A boss's lines about sessions muted now, or whose only news came while
-/// they were, are left out, and with them its headline.
+/// A boss's lines about sessions muted now, or covering what came of one
+/// while it was, are left out, and its headline with them: the hub's plain
+/// one stands in, and what else such a line covered is still said.
 #[test]
 fn a_bosss_lines_about_muted_sessions_are_left_out_of_its_roundup() {
-    let line = |session: Option<&str>, text: &str| Line {
+    let said = notice(7, NoticeKind::TurnEnd, "docs", "Published the docs.");
+    let line = |session: Option<&str>, text: &str, covers: &[&str]| Line {
         session: session.map(str::to_string),
         text: text.into(),
-        covers: vec![],
+        covers: covers.iter().map(|c| c.to_string()).collect(),
     };
     let w = Written {
         slot: "s".into(),
         headline: "Billing merged.".into(),
         lines: vec![
-            line(Some("web"), "Merged billing."),
-            line(Some("api"), "Raised the limit."),
-            line(Some("docs"), "Published the docs."),
-            line(None, "Nothing else."),
+            line(Some("web"), "Merged billing.", &[]),
+            line(None, "Raised the limit and published.", &["a3", "a7"]),
+            line(None, "Nothing else.", &[]),
         ],
     };
-    let quiet = HashSet::from(["api".to_string()]);
+    let quiet = HashSet::from(["a3".to_string()]);
     let left = unmuted(&w, &quiet, &|s| s == "web");
     assert_eq!(left.lines, w.lines[2..]);
-    assert_eq!(left.headline, "", "the hub's plain one stands in");
+    let link = |_: &str| None;
+    let a = assemble(at(12, 0), &[], &[said], &Aside::default(), Some(&left), &link);
+    assert_eq!(a.headline, a.roundup.plain_headline());
+    let text = cadence::render(&a.headline, &a.roundup);
+    assert!(text.contains("Published the docs."), "{text}");
+    for gone in ["illing", "Raised"] {
+        assert!(!text.contains(gone), "{text}");
+    }
     assert_eq!(unmuted(&w, &HashSet::new(), &|_| false), w);
 }

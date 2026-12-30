@@ -7,6 +7,7 @@ use workforce_desk::mutes::{MuteFor, MuteOf};
 use workforce_desk::open_item::OpenItem;
 
 const ACT: &str = "[oversight]\nenabled = true\nlevel = \"act\"\n";
+const WATCH: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
 
 async fn notices() -> Arc<dyn crate::notices::NoticeStore> {
     crate::notices::install(&Default::default()).await.unwrap()
@@ -689,34 +690,55 @@ async fn what_a_muted_session_did_brings_no_update_catch_up_or_roundup_then_or_a
 }
 
 /// The morning's list of what needs the person doesn't come for what a
-/// session asked while it was muted alone: that has its own silent card.
+/// session asked while it was muted alone, which has its own silent card;
+/// for the same asked of one never muted it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_morning_roundup_comes_for_what_was_asked_while_muted_alone() {
     use chrono::Timelike as _;
     use workforce_desk::open_item::{NewItem, OpenKind};
-    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let d = desk(pool, dir.path()).await;
-        let s = new_session(&d, dir.path(), "acme-web").await;
-        mute(&d, s.id, MuteFor::Always).await;
-        let asked = NewItem::ask("desk", OpenKind::Ask, Some(s.id), "May I rotate the key?");
-        d.store().item_open(&asked).await.unwrap();
-        mute(&d, s.id, MuteFor::Off).await;
-        let local = chrono::Utc::now().with_timezone(&d.timezone());
-        let at = format!(
-            "{ACT}[oversight.updates]\nneeds_you_roundup = \"{:02}:{:02}\"\n",
-            local.hour(),
-            local.minute()
-        );
-        let (overseer, _crew, d, _llm) =
-            overseeing_on(dir.path(), d, "ok", &at, &[], FAST).await;
-        let later = local.date_naive() + chrono::Duration::days(2);
-        eventually("the day's roundup taken", async || {
-            d.store().roundup_before("desk", later).await.unwrap()
+    for muted in [false, true] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            notices().await;
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let s = new_session(&d, dir.path(), "acme-web").await;
+            if muted {
+                mute(&d, s.id, MuteFor::Always).await;
+            }
+            let asked = NewItem {
+                holding_up: Some("A session waits.".into()),
+                ..NewItem::ask("desk", OpenKind::Ask, Some(s.id), "May I rotate the key?")
+            };
+            d.store().item_open(&asked).await.unwrap();
+            if muted {
+                mute(&d, s.id, MuteFor::Off).await;
+            }
+            let local = chrono::Utc::now().with_timezone(&d.timezone());
+            let at = format!(
+                "{WATCH}[oversight.updates]\nneeds_you_roundup = \"{:02}:{:02}\"\n",
+                local.hour(),
+                local.minute()
+            );
+            let (overseer, _crew, d, _llm) =
+                overseeing_on(dir.path(), d, "ok", &at, &[], FAST).await;
+            // The hub learns who the person is by their DM.
+            overseer
+                .sessions
+                .get_or_create(DESK_CHANNEL, PERSON, overseer.agent_id.as_str())
+                .unwrap();
+            let mornings = || super::items::dm_posts(&overseer, "**Good morning.").len();
+            if !muted {
+                eventually("the roundup", async || (mornings() == 1).then_some(())).await;
+                return;
+            }
+            let later = local.date_naive() + chrono::Duration::days(2);
+            eventually("the day's roundup looked at", async || {
+                d.store().roundup_before("desk", later).await.unwrap()
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            assert_eq!(mornings(), 0);
         })
         .await;
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(super::items::dm_posts(&overseer, "**Good morning.").is_empty());
-    })
-    .await;
+    }
 }
