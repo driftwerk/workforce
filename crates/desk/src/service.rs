@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
+use workforce_common::model_limit::{self, ModelHold};
 
 use crate::adopt::{self, External, HubInternal};
 use crate::asking::{self, Asked, Call, Denied, Reading};
@@ -1031,6 +1032,9 @@ struct State {
     /// and when: a refusal later read as not the plan's undoes only that,
     /// never another session's stop on the same account.
     limit_marks: HashMap<Uuid, LimitMark>,
+    /// The model each session last ran on, as its transcript said when it
+    /// was last read.
+    last_models: HashMap<Uuid, transcript::LastModel>,
     /// Sessions whose rate limit's transcript line is still to be read.
     verdict_pending: HashSet<Uuid>,
     /// Account needs the person put off.
@@ -1134,7 +1138,16 @@ pub(super) struct LimitMark {
     side: identities::Raw,
     at: DateTime<Utc>,
     before: (Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<u32>),
+    /// The hold it made when it stopped one model alone, and the one that
+    /// model had before: then the side's last stop is as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<(ModelHold, Option<ModelHold>)>,
 }
+
+/// How long a model stopped with no reset said is held before a call of
+/// the hub's own may try it again. No session is put on it any sooner for
+/// that ([`ModelHold::bars_until`]).
+const MODEL_TRIED_AGAIN: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// How often a busy session's tool is recorded as `working`.
 const WORKING_EVERY: Duration = Duration::from_secs(60);
@@ -2475,6 +2488,10 @@ impl Desk {
         });
         if let Some(every) = desk.0.opts.adopt_every {
             tokio::spawn(desk.clone().adopt_loop(every));
+        }
+        {
+            let desk = desk.clone();
+            tokio::spawn(async move { desk.read_last_models().await });
         }
         if restores_by_itself(desk.0.opts.restore, restarted) {
             let ids = desk
@@ -5298,6 +5315,7 @@ impl Desk {
             st.records.remove(&id);
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
+            st.last_models.remove(&id);
             st.state_since.remove(&id);
             st.attention.remove(&id);
             st.working_noted.remove(&id);
@@ -8735,14 +8753,14 @@ impl Desk {
                     tokio::task::spawn_blocking(move || {
                         transcript::read_tail(Path::new(&p))
                             .ok()
-                            .map(|t| (t.last_login, t.ok_at))
+                            .map(|t| (t.last_login, t.ok_at, t.model))
                     })
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or_default()
                 };
-                let (login, mut ok_at) = read(p.clone()).await;
+                let (login, mut ok_at, mut model) = read(p.clone()).await;
                 desk.login_in_transcript(id, login).await;
                 // The hook fires before Claude Code writes the reply: its
                 // line is waited for a little, else the last one before it
@@ -8750,13 +8768,15 @@ impl Desk {
                 if ended_well {
                     for wait in [250, 1000, 3000] {
                         tokio::time::sleep(Duration::from_millis(wait)).await;
-                        let (_, later) = read(p.clone()).await;
+                        let (_, later, ran) = read(p.clone()).await;
+                        model = ran;
                         if later > ok_at {
                             ok_at = later;
                             break;
                         }
                     }
                 }
+                desk.model_heard(id, model);
                 if let Some(ok) = ok_at.filter(|_| ended_well) {
                     let raw = {
                         let st = desk.0.state.lock();
@@ -8909,12 +8929,13 @@ impl Desk {
                     }),
                     resets_at: full.and_then(|f| f.until),
                     at: hit.and_then(|h| h.at),
+                    model: None,
                 });
             }
             Some(crate::limit::Reach::Model(model)) => {
-                // Desk has no model of its own per session to hold, and the
-                // plan has room for the others.
-                tracing::info!(session = %id, %model, "a session stopped on one model's weekly limit; the account isn't full");
+                // The plan has room for the others: that model alone is held.
+                let kept = hit.is_some_and(|hit| Self::hold_model(st, raw, hit, model, now));
+                tracing::info!(session = %id, %model, kept, "a session stopped on one model's limit; the account isn't full");
                 return None;
             }
             _ => {}
@@ -8946,6 +8967,39 @@ impl Desk {
         standing.hit_window = hit.and_then(|h| h.minutes());
         Self::wrote_hit(st, raw, identities::Writer::Session(id));
         Some(at)
+    }
+
+    /// Holds `raw` for `model` alone, as `hit` stopped it: until the reset it
+    /// said, else until tried again, and a model that needs usage credits
+    /// for as long as any window lasts. The rule the hub's own calls go by.
+    /// Whether that is news.
+    fn hold_model(
+        st: &mut State,
+        raw: &identities::Raw,
+        hit: &crate::limit::LimitHit,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let at = hit.at.filter(|at| *at <= now).unwrap_or(now);
+        // The window is the plan's or none: the message asked for credits.
+        let by_window = matches!(
+            model_limit::stop_reach(hit.window.as_deref(), Some(model)),
+            crate::limit::Reach::Model(_)
+        );
+        let reset = hit.resets_at.filter(|reset| by_window && *reset > at);
+        let unsaid = match by_window {
+            true => at + MODEL_TRIED_AGAIN,
+            false => at + model_limit::CREDITS_HOLD,
+        };
+        let hold = ModelHold {
+            model: model.to_string(),
+            window: hit.window.clone().filter(|_| by_window),
+            until: reset.unwrap_or(unsaid),
+            said: reset.is_some(),
+            at,
+            over_at: None,
+        };
+        model_limit::keep_hold(&mut Self::standing_mut(st, raw).model_holds, hold, now)
     }
 
     /// A call on `raw` succeeded at `at` (a session's turn ended well): a
@@ -9017,15 +9071,27 @@ impl Desk {
     ) {
         let s = Self::standing_mut(st, raw);
         let before = (s.hit_at, s.hit_until, s.hit_window);
-        let Some(at) = Self::mark_hit(st, id, raw, hit, now) else {
+        let holds = s.model_holds.clone();
+        let marked = Self::mark_hit(st, id, raw, hit, now);
+        let made = Self::standing_mut(st, raw)
+            .model_holds
+            .iter()
+            .find(|h| marked.is_none() && !holds.contains(h))
+            .cloned();
+        let Some(at) = marked.or(made.as_ref().map(|h| h.at)) else {
             return;
         };
+        let model = made.map(|made| {
+            let was = holds.into_iter().find(|h| h.model == made.model);
+            (made, was)
+        });
         st.limit_marks.insert(
             id,
             LimitMark {
                 side: raw.clone(),
                 at,
                 before,
+                model,
             },
         );
     }
@@ -9060,6 +9126,7 @@ impl Desk {
                 window: None,
                 resets_at: Some(resets_at),
                 at: None,
+                model: None,
             }),
             None => failure,
         }
@@ -9074,13 +9141,14 @@ impl Desk {
             for wait in [250, 1000, 3000, 8000] {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 let p = path.clone();
-                let said = tokio::task::spawn_blocking(move || {
-                    transcript::read_tail(&p).ok().and_then(|t| t.failure)
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(said) = said else {
+                let said = tokio::task::spawn_blocking(move || transcript::read_tail(&p).ok())
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(tail) = &said {
+                    desk.model_heard(id, tail.model);
+                }
+                let Some(said) = said.and_then(|t| t.failure) else {
                     continue;
                 };
                 desk.failure_known(id, account.clone(), said);
@@ -9093,11 +9161,58 @@ impl Desk {
         });
     }
 
+    /// The model session `id` last ran on, as its transcript just said.
+    fn model_heard(&self, id: Uuid, model: transcript::LastModel) {
+        let mut st = self.0.state.lock();
+        if model != transcript::LastModel::Unsaid && st.records.contains_key(&id) {
+            st.last_models.insert(id, model);
+        }
+    }
+
+    /// Reads which model each Claude Code session here last ran on, after a
+    /// start: until then what it runs on isn't known.
+    async fn read_last_models(&self) {
+        let ids: Vec<Uuid> = self.0.state.lock().records.keys().copied().collect();
+        for id in ids {
+            self.read_last_model(id).await;
+        }
+    }
+
+    /// Reads which model session `id` last ran on, where it wasn't heard yet.
+    async fn read_last_model(&self, id: Uuid) {
+        let unheard = |desk: &Self| !desk.0.state.lock().last_models.contains_key(&id);
+        let path = self
+            .record(id)
+            .ok()
+            .filter(|r| r.engine == Engine::Claude)
+            .and_then(|r| r.transcript);
+        let Some(path) = path.filter(|_| unheard(self)) else {
+            return;
+        };
+        let read =
+            tokio::task::spawn_blocking(move || transcript::read_tail(Path::new(&path)).ok())
+                .await
+                .ok()
+                .flatten();
+        // One heard meanwhile stands: it is newer.
+        if let Some(tail) = read.filter(|_| unheard(self)) {
+            self.model_heard(id, tail.model);
+        }
+    }
+
     /// Takes back the stop session `id` marked on its account, when it was
     /// the account's last: back to what the stop before it said.
     fn undo_mark(st: &mut State, id: Uuid) {
         if let Some(mark) = st.limit_marks.remove(&id) {
             let s = Self::standing_mut(st, &mark.side);
+            if let Some((made, was)) = mark.model {
+                // As it was, unless something newer was kept over it.
+                if let Some(i) = s.model_holds.iter().position(|h| *h == made) {
+                    s.model_holds.remove(i);
+                    s.model_holds.extend(was);
+                }
+                return;
+            }
             if s.hit_at == Some(mark.at) {
                 (s.hit_at, s.hit_until, s.hit_window) = mark.before;
                 if let Some(by) = st.written_by.get_mut(&mark.side) {
@@ -9125,8 +9240,9 @@ impl Desk {
             // account's standing still learns when it resets.
             let current = st.turn_failures.get(&id).cloned();
             match (current, said) {
-                (Some(TurnFailure::Limit(_)), TurnFailure::Limit(hit)) => {
-                    if hit.reach() == crate::limit::Reach::Plan {
+                (Some(TurnFailure::Limit(was)), TurnFailure::Limit(hit)) => {
+                    let plan = crate::limit::Reach::Plan;
+                    if hit.reach() == plan && was.reach() == plan {
                         let standing = Self::standing_mut(&mut st, &account);
                         if hit.at.is_none_or(|at| standing.counts(at)) {
                             standing.hit_until = hit.resets_at.or(standing.hit_until);
@@ -9134,7 +9250,8 @@ impl Desk {
                         }
                     } else {
                         // Words read as the plan's; the transcript names a
-                        // model's, which fills no account, or extra usage.
+                        // model's, which fills no account, or extra usage. Or
+                        // the words named a model, and it was the plan's.
                         Self::undo_mark(&mut st, id);
                         Self::mark_session_hit(&mut st, id, &account, Some(&hit));
                     }
@@ -9154,6 +9271,13 @@ impl Desk {
                     Self::undo_mark(&mut st, id);
                     st.turn_failures.insert(id, TurnFailure::Failed(error));
                     true
+                }
+                (None, TurnFailure::Limit(hit))
+                    if matches!(hit.reach(), crate::limit::Reach::Model(_)) =>
+                {
+                    Self::undo_mark(&mut st, id);
+                    Self::mark_session_hit(&mut st, id, &account, Some(&hit));
+                    false
                 }
                 (None, TurnFailure::Limit(hit)) => {
                     let standing = Self::standing_mut(&mut st, &account);
@@ -10088,6 +10212,7 @@ impl Desk {
                     });
                     if let Some(t) = &tail {
                         self.login_in_transcript(id, t.last_login.clone()).await;
+                        self.model_heard(id, t.model);
                     }
                     if !unchanged {
                         // Its transcript says when its turn ended on an API
@@ -10170,6 +10295,7 @@ impl Desk {
                         self.0.state.lock().turn_failures.insert(r.id, f);
                     }
                     self.save(r);
+                    self.model_heard(new_id, tail.model);
                     if let Some(ok) = ok_at {
                         let raw = Self::raw_running(&self.0.state.lock(), new_id);
                         self.ok_seen(&raw, ok);

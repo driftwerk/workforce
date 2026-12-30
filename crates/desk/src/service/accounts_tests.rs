@@ -3252,6 +3252,7 @@ async fn a_session_in_a_terminal_of_its_own_on_a_full_plan_has_its_own_need() {
                 window: Some("five_hour".into()),
                 resets_at: Some(now + chrono::Duration::hours(2)),
                 at: None,
+                model: None,
             }),
         );
         d.change(id, |r, _| {
@@ -4356,6 +4357,7 @@ fn weekly_refusal(
         window: Some("seven_day".into()),
         resets_at: Some(resets),
         at: Some(at),
+        model: None,
     }
 }
 
@@ -4502,6 +4504,7 @@ fn login_at(
                     window: Some("seven_day".into()),
                     resets_at: Some(r),
                     at: None,
+                    model: None,
                 },
             )
         }),
@@ -4730,6 +4733,7 @@ async fn a_login_seen_in_the_tail_keeps_the_stop_its_account_had_before_as_its_r
                     window: Some("seven_day".into()),
                     resets_at: Some(resets),
                     at: None,
+                    model: None,
                 }),
                 hit_at,
             );
@@ -5165,6 +5169,7 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
                 window: Some(window.into()),
                 resets_at: Some(resets),
                 at: None,
+                model: None,
             };
             // Opus's weekly window spent.
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit("seven_day_opus", week)));
@@ -5212,6 +5217,7 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
                 window: Some("overage".into()),
                 resets_at: Some(december),
                 at: None,
+                model: None,
             };
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
         };
@@ -5244,6 +5250,7 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
                 window: Some("overage".into()),
                 resets_at: Some(december),
                 at: None,
+                model: None,
             };
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
         }
@@ -5266,10 +5273,79 @@ async fn one_models_limit_spent_never_fills_the_account_and_extra_usage_spent_do
                 window: Some("seven_day".into()),
                 resets_at: Some(week),
                 at: None,
+                model: None,
             };
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
         }
         assert_eq!(work_standing(&d, work).full(now), Some(Some(week)));
+    })
+    .await;
+}
+
+/// A stop on Fable alone, resetting at `resets`.
+fn fable_stop(resets: Option<chrono::DateTime<chrono::Utc>>) -> crate::limit::LimitHit {
+    use workforce_common::model_limit::{ModelNotice, INCLUDED_WINDOW};
+    crate::limit::LimitHit {
+        window: Some(INCLUDED_WINDOW.into()),
+        resets_at: resets,
+        at: None,
+        model: Some(ModelNotice::Limit("fable")),
+    }
+}
+
+#[tokio::test]
+async fn a_sessions_stop_on_one_model_holds_its_login_for_that_model_and_reaches_the_hub() {
+    use crate::limit::{LimitHit, TurnFailure};
+    use workforce_common::model_limit::ModelNotice;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(
+            pool,
+            account_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        d.set_auto_switch(false).await.unwrap();
+        let (work, _, a, _) = two_on_work(&d, dir.path()).await;
+        let now = chrono::Utc::now();
+        let resets = now + chrono::Duration::days(2);
+        let raw = Desk::raw_running(&d.0.state.lock(), a);
+        let stops = |failure: TurnFailure| {
+            d.0.state.lock().turn_failures.insert(a, failure);
+        };
+
+        // Heard in words first, with no reset said.
+        let words = LimitHit::in_words("You've hit your Fable limit");
+        stops(TurnFailure::Limit(words.clone()));
+        Desk::mark_session_hit(&mut d.0.state.lock(), a, &raw, Some(&words));
+        let (holds, _) = d.pool_models(work);
+        assert_eq!((holds.len(), holds[0].said), (1, false));
+        assert_eq!(work_standing(&d, work).full(chrono::Utc::now()), None);
+
+        // Then in its transcript, which says when it resets.
+        d.failure_known(a, raw.clone(), TurnFailure::Limit(fable_stop(Some(resets))));
+        let (holds, _) = d.pool_models(work);
+        assert_eq!(holds.len(), 1);
+        assert_eq!(
+            (holds[0].model.as_str(), holds[0].until, holds[0].said),
+            ("fable", resets, true)
+        );
+
+        // Its transcript says it was no limit after all: the hold goes.
+        d.failure_known(a, raw.clone(), TurnFailure::Failed("rate_limit".into()));
+        assert!(d.pool_models(work).0.is_empty());
+
+        // A hold from before is as it was once a wrong one is taken back.
+        assert!(d.hub_model_held(work, held_for_fable()));
+        let kept = d.pool_models(work).0;
+        let credits = LimitHit {
+            model: Some(ModelNotice::Credits("opus")),
+            ..LimitHit::in_words("")
+        };
+        stops(TurnFailure::Limit(credits.clone()));
+        Desk::mark_session_hit(&mut d.0.state.lock(), a, &raw, Some(&credits));
+        assert_eq!(d.pool_models(work).0.len(), 2);
+        d.failure_known(a, raw, TurnFailure::Failed("rate_limit".into()));
+        assert_eq!(d.pool_models(work).0, kept);
     })
     .await;
 }
@@ -7693,6 +7769,7 @@ async fn a_login_passed_over_is_held_till_then_and_a_stop_heard_meanwhile_for_as
                 window: None,
                 resets_at: None,
                 at: None,
+                model: None,
             };
             Desk::mark_session_hit(&mut st, a, &raw, Some(&hit));
         }

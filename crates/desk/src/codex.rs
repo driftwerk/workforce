@@ -1830,6 +1830,7 @@ impl Follower {
                 window: None,
                 resets_at: None,
                 at: None,
+                model: None,
             }),
             false => crate::limit::TurnFailure::Failed(words),
         }
@@ -3168,6 +3169,7 @@ pub(crate) mod tests {
                 window: None,
                 resets_at: None,
                 at: None,
+                model: None,
             }))
         };
         let heard = |f: &mut Follower, v: Value| -> Vec<CodexEvent> {

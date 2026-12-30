@@ -1609,6 +1609,7 @@ pub(crate) mod tests {
                     window: None,
                     resets_at: None,
                     at: None
+                    model: None,
                 }),
                 background: None,
             }

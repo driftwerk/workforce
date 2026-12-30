@@ -325,6 +325,7 @@ fn a_failure_or_a_stop_is_said_plainly_with_a_limits_reset() {
         window: Some("seven_day".into()),
         resets_at: Some(Utc.with_ymd_and_hms(2026, 12, 18, 14, 0, 0).unwrap()),
         at: None,
+        model: None,
     }));
     let [d] = drafted(&c, &overseen()).try_into().unwrap();
     assert_eq!(d.kind, NoticeKind::Failed);
