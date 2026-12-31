@@ -83,6 +83,9 @@ pub(crate) struct BossTurn {
     /// What its run last told the person of their words it left
     /// unanswered, without finishing them ([`Self::noted_told`]).
     told_them: Mutex<Option<String>>,
+    /// The keys of the person's words its reply answers, told in another
+    /// place than they said them ([`Self::noted_unheard`]).
+    unheard: Mutex<Vec<String>>,
     /// When the person was last sent a quick reply in its DM.
     quick: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
@@ -229,6 +232,7 @@ impl BossTurn {
             first_words: Mutex::default(),
             told: Mutex::default(),
             told_them: Mutex::default(),
+            unheard: Mutex::default(),
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
@@ -279,6 +283,13 @@ impl BossTurn {
     /// ([`Self::noted_told`]).
     pub(crate) fn told_them(&self) -> Option<String> {
         self.told_them.lock().clone()
+    }
+
+    /// Notes `keys`, of the person's words its reply answers where they
+    /// didn't say them: it left those unanswered, whatever it told them
+    /// there before ([`super::reply`]).
+    pub(crate) fn noted_unheard(&self, keys: Vec<String>) {
+        *self.unheard.lock() = keys;
     }
 
     /// Notes that it told the person something at `at`.
@@ -731,7 +742,8 @@ impl BossTurn {
     /// or of the ask a helper's turn was briefed on, still its own, waits on
     /// a reply, or was told no answer in a round that gave it other notices
     /// beside them, whose closing words reach no one
-    /// ([`super::reply::untold`]); one it handed to a helper is the
+    /// ([`super::reply::untold`]), or is answered by a reply told in another
+    /// place ([`Self::noted_unheard`]); one it handed to a helper is the
     /// helper's to answer. Asks that can't be read are left to come back as
     /// any open ask does ([`asks::after_turn`]).
     pub(crate) async fn closing(
@@ -741,6 +753,7 @@ impl BossTurn {
         result: &RunResult,
     ) -> Closing {
         let untold = super::reply::untold(store, c, self, result).await;
+        let unheard = self.unheard.lock().clone();
         let owed: Vec<String> = self
             .asks(store, c, result)
             .await
@@ -752,7 +765,9 @@ impl BossTurn {
                     .and_then(Option::as_ref)
                     .is_some_and(|ask| {
                         ask.held_by == c.holds()
-                            && (asks::unreplied(ask) || untold.contains(&a.key))
+                            && (asks::unreplied(ask)
+                                || untold.contains(&a.key)
+                                || (ask.state.is_open() && unheard.contains(&a.key)))
                     })
             })
             .map(|a| a.key)

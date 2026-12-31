@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use futures::FutureExt;
+use serde_json::Value;
 use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{
@@ -24,7 +25,7 @@ use workforce_common::channels::desk::{
     Relayer,
 };
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::MessageRole;
+use workforce_common::session::{MessageRole, Session};
 use workforce_common::trust::TrustLevel;
 use workforce_desk::conversations::SpeakerKind;
 use workforce_desk::crew::MentionedApproval;
@@ -464,9 +465,13 @@ impl CrewHub {
         if !shows_once_kept {
             shown.say(&sid, ChatProgress::Typing).await;
         }
-        if let Some(desk) = desk.as_ref().filter(|_| said_as.is_some()) {
-            keep_saying(service, &sid, &Saying::of(&desk.turn));
-        }
+        let said = desk
+            .as_ref()
+            .filter(|_| said_as.is_some())
+            .and_then(|desk| {
+                let saying = Saying::of(&desk.turn);
+                keep_saying(service, &sid, &saying).map(|before| (saying, before))
+            });
         let progress = Box::pin(workforce_common::work_use::within_opt(
             work.clone(),
             workforce_agent::runner::with_desk(
@@ -510,6 +515,10 @@ impl CrewHub {
                 if e.downcast_ref::<Unreached>().is_some() {
                     // Before the DM is free for a turn on what was typed.
                     drop(phoned);
+                    let spoken = said.filter(|(s, _)| s.voice_turn || s.dictated);
+                    if let Some((saying, before)) = &spoken {
+                        resaid(service, &sid, |session| saying.take_back(session, before));
+                    }
                     self.answer_heard(service, owner, live, &sid, heard).await;
                 } else if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
                     // Held on another copy of the hub, the DM shows that turn.
@@ -604,10 +613,23 @@ fn dm_turn(said: Option<&SaidAs>) -> DeskTurnContext {
 }
 
 /// Keeps in the session `sid` how the message its next turn runs on was
-/// said, as a connection to the DM does for one typed or spoken there.
-fn keep_saying(service: &AgentService, sid: &str, saying: &Saying) {
+/// said, as a connection to the DM does for one typed or spoken there. The
+/// session's metadata before that, when it changed it.
+fn keep_saying(service: &AgentService, sid: &str, saying: &Saying) -> Option<Value> {
+    let mut before = None;
+    resaid(service, sid, |session| {
+        let was = session.metadata.clone();
+        let changed = saying.keep(session);
+        before = changed.then_some(was);
+        changed
+    });
+    before
+}
+
+/// Saves the session `sid` as `change` leaves it, when that says it did.
+fn resaid(service: &AgentService, sid: &str, change: impl FnOnce(&mut Session) -> bool) {
     let kept = service.sessions.get(sid).and_then(|session| {
-        let changed = session.and_then(|mut session| saying.keep(&mut session).then_some(session));
+        let changed = session.and_then(|mut session| change(&mut session).then_some(session));
         changed.map_or(Ok(()), |session| service.sessions.save(&session))
     });
     if let Err(e) = kept {

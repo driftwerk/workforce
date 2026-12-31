@@ -75,7 +75,7 @@ pub(crate) struct Reply {
     pub answers: Vec<Uuid>,
     /// Those of them no tell answered, waiting on nothing, said in another
     /// place of their DM than it goes to: who asked there doesn't hear it.
-    pub elsewhere: Vec<Uuid>,
+    pub elsewhere: Vec<Unheard>,
     /// The key of what the turn heard: its conversation, that one's start
     /// and the asks of all the person's words it was given ([`heard_of`]).
     pub heard: String,
@@ -89,6 +89,16 @@ pub(crate) struct Reply {
     /// asked, is then this one, however worded
     /// ([`crate::desk_surface::Once`]).
     pub regiven: bool,
+}
+
+/// One of the person's words a reply answers, keyed `key`, that it doesn't
+/// reach where they said them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unheard {
+    key: String,
+    ask: Uuid,
+    /// Whether a tell of the turn told them there where it stands.
+    stood: bool,
 }
 
 /// One of the person's words a turn heard and still holds, keyed `key`,
@@ -222,9 +232,16 @@ pub(crate) async fn reply(
     let elsewhere = answering
         .iter()
         .filter(|o| main && !retold && o.thread() != thread)
-        .filter_map(|o| o.ask.as_ref())
-        .filter(|ask| asks::closed_by_reply(c, ask))
-        .map(|ask| ask.id)
+        .filter(|o| {
+            o.ask
+                .as_ref()
+                .is_some_and(|ask| asks::closed_by_reply(c, ask))
+        })
+        .map(|o| Unheard {
+            key: o.key.clone(),
+            ask: o.id,
+            stood: said.iter().any(|s| s.reached(o, &items, main)),
+        })
         .collect();
     Some(Reply {
         elsewhere,
@@ -515,7 +532,7 @@ pub(crate) async fn delivered(
     for tried in 1..=TRIES {
         match told(teller, store, c, &reply).await {
             Ok(()) => {
-                unheard(teller, store, c, &reply).await;
+                unheard(teller, store, c, turn, &reply).await;
                 return Some(reply);
             }
             Err(why) if why == super::deliver::ACKNOWLEDGED => {
@@ -538,16 +555,27 @@ pub(crate) async fn delivered(
     None
 }
 
-/// Leaves unreplied what `reply`, told, answers but was asked in another
-/// place of the person's DM, even once told there that it is on it: the turn
-/// then closes with that unanswered, and one given it at once answers it
-/// there. On a Desk elsewhere everything they are told is in one place.
-async fn unheard(teller: &Teller, store: &dyn BossStore, c: &Conversation, reply: &Reply) {
+/// Has `turn` leave unanswered what `reply`, told, answers but was asked in
+/// another place of the person's DM: one given it at once answers it there.
+/// What they were told there of where it stands is kept as a reply to it, so
+/// that turn, given those words ([`stood`]), may find they were the whole
+/// answer; the rest is left unreplied. On a Desk elsewhere everything they
+/// are told is in one place.
+async fn unheard(
+    teller: &Teller,
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    reply: &Reply,
+) {
     if reply.elsewhere.is_empty() || matches!(teller, Teller::Remote(_)) {
         return;
     }
-    if let Err(e) = store.unreplied(&reply.elsewhere).await {
-        tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn's reply answers elsewhere couldn't be left unreplied: it comes back later");
+    let of = &reply.elsewhere;
+    turn.noted_unheard(of.iter().map(|o| o.key.clone()).collect());
+    let untold: Vec<Uuid> = of.iter().filter(|o| !o.stood).map(|o| o.ask).collect();
+    if let Err(e) = store.unreplied(&untold).await {
+        tracing::warn!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "what a boss turn's reply answers elsewhere couldn't be left unreplied: it is given to a turn all the same");
     }
 }
 
@@ -591,7 +619,7 @@ impl Reply {
     }
 
     /// How it is posted once however often it is told.
-    fn once(&self) -> crate::desk_surface::Once<'_> {
+    pub(crate) fn once(&self) -> crate::desk_surface::Once<'_> {
         crate::desk_surface::Once {
             id: &self.id,
             asks: self.named(),
@@ -1161,7 +1189,11 @@ mod tests {
         );
         assert_eq!(
             replied.elsewhere,
-            [ask_of(&c, "dm:m1")],
+            [Unheard {
+                key: "dm:m1".into(),
+                ask: ask_of(&c, "dm:m1"),
+                stood: false,
+            }],
             "never heard there, so it is answered at once in a turn of its own"
         );
     }
@@ -1196,29 +1228,76 @@ mod tests {
     }
 
     /// A reply told in one place of the person's DM leaves owed what they
-    /// asked in another, though told there that it is on it: the turn closes
-    /// with that unanswered, for the next to answer there.
+    /// asked in another, for the next turn to answer there: still replied to
+    /// when they were told there where it stands, and not when all they were
+    /// told there was a report of other work.
     #[tokio::test]
     async fn what_a_reply_answers_elsewhere_is_unanswered_once_it_is_told() {
-        let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
-        asks::replied(store.as_ref(), &c, None).await.unwrap();
-        let left = closing("Both PRs are green.", vec![told_in("On it.", false, None)]);
-        let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
-        assert_eq!(replied.elsewhere, [ask_of(&c, "dm:m1")]);
-        let closes = || turn.closing(store.as_ref(), &c, &left);
-        let remote = Teller::Remote(Weak::new());
-        unheard(&remote, store.as_ref(), &c, &replied).await;
-        assert_eq!(
-            closes().await,
-            crate::boss::closing::Closing::Answered,
-            "a Desk elsewhere shows it all in one place"
-        );
-        let crew = Teller::Crew(Weak::new());
-        unheard(&crew, store.as_ref(), &c, &replied).await;
-        assert_eq!(
-            closes().await,
-            crate::boss::closing::Closing::Unanswered(vec!["dm:m1".into()])
-        );
+        use crate::boss::closing::Closing;
+        let report = ToolInvocation {
+            output: json!({ "told": "Told the person.", (person::LANDED): person::DM }),
+            ..tell(json!({ "text": "Ticket 3 finished.", "kind": "finished" }))
+        };
+        for (told, stands) in [(told_in("On it.", false, None), true), (report, false)] {
+            let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+            asks::replied(store.as_ref(), &c, None).await.unwrap();
+            let left = closing("Both PRs are green.", vec![told]);
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            let closes = || turn.closing(store.as_ref(), &c, &left);
+            let remote = Teller::Remote(Weak::new());
+            unheard(&remote, store.as_ref(), &c, &turn, &replied).await;
+            assert_eq!(
+                closes().await,
+                Closing::Answered,
+                "a Desk elsewhere shows it all in one place"
+            );
+            let crew = Teller::Crew(Weak::new());
+            unheard(&crew, store.as_ref(), &c, &turn, &replied).await;
+            let owed = vec!["dm:m1".to_string()];
+            assert_eq!(closes().await, Closing::Unanswered(owed.clone()));
+            let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+            assert_eq!(!asks::unreplied(&ask), stands, "{ask:?}");
+            let stood = stood(store.as_ref(), &c, &turn, &left, &owed).await;
+            assert_eq!(stood.as_deref(), stands.then_some("On it."));
+        }
+    }
+
+    /// The turn given at once what a reply elsewhere left unanswered may do
+    /// as it is told with what they were told of where it stands: mark it
+    /// done, or hold it, and end with no words, nothing left unanswered.
+    #[tokio::test]
+    async fn where_it_stands_can_be_the_whole_answer_to_what_was_asked_elsewhere() {
+        use crate::boss::closing::{unanswered, Closing};
+        for mut input in [
+            json!({ "action": "done", "evidence": "PR 12 merged" }),
+            json!({ "action": "update", "state": "waiting", "waits_on": "the review" }),
+        ] {
+            let (store, c, turn) = heard(&["dm:m1", "thread:p-1:m2"]).await;
+            asks::replied(store.as_ref(), &c, None).await.unwrap();
+            let left = closing("Both PRs are green.", vec![told_in("On it.", false, None)]);
+            let replied = reply(store.as_ref(), &c, &turn, &left).await.unwrap();
+            let crew = Teller::Crew(Weak::new());
+            unheard(&crew, store.as_ref(), &c, &turn, &replied).await;
+            let owed = vec!["dm:m1".to_string()];
+            turn.noted_told(stood(store.as_ref(), &c, &turn, &left, &owed).await);
+            let given = unanswered(&c, &owed, turn.told_them().as_deref());
+            assert!(given.contains("You told them: On it."), "{given}");
+
+            let again = BossTurn::answering_for("t:2".into(), &turn, owed);
+            input["id"] = ask_of(&c, "dm:m1").to_string().into();
+            let tool = work::WorkTool::new(Arc::clone(&store), "desk");
+            let called = workforce_agent::tools::Tool::execute(&tool, input);
+            let called = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(c.id.to_string(), called)
+                .await
+                .unwrap();
+            assert!(called.success, "{called:?}");
+            let ended = closing("", Vec::new());
+            assert_eq!(
+                again.closing(store.as_ref(), &c, &ended).await,
+                Closing::Answered
+            );
+        }
     }
 
     #[tokio::test]

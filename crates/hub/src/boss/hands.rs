@@ -44,6 +44,7 @@ use crate::cli_session::{ran_in, resumable};
 use crate::coding_session_tool::InFlightGuard;
 use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
+use crate::desk_surface::Once;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
@@ -1202,7 +1203,7 @@ async fn attempt(
                     service.sessions.as_ref(),
                     &session_id,
                     turn,
-                    told.as_ref().map(|reply| reply.id.as_str()),
+                    told.as_ref().map(super::reply::Reply::once),
                 ),
             )
         }
@@ -1221,16 +1222,16 @@ async fn attempt(
 }
 
 /// The row of session `session_id` that answers `turn`: once its reply was
-/// `told` in that session, the reply, its closing note taken out when the
-/// reply says the same, else kept for the model and weighed routine; once
-/// told elsewhere, none, its closing note kept and weighed routine; else
+/// `told` in that session, the row it was posted as, by this turn or one
+/// lost before it, its closing note taken out when that says the same, else
+/// kept for the model and weighed routine; once told elsewhere, none, its closing note kept and weighed routine; else
 /// none, as its closing words reached no one (held by the gate, or no
 /// reply at all) and its closing note is the model's alone.
 fn answered_by(
     sessions: &dyn SessionStore,
     session_id: &str,
     turn: &BossTurn,
-    told: Option<&str>,
+    told: Option<Once<'_>>,
 ) -> Option<String> {
     let session = sessions.get(session_id).ok().flatten()?;
     let row = super::closing::closing_row(&session, turn);
@@ -1241,17 +1242,18 @@ fn answered_by(
             .find(|m| m.id == id)
             .map(|m| m.content.trim())
     };
-    match (told, row) {
-        (Some(id), row) if said(id).is_some() => {
+    let reply = told.map(|once| session.messages.iter().find(|m| once.is(m)));
+    match (reply, row) {
+        (Some(Some(reply)), row) => {
             if let Some(row) = row {
-                match said(&row) == said(id) {
+                match said(&row) == Some(reply.content.trim()) {
                     true => super::closing::unshown(sessions, session_id, &row),
                     false => super::closing::quieted(sessions, session_id, &row),
                 }
             }
-            Some(id.to_string())
+            Some(reply.id.clone())
         }
-        (Some(_), row) => {
+        (Some(None), row) => {
             if let Some(row) = row {
                 super::closing::quieted(sessions, session_id, &row);
             }
@@ -1429,7 +1431,7 @@ mod tests {
             sessions.save(&session).unwrap();
             let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
 
-            let answered = answered_by(&sessions, &session.id, &turn, Some(told.as_str()));
+            let answered = answered_by(&sessions, &session.id, &turn, Some(Once::of(&told)));
             assert_eq!(answered.as_deref(), Some(told.as_str()), "{reply}");
             let left = sessions.get(&session.id).unwrap().unwrap();
             let note = left.messages.iter().find(|m| m.id == note);
@@ -1437,6 +1439,36 @@ mod tests {
             if let Some(note) = note {
                 assert_eq!(note.desk.as_ref().unwrap().weight, Some(Weight::Routine));
             }
+        }
+    }
+
+    /// A reply a turn lost before it ended posted, and this one worded
+    /// another way, answers it: the row the person has, not the id this one
+    /// would have been posted as.
+    #[test]
+    fn a_reply_a_lost_turn_posted_is_the_row_that_answers_the_turn_after_it() {
+        use workforce_common::channels::desk::DeskMark;
+
+        let sessions = workforce_common::session::InMemorySessionStore::new();
+        let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
+        let posted = session.add_assistant_message("PR 12 is merged.", 4);
+        session.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
+            heard: Some("m1".into()),
+            finishes: true,
+            ..DeskMark::default()
+        });
+        sessions.save(&session).unwrap();
+        let turn = BossTurn::new("c:2".into(), &[said_in("dm:m1")]);
+        for (regiven, answered) in [(true, Some(posted)), (false, None)] {
+            let reworded = Once {
+                heard: Some("m1"),
+                regiven,
+                finishes: true,
+                ..Once::of("another")
+            };
+            let row = answered_by(&sessions, &session.id, &turn, Some(reworded));
+            assert_eq!(row, answered);
         }
     }
 

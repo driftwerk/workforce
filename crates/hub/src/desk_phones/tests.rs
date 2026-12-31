@@ -1134,11 +1134,16 @@ impl Hub {
 
     /// Sends Scout a message from `phone`: where it is.
     fn sends_scout(&self, phone: Uuid) -> tokio::sync::watch::Receiver<Said> {
+        self.says_to_scout(phone, false)
+    }
+
+    /// The same, one that was `spoken` or not.
+    fn says_to_scout(&self, phone: Uuid, spoken: bool) -> tokio::sync::watch::Receiver<Said> {
         let state = &self.phones.state;
         let scout = state.registry.get("scout").unwrap();
         let crew = crate::desk_crew::for_state(state).unwrap();
         let (person, text) = (self.person.clone(), "Go on.".to_string());
-        crew.phone_said(scout, person, phone, Uuid::new_v4(), text, false)
+        crew.phone_said(scout, person, phone, Uuid::new_v4(), text, spoken)
             .unwrap()
     }
 
@@ -1689,7 +1694,7 @@ async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_at_its_turn(
 }
 
 /// So it is just before the message is kept: nothing of the message
-/// is kept, shown or answered.
+/// is kept, shown or answered, nor that it was spoken.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_just_before_it_is_kept() {
     let wrong = parking_lot::Mutex::new(Vec::new());
@@ -1700,10 +1705,11 @@ async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_just_before_
             let hub = hub_compacting(pool, dir.path(), oversight).await;
             let phone = hub.paired(may_run).await;
             let dm = hub.filled_dm();
+            let scout = hub.phones.state.registry.get("scout").unwrap();
             let before = hub.dm();
             let mut shown = hub.phones.state.broadcast_tx.subscribe();
             let mut compacting = Compacting::held(&hub._llm).await;
-            let at = hub.sends_scout(phone);
+            let at = hub.says_to_scout(phone, true);
             compacting.begun().await;
             assert_eq!(*at.borrow(), Said::Waiting);
             meanwhile.happens(&hub, phone).await;
@@ -1715,8 +1721,11 @@ async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_just_before_
                 .collect();
             let answered = hub.asked_to_answer("Go on.").await;
             let kept = hub.dm() != before;
-            if (&said, kept, answered) != (&Said::Refused(why), false, 0) || !frames.is_empty() {
-                let came_to = (said, kept, answered, frames);
+            let heard = scout.sessions.get(&dm).unwrap().unwrap().is_voice_turn();
+            if (&said, kept, answered, heard) != (&Said::Refused(why), false, 0, false)
+                || !frames.is_empty()
+            {
+                let came_to = (said, kept, answered, heard, frames);
                 wrong.lock().push((oversight, meanwhile, came_to));
             }
         })

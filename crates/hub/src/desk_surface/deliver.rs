@@ -250,7 +250,7 @@ impl<'a> Once<'a> {
     /// the reply of the turn lost before, however worded, that heard the
     /// same in the same start of the same conversation and finished what it
     /// answers.
-    fn is(&self, message: &SessionMessage) -> bool {
+    pub(crate) fn is(&self, message: &SessionMessage) -> bool {
         message.id == self.id
             || (self.regiven
                 && self.heard.is_some()

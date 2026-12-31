@@ -4822,7 +4822,10 @@ async fn stops_a_helper_as_started(store: &dyn BossStore) {
     assert_eq!(paused().await, Some(PauseWhy::Stop));
 
     let told = told_main(main.id);
-    let ended = store.end_helper(id, 1, "ended", &told).await.unwrap();
+    let ended = store
+        .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
+        .await
+        .unwrap();
     assert!(ended.is_some());
     store.resume(id, &[PauseWhy::Stop]).await.unwrap();
     assert!(!store.stop_helper(id, 1).await.unwrap(), "it has ended");

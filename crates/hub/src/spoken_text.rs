@@ -80,6 +80,31 @@ impl Saying {
         }
         *kept != was
     }
+
+    /// Puts back in `session` how the message before was said, as `was`, its
+    /// metadata before [`Self::keep`], has it: this one isn't kept. Left as
+    /// it is once another message said it otherwise; whether it was put back.
+    pub fn take_back(&self, session: &mut Session, was: &serde_json::Value) -> bool {
+        if self.keep(&mut session.clone()) {
+            return false;
+        }
+        let Some(kept) = session.metadata.as_object_mut() else {
+            return false;
+        };
+        for key in [
+            "voice_turn",
+            DICTATED_TURN_KEY,
+            "voice_mode",
+            "tts_provider",
+            TTS_MODEL_KEY,
+        ] {
+            match was.get(key) {
+                Some(before) => kept.insert(key.into(), before.clone()),
+                None => kept.remove(key),
+            };
+        }
+        true
+    }
 }
 
 /// How `session`'s turn now running is heard; `None` for one that isn't.
@@ -554,6 +579,37 @@ mod tests {
         let mut session = Session::new("desk", "u", "a");
         session.metadata = metadata;
         session
+    }
+
+    /// A message that isn't kept leaves its session as it was before: said
+    /// as the last one was, all else of it as it is now.
+    #[test]
+    fn how_a_message_that_isnt_kept_was_said_is_taken_back() {
+        let typed = serde_json::json!({
+            "voice_turn": false,
+            "tts_provider": "fish_audio",
+            TTS_MODEL_KEY: "s1",
+        });
+        for before in [typed, serde_json::Value::Null] {
+            let mut session = session(before.clone());
+            let spoken = Saying {
+                voice_turn: true,
+                dictated: false,
+                voice_mode: Some(true),
+                tts: Some((PLAIN_VOICE.into(), None)),
+            };
+            assert!(spoken.keep(&mut session));
+            session.metadata["seq"] = 7.into();
+            let mut typed_since = session.clone();
+            assert!(Saying::default().keep(&mut typed_since));
+            let since = typed_since.metadata.clone();
+            assert!(!spoken.take_back(&mut typed_since, &before));
+            assert_eq!(typed_since.metadata, since);
+            assert!(spoken.take_back(&mut session, &before));
+            let mut left = before.as_object().cloned().unwrap_or_default();
+            left.insert("seq".into(), 7.into());
+            assert_eq!(session.metadata, serde_json::Value::Object(left));
+        }
     }
 
     #[test]
