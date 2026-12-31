@@ -423,6 +423,103 @@ fn an_answer_beneath_a_page_of_working_notes_is_still_listed() {
     assert_eq!((got.threads[0].replies, got.threads[0].last_at), (1, at(0)));
 }
 
+/// A helper's answer to the person, told at `at` in their DM as the reply to
+/// its row `row`, as the hub posts it.
+fn answer(text: &str, row: &str, at: DateTime<Utc>) -> SessionMessage {
+    marked(
+        text,
+        at,
+        DeskMark {
+            told: true,
+            delivery: Some(DeliveryKind::Update),
+            in_reply_to: Some(row.parse().unwrap()),
+            ..DeskMark::default()
+        },
+    )
+}
+
+/// Keeps `messages` in `ME`'s DM, each said at its time.
+fn in_dm(store: &dyn SessionStore, messages: Vec<SessionMessage>) {
+    let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+    dm.messages.extend(messages);
+    store.save(&dm).unwrap();
+}
+
+/// A helper answers in the DM, under the message its thread is on: the
+/// thread's row counts that answer once, shows its words and has its time.
+#[test]
+fn a_helpers_answer_in_the_dm_is_on_its_threads_row() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["why is the export slow?".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    thread_on(&store, &parents[0], vec![reply("looking at it now", at(1))]);
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let before = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(before.threads.len(), 1);
+    assert_eq!(
+        (before.threads[0].replies, before.threads[0].last_at),
+        (1, at(1)),
+        "its own reply alone, before the answer"
+    );
+
+    let said = "it scans every row: an index fixes it";
+    in_dm(&store, vec![answer(said, &parents[0], at(2))]);
+
+    let got = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(got.threads.len(), 1);
+    let one = &got.threads[0];
+    let snippet = one.snippet.as_ref().unwrap();
+    assert_eq!(
+        (
+            one.replies,
+            one.last_at,
+            snippet.text.as_str(),
+            snippet.at,
+            &snippet.who
+        ),
+        (2, at(2), said, at(2), &speaker),
+        "the answer counted once, the latest reply"
+    );
+}
+
+/// A thread holding only a helper's working notes is listed once the helper
+/// has answered in the DM, that answer its one reply; one whose helper
+/// hasn't answered still isn't.
+#[test]
+fn a_thread_whose_only_reply_is_a_helpers_answer_in_the_dm_is_listed() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["answered".to_string(), "at work".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    for parent in &parents {
+        let note = DeskMark {
+            note: true,
+            ..DeskMark::default()
+        };
+        thread_on(
+            &store,
+            parent,
+            vec![marked("reading the logs", at(1), note)],
+        );
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    assert!(
+        listed_all(&r, &ThreadsPage::default()).threads.is_empty(),
+        "working notes alone list no thread"
+    );
+
+    in_dm(&store, vec![answer("both are up", &parents[0], at(2))]);
+
+    let got = listed_all(&r, &ThreadsPage::default());
+    let rows: Vec<_> = got
+        .threads
+        .iter()
+        .map(|t| (t.parent.as_str(), t.replies, t.last_at))
+        .collect();
+    assert_eq!(rows, [(parents[0].as_str(), 1, at(2))]);
+}
+
 /// A page from a cursor holds only what is past it, and says where the next
 /// starts only while more remain.
 #[test]
@@ -966,6 +1063,75 @@ async fn a_search_of_threads_finds_no_working_note() {
                     .threads
                     .is_empty(),
                 "a retired channel's thread is found by no search, finished ones asked for too"
+            );
+        },
+    )
+    .await;
+}
+
+/// Words that only a helper's answer in the DM holds find the thread it
+/// answers, whether or not that thread holds another reply, and the answer
+/// is shown as a reply, not as the message the thread is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_finds_a_helpers_answer_in_the_dm_as_a_reply() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let [replied, unreplied] = [1, 2].map(|n| Uuid::from_u128(n).to_string());
+            kept_thread(
+                store.as_ref(),
+                "scout",
+                &replied,
+                &["the gravel is checked"],
+            );
+            kept_thread(store.as_ref(), "scout", &unreplied, &[]);
+            let dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+            for (id, row) in [("answer-1", &replied), ("answer-2", &unreplied)] {
+                let said = SessionMessage {
+                    id: id.into(),
+                    ..answer("the basalt export needs an index", row, Utc::now())
+                };
+                store.append_to_archive(&dm.id, &said).unwrap();
+            }
+            let agents = [Searched {
+                speaker: scout(),
+                store,
+                family: None,
+                retired: Vec::new(),
+            }];
+            let found = |query: &str| {
+                let mut found: Vec<_> = searched(ME, &agents, &search(query, 10))
+                    .unwrap()
+                    .threads
+                    .into_iter()
+                    .map(|t| {
+                        let matches: Vec<_> =
+                            t.matches.into_iter().map(|m| (m.id, m.kind)).collect();
+                        (t.parent, matches)
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                found
+            };
+            assert_eq!(
+                found("gravel"),
+                [(
+                    replied.clone(),
+                    vec![(format!("{replied}-0"), MatchKind::Reply)]
+                )],
+                "a reply in the thread itself"
+            );
+
+            assert_eq!(
+                found("basalt"),
+                [
+                    (replied, vec![("answer-1".to_string(), MatchKind::Reply)]),
+                    (unreplied, vec![("answer-2".to_string(), MatchKind::Reply)]),
+                ]
             );
         },
     )
