@@ -555,7 +555,7 @@ impl CrewHub {
                 .await
                 {
                     Ok(done) => {
-                        tracing::info!(session = %view.id, %boss, %done, "the boss told a finished session its next step");
+                        tracing::info!(session = %view.id, %boss, done = %done.said, "the boss told a finished session its next step");
                     }
                     Err(r) => return self.next_step_refused(boss, view, &text, r, seen).await,
                 }

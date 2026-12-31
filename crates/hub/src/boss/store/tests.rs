@@ -101,6 +101,8 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
+        work_rev: 0,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -1093,14 +1095,14 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     let past = exact(Utc::now() - minutes(1));
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert!(
-        !store.carry(ask.id, exact(Utc::now())).await.unwrap(),
+        !store.carry(ask.id, None, exact(Utc::now())).await.unwrap(),
         "owed once until taken"
     );
     let later = store.add_item(&item(c, "Later", 1)).await.unwrap();
     store
-        .carry(later.id, exact(Utc::now() + minutes(30)))
+        .carry(later.id, None, exact(Utc::now() + minutes(30)))
         .await
         .unwrap();
     let owed = store.carried_items(10).await.unwrap();
@@ -1134,7 +1136,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         "the boss's edits never touch how often it came back"
     );
 
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert_eq!(store.fire_carry(ask.id, past, None).await.unwrap(), None);
     let let_be = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(
@@ -1144,7 +1146,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
     );
 
     let left = store.add_item(&item(c, "Left", 2)).await.unwrap();
-    assert!(store.carry(left.id, past).await.unwrap());
+    assert!(store.carry(left.id, None, past).await.unwrap());
     let (at, why) = (exact(Utc::now()), "the person: they were told");
     assert!(
         !store.leave_to_person(left.id, at, why).await.unwrap(),
@@ -1176,7 +1178,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(
-        !store.carry(ask.id, past).await.unwrap(),
+        !store.carry(ask.id, None, past).await.unwrap(),
         "a closed item never comes back"
     );
     let elsewhere = conversation(store, &unique("sam"), "main").await.id;
@@ -3784,6 +3786,108 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+/// A request's work wait changes only from the read it was last changed
+/// to: a write, or a close, made from a read before that changes nothing,
+/// a jsonb read back as written or not; one made from it does.
+async fn rewaits(store: &dyn BossStore) {
+    let c = conversation(store, &unique("sam"), "main").await.id;
+    let ask = store.add_item(&item(c, "Rerun", 0)).await.unwrap();
+    let session = Uuid::new_v4().to_string();
+    let waiting = WorkWait {
+        waits_on: Some("the sessions at work for it".into()),
+        due_at: Some(exact(Utc::now() + minutes(60))),
+        due_told_at: None,
+        carry_at: None,
+        work: vec![Waited {
+            session: session.clone(),
+            since: exact(Utc::now()),
+            ended: None,
+            told: None,
+            told_end: None,
+            behind: None,
+            tied: true,
+            unclear: false,
+            line: Some(Uuid::new_v4()),
+        }],
+    };
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let read = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (read.work_wait(), read.work_rev),
+        (waiting.clone(), ask.work_rev + 1)
+    );
+    let ended = WorkWait {
+        work: vec![Waited {
+            ended: Some("end:1".into()),
+            ..waiting.work[0].clone()
+        }],
+        ..waiting.clone()
+    };
+    assert!(
+        !store.rewait(&ask, &ended).await.unwrap(),
+        "a stale read changes nothing"
+    );
+    assert!(
+        !store
+            .close_item(&ask, "done", exact(Utc::now()))
+            .await
+            .unwrap(),
+        "nor closes it"
+    );
+    assert!(store.rewait(&read, &ended).await.unwrap());
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(store.rewait(&back, &waiting).await.unwrap());
+    assert!(
+        !store.rewait(&read, &ended).await.unwrap(),
+        "a read from before the last change is stale, though its wait reads alike"
+    );
+    let now = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.work_wait(), now.work_rev),
+        (waiting.clone(), read.work_rev + 2)
+    );
+    let at = exact(Utc::now());
+    assert!(store.close_item(&now, "done", at).await.unwrap());
+    let closed = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (closed.state, closed.evidence.as_deref(), closed.done_at),
+        (ItemState::Done, Some("done"), Some(at))
+    );
+    assert!(
+        !store.rewait(&closed, &waiting).await.unwrap(),
+        "a closed one waits on nothing"
+    );
+}
+
+/// An ask at Act fully is checked once while it is asked again within its
+/// window, the window running from its last ask; anew once that passed,
+/// or once pruned.
+async fn asks_checked(store: &dyn BossStore) {
+    let hour = Duration::from_secs(60 * 60);
+    let matter = unique("matter");
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "first asked");
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again"
+    );
+    let other = unique("matter");
+    assert!(
+        store.check_ask(&other, hour).await.unwrap(),
+        "another matter"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        store.check_ask(&matter, Duration::ZERO).await.unwrap(),
+        "its window passed"
+    );
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again since"
+    );
+    store.prune(Utc::now() + minutes(1)).await.unwrap();
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "pruned");
+}
+
 async fn work_names(store: &dyn BossStore) {
     let main = conversation(store, &unique("ann"), "main").await;
     let added = store
@@ -5000,7 +5104,9 @@ mod memory {
         stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test]
@@ -5085,6 +5191,21 @@ mod postgres {
                 on_postgres(|store, _, _, _| async move { super::$name(&*store).await }).await;
             }
         )+};
+    }
+
+    /// Two replicas asked the same ask at Act fully at once check it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_asked_at_once_check_an_ask_once() {
+        on_postgres(|a, b, _, _| async move {
+            let hour = Duration::from_secs(60 * 60);
+            for _ in 0..20 {
+                let matter = unique("matter");
+                let (one, two) =
+                    tokio::join!(a.check_ask(&matter, hour), b.check_ask(&matter, hour));
+                assert!(one.unwrap() ^ two.unwrap(), "one of them checks it");
+            }
+        })
+        .await;
     }
 
     /// Two replicas taking at once the person's reply sent again, once the
@@ -5342,7 +5463,9 @@ mod postgres {
         stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test(flavor = "multi_thread")]

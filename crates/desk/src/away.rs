@@ -35,9 +35,13 @@ pub const CAP: f64 = 3.0;
 /// closed, older, or cut off.
 pub const PRESENCE_FRESH: f64 = 3.0;
 
-/// `minutes`, as these timings are given, as a duration.
-pub fn of_minutes(minutes: f64) -> Duration {
-    Duration::from_std(std::time::Duration::from_secs_f64(minutes * 60.0)).unwrap_or_default()
+/// `minutes`, as these timings are given, as a duration: none for a
+/// negative, non-finite or overflowing one.
+pub(crate) fn of_minutes(minutes: f64) -> Duration {
+    std::time::Duration::try_from_secs_f64(minutes * 60.0)
+        .ok()
+        .and_then(|d| Duration::from_std(d).ok())
+        .unwrap_or_default()
 }
 
 /// The person's typing in a boss's DM: when this stretch of it began, and
@@ -307,6 +311,9 @@ mod tests {
         };
         let fresh = of_minutes(PRESENCE_FRESH);
         assert_eq!(fresh, Duration::minutes(3));
+        for wrong in [-1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(of_minutes(wrong), Duration::zero(), "{wrong}");
+        }
         assert!(p.shows("desk", at(60), fresh));
         assert!(!p.shows("other", at(60), fresh));
         assert!(!p.shows("desk", at(181), fresh), "pings stopped");

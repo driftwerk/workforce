@@ -257,6 +257,11 @@ impl Untaken {
         self.0.lock().push_back(heard);
     }
 
+    /// Takes back the message last handed, which never reached the turn.
+    fn unhanded(&self) {
+        self.0.lock().pop_back();
+    }
+
     fn took(&self, count: usize) {
         let mut waiting = self.0.lock();
         let taken = count.min(waiting.len());
@@ -570,7 +575,8 @@ impl Entry {
 
     /// Hand `message` to the turn. A turn whose answer is already out is
     /// wound up instead, so the message starts the next turn once this one
-    /// has saved; the hub's own note never winds it up.
+    /// has saved; the hub's own note never winds it up. It waits untaken
+    /// from before it is sent, so a run quick to take it in leaves none.
     async fn inject(&self, message: InjectedMessage) -> Applied {
         let said = matches!(message, InjectedMessage::UserMessage { .. });
         let heard = Heard::of(&message);
@@ -587,11 +593,14 @@ impl Entry {
             return Applied::NotLive;
         }
         let handed = self.heard.taking(heard.clone(), || {
+            if said {
+                self.untaken.handed(heard);
+            }
             // Looked at again: it may have been cut since, and is never cut
             // while this runs ([`HeardLog::cut`]).
             let sent = !self.cancel.is_cancelled() && self.inject.try_send(message).is_ok();
-            if sent && said {
-                self.untaken.handed(heard);
+            if said && !sent {
+                self.untaken.unhanded();
             }
             sent
         });

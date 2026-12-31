@@ -29,6 +29,7 @@ pub(crate) mod import;
 mod stale;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waits;
 
 #[cfg(feature = "postgres")]
 pub use import::{import, work_of, Classic};
@@ -393,6 +394,8 @@ pub(crate) fn blank(
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
+        work_rev: 0,
         created_at,
         updated_at: now,
         done_at: None,
@@ -833,12 +836,20 @@ pub struct Told {
 
 /// Records the `due` notice of up to `limit` items whose time has come,
 /// each once however many replicas sweep, past the items in `skipping`
-/// (ones that failed of late), so they never hold up the rest.
-pub async fn tell_due(
+/// (ones that failed of late), so they never hold up the rest. An ask whose
+/// work was never heard to end has no notice: it is due again while
+/// `at_work` finds one of its sessions still at work, else it comes back
+/// to the boss now ([`waits::come_due`]).
+pub async fn tell_due<F, Fut>(
     store: &dyn BossStore,
     limit: usize,
     skipping: &HashSet<Uuid>,
-) -> Result<Told> {
+    at_work: F,
+) -> Result<Told>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
     let mut told = Told::default();
     let due = store.due_items(limit + skipping.len()).await?;
     for item in due
@@ -847,10 +858,15 @@ pub async fn tell_due(
         .take(limit)
     {
         let Some(due_at) = item.due_at else { continue };
-        match store
-            .fire_due(item.id, due_at, &due_notice(&item, due_at))
-            .await
-        {
+        let fired = match waits::work_waited(&item) {
+            true => waits::come_due(store, &item, &at_work).await.map(|()| None),
+            false => {
+                store
+                    .fire_due(item.id, due_at, &due_notice(&item, due_at))
+                    .await
+            }
+        };
+        match fired {
             Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {

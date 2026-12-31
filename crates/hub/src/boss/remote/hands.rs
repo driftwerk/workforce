@@ -3,7 +3,7 @@
 //! conversation, nobody is there as it runs, and what it says to the person
 //! is posted where their Desk shows that conversation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -342,6 +342,15 @@ impl Hands for RemoteHands {
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
+    }
+
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
+    /// No line of a Desk elsewhere is read here.
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        BTreeMap::new()
     }
 
     /// A group's conversation for a Desk elsewhere keeps no Watch or

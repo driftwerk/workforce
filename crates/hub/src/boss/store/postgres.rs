@@ -17,12 +17,13 @@ use super::{
     HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
-    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, CLOSING_LINE, DIGEST_ATTEMPTS,
-    STOPPED_WAITS_ON,
+    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, WorkWait, CLOSING_LINE,
+    DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::helpers::is_ended;
 use crate::boss::work::asks;
+use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -390,7 +391,7 @@ async fn settled_in(
         .collect();
     tx.execute(
         "UPDATE work_items SET state = 'open', evidence = NULL, done_at = NULL, \
-             replied_at = NULL, updated_at = now() WHERE id = ANY($1)",
+             replied_at = NULL, work_rev = work_rev + 1, updated_at = now() WHERE id = ANY($1)",
         &[&unanswered],
     )
     .await?;
@@ -776,6 +777,8 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         carries: row.try_get("carries")?,
         carry_at: row.try_get("carry_at")?,
         replied_at: row.try_get("replied_at")?,
+        work: serde_json::from_value(row.try_get("work_sessions")?)?,
+        work_rev: row.try_get("work_rev")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
@@ -2238,6 +2241,8 @@ impl BossStore for PostgresBossStore {
             "DELETE FROM turn_digests WHERE id IN (SELECT id FROM turn_digests \
                  WHERE recorded_at < $1 AND state IN ('ready', 'plain') \
                  ORDER BY recorded_at LIMIT $2)",
+            "DELETE FROM asks_checked WHERE matter IN (SELECT matter FROM asks_checked \
+                 WHERE checked_at < $1 ORDER BY checked_at LIMIT $2)",
             "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
                  WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
                      WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
@@ -2592,14 +2597,18 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let kept = "($13::text = $19 OR (waits_on = $19 AND $13::text IS NULL))";
         Ok(self
             .many(
-                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                &format!(
+                    "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
-                     updated_at = now() \
+                     waits_on = CASE WHEN {kept} THEN waits_on ELSE $13 END, \
+                     due_at = CASE WHEN {kept} THEN due_at ELSE $14 END, \
+                     evidence = $15, done_at = $16, name = $18, updated_at = now() \
                  WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
-                 RETURNING *",
+                 RETURNING *"
+                ),
                 &[
                     &item.id,
                     &item.conversation,
@@ -2619,6 +2628,7 @@ impl BossStore for PostgresBossStore {
                     &item.done_at,
                     &item.held_by,
                     &item.name,
+                    &WORK_WAIT,
                 ],
                 item_of,
             )
@@ -2715,13 +2725,69 @@ impl BossStore for PostgresBossStore {
         Ok(seq)
     }
 
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool> {
         self.changed(
             &format!(
-                "UPDATE work_items SET carry_at = $2 \
-                 WHERE id = $1 AND carry_at IS NULL AND {OPEN_ITEM}"
+                "UPDATE work_items SET carry_at = $3 \
+                 WHERE id = $1 AND carry_at IS NOT DISTINCT FROM $2::timestamptz AND {OPEN_ITEM}"
             ),
-            &[&id, &at],
+            &[&id, &was, &at],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
+        let to_work = serde_json::to_value(&to.work)?;
+        self.changed(
+            &format!(
+                "UPDATE work_items SET waits_on = $8, due_at = $9, due_told_at = $10, \
+                     carry_at = $11, work_sessions = $12, work_rev = work_rev + 1, \
+                     updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND holder = $3 AND {OPEN_ITEM} \
+                     AND watch IS NOT DISTINCT FROM $4 \
+                     AND waits_on IS NOT DISTINCT FROM $5 AND due_at IS NOT DISTINCT FROM $6 \
+                     AND due_told_at IS NOT DISTINCT FROM $7 \
+                     AND carry_at IS NOT DISTINCT FROM $13 AND work_rev = $14"
+            ),
+            &[
+                &was.id,
+                &was.state.as_str(),
+                &was.holder.to_string(),
+                &was.watch,
+                &was.waits_on,
+                &was.due_at,
+                &was.due_told_at,
+                &to.waits_on,
+                &to.due_at,
+                &to.due_told_at,
+                &to.carry_at,
+                &to_work,
+                &was.carry_at,
+                &was.work_rev,
+            ],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET state = $5, evidence = $6, done_at = $7, updated_at = now() \
+                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $3 \
+                     AND {OPEN_ITEM} AND waits_on IS NOT DISTINCT FROM $4 AND work_rev = $8"
+            ),
+            &[
+                &was.id,
+                &was.conversation,
+                &was.held_by,
+                &was.waits_on,
+                &ItemState::Done.as_str(),
+                &evidence,
+                &at,
+                &was.work_rev,
+            ],
         )
         .await
         .map(|n| n > 0)
@@ -2794,14 +2860,23 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(taken) = tx
             .query_opt(
-                "UPDATE work_items SET carry_at = NULL, carries = carries + $3 \
-                 WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
+                &format!(
+                    "UPDATE work_items SET carry_at = NULL, \
+                         carries = carries + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END, \
+                         work_sessions = CASE WHEN $3 = 1 AND {OPEN_ITEM} THEN '[]'::jsonb \
+                             ELSE work_sessions END, \
+                         work_rev = work_rev + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END \
+                     WHERE id = $1 AND carry_at = $2 \
+                     RETURNING COALESCE(held_by, conversation), {OPEN_ITEM}"
+                ),
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )
             .await?
         else {
             return Ok(None);
         };
+        let open: bool = taken.try_get(1)?;
+        let notice = notice.filter(|_| open);
         let seq = match notice {
             Some(notice) if taken.try_get::<_, Uuid>(0)? != notice.conversation => {
                 return Err(eyre!("work item {id}'s notice is for another conversation"))
@@ -2943,6 +3018,29 @@ impl BossStore for PostgresBossStore {
         )
         .await
         .map(drop)
+    }
+
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
+        let within = within.as_secs_f64();
+        let recent = self
+            .changed(
+                "UPDATE asks_checked SET checked_at = now() WHERE matter = $1 \
+                 AND checked_at >= now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?;
+        if recent == 1 {
+            return Ok(false);
+        }
+        Ok(self
+            .changed(
+                "INSERT INTO asks_checked (matter) VALUES ($1) \
+                 ON CONFLICT (matter) DO UPDATE SET checked_at = now() \
+                 WHERE asks_checked.checked_at < now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?
+            == 1)
     }
 
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {

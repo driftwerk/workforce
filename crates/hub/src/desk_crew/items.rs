@@ -27,6 +27,7 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use sha2::Digest;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -79,7 +80,7 @@ const ACT_FULLY_ASK: &str = "At Act fully you decide and act yourself, by the pe
 const CHECK_ORDERS: &str = "Not asked yet: check this against the person's own instructions below, in their words. Where they cover it, act on them (refuse what they forbid, with what to do instead; do what they want done, and have the session check nothing broke) and say \"✓ did X — why\" in your update. Ask again, the same, only if they truly don't cover it (a destructive or irreversible step outside them, or something only the person can physically do), saying in cant_decide why they don't.";
 /// How long an ask of a matter checked against the person's instructions
 /// may be asked again without being checked anew.
-const CHECKED_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+const CHECKED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub const CLOSE_DESCRIPTION: &str = "Close one of your open items (item_id from crew.open_items or the open items Desk gives you): with answer when the person answered it in their own words (for a session's question, their answer goes on to the session), or with why when it no longer applies or you decided it yourself. A why is never said to the person. For a promise or one of their orders that ended in a real result they would want, say what was done in done (at most 12 words, e.g. \"Cufflink migration: 18 of 20 tables moved\"): it reaches them once as \"✓ <done>\". One that simply ended (its time or condition passed, the person came back or checked in, the morning came) or duplicated another item takes why only: nothing is said of it.";
 pub const PROMISE_DESCRIPTION: &str = "Keep a promise you made the person about a session (session_id): what you promised (text, in full) and when it is kept (done_when: \"merged\", \"in production\", \"PR open\", or your own words). Desk tracks it until the session's account shows it done, then reports it once; it lapses if the session ends or nothing changes for 3 days. For something you'll bring the person, set due_minutes; if not kept by then you're woken to fetch it, then they're told it's owed, and it doesn't lapse before that. To check on it, look inside the session (crew.inside); crew.ask_session keeps its own promise to report back.";
@@ -654,7 +655,7 @@ impl CrewHub {
                     Some(s) => format!("{boss}\u{1f}{s}"),
                     None => format!("{boss}\u{1f}{}", open_item::normalised(text)),
                 };
-                if !standing.is_empty() && self.first_ask_at_full(&matter) {
+                if !standing.is_empty() && self.first_ask_at_full(&matter).await {
                     return Err(words(CHECK_ORDERS));
                 }
             }
@@ -2284,12 +2285,31 @@ impl CrewHub {
     /// Whether `matter` (a boss's ask, by its session, or by its words when
     /// about none) is asked at Act fully
     /// for the first time in [`CHECKED_FOR`]: then it is noted, and checked
-    /// against the person's instructions before it may be asked.
-    fn first_ask_at_full(&self, matter: &str) -> bool {
-        let now = Utc::now();
-        let mut checked = self.asks_checked.lock();
-        checked.retain(|_, at| now - *at < CHECKED_FOR);
-        checked.insert(matter.to_string(), now).is_none()
+    /// against the person's instructions before it may be asked. Noted in
+    /// the bosses' store, by its hash, so an ask again on another replica
+    /// is not checked twice; in this hub's memory alone when it runs no
+    /// bosses, or their store failed.
+    async fn first_ask_at_full(&self, matter: &str) -> bool {
+        let key = hex::encode(sha2::Sha256::digest(matter.as_bytes()));
+        let kept = match self.bosses() {
+            Some(bosses) => bosses
+                .store
+                .check_ask(&key, CHECKED_FOR)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "an ask at Act fully wasn't noted as checked: noted in this hub only");
+                })
+                .ok(),
+            None => None,
+        };
+        kept.unwrap_or_else(|| {
+            crate::boss::store::check_ask_in(
+                &mut self.asks_checked.lock(),
+                &key,
+                CHECKED_FOR,
+                Utc::now(),
+            )
+        })
     }
 
     /// The person's standing orders to `boss` that bear on `session`, as a

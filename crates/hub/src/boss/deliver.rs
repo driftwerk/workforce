@@ -578,6 +578,29 @@ pub(crate) async fn passing(
     }
 }
 
+/// The person's requests a tell by `c`'s boss gives words to, and those it
+/// names, to close or answer: those it `named`, else, posting no answer
+/// (`answering`), the one `about` names ([`asked_about`]); those it names,
+/// the same when its turn never `heard` the person, else those it named.
+pub(crate) async fn tell_names(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: &[Uuid],
+    answering: bool,
+    about: Option<&str>,
+    heard: bool,
+) -> std::result::Result<(Vec<Uuid>, Vec<Uuid>), String> {
+    let words_of = match (named.is_empty(), answering) {
+        (true, false) => asked_about(store, c, about).await?.into_iter().collect(),
+        _ => named.to_vec(),
+    };
+    let named = match heard {
+        true => named.to_vec(),
+        false => words_of.clone(),
+    };
+    Ok((words_of, named))
+}
+
 /// The open ask of the person's words that `about`, said by `c`'s boss,
 /// names by its handle or id, when `c` holds it itself: a word about it is
 /// its answer.

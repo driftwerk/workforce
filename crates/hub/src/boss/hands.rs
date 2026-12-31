@@ -3,7 +3,7 @@
 //! there are: [`HubHands`] for one on this hub's Desk, in its DM, and the
 //! [`Turns`] every conversation's turns share, wherever it is had.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -698,6 +698,17 @@ impl Hands for HubHands {
         }
     }
 
+    async fn at_work(&self, sessions: Vec<String>) -> Option<bool> {
+        self.crew.upgrade()?.at_work(&sessions)
+    }
+
+    async fn went_in(&self, lines: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        match self.crew.upgrade() {
+            Some(crew) => crew.went_in(&lines).await,
+            None => BTreeMap::new(),
+        }
+    }
+
     async fn keep_up(&self, c: &Conversation) {
         if let Some((_, service, _)) = self.boss(c) {
             self.kept_up(&service, c).await;
@@ -1011,6 +1022,7 @@ async fn attempt(
         )
         .await?;
     turn.reached("live");
+    turn.work(|w| w.runs_with(live.untaken()));
     if turns
         .bosses
         .store
@@ -1188,7 +1200,16 @@ async fn attempt(
                 }
                 super::closing::Closing::Answered => &[],
             };
-            super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
+            Box::pin(super::reply::close_replied(
+                &turns.bosses,
+                c,
+                turn,
+                result,
+                told.as_ref(),
+                still,
+            ))
+            .await;
+            super::reply::reply_told(store, c, turn, told.as_ref()).await;
             (
                 Ended::Kept {
                     took: result
