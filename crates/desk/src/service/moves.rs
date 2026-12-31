@@ -717,6 +717,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         let mut problems = Vec::new();
         let made = match &row.item {

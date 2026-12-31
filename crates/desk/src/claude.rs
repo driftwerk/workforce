@@ -1608,7 +1608,8 @@ pub(crate) mod tests {
                 failure: crate::limit::TurnFailure::Limit(crate::limit::LimitHit {
                     window: None,
                     resets_at: None,
-                    at: None
+                    at: None,
+                    model: None,
                 }),
                 background: None,
             }

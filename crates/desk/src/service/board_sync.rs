@@ -1715,6 +1715,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         }
     }
 
@@ -2919,6 +2920,7 @@ impl Desk {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         let text = format!("created {key} on {} for it", s.system.title());
         let group = b.group.clone();

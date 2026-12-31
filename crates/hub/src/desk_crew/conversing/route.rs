@@ -638,7 +638,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         ],
         "crew.ask_person" => vec![(
             "action",
-            json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer, in their words) or it no longer applies (why)" }),
+            json!({ "type": "string", "enum": ["ask", "open", "settle"], "description": "ask (default) puts a question to the person; open lists what you asked that is still open, with item ids; settle closes one (item_id) once they answered it anywhere (answer: the whole message they wrote you, word for word; other words go as yours, never theirs) or it no longer applies (why)" }),
         )],
         "crew.read" => vec![
             (

@@ -665,16 +665,49 @@ impl CrewHub {
         let Some(person) = self.person(Some(service)) else {
             return Vec::new();
         };
-        let mut out = super::orchestrator::person_messages(service, &person, since, MESSAGES_READ);
-        out.extend(super::orchestrator::person_thread_messages(
-            service,
-            &person,
-            since,
-            MESSAGES_READ,
-        ));
-        out.into_iter()
+        super::orchestrator::dm_talks(service, &person, since, MESSAGES_READ)
+            .into_iter()
+            .flat_map(|talk| talk.theirs)
             .map(|(at, text)| (at, goal::answered_text(&text).to_string()))
             .collect()
+    }
+
+    /// Whether `answer` is, letter for letter, the whole of a message the
+    /// person wrote `service` since `since`: never a part of one, nor one
+    /// reworded. A short one ("yes") counts only when `service` has said
+    /// nothing to them since where they wrote it, the DM itself or that one
+    /// thread of it, as it answers what was said last there. Their answer on
+    /// another item's buttons is that item's, and never counts.
+    pub(super) fn person_wrote_exactly(
+        &self,
+        service: &AgentService,
+        answer: &str,
+        since: DateTime<Utc>,
+    ) -> bool {
+        let Some(person) = self.person(Some(service)) else {
+            return false;
+        };
+        super::orchestrator::dm_talks(service, &person, since, MESSAGES_READ)
+            .iter()
+            .any(|talk| {
+                let last = talk.boss.iter().map(|(at, _)| *at).max();
+                talk.theirs
+                    .iter()
+                    .filter(|(_, text)| !text.starts_with(goal::ANSWER_LEAD))
+                    .any(|(at, text)| {
+                        text.trim() == answer.trim()
+                            && (goal::stands_alone(text) || last.is_none_or(|l| *at > l))
+                    })
+            })
+    }
+
+    /// When `service` last said something to the person in its DM.
+    fn boss_last_said(&self, service: &AgentService) -> Option<DateTime<Utc>> {
+        let person = self.person(Some(service))?;
+        super::orchestrator::boss_said(service, &person, MESSAGES_READ)
+            .into_iter()
+            .map(|(at, _)| at)
+            .max()
     }
 
     /// When the person agreed in `quote` to work `goal`, word for word in
@@ -726,12 +759,7 @@ impl CrewHub {
     ) -> Result<DateTime<Utc>, String> {
         let now = crew::now();
         let since = now - AGREED_WITHIN;
-        let last = self.person(Some(service)).and_then(|person| {
-            super::orchestrator::boss_said(service, &person, MESSAGES_READ)
-                .into_iter()
-                .map(|(at, _)| at)
-                .max()
-        });
+        let last = self.boss_last_said(service);
         let (now_words, earlier): (Vec<_>, Vec<_>) = self
             .person_words(service, now - WORDS_LOOKED)
             .into_iter()

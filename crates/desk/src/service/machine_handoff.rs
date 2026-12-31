@@ -23,7 +23,9 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::handoff::{handed_over, named, nonce, Checked, HandedOff, HandoffPreview, Source};
+use super::handoff::{
+    handed_over, named, nonce, refusal_said, Checked, HandedOff, HandoffPreview, Source,
+};
 use super::{Desk, DeskError};
 use crate::crew::{By, Kind};
 use crate::engine::{self, Engine};
@@ -31,6 +33,7 @@ use crate::handoff::{self as rules, After, Ask, Content, Facts, Link, Place};
 use crate::lineage_store::LineageWrite;
 use crate::memory::brief::{self, Included};
 use crate::model::NewSession;
+use crate::runs_on::RunsOn;
 
 /// How long a handoff to a machine waits for Desk to say its session
 /// started.
@@ -348,11 +351,7 @@ impl Desk {
                 )))
             }
         };
-        let signed_in = match self.account_for(target, ask.account) {
-            Err(_) => false,
-            Ok(Some(a)) => self.accounts().iter().any(|v| v.id == a && v.signed_in),
-            Ok(None) => !matches!(self.sign_ins().of(target), engine::SignIn::Out),
-        };
+        let (signed_in, no_room) = self.handoff_sign_in(target, ask.account, RunsOn::default());
         let facts = Facts {
             machine: false,
             source_engine: engine,
@@ -373,8 +372,7 @@ impl Desk {
             source: Some(After::Keep),
             ..ask.clone()
         };
-        let content =
-            rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
+        let content = rules::check(&facts, &ask).map_err(|why| refusal_said(why, no_room))?;
         let goal: String = ask
             .goal
             .as_deref()
@@ -435,10 +433,24 @@ impl Desk {
             only_brief: (!search).then_some("Only the brief goes across."),
             notes_pending: false,
             back: None,
+            // Which model it ran on there isn't known here.
+            may_charge: self.start_may_charge(c.target, ask.account, None),
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,
         })
+    }
+
+    /// Whether the person is warned now of a charge before a machine's work
+    /// continues on this computer as `ask` asks.
+    pub(crate) async fn machine_handoff_warned(&self, ask: &Ask) -> bool {
+        let Some(engine) = ask.engine else {
+            return false;
+        };
+        let words = By::you().in_desks_words();
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
+        self.start_may_charge(engine, ask.account, None).is_some()
     }
 
     /// Hands the work of the session `id` on `machine` on to a new session
@@ -452,8 +464,16 @@ impl Desk {
         by: By,
     ) -> Result<HandedOff, DeskError> {
         let folder = folder_of(ask.folder.as_deref(), "this computer")?;
+        // As its start asks, with the brief for its first words.
+        let by = by.agreeing(ask.may_cost);
+        let words = by.clone().in_desks_words();
+        let engine = ask.engine.unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
         let _one = self.0.handoff.write.lock().await;
         let c = self.machine_handoff_checked(machine, id, ask).await?;
+        // Before its brief is written.
+        self.only_the_person_starts_on_held(Some(&by), c.target, ask.account, None)?;
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !ask.egress_confirmed {
@@ -483,7 +503,7 @@ impl Desk {
             included: b.included,
         };
         let to = Uuid::new_v4();
-        let account = self.account_for(c.target, ask.account)?;
+        let account = self.account_for(c.target, ask.account, RunsOn::default())?;
         // Read again just before it is kept.
         if self
             .machine_group(machine, id)
@@ -523,14 +543,7 @@ impl Desk {
             review_of: None,
         };
         let view = match self
-            .start_session(
-                new,
-                Some(to),
-                None,
-                Some(by.clone().in_desks_words()),
-                true,
-                false,
-            )
+            .start_session(new, Some(to), None, Some(words), true, false)
             .await
         {
             Ok(view) => view,
@@ -556,7 +569,7 @@ impl Desk {
             ),
         ));
         if !tools {
-            self.paste_brief(to, b.text.clone());
+            self.paste_brief(to, b.text.clone(), &by);
         }
         Ok(HandedOff {
             session: self.view(to)?,

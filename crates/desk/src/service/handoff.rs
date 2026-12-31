@@ -38,6 +38,7 @@ use crate::memory::brief::{
 use crate::memory::reach::{bound, may_see, Reach, Reader, Row};
 use crate::memory_store::group_key;
 use crate::model::{NewSession, SessionRecord, SessionState, SessionView};
+use crate::runs_on::RunsOn;
 
 /// The most exchanges a brief is written from: older ones are counted,
 /// and left to `recall`.
@@ -123,6 +124,9 @@ pub struct HandoffPreview {
     pub notes_pending: bool,
     /// A hand back is offered: resume the session the work came from.
     pub back: Option<Hop>,
+    /// Said when a turn where the work goes may be charged: its login is
+    /// held for the model it would run on, or may.
+    pub may_charge: Option<String>,
     pub lineage: LineageView,
 }
 
@@ -396,14 +400,15 @@ impl Desk {
         crate::floor::fold_work(view, &handed, &from, day);
     }
 
-    /// The facts a handoff of `r` as `ask` asks is checked against, and
-    /// the session a hand back resumes.
+    /// The facts a handoff of `r` as `ask` asks is checked against, the
+    /// session a hand back resumes, and why nothing has room for a new one
+    /// ([`Self::handoff_sign_in`]).
     async fn handoff_facts(
         &self,
         r: &SessionRecord,
         ask: &Ask,
         target: Engine,
-    ) -> (Facts, Option<SessionRecord>) {
+    ) -> (Facts, Option<SessionRecord>, Option<DeskError>) {
         let lineage = self.lineage();
         let group_of = |id: Uuid| {
             self.group_of_member(&session_item(id))
@@ -442,13 +447,12 @@ impl Desk {
                 }
             }
         };
-        let signed_in = match ask.back {
-            true => true,
-            false => match self.account_for(target, ask.account) {
-                Err(_) => false,
-                Ok(Some(a)) => self.accounts().iter().any(|v| v.id == a && v.signed_in),
-                Ok(None) => !matches!(self.sign_ins().of(target), engine::SignIn::Out),
-            },
+        let (signed_in, no_room) = match ask.back {
+            true => (true, None),
+            false => {
+                let model = r.model.as_deref().filter(|_| target == r.engine);
+                self.handoff_sign_in(target, ask.account, RunsOn::starting(model))
+            }
         };
         let in_terminal = self
             .0
@@ -474,7 +478,7 @@ impl Desk {
             back,
             in_terminal,
         };
-        (facts, back_record)
+        (facts, back_record, no_room)
     }
 
     /// The engine a handoff starts: what was asked, else (handing back)
@@ -751,15 +755,14 @@ impl Desk {
             true => After::Keep,
             false => After::default_for(working),
         }));
-        let (mut facts, back) = self.handoff_facts(&r, &ask, target).await;
+        let (mut facts, back, no_room) = self.handoff_facts(&r, &ask, target).await;
         facts.memory_on = self.0.store.session_memory_on(id).await?.unwrap_or(true);
         if let Some(m) = &ask.machine {
             // The machine signs its engine in; Desk there says so if not.
             facts.signed_in = true;
             self.machine_takes(m, facts.source_group.as_deref())?;
         }
-        let content =
-            rules::check(&facts, &ask).map_err(|why| DeskError::Conflict(why.to_string()))?;
+        let content = rules::check(&facts, &ask).map_err(|why| refusal_said(why, no_room))?;
         let since = match ask.back {
             true => self.lineage().links.get(&id).map(|l| l.at),
             false => None,
@@ -805,6 +808,7 @@ impl Desk {
             )
             .await?;
         let search = self.has_tools(c.target);
+        let may_charge = self.warning_of(&c).await;
         let back = match &c.back {
             Some(s) => Some(self.hop(s.id, None).await),
             None => None,
@@ -844,10 +848,37 @@ impl Desk {
             only_brief: (!search).then_some("Only the brief goes across."),
             notes_pending,
             back,
+            may_charge,
             lineage: self.session_lineage(id).await,
             included: b.included,
             brief: b.text,
         })
+    }
+
+    /// What the person is told before the handoff `c`: that the login its
+    /// work goes to, or back to, is held for the model it may run on.
+    async fn warning_of(&self, c: &Checked) -> Option<String> {
+        match &c.back {
+            Some(s) => {
+                self.hear_model(s.id, None).await;
+                self.back_may_charge(s)
+            }
+            // A machine is asked for its own sign-in as it starts there.
+            None if c.ask.machine.is_some() => None,
+            None => self.start_may_charge(c.target, c.ask.account, c.model_kept()),
+        }
+    }
+
+    /// Whether the person is warned now of a charge before `id`'s work is
+    /// handed on as `ask` asks, this computer's sign-in read as the handoff
+    /// reads it.
+    pub(crate) async fn handoff_warned(&self, id: Uuid, ask: &Ask) -> Result<bool, DeskError> {
+        let words = By::you().in_desks_words();
+        let engine = ask.engine.filter(|_| !ask.back).unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
+        let c = self.handoff_checked(id, ask).await?;
+        Ok(self.warning_of(&c).await.is_some())
     }
 
     /// Hands `id`'s work on as `ask` asks, as `by`: starts the session that
@@ -859,8 +890,28 @@ impl Desk {
                 "Desk starts the session on the machine: hand it on there from Desk.".into(),
             ));
         }
+        // What it starts with is Desk's words, whoever asked for it.
+        let words = by.clone().in_desks_words();
+        let engine = ask.engine.filter(|_| !ask.back).unwrap_or(Engine::Claude);
+        self.own_read_first(Some(&words), engine, ask.account.flatten())
+            .await;
         let _one = self.0.handoff.write.lock().await;
-        let c = self.handoff_checked(id, ask).await?;
+        let mut c = self.handoff_checked(id, ask).await?;
+        // Only the person's own yes to a charge is one.
+        let by = by.agreeing(c.ask.may_cost);
+        c.ask.may_cost = by.agrees();
+        // Before its brief is written or a worktree made for it.
+        if let Some(s) = &c.back {
+            self.hear_model(s.id, None).await;
+            self.may_hand_back(s, c.ask.may_cost)?;
+        } else {
+            self.only_the_person_starts_on_held(
+                Some(&by),
+                c.target,
+                c.ask.account,
+                c.model_kept(),
+            )?;
+        }
         let group = c.facts.source_group.clone();
         let egress = rules::egress(c.target);
         if self.asks_each_time(group.as_deref()).await? && !c.ask.egress_confirmed {
@@ -925,7 +976,7 @@ impl Desk {
         let mut notes = self.work_follows(&source, &view, &by).await;
         notes.extend(self.source_after(id, c.ask.source.unwrap_or(After::Keep), &by));
         if !tools {
-            self.paste_brief(view.id, b.text.clone());
+            self.paste_brief(view.id, b.text.clone(), &by);
         }
         Ok(HandedOff {
             session: self.view(view.id)?,
@@ -965,7 +1016,9 @@ impl Desk {
             }
         };
         let id = Uuid::new_v4();
-        let account = self.account_for(c.target, c.ask.account)?;
+        // As its start asks again, for the same model.
+        let runs = RunsOn::starting(c.model_kept());
+        let account = self.account_for(c.target, c.ask.account, runs)?;
         self.still_in_group(c, &[r.id])?;
         self.0
             .store
@@ -994,7 +1047,7 @@ impl Desk {
             fast: c.target == Engine::Codex && (r.fast || self.fast_for(c.target, &by.party)),
             // The model the work ran on, on the same engine; another
             // engine's names aren't this one's, so it takes its own default.
-            model: r.model.clone().filter(|_| c.target == r.engine),
+            model: c.model_kept().map(str::to_string),
             account: c.ask.account,
             env: Default::default(),
             group: c.facts.source_group.clone(),
@@ -1053,6 +1106,10 @@ impl Desk {
         tools: bool,
         by: &By,
     ) -> Result<SessionView, DeskError> {
+        // Held since it was checked: only a yes that was given goes on.
+        self.hear_model(back.id, None).await;
+        let of = Self::login_as(&self.0.state.lock(), back.account);
+        self.may_hand_back(back, c.ask.may_cost)?;
         let was: Option<KeptLineage> = self.0.store.lineage_row(back.id).await?;
         self.still_in_group(c, &[c.r.id, back.id])?;
         self.0
@@ -1066,6 +1123,7 @@ impl Desk {
             })
             .await?;
         let prompt = brief::short_prompt(c.r.engine, named(&c.r), true, tools);
+        self.hands_back_all_the_same(back, of);
         let by = by.clone().in_desks_words();
         match self.resume(back.id, Some(prompt), Some(by)).await {
             Ok(view) => Ok(view),
@@ -1250,7 +1308,8 @@ impl Desk {
 
     /// Types `brief` into `id` once it is idle: a target without Desk's
     /// session tools has no other way to read it.
-    pub(super) fn paste_brief(&self, id: Uuid, brief: String) {
+    pub(super) fn paste_brief(&self, id: Uuid, brief: String, by: &By) {
+        let theirs = by.party.kind == crate::crew::PartyKind::You;
         let desk = self.clone();
         tokio::spawn(async move {
             let ready = desk
@@ -1261,7 +1320,15 @@ impl Desk {
                 return;
             }
             let text = brief::rewrap(&brief, &nonce());
-            if let Err(e) = desk.type_prompt(id, &text, None) {
+            // The handoff was the person's own: so is what it goes on with.
+            let typed = match theirs {
+                true => desk.type_asked(id, &text, None),
+                false => {
+                    desk.own_read_first_in(id, None).await;
+                    desk.type_prompt(id, &text, None)
+                }
+            };
+            if let Err(e) = typed {
                 tracing::info!(session = %id, error = %e, "a handed-off session wasn't given its brief");
             }
         });
@@ -1342,6 +1409,15 @@ impl Desk {
     }
 }
 
+/// `why` a handoff was refused, as it is told: that nothing has room, where
+/// that is why its login counts as not signed in.
+pub(super) fn refusal_said(why: rules::Refusal, no_room: Option<DeskError>) -> DeskError {
+    match (why, no_room) {
+        (rules::Refusal::NotSignedIn(_), Some(e)) => e,
+        (why, _) => DeskError::Conflict(why.to_string()),
+    }
+}
+
 /// A handoff checked: its source, target, facts and what goes.
 pub(super) struct Checked {
     pub(super) r: SessionRecord,
@@ -1354,6 +1430,17 @@ pub(super) struct Checked {
     pub(super) ask: Ask,
     /// A hand back's: when this session was handed the work.
     since: Option<DateTime<Utc>>,
+}
+
+impl Checked {
+    /// The model the session that continues the work runs: the one it ran
+    /// on, on the same engine.
+    fn model_kept(&self) -> Option<&str> {
+        self.r
+            .model
+            .as_deref()
+            .filter(|_| self.target == self.r.engine)
+    }
 }
 
 /// Whether `r`'s engine wrote anything of its own to its transcript; so

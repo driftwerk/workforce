@@ -272,12 +272,8 @@ fn pinned_entry(round: &CodingRound, entries: usize) -> Option<Result<usize>> {
 /// a thread of its own in the same workspace, since it cannot resume the
 /// lead's.
 fn placed(round: &CodingRound, index: usize, link: &Link, lead: &str) -> CodingRound {
-    let accepted = |model: &String| index == 0 || link.engine.model_choices().accepts_model(model);
     CodingRound {
-        model: link
-            .model
-            .clone()
-            .or_else(|| round.model.clone().filter(accepted)),
+        model: placed_model(round.model.as_deref(), index, link),
         continuity: match round.continuity {
             Continuity::Session { id, .. } if link.engine.label() != lead => {
                 Continuity::Session { id, resume: false }
@@ -287,6 +283,14 @@ fn placed(round: &CodingRound, index: usize, link: &Link, lead: &str) -> CodingR
         jobs: round.jobs.as_ref().map(|jobs| jobs.for_engine(index)),
         ..round.clone()
     }
+}
+
+/// The model the chain's entry at `index` runs a round asking for `model` on.
+fn placed_model(model: Option<&str>, index: usize, link: &Link) -> Option<String> {
+    let accepted = |model: &String| index == 0 || link.engine.model_choices().accepts_model(model);
+    link.model
+        .clone()
+        .or_else(|| model.map(str::to_string).filter(accepted))
 }
 
 /// What an attempt the chain moved on from spent, and why it was left. An
@@ -322,17 +326,35 @@ impl FallbackEngine {
         link.on.contains(&trigger) && (may_cross || !link.other_provider)
     }
 
-    fn eligible(&self, ctx: &RoundContext<'_>) -> Result<Vec<usize>, Refusal> {
+    /// The entries that can take a round now, each asked by `check`.
+    fn eligible(
+        &self,
+        check: impl Fn(usize, &Link) -> Result<(), Refusal>,
+    ) -> Result<Vec<usize>, Refusal> {
         let candidates: Vec<Candidate> = self
             .chain
             .iter()
-            .map(|link| Candidate {
+            .enumerate()
+            .map(|(index, link)| Candidate {
                 metered: link.engine.metered(),
-                preflight: link.engine.preflight(ctx),
+                preflight: check(index, link),
             })
             .collect();
         plan(&candidates, self.allow_metered, |index, trigger| {
             self.takes(index, trigger, false)
+        })
+    }
+
+    /// The entries that can take a round asking for `model` now, each on the
+    /// model it would run it on.
+    fn eligible_for(
+        &self,
+        ctx: &RoundContext<'_>,
+        model: Option<&str>,
+    ) -> Result<Vec<usize>, Refusal> {
+        self.eligible(|index, link| {
+            let model = placed_model(model, index, link);
+            link.engine.preflight_for(ctx, model.as_deref())
         })
     }
 }
@@ -348,7 +370,12 @@ impl CodingEngine for FallbackEngine {
     }
 
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
-        self.eligible(ctx).map(drop)
+        self.eligible(|_, link| link.engine.preflight(ctx))
+            .map(drop)
+    }
+
+    fn preflight_for(&self, ctx: &RoundContext<'_>, model: Option<&str>) -> Result<(), Refusal> {
+        self.eligible_for(ctx, model).map(drop)
     }
 
     fn limit_reached(&self, text: &str) -> bool {
@@ -376,7 +403,7 @@ impl CodingEngine for FallbackEngine {
         let attempts = match pinned_entry(round, self.chain.len()) {
             Some(entry) => vec![entry?],
             None => self
-                .eligible(ctx)
+                .eligible_for(ctx, round.model.as_deref())
                 .map_err(|refusal| eyre::eyre!(refusal.reason))?,
         };
         let may_cross = self.chain.iter().any(|link| link.other_provider)

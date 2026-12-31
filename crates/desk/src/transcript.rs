@@ -6,12 +6,25 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::Value;
+use workforce_common::model_limit::{claude_family, ModelNotice};
 
 use crate::asking::Denied;
 
 const TAIL_BYTES: u64 = 512 * 1024;
 /// The most of a reply a session card keeps.
 pub const REPLY_MAX: usize = 600;
+
+/// The model a session last ran on, as its transcript says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LastModel {
+    /// No reply in it says.
+    #[default]
+    Unsaid,
+    /// The family its last reply came from.
+    On(&'static str),
+    /// `/model` was run since: the next reply says which.
+    Changed,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tail {
@@ -33,6 +46,8 @@ pub struct Tail {
     /// the session runs on that sign-in from then on. One cancelled or
     /// failed is not.
     pub last_login: Option<(String, chrono::DateTime<chrono::Utc>)>,
+    /// The model its last reply came from.
+    pub model: LastModel,
     /// A `/login` whose outcome is still to come.
     pending_login: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
@@ -161,6 +176,8 @@ fn absorb(mut tail: Tail, v: &Value) -> Tail {
                     if text.starts_with("<local-command-stdout>Login successful") {
                         tail.last_login = pending.or(tail.last_login.take());
                     }
+                } else if text.starts_with("<command-name>/model</command-name>") {
+                    tail.model = LastModel::Changed;
                 }
                 if !text.starts_with('<') {
                     tail.last_prompt = Some(text.to_string());
@@ -172,6 +189,31 @@ fn absorb(mut tail: Tail, v: &Value) -> Tail {
         Some("assistant") => {
             // Only the turn it ends on: a later reply or error clears it.
             tail.failure = crate::limit::in_transcript_line(v);
+            // A sub-agent's call may run on another model.
+            let aside = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+            match &mut tail.failure {
+                Some(crate::limit::TurnFailure::Limit(hit)) => match (hit.model, tail.model) {
+                    // The refused call ran on the model its message names.
+                    (Some(named), _) if !aside => tail.model = LastModel::On(named.family()),
+                    // It names none: the last reply's is the one, but not a
+                    // sub-agent's. That isn't known, so it is the plan's.
+                    (None, LastModel::On(family)) if !aside => {
+                        hit.model = Some(ModelNotice::Limit(family));
+                    }
+                    _ => {}
+                },
+                Some(crate::limit::TurnFailure::Failed(_)) => {}
+                None if aside => {}
+                None => {
+                    if let Some(family) = v
+                        .pointer("/message/model")
+                        .and_then(Value::as_str)
+                        .and_then(claude_family)
+                    {
+                        tail.model = LastModel::On(family);
+                    }
+                }
+            }
             let text: Vec<&str> = v
                 .pointer("/message/content")
                 .and_then(Value::as_array)
@@ -470,6 +512,7 @@ mod tests {
                 failure: None,
                 ok_at: None,
                 last_login: None,
+                model: LastModel::Unsaid,
                 pending_login: None,
             }
         );
@@ -665,6 +708,7 @@ mod tests {
                 window: Some("seven_day".into()),
                 resets_at: chrono::DateTime::from_timestamp(1_792_137_600, 0),
                 at: None,
+                model: None,
             }))
         );
         assert_eq!(
@@ -690,6 +734,48 @@ mod tests {
         assert_eq!(
             read_tail(f.path()).unwrap().failure,
             Some(crate::limit::TurnFailure::Failed("rate_limit".into()))
+        );
+    }
+
+    #[test]
+    fn a_stop_is_the_last_replys_model_unless_its_message_names_one() {
+        use crate::limit::Reach;
+        let read = |lines: &[&str]| {
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            for line in lines {
+                writeln!(f, "{line}").unwrap();
+            }
+            read_tail(f.path()).unwrap()
+        };
+        let fable = r#"{"type":"assistant","message":{"model":"claude-fable-5-2","content":[{"type":"text","text":"Done."}]}}"#;
+        let helper = r#"{"type":"assistant","isSidechain":true,"message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"Found."}]}}"#;
+        let switched = r#"{"type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n<command-args>opus</command-args>"}}"#;
+        let stopped = r#"{"type":"assistant","isApiErrorMessage":true,"apiError":"usage_limit_reached","quotaLimits":{"status":"rejected","rateLimitType":"seven_day_overage_included"},"error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}"#;
+        let named = stopped.replace("your weekly limit", "your Opus limit");
+        let reach = |lines: &[&str]| {
+            let tail = read(lines);
+            tail.failure.unwrap().limit().unwrap().reach()
+        };
+        assert_eq!(reach(&[fable, helper, stopped]), Reach::Model("fable"));
+        assert_eq!(reach(&[fable, &named]), Reach::Model("opus"));
+        // Not known which: the whole plan's.
+        assert_eq!(reach(&[stopped]), Reach::Plan);
+        // Nor of a sub-agent's, whatever the session itself runs on.
+        let aside = stopped.replacen(r#"{"type""#, r#"{"isSidechain":true,"type""#, 1);
+        assert_eq!(reach(&[fable, &aside]), Reach::Plan);
+        assert_eq!(read(&[fable, &aside]).model, LastModel::On("fable"));
+        assert_eq!(reach(&[fable, switched, stopped]), Reach::Plan);
+
+        assert_eq!(
+            read(&[fable, helper, stopped]).model,
+            LastModel::On("fable")
+        );
+        assert_eq!(read(&[fable, switched]).model, LastModel::Changed);
+        assert_eq!(read(&[stopped]).model, LastModel::Unsaid);
+        // Changed, and refused at once: the message says to what.
+        assert_eq!(
+            read(&[fable, switched, &named]).model,
+            LastModel::On("opus")
         );
     }
 

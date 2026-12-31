@@ -1137,6 +1137,7 @@ impl CrewHub {
                 Wait::Typing
                 | Wait::Draft
                 | Wait::Paused
+                | Wait::HeldModel
                 | Wait::PersonDriving
                 | Wait::ModeEnding
                 | Wait::Restarting

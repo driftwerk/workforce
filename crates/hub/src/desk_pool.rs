@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use workforce_common::model_limit::{ExtraUsage, ModelHold, ModelRoom};
 use workforce_desk::Desk;
 
+use crate::hub_core::logins::cooldown::CoolsTo;
 use crate::hub_core::logins::install_pool::{self, InstallPool, PoolAccount};
 use crate::vault::Vault;
 use workforce_identity::store::{IdentityFilter, IdentityStore};
@@ -26,10 +28,15 @@ impl InstallPool for DeskPool {
         self.desk
             .pool_accounts()
             .into_iter()
-            .map(|(id, full_until, cleared_at)| PoolAccount {
-                id: id.to_string(),
-                full_until,
-                cleared_at,
+            .map(|(id, full_until, cleared_at)| {
+                let (held, extra_usage) = self.desk.pool_models(id);
+                PoolAccount {
+                    id: id.to_string(),
+                    full_until,
+                    cleared_at,
+                    held,
+                    extra_usage,
+                }
             })
             .collect()
     }
@@ -43,15 +50,36 @@ impl InstallPool for DeskPool {
         person == self.owner
     }
 
-    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>) {
+    fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo) {
         if let Ok(id) = Uuid::parse_str(id) {
-            self.desk.hub_cooling(id, until, at);
+            match to {
+                CoolsTo::Reset => self.desk.hub_cooling(id, until, at),
+                CoolsTo::Unsaid => self.desk.hub_cooling_unsaid(id, until, at),
+                CoolsTo::Credit => self.desk.hub_credit_spent(id, until, at),
+                CoolsTo::Passing => self.desk.hub_passes_over(id, until, at),
+            }
         }
     }
 
     fn served(&self, id: &str, at: DateTime<Utc>) {
         if let Ok(id) = Uuid::parse_str(id) {
             self.desk.hub_served(id, at);
+        }
+    }
+
+    fn model_held(&self, id: &str, hold: &ModelHold) -> bool {
+        Uuid::parse_str(id).is_ok_and(|id| self.desk.hub_model_held(id, hold.clone()))
+    }
+
+    fn reported(
+        &self,
+        id: &str,
+        room: &[ModelRoom],
+        extra: Option<ExtraUsage>,
+        began: DateTime<Utc>,
+    ) {
+        if let Ok(id) = Uuid::parse_str(id) {
+            self.desk.hub_reported(id, room, extra, began);
         }
     }
 

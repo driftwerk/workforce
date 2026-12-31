@@ -28,6 +28,7 @@ use crate::providers::{self, AccountError, Accounts, Catalog, ConnectBody, Entry
 use crate::pty::Frame;
 use crate::realtime::{Engine, Realtime, RealtimeError};
 use crate::rooms::{Bound, NewMessage, NewRoom, Page, RoomPatch, SearchFilters};
+use crate::service::MayCost;
 use crate::service::{
     Clearing, Desk, DeskError, Import, Layout, NewTerminal, Removal, TerminalPatch,
 };
@@ -121,11 +122,14 @@ const HAND_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Deserialize)]
 pub struct TokenQuery {
-    token: Option<String>,
+    pub(crate) token: Option<String>,
 }
 
 /// The `code` of a 409 that only a move may get past (`DeskError::CrossesBoss`).
 pub const CROSSES_BOSS: &str = "crosses_boss";
+/// The `code` of a 409 for a move or a handoff to a login at its limit
+/// (`DeskError::AtLimit`): asked again with `mayCost`, it goes ahead.
+pub const AT_LIMIT: &str = "at_limit";
 /// The `code` of a 400 for a grant asking to last longer than the engine
 /// gives (`DeskError::TooLong`), with the most it gives as `mostHours`.
 pub const GRANT_TOO_LONG: &str = "grant_too_long";
@@ -140,6 +144,13 @@ impl IntoResponse for DeskError {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({ "error": self.to_string(), "code": CROSSES_BOSS })),
+                )
+                    .into_response()
+            }
+            DeskError::AtLimit(_) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": self.to_string(), "code": AT_LIMIT })),
                 )
                     .into_response()
             }
@@ -225,13 +236,17 @@ pub(crate) async fn holder_guard(
     header_only(q)?;
     auth.authorize_holder(headers, None)
         .await
-        .map_err(|status| {
-            let why = match status {
-                StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
-                _ => why,
-            };
-            (status, Json(json!({ "error": why }))).into_response()
-        })
+        .map_err(|status| not_theirs(status, why))
+}
+
+/// Whoever isn't let in as the person, told `why`, or that it couldn't be
+/// read who they are.
+fn not_theirs(status: StatusCode, why: &str) -> Response {
+    let why = match status {
+        StatusCode::SERVICE_UNAVAILABLE => CANT_TELL,
+        _ => why,
+    };
+    (status, Json(json!({ "error": why }))).into_response()
 }
 
 /// Said when who asks couldn't be looked up.
@@ -254,6 +269,109 @@ pub(crate) fn header_only(q: &TokenQuery) -> Result<(), Response> {
 /// An engine's own sign-in is the hub holder's alone: it signs that
 /// engine's CLI in for every session after, and shows its one-time code.
 const ONLY_YOU_SIGN_IN: &str = "Only the person whose Desk this is signs its engines in.";
+
+/// What may use extra usage is the hub holder's alone to say yes to.
+const ONLY_YOU_SPEND: &str = "Only the person whose Desk this is can agree to extra usage. If that is you, go ahead from Desk on your computer.";
+
+/// What a move by hand may cost, once whoever asks may ask it. The person's
+/// yes to extra usage (`said_yes`) is taken only from the hub's holder, by
+/// their own sign-in or the Desk paired with it ([`yes_from`]). An app that says it can show
+/// the warning (`warns`) has it to show first. One that says neither is an
+/// older app, which moves sessions with the hub's own token: its move is
+/// made as it was before the warning, and no one else's is.
+async fn may_cost(
+    s: &ApiState,
+    h: &HeaderMap,
+    q: &TokenQuery,
+    said_yes: bool,
+    warns: bool,
+) -> Result<MayCost, Response> {
+    if said_yes {
+        persons_yes(&*s.auth, h, q).await?;
+        return Ok(MayCost::PersonSaidYes);
+    }
+    guard(&*s.auth, h, q).await?;
+    let theirs = !warns
+        && (s.auth.is_hub_token(h) || holder_guard(&*s.auth, h, q, ONLY_YOU_SPEND).await.is_ok());
+    Ok(match theirs {
+        true => MayCost::OlderApp,
+        false => MayCost::No,
+    })
+}
+
+/// Who gives the person's yes to a charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YesFrom {
+    /// The Desk paired with them, which is no administrator.
+    Desk,
+    /// Their own sign-in, an administrator's.
+    SignIn,
+}
+
+/// Who gives the person's yes with this request, by the `Authorization`
+/// header alone: their own Desk, or their own sign-in. No other device paired
+/// with them does, nor the hub's token, an agent's or anyone else's.
+pub(crate) async fn yes_from(
+    auth: &dyn Authorize,
+    headers: &HeaderMap,
+) -> Result<YesFrom, StatusCode> {
+    match auth.authorize_desk(headers).await {
+        Ok(_) => return Ok(YesFrom::Desk),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => {}
+    }
+    // A device is no administrator, and the hub's token is no person.
+    auth.authorize(headers, None).await?;
+    auth.authorize_holder(headers, None).await?;
+    Ok(YesFrom::SignIn)
+}
+
+/// [`yes_from`], or the refusal: what the person can do from elsewhere.
+async fn persons_yes(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+) -> Result<YesFrom, Response> {
+    header_only(q)?;
+    yes_from(auth, h)
+        .await
+        .map_err(|status| not_theirs(status, ONLY_YOU_SPEND))
+}
+
+/// Lets in who may ask for what may be charged, and says whether it is for
+/// their yes alone. With that yes (`said_yes`), only the person ([`yes_from`]):
+/// their Desk is let in for it and for nothing else, so what it asks goes on
+/// only where there is a charge to agree to ([`nothing_held`]). Else an
+/// administrator, as for anything asked here.
+pub(crate) async fn yes_guard(
+    auth: &dyn Authorize,
+    h: &HeaderMap,
+    q: &TokenQuery,
+    said_yes: bool,
+) -> Result<bool, Response> {
+    match said_yes {
+        true => Ok(persons_yes(auth, h, q).await? == YesFrom::Desk),
+        false => guard(auth, h, q).await.map(|()| false),
+    }
+}
+
+/// Said to the person's Desk whose yes comes when no login is held: there is
+/// no charge to agree to, so nothing was done.
+pub(crate) fn nothing_held() -> DeskError {
+    DeskError::Conflict("This login is no longer held; start it again".into())
+}
+
+/// Whether a start of `engine` on `model`, on the login `named`, is one the
+/// person is warned of now.
+pub(crate) fn warned_of(
+    desk: &Desk,
+    engine: crate::engine::Engine,
+    named: Option<Option<Uuid>>,
+    model: Option<&str>,
+) -> bool {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    desk.start_may_charge(engine, named, model).is_some()
+}
 
 macro_rules! holder_only {
     ($s:expr, $h:expr, $q:expr, $why:expr) => {
@@ -756,6 +874,12 @@ struct SwitchAllBody {
     /// The account they're on; `null`, the CLI's own sign-in.
     from: Option<Uuid>,
     to: Option<Uuid>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
 }
 
 fn claude() -> crate::engine::Engine {
@@ -769,12 +893,19 @@ async fn switch_all(
     Query(q): Q,
     Json(b): Json<SwitchAllBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    s.desk
-        .switch_all(b.engine, b.from, b.to, By::you())
-        .await
-        .map(Json)
-        .into_response()
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
+        Ok(may) => may,
+        Err(refused) => return refused,
+    };
+    let done = s
+        .desk
+        .switch_all_as(b.engine, b.from, b.to, By::you(), may)
+        .await;
+    if let (Ok(done), MayCost::OlderApp) = (&done, may) {
+        let moved = [&done.now[..], &done.after_turn[..], &done.next_start[..]].concat();
+        s.desk.older_app_moved(b.engine, b.to, &moved);
+    }
+    done.map(Json).into_response()
 }
 
 /// "Not now" on an account need.
@@ -876,9 +1007,52 @@ async fn cancel_sign_in(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<U
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SwitchBody {
     /// The account; `null`, the CLI's own sign-in.
     account: Option<Uuid>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+    /// The app can show that warning, and ask again with their yes.
+    #[serde(default)]
+    warns_of_cost: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckAnywayBody {
+    /// The account; `null`, the CLI's own sign-in. Left out, it is refused:
+    /// the read may be charged, so it is never of a login not named.
+    #[serde(default, deserialize_with = "crate::model::present")]
+    account: Option<Option<Uuid>>,
+    /// The person was warned that it may use extra usage, and said yes.
+    #[serde(default)]
+    may_cost: bool,
+}
+
+/// Reads one Claude login at its limit, once, when the person, warned that
+/// the read may be charged as extra usage, says yes (`mayCost`): Check now's
+/// `askAnyway`.
+async fn check_anyway(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    Json(b): Json<CheckAnywayBody>,
+) -> Response {
+    if let Err(r) = persons_yes(&*s.auth, &h, &q).await {
+        return r;
+    }
+    let Some(account) = b.account else {
+        return DeskError::Invalid("Say which login to check: `account`.".into()).into_response();
+    };
+    if !b.may_cost {
+        return DeskError::Invalid(
+            "This check may be charged as extra usage: it needs your yes.".into(),
+        )
+        .into_response();
+    }
+    s.desk.check_anyway(account).await.map(Json).into_response()
 }
 
 /// Moves a session to another account: now when it is idle, once its turn
@@ -890,12 +1064,21 @@ async fn switch_account(
     Path(id): Path<Uuid>,
     Json(b): Json<SwitchBody>,
 ) -> Response {
-    guarded!(s, h, q);
-    s.desk
-        .switch_account(id, b.account, Some(By::you()))
-        .await
-        .map(Json)
-        .into_response()
+    let may = match may_cost(&s, &h, &q, b.may_cost, b.warns_of_cost).await {
+        Ok(may) => may,
+        Err(refused) => return refused,
+    };
+    let was = s.desk.view(id).map(|v| v.account.map(|a| a.id)).ok();
+    let done = s
+        .desk
+        .switch_account_as(id, b.account, Some(By::you()), may)
+        .await;
+    if let (Ok(view), MayCost::OlderApp) = (&done, may) {
+        if was != Some(b.account) {
+            s.desk.older_app_moved(view.engine, b.account, &[id]);
+        }
+    }
+    done.map(Json).into_response()
 }
 
 /// A start as New session asks it, or as a plan's ticket on this machine
@@ -931,6 +1114,10 @@ struct Start {
     /// computer, which keeps its brief for `id` ([`Desk::create_handed`]).
     #[serde(default)]
     handed: bool,
+    /// The person was warned that it may be charged, and said yes: for their
+    /// own start alone.
+    #[serde(default, rename = "mayCost")]
+    may_cost: bool,
 }
 
 /// What a start handed for a boss whose hub didn't say what it carries in
@@ -950,6 +1137,8 @@ fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
         assigned,
         outside,
         handed,
+        // The hub's holder is asked for it, which a phone never is.
+        may_cost: _,
     } = start;
     let NewSession {
         engine: _,
@@ -989,8 +1178,36 @@ fn phone_may_start(start: &Start) -> Result<(), PhoneRefused> {
     }
 }
 
+/// What the person can do about a start refused on a phone, where they are
+/// never asked whether to go ahead all the same.
+fn or_at_desk(refused: DeskError) -> DeskError {
+    match refused {
+        DeskError::AtLimit(why) => DeskError::AtLimit(format!(
+            "{why}. To go ahead all the same, start it in Desk on your computer"
+        )),
+        refused => refused,
+    }
+}
+
 async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>) -> Response {
-    guarded!(s, h, q);
+    // The person's own start: any other names whose it is, or what it is of.
+    let own = start.boss.is_none()
+        && start.id.is_none()
+        && !start.deps
+        && start.outside.is_none()
+        && !start.handed
+        && start.new.review_of.is_none();
+    // Counted below only where the person was asked for here.
+    let said_yes = own && start.may_cost;
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
+    // Before anything of it is kept, its environment among them.
+    let new = &start.new;
+    if only_yes && !warned_of(&s.desk, new.engine, new.account, new.model.as_deref()) {
+        return nothing_held().into_response();
+    }
     if s.auth.phone().is_some() {
         if let Err(refused) = phone_may_start(&start) {
             return refused.into_response();
@@ -1019,7 +1236,14 @@ async fn create(State(s): S, h: HeaderMap, Query(q): Q, Json(start): Json<Start>
                 .create_chosen_carrying(start.new, start.deps, start.outside.flatten())
                 .await
         }
-        (None, None) => s.desk.create_chosen(start.new, false).await,
+        (None, None) => s
+            .desk
+            .create_asked(start.new, false, said_yes)
+            .await
+            .map_err(match s.auth.phone().is_some() {
+                true => or_at_desk,
+                false => or_update,
+            }),
         (None, Some(id)) if start.handed => s.desk.create_handed(start.new, id).await,
         (None, Some(_)) => Err(DeskError::Invalid(
             "Only a plan's ticket started for its boss, or work handed on, names its session."
@@ -1141,6 +1365,7 @@ async fn allow_asked(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid
     }
     s.desk
         .allow_asked(id, Some(By::you()))
+        .await
         .map(Json)
         .into_response()
 }
@@ -2381,6 +2606,17 @@ async fn handoff_preview(
         .into_response()
 }
 
+/// `refused`, with what the person can do where an app doesn't ask them
+/// whether to go ahead all the same.
+pub(crate) fn or_update(refused: DeskError) -> DeskError {
+    match refused {
+        DeskError::AtLimit(why) => DeskError::AtLimit(format!(
+            "{why}. If you aren't asked here whether to go ahead, update Desk"
+        )),
+        refused => refused,
+    }
+}
+
 /// Continues a session in another engine, or hands its work back.
 async fn handoff(
     State(s): S,
@@ -2389,11 +2625,23 @@ async fn handoff(
     Path(id): Path<Uuid>,
     body: Result<Json<crate::handoff::Ask>, JsonRejection>,
 ) -> Response {
-    guarded!(s, h, q);
+    // One on a machine is asked for its own sign-in there: no yes to it here.
+    let said_yes = (body.as_ref()).is_ok_and(|b| b.may_cost && b.machine.is_none());
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if only_yes {
+        match s.desk.handoff_warned(id, &ask).await {
+            Ok(true) => {}
+            Ok(false) => return nothing_held().into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
     match ask.machine {
         // Desk starts it there, as the brief kept here says.
         Some(_) => s
@@ -2406,6 +2654,7 @@ async fn handoff(
             .desk
             .handoff(id, &ask, By::you())
             .await
+            .map_err(or_update)
             .map(Json)
             .into_response(),
     }
@@ -2471,14 +2720,22 @@ async fn machine_handoff(
     Path((machine, id)): Path<(String, Uuid)>,
     body: Result<Json<crate::handoff::Ask>, JsonRejection>,
 ) -> Response {
-    guarded!(s, h, q);
+    let said_yes = body.as_ref().is_ok_and(|b| b.may_cost);
+    let only_yes = match yes_guard(&*s.auth, &h, &q, said_yes).await {
+        Ok(only_yes) => only_yes,
+        Err(r) => return r,
+    };
     let Json(ask) = match body {
         Ok(b) => b,
         Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
     };
+    if only_yes && !s.desk.machine_handoff_warned(&ask).await {
+        return nothing_held().into_response();
+    }
     s.desk
         .handoff_from_machine(&machine, id, &ask, By::you())
         .await
+        .map_err(or_update)
         .map(Json)
         .into_response()
 }
@@ -2545,6 +2802,7 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(sign_in_direct),
         )
         .route("/api/desk/accounts/switch-all", post(switch_all))
+        .route("/api/desk/accounts/check", post(check_anyway))
         .route(
             "/api/desk/accounts/own-sign-in",
             axum::routing::put(own_sign_in),
@@ -3087,6 +3345,24 @@ mod tests {
     use crate::service::NewTerminal;
     use crate::store::{build_pool, DeskStore};
     use crate::testing::{allow_all, options};
+
+    /// A phone isn't asked whether to go ahead, so it is told where that is
+    /// done; an app on the computer, to update.
+    #[test]
+    fn a_start_refused_on_a_held_login_says_what_to_do_where_it_was_asked() {
+        use crate::DeskError;
+        let held = || DeskError::AtLimit("Next is held. Nothing was started".into());
+        let on_phone = super::or_at_desk(held()).to_string();
+        assert!(on_phone.contains("Nothing was started. "), "{on_phone}");
+        assert!(on_phone.contains("in Desk on your computer"), "{on_phone}");
+        assert!(super::or_update(held())
+            .to_string()
+            .ends_with("update Desk"));
+        // Any other refusal is as it was.
+        for said in [super::or_at_desk, super::or_update] {
+            assert!(matches!(said(DeskError::NotFound), DeskError::NotFound));
+        }
+    }
 
     /// Going around a taken worktree is Desk's word, never a caller's.
     #[test]

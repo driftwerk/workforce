@@ -69,6 +69,11 @@ async fn guard(
 
 /// What a card that isn't there, or isn't the caller's, is said to be.
 const GONE: &str = "That isn’t open any more.";
+/// Said to whoever accepts a card that warns of a charge and isn't the
+/// hub's holder, or whose app doesn't say that it is them.
+const ONLY_THEIR_YES: &str = "Only the person whose Desk this is can agree to a charge, so nothing was started. If that is you, start it yourself in Desk, or update Desk and answer this again.";
+/// Said to the person on a device that isn't their Desk.
+const FROM_YOUR_DESK: &str = "Accept this from Desk on your computer.";
 const NO_DECISION: &str = "That decision isn’t there.";
 
 /// The card `id` names, as `card` reads it, when the caller may settle it:
@@ -209,8 +214,24 @@ async fn answer(
     Query(q): Query<TokenQuery>,
     Path((id, what)): Path<(String, Answer)>,
 ) -> Response {
-    if let Err(r) = guard(&s, &h, q.token.as_deref()).await {
-        return r;
+    // The person's own Desk is no administrator: it is let in only to accept
+    // a card that warns of a charge ([`crate::crew::paired_desk_accepts`]).
+    let theirs = match what {
+        Answer::Accept => crate::api::yes_from(&*s.auth, &h).await,
+        Answer::Dismiss => Err(StatusCode::FORBIDDEN),
+    };
+    let not_let_in = guard(&s, &h, q.token.as_deref()).await.err();
+    let turned_away = not_let_in.as_ref().map(|r| r.status());
+    if let (Err(status), Some(refused)) = (theirs, turned_away) {
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return error(status, crate::api::CANT_TELL);
+        }
+        // Another device of theirs is told where they answer it.
+        let accepts = matches!(what, Answer::Accept);
+        if accepts && s.auth.authorize_holder(&h, None).await.is_ok() {
+            return error(status, FROM_YOUR_DESK);
+        }
+        return error(refused, "not allowed");
     }
     let mut suggestion = match s.desk.store().suggestion(&id).await {
         Ok(Some(found)) => found,
@@ -222,6 +243,24 @@ async fn answer(
         }
         Err(e) => return failed(e),
     };
+    // The yes to what may be charged is the holder's alone. Refused as a
+    // conflict: who asks is signed in, and is told what to do instead.
+    match matches!(what, Answer::Accept) && crate::crew::may_charge(&suggestion) {
+        true => match theirs {
+            Ok(_) => {}
+            Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                return error(StatusCode::SERVICE_UNAVAILABLE, crate::api::CANT_TELL)
+            }
+            Err(_) => return error(StatusCode::CONFLICT, ONLY_THEIR_YES),
+        },
+        // Let in as an administrator, or as the holder for this card.
+        false => {
+            let may = theirs.is_ok() && crate::crew::paired_desk_accepts(&suggestion);
+            if let Some(r) = not_let_in.filter(|_| !may) {
+                return r;
+            }
+        }
+    }
     // An overseer's own limits are the holder's to change, as plans and
     // breakers are: nobody else's accept (or dismiss) of that card counts.
     if crate::crew::holder_only(&suggestion) {
@@ -2262,6 +2301,101 @@ mod tests {
             )
             .await;
             assert_eq!((status, done["state"].as_str()), (StatusCode::OK, Some("done")));
+        })
+        .await;
+    }
+
+    /// The yes to a card that warns of a charge is the holder's alone: the
+    /// hub's token by itself accepts none, and it stays open.
+    #[tokio::test]
+    async fn only_the_holder_accepts_a_card_that_warns_of_a_charge() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let hub = Arc::new(Hub::default());
+            let token = crate::testing::hub_token_alone();
+            let app = crew_router(d.clone(), token, hub.clone());
+            let card = |tool: &str, text: &str| Suggestion {
+                id: crate::crew::new_id(),
+                at: crate::crew::now(),
+                text: text.into(),
+                action: json!({"tool": tool, "input": {}}),
+                state: SuggestionState::Open,
+                subject: None,
+                agent_id: "desk".into(),
+            };
+            let plain = "Continue web in Claude Code?";
+            let warned = format!("{plain} Next is held for Fable. {}", Desk::MAY_CHARGE);
+            let charged = crate::crew::STARTS_TOOLS.map(|tool| card(tool, &warned));
+            // A move to another login is as before, whatever its card says.
+            let ordinary = [
+                card("crew.handoff", plain),
+                card("crew.nudge", "Nudge web"),
+                card("crew.switch_login", &warned),
+            ];
+            let dropped = card("crew.handoff", &warned);
+            for s in charged.iter().chain(&ordinary).chain([&dropped]) {
+                d.store().put_suggestion(s).await.unwrap();
+            }
+            let to =
+                |s: &Suggestion, answer: &str| format!("/api/desk/suggestions/{}/{answer}", s.id);
+            for s in &charged {
+                let (status, said) = call(&app, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{}", s.action);
+                let why = said["error"].as_str().unwrap();
+                for part in ["Only the person", "nothing was started", "update Desk"] {
+                    assert!(why.contains(part), "{part}: {why}");
+                }
+                let kept = d.store().suggestion(&s.id).await.unwrap().unwrap();
+                assert_eq!(kept.state, SuggestionState::Open);
+            }
+            assert!(hub.0.lock().is_empty(), "nothing was started");
+
+            // Every other card, and a no to this one, as before.
+            for s in &ordinary {
+                let (status, _) = call(&app, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::OK, "{}", s.action);
+            }
+            let (status, _) = call(&app, "POST", &to(&dropped, "dismiss")).await;
+            assert_eq!(status, StatusCode::OK);
+
+            // Another device of theirs, as a phone, is told where to answer.
+            let phone = crew_router(d.clone(), crate::testing::other_device(), hub.clone());
+            let (status, said) = call(&phone, "POST", &to(&charged[0], "accept")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(said["error"], FROM_YOUR_DESK);
+            assert!(FROM_YOUR_DESK.contains("Desk on your computer"));
+            // Not known who it is: said so, and nothing done.
+            let unread = crew_router(d.clone(), crate::testing::not_looked_up(), hub.clone());
+            let (status, _) = call(&unread, "POST", &to(&charged[0], "accept")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let kept = d.store().suggestion(&charged[0].id).await.unwrap().unwrap();
+            assert_eq!(kept.state, SuggestionState::Open);
+
+            // The Desk paired with the holder is no administrator: it accepts
+            // the cards that warn of a charge, by their tool and not by their
+            // text alone, and answers nothing else.
+            let refused = [
+                card("crew.nudge", "Nudge web"),
+                card("crew.nudge", &warned),
+                card("crew.handoff", plain),
+                card("crew.switch_login", plain),
+            ];
+            let moved = card("crew.switch_login", &warned);
+            for s in refused.iter().chain([&moved]) {
+                d.store().put_suggestion(s).await.unwrap();
+            }
+            let paired = crew_router(d.clone(), crate::testing::paired_desk(), hub.clone());
+            for s in &refused {
+                let (status, _) = call(&paired, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{}", s.action);
+            }
+            let (status, _) = call(&paired, "POST", &to(&charged[0], "dismiss")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            for s in charged.iter().chain([&moved]) {
+                let (status, _) = call(&paired, "POST", &to(s, "accept")).await;
+                assert_eq!(status, StatusCode::OK, "{}", s.action);
+            }
         })
         .await;
     }

@@ -19,9 +19,13 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workforce_common::model_limit::{
+    self, claude_report_fields, keep_hold, ClaudeReport, ExtraUsage, ExtraUsageRead, ModelHold,
+};
 use workforce_common::usage;
 
 use crate::engine::Engine;
+use crate::runs_on::RunsOn;
 
 /// What `claude setup-token` runs with so that it shows its sign-in page's
 /// whole address: Claude Code 2.1.330 shows a shortened one otherwise.
@@ -726,20 +730,54 @@ pub struct Standing {
     pub hit_until: Option<DateTime<Utc>>,
     /// The length of the window it stopped on, in minutes, when said.
     pub hit_window: Option<u32>,
+    /// The last stop a call of the hub's own found with no reset said, and
+    /// when the hub tries again.
+    pub hub_stop: Option<HubStop>,
+    /// The last call of the hub's own refused for no limit of the plan (a
+    /// passing throttle), and when the hub tries again. Never a stop: it says
+    /// nothing of the plan's limit or of its reset.
+    pub passed_over: Option<HubStop>,
     /// When a session was last started on the account. A reading taken
     /// before it can't alone say the account is full now.
     pub started_at: Option<DateTime<Utc>>,
     /// When the account was last signed in (again): a stop or a reading
     /// from before it was another sign-in's, perhaps another account's.
     pub signed_in_at: Option<DateTime<Utc>>,
+    /// When this computer's Claude Code was last signed in (again) as the
+    /// account: a refusal for one model from before it is over. The plan's
+    /// own stop isn't, as it may be the same plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_holds_from: Option<DateTime<Utc>>,
     /// When a call on the account last succeeded (a session's turn, the
     /// hub's own call): a stop from before it is over.
     pub ok_at: Option<DateTime<Utc>>,
+    /// The models it was refused for alone: it serves the others.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub model_holds: Vec<ModelHold>,
+    /// Whether a call past its limits is charged, as last read here. Never
+    /// taken from another computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_usage: Option<ExtraUsageRead>,
+}
+
+/// A call of the hub's own refused at `at`, no reset said: the hub's next
+/// call tries the account at `again_at`, which says nothing of when the
+/// plan's limit ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubStop {
+    pub at: DateTime<Utc>,
+    pub again_at: DateTime<Utc>,
 }
 
 /// The longest window that is the plan's own: the weekly one. A longer one
 /// (monthly extra usage, credits) is pay-as-you-go, never the plan's.
 const PLAN_WINDOW_MAX: u32 = 10_080;
+
+/// Whether `w` is one of the plan's own windows.
+pub fn plans_own(w: &crate::usage::LimitWindow) -> bool {
+    w.minutes <= PLAN_WINDOW_MAX
+}
 
 /// An account at its plan's limit: when that ends, and which window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -760,6 +798,33 @@ impl Full {
     }
 }
 
+/// Whether Desk may move a session stopped on one model to a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByItself {
+    /// By itself: a turn there is refused, never charged.
+    Moves,
+    /// Only as the person says: a turn there may be charged.
+    Asks,
+    /// Not at all: the login has no room for that model.
+    No,
+}
+
+impl Standing {
+    /// The one rule for moving a session stopped on `family` here: Desk does
+    /// so by itself only where the latest report, no older than a reading
+    /// stands, says extra usage is off. Where it is on, or not known, a turn
+    /// may be charged, and the person decides.
+    pub fn by_itself(&self, family: &str, now: DateTime<Utc>) -> ByItself {
+        if self.held(now).is_some() || self.model_bars(now).any(|h| h.model == family) {
+            return ByItself::No;
+        }
+        match self.extra_usage(now) {
+            ExtraUsage::Off => ByItself::Moves,
+            ExtraUsage::On | ExtraUsage::Unknown => ByItself::Asks,
+        }
+    }
+}
+
 impl Standing {
     /// `self` with what `other` knows that is newer: a later stop on the
     /// limit (with its reset), a later reading (with its windows).
@@ -767,20 +832,109 @@ impl Standing {
         if other.hit_at > self.hit_at {
             self.hit_at = other.hit_at;
             self.hit_until = other.hit_until;
+            self.hit_window = other.hit_window;
+            self.hub_stop = other.hub_stop;
         }
         if other.read_at > self.read_at && !other.windows.is_empty() {
             self.read_at = other.read_at;
             self.windows = other.windows.clone();
         }
+        if other.extra_usage.map(|e| e.at) > self.extra_usage.map(|e| e.at) {
+            self.extra_usage = other.extra_usage;
+        }
         self.take_holds(other);
         self
     }
 
-    /// The last start, sign-in and success `other` knows, where later.
+    /// The last start, sign-in, success and refusal that was no limit of the
+    /// plan that `other` knows, where later, and the models it is held for.
     fn take_holds(&mut self, other: &Standing) {
         self.started_at = self.started_at.max(other.started_at);
         self.signed_in_at = self.signed_in_at.max(other.signed_in_at);
+        self.model_holds_from = self.model_holds_from.max(other.model_holds_from);
         self.ok_at = self.ok_at.max(other.ok_at);
+        if other.passed_over.map(|p| p.at) > self.passed_over.map(|p| p.at) {
+            self.passed_over = other.passed_over;
+        }
+        // Against the holds' own times, so what is kept doesn't hang on when
+        // it is asked: one that has ended is told by `live`.
+        for hold in &other.model_holds {
+            keep_hold(&mut self.model_holds, hold.clone(), hold.at);
+        }
+    }
+
+    /// Whether `hold` was heard since the last sign-in.
+    fn heard_since_sign_in(&self, hold: &ModelHold) -> bool {
+        let since = self.signed_in_at.max(self.model_holds_from);
+        since.is_none_or(|s| hold.at >= s)
+    }
+
+    /// The models the account is held for at `now`, refused since its last
+    /// sign-in. A call on another model that served ends none.
+    pub fn held_models(&self, now: DateTime<Utc>) -> Vec<ModelHold> {
+        self.model_holds
+            .iter()
+            .filter(|h| h.live(now) && self.heard_since_sign_in(h))
+            .cloned()
+            .collect()
+    }
+
+    /// The holds that keep what runs on their model off the account `now`,
+    /// each until its reset has passed by [`usage::RESET_GRACE`]. One ends
+    /// sooner only by a new sign-in, a report of room for that model, or the
+    /// person's choice to try it: a call on another that served, and room in
+    /// the plan's own windows, say nothing of it.
+    pub fn model_bars(&self, now: DateTime<Utc>) -> impl Iterator<Item = &ModelHold> {
+        self.model_holds
+            .iter()
+            .filter(move |h| h.bars(now - usage::RESET_GRACE) && self.heard_since_sign_in(h))
+    }
+
+    /// The hold that keeps what runs on `runs` off the account `now`, the
+    /// last to end: any whose model it isn't known to be other than.
+    pub fn model_bar(&self, runs: RunsOn, now: DateTime<Utc>) -> Option<&ModelHold> {
+        self.model_bars(now)
+            .filter(|h| !runs.on_another(&h.model))
+            .max_by_key(|h| h.bars_until())
+    }
+
+    /// "held for Fable until Tue 09:00 and for Opus": the models it is held
+    /// for `now`, each reset that was said as `when` writes it.
+    pub fn held_said(
+        &self,
+        now: DateTime<Utc>,
+        when: impl Fn(DateTime<Utc>) -> String,
+    ) -> Option<String> {
+        let held: Vec<String> = self
+            .model_bars(now)
+            .map(|h| {
+                let until = match h.said {
+                    true => format!(" until {}", when(h.until)),
+                    false => String::new(),
+                };
+                format!("for {}{until}", model_limit::family_name(&h.model))
+            })
+            .collect();
+        (!held.is_empty()).then(|| format!("held {}", held.join(" and ")))
+    }
+
+    /// Keeps what a report read at `at` said of extra usage, where later.
+    /// Whether it did.
+    pub fn read_extra_usage(&mut self, state: ExtraUsage, at: DateTime<Utc>) -> bool {
+        let newer = self.extra_usage.is_none_or(|kept| at > kept.at);
+        if newer {
+            self.extra_usage = Some(ExtraUsageRead { state, at });
+        }
+        newer
+    }
+
+    /// Whether a call past the account's limits is charged, as known at
+    /// `now`: unknown when last read too long ago, or before its last
+    /// sign-in.
+    pub fn extra_usage(&self, now: DateTime<Utc>) -> ExtraUsage {
+        self.extra_usage
+            .filter(|read| self.signed_in_at.is_none_or(|s| read.at >= s))
+            .map_or(ExtraUsage::Unknown, |read| read.as_of(now))
     }
 
     /// Since when a stop on the limit no longer counts: the last sign-in, or
@@ -796,11 +950,32 @@ impl Standing {
         self.cleared_at().is_none_or(|cleared| at > cleared)
     }
 
+    /// When the hub's own calls try the account again, while it is full only
+    /// by a stop of theirs that said no reset.
+    pub fn hub_tries_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let stop = self.hub_stop.filter(|s| self.hit_at == Some(s.at))?;
+        let by_it = self.hit_until.is_none()
+            && self.full_by(now).is_some_and(|full| full.minutes.is_none());
+        by_it.then_some(stop.again_at)
+    }
+
+    /// Until when the account is passed over for a refusal that was no limit
+    /// of the plan, with no sign-in or success since.
+    pub fn passed_over_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.passed_over
+            .filter(|p| p.again_at > now && self.counts(p.at))
+            .map(|p| p.again_at)
+    }
+
     /// The last stop on the limit, while it still counts ([`Self::counts`]).
     pub fn live_hit(&self) -> Option<DateTime<Utc>> {
         self.hit_at.filter(|at| self.counts(*at))
     }
 }
+
+/// The model Desk's own checks and reads of a login run on: its family's own
+/// name.
+pub const PROBE_MODEL: &str = "haiku";
 
 /// How near a reading's reset must be to the one a stop said to be the same
 /// window, not yet begun again.
@@ -827,10 +1002,16 @@ impl Standing {
     }
 
     /// The plan window the readings show at 100% and not yet reset,
-    /// whatever started since: what a stop on extra usage is checked against.
+    /// whatever started or served since its last sign-in: what a stop on
+    /// extra usage, spent only once one is full, is checked against.
     pub fn plan_window_full(&self, now: DateTime<Utc>) -> Option<Full> {
+        let since_sign_in = match (self.read_at, self.signed_in_at) {
+            (Some(read), Some(signed_in)) => read >= signed_in,
+            _ => true,
+        };
         self.windows
             .iter()
+            .filter(|_| since_sign_in)
             .filter(|w| {
                 w.minutes <= PLAN_WINDOW_MAX
                     && w.used_percent >= 100.0
@@ -843,11 +1024,26 @@ impl Standing {
             })
     }
 
+    /// Whether the last reading since its last sign-in shows room in every
+    /// plan window it says: any at all when it was read at `turn` or later,
+    /// the turn asked about; an older one only well below full.
+    pub fn plan_has_room(&self, turn: Option<DateTime<Utc>>) -> bool {
+        let Some(read) = self.read_at else {
+            return false;
+        };
+        let below = match turn.is_some_and(|turn| read >= turn) {
+            true => 100.0,
+            false => usage::NEARLY_FULL,
+        };
+        let mut windows = self.windows.iter().filter(|w| plans_own(w)).peekable();
+        self.signed_in_at.is_none_or(|signed_in| read >= signed_in)
+            && windows.peek().is_some()
+            && windows.all(|w| w.used_percent < below)
+    }
+
     /// [`Self::full`], with the window it is full on. Only the plan's own
     /// windows (5-hour, weekly) count: a longer one is extra usage, and a
-    /// model's own weekly stop holds that model alone, which
-    /// Desk can't tell at a start (a session has no model of its own here),
-    /// so it fills nothing.
+    /// model's own weekly stop holds that model alone, so it fills nothing.
     pub fn full_by(&self, now: DateTime<Utc>) -> Option<Full> {
         // A reading taken before the last session started here can't say
         // alone that the account is full now.
@@ -926,6 +1122,89 @@ impl Standing {
                 .min(),
             minutes: None,
         })
+    }
+}
+
+impl Standing {
+    /// The plan limit the account may still be at `now`, so that a call on
+    /// it could be charged as extra usage: a window last read at 100%, or a
+    /// stop, until its reset has passed by [`usage::RESET_GRACE`] (the latest
+    /// it could be, when none was said). Unlike [`Self::full_by`], a call
+    /// that served, or a session started, since ends neither: extra usage
+    /// may have paid for it. A later reading with room does. An account
+    /// passed over for a refusal of another kind is held until it is tried
+    /// again. One held for a single model isn't at its limit: whether a
+    /// session may go there is asked of that session ([`Self::model_bar`]).
+    /// But held for the model Desk's own checks run on, it isn't called.
+    pub fn at_limit(&self, now: DateTime<Utc>) -> Option<Full> {
+        let since_sign_in = |at: &DateTime<Utc>| self.signed_in_at.is_none_or(|s| *at >= s);
+        let latest = |from: DateTime<Utc>, minutes: u32| {
+            from + chrono::Duration::minutes(i64::from(minutes))
+        };
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.minutes <= PLAN_WINDOW_MAX && self.read_at.as_ref().is_none_or(since_sign_in)
+            })
+            .map(|w| crate::usage::LimitWindow {
+                resets_at: w
+                    .resets_at
+                    .or_else(|| self.read_at.map(|read| latest(read, w.minutes))),
+                ..*w
+            })
+            .collect();
+        // Served, and read with room in every plan window, since the stop.
+        let room_since = |hit: DateTime<Utc>| {
+            self.ok_at.is_some_and(|ok| ok > hit)
+                && self.read_at.is_some_and(|read| read > hit)
+                && !windows.is_empty()
+                && windows.iter().all(|w| w.used_percent < 100.0)
+        };
+        let hit_at = self
+            .hit_at
+            .filter(|hit| since_sign_in(hit) && !room_since(*hit));
+        let unchecked = self
+            .model_bars(now)
+            .find(|h| h.model == PROBE_MODEL)
+            .map(|h| Full {
+                until: h.said.then_some(h.until),
+                minutes: None,
+            });
+        let known = Standing {
+            read_at: self.read_at,
+            hit_at,
+            hit_until: self.hit_until.or_else(|| {
+                hit_at.map(|hit| latest(hit, self.hit_window.unwrap_or(PLAN_WINDOW_MAX)))
+            }),
+            hit_window: self.hit_window,
+            windows,
+            ..Default::default()
+        };
+        let Some(full) = known.full_by(now - usage::RESET_GRACE) else {
+            return unchecked.or_else(|| {
+                self.passed_over_until(now).map(|until| Full {
+                    until: Some(until),
+                    minutes: None,
+                })
+            });
+        };
+        // Only a reset that was said is told, never the latest it could be.
+        let said = |until: &DateTime<Utc>| {
+            self.hit_until == Some(*until)
+                || self.windows.iter().any(|w| w.resets_at == Some(*until))
+        };
+        Some(Full {
+            until: full.until.filter(said),
+            ..full
+        })
+    }
+
+    /// The limit that keeps sessions from being moved to the account `now`:
+    /// full ([`Self::full_by`]), or maybe still at its limit
+    /// ([`Self::at_limit`]), so that Desk never offers a move it refuses.
+    pub fn held(&self, now: DateTime<Utc>) -> Option<Full> {
+        self.full_by(now).or_else(|| self.at_limit(now))
     }
 }
 
@@ -1011,15 +1290,42 @@ impl Standing {
         let mut s = self.clone();
         s.read_at = shift(s.read_at);
         s.hit_at = shift(s.hit_at);
+        let refused = |stop: Option<HubStop>| {
+            stop.map(|stop| HubStop {
+                at: stop.at + skew,
+                again_at: stop.again_at + skew,
+            })
+        };
+        s.hub_stop = refused(s.hub_stop);
+        s.passed_over = refused(s.passed_over);
         s.started_at = shift(s.started_at);
         s.signed_in_at = shift(s.signed_in_at);
+        s.model_holds_from = shift(s.model_holds_from);
         s.ok_at = shift(s.ok_at);
+        // What is charged there is read here, or isn't known.
+        s.extra_usage = None;
         let soon = now + chrono::Duration::minutes(2);
+        for hold in &mut s.model_holds {
+            hold.at += skew;
+            hold.over_at = shift(hold.over_at);
+            if !hold.said {
+                hold.until += skew;
+            }
+            hold.until = hold.until.min(hold.at + model_limit::CREDITS_HOLD);
+        }
+        s.model_holds.retain(|h| {
+            h.bars_until() > now && h.at <= soon && h.over_at.is_none_or(|over| over <= soon)
+        });
         // A start in the future can only be a wrong clock: not kept.
         s.started_at = s.started_at.filter(|t| *t <= soon);
+        s.passed_over = s.passed_over.filter(|p| p.at <= soon);
         // Never later than now here: a sign-in or success "from the future"
         // would hide a refusal heard here since.
         s.signed_in_at = s.signed_in_at.filter(|t| *t <= soon).map(|t| t.min(now));
+        s.model_holds_from = s
+            .model_holds_from
+            .filter(|t| *t <= soon)
+            .map(|t| t.min(now));
         s.ok_at = s.ok_at.filter(|t| *t <= soon).map(|t| t.min(now));
         if s.read_at.is_some_and(|t| t > soon) || s.hit_at.is_some_and(|t| t > soon) {
             return None;
@@ -1038,6 +1344,7 @@ impl Standing {
             self.hit_at = other.hit_at;
             self.hit_until = other.hit_until;
             self.hit_window = other.hit_window;
+            self.hub_stop = other.hub_stop;
         }
         if other.read_at > self.read_at && !other.windows.is_empty() {
             self.read_at = other.read_at;
@@ -1207,6 +1514,30 @@ pub enum Probe {
 /// words decide, a limit or a refusal of the account named as such, any
 /// other error a failure, and an answer that it serves.
 pub fn claude_probe_said(out: &str) -> Probe {
+    let (is_error, words) = probe_result(out);
+    if crate::limit::says_plan_limit(&words) || crate::limit::says_extra_usage(&words) {
+        return Probe::Full;
+    }
+    if let Some(why) = usage::claude_account_refusal(&words) {
+        return Probe::Refused(why);
+    }
+    match (is_error, words.trim()) {
+        (false, w) if !w.is_empty() => Probe::Serves,
+        (_, "") => Probe::Failed(NO_ANSWER.into()),
+        (_, w) => Probe::Failed(w.chars().take(200).collect()),
+    }
+}
+
+/// Whether a probe was refused because extra usage is spent.
+pub fn claude_probe_out_of_credit(out: &str) -> bool {
+    crate::limit::says_extra_usage(&probe_result(out).1)
+}
+
+/// What a probe that ended without a word is said to have done.
+pub const NO_ANSWER: &str = "Claude Code didn't answer";
+
+/// Whether a probe's result is an error, and its words.
+fn probe_result(out: &str) -> (bool, String) {
     #[derive(Deserialize)]
     struct Said {
         #[serde(default)]
@@ -1219,20 +1550,9 @@ pub fn claude_probe_said(out: &str) -> Probe {
         .rev()
         .find_map(|l| serde_json::from_str(l.trim()).ok())
         .or_else(|| serde_json::from_str(out.trim()).ok());
-    let (is_error, words) = match said {
+    match said {
         Some(s) => (s.is_error, s.result.unwrap_or_default()),
         None => (true, out.trim().to_string()),
-    };
-    if crate::limit::says_plan_limit(&words) {
-        return Probe::Full;
-    }
-    if let Some(why) = usage::claude_account_refusal(&words) {
-        return Probe::Refused(why);
-    }
-    match (is_error, words.trim()) {
-        (false, w) if !w.is_empty() => Probe::Serves,
-        (_, "") => Probe::Failed("Claude Code didn't answer".into()),
-        (_, w) => Probe::Failed(w.chars().take(200).collect()),
     }
 }
 
@@ -1244,6 +1564,20 @@ pub fn claude_probe_limits(out: &str) -> Option<serde_json::Value> {
         .rev()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
         .find_map(|event| usage::claude_event_limits(&event))
+}
+
+/// What a probe's reports said beyond how full the plan is, and the names of
+/// the fields they came with.
+pub fn claude_probe_report(out: &str) -> (ClaudeReport, Vec<String>) {
+    let mut report = ClaudeReport::default();
+    let mut fields = std::collections::BTreeSet::new();
+    for line in out.lines() {
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            report.hear(&event);
+            fields.extend(claude_report_fields(&event));
+        }
+    }
+    (report, fields.into_iter().collect())
 }
 
 /// The account needs, from what Desk read of each account's plan.
@@ -1278,6 +1612,7 @@ pub fn needs(
         return Vec::new();
     }
     let full = |id: &Option<Uuid>| standing.get(id).and_then(|s| s.full(now));
+    let held = |id: &Option<Uuid>| standing.get(id).and_then(|s| s.held(now));
     let mut out = Vec::new();
     for from in &sides {
         let Some(resets_at) = full(from) else {
@@ -1289,7 +1624,7 @@ pub fn needs(
         }
         let room: Vec<Option<Uuid>> = sides
             .iter()
-            .filter(|to| *to != from && full(to).is_none() && takes(to))
+            .filter(|to| *to != from && held(to).is_none() && takes(to))
             .copied()
             .collect();
         match with_headroom(&room, used) {
@@ -1308,7 +1643,17 @@ pub fn needs(
                         engine,
                         resets: sides
                             .iter()
-                            .map(|s| (Side::of(accounts, *s), full(s).flatten()))
+                            .map(|s| {
+                                let until = match held(s) {
+                                    Some(full) => full.until,
+                                    // Room, but only for other models.
+                                    None => standing.get(s).and_then(|s| {
+                                        let said = s.model_bars(now).filter(|h| h.said);
+                                        said.map(|h| h.until).max()
+                                    }),
+                                };
+                                (Side::of(accounts, *s), until)
+                            })
                             .collect(),
                     });
                 }
@@ -1318,7 +1663,7 @@ pub fn needs(
     for m in moved_off.iter().filter(|m| m.engine == engine) {
         // Only once it has truly reset: never on another account's room.
         let reset = standing.get(&m.from).is_none_or(|s| s.reset_confirmed(now));
-        let back = reset && sides.contains(&m.from) && takes(&m.from);
+        let back = reset && held(&m.from).is_none() && sides.contains(&m.from) && takes(&m.from);
         let sessions = on.get(&m.to).cloned().unwrap_or_default();
         let id = format!("reset:{}:{}", side_key(m.from), side_key(m.to));
         if back && !sessions.is_empty() && !out.iter().any(|n| n.id() == id) {
@@ -1487,6 +1832,194 @@ mod tests {
     }
 
     #[test]
+    fn a_login_may_be_at_its_limit_until_its_reset_or_a_reading_with_room_whatever_served_since() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let window = |used_percent, minutes, resets_at| crate::usage::LimitWindow {
+            used_percent,
+            resets_at,
+            minutes,
+        };
+        let spent = |resets_at| Standing {
+            read_at: Some(now - mins(20)),
+            windows: vec![
+                window(100.0, 300, resets_at),
+                window(40.0, 10_080, Some(now + mins(3_000))),
+            ],
+            ..Default::default()
+        };
+        let resets = now + mins(60);
+        let served = Standing {
+            ok_at: Some(now - mins(5)),
+            started_at: Some(now - mins(6)),
+            ..spent(Some(resets))
+        };
+        assert_eq!(
+            served.full_by(now),
+            None,
+            "a call served: sessions go on it"
+        );
+        assert_eq!(
+            served.at_limit(now),
+            Some(Full {
+                until: Some(resets),
+                minutes: Some(300)
+            }),
+            "extra usage may have paid for the call that served"
+        );
+        assert!(
+            spent(Some(now - chrono::Duration::seconds(30)))
+                .at_limit(now)
+                .is_some(),
+            "its reset has only just passed"
+        );
+        assert_eq!(spent(Some(now - mins(2))).at_limit(now), None, "reset");
+        assert_eq!(
+            spent(None).at_limit(now),
+            Some(Full {
+                until: None,
+                minutes: Some(300)
+            }),
+            "no reset said: none is told"
+        );
+        assert_eq!(
+            spent(None).at_limit(now + mins(300)),
+            None,
+            "no reset said: over once its length has gone by"
+        );
+        assert_eq!(
+            Standing {
+                signed_in_at: Some(now - mins(1)),
+                ..spent(Some(resets))
+            }
+            .at_limit(now),
+            None,
+            "another sign-in's reading"
+        );
+        let stopped = Standing {
+            hit_at: Some(now - mins(400)),
+            ok_at: Some(now - mins(5)),
+            ..Default::default()
+        };
+        assert_eq!(
+            stopped.at_limit(now),
+            Some(Full {
+                until: None,
+                minutes: None
+            }),
+            "a stop that said neither its window nor its reset may be the week's"
+        );
+        let until = Standing {
+            hit_until: Some(now + mins(3_000)),
+            hit_window: Some(10_080),
+            ..stopped
+        };
+        assert_eq!(
+            until.at_limit(now).and_then(|f| f.until),
+            Some(now + mins(3_000))
+        );
+        let room = Standing {
+            read_at: Some(now - mins(5)),
+            windows: vec![window(40.0, 10_080, Some(now + mins(3_000)))],
+            ..until.clone()
+        };
+        assert_eq!(
+            room.at_limit(now),
+            None,
+            "served, and read with room, since"
+        );
+        assert!(
+            Standing {
+                windows: vec![window(100.0, 10_080, Some(now + mins(3_000)))],
+                ..room
+            }
+            .at_limit(now)
+            .is_some(),
+            "served, and read as spent, since"
+        );
+        assert_eq!(until.at_limit(now + mins(3_002)), None, "its reset passed");
+        assert_eq!(Standing::default().at_limit(now), None, "nothing known");
+    }
+
+    #[test]
+    fn a_stop_learnt_with_another_standing_keeps_the_window_it_was_on() {
+        let now = Utc::now();
+        let stop = Standing {
+            hit_at: Some(now - chrono::Duration::hours(6)),
+            hit_window: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(stop.at_limit(now), None, "its five hours have gone by");
+        let merged = Standing::default().merged(&stop);
+        assert_eq!(merged.hit_window, Some(300));
+        assert_eq!(merged.at_limit(now), None);
+    }
+
+    #[test]
+    fn no_move_is_offered_to_a_login_that_may_be_at_its_limit() {
+        use std::collections::HashMap;
+        let now = Utc::now();
+        let account = |name: &str, is_default| Account {
+            id: Uuid::new_v4(),
+            engine: Engine::Claude,
+            name: name.into(),
+            is_default,
+            created_at: now,
+        };
+        let (work, spare) = (account("Work", true), account("Spare", false));
+        let usable: std::collections::HashSet<Uuid> = [work.id, spare.id].into();
+        let stopped = |ago: chrono::Duration, until: Option<DateTime<Utc>>| Standing {
+            hit_at: Some(now - ago),
+            hit_until: until,
+            ..Default::default()
+        };
+        let asked = |spare_stands: Standing, on: Option<Uuid>, moved_off: &[MovedOff]| {
+            let mut standing = HashMap::from([(Some(spare.id), spare_stands)]);
+            if on == Some(work.id) {
+                let soon = now + chrono::Duration::hours(1);
+                standing.insert(
+                    Some(work.id),
+                    stopped(chrono::Duration::hours(1), Some(soon)),
+                );
+            }
+            needs(
+                Engine::Claude,
+                &[work.clone(), spare.clone()],
+                &standing,
+                &HashMap::from([(on, vec![Uuid::new_v4()])]),
+                moved_off,
+                false,
+                true,
+                &usable,
+                &Default::default(),
+                now,
+            )
+        };
+        let hour = chrono::Duration::hours(1);
+        let reset_ago = |secs| stopped(hour, Some(now - chrono::Duration::seconds(secs)));
+        // Hour 6 of a stop that said no reset, and the minute after one said.
+        for held in [stopped(hour * 6, None), reset_ago(30)] {
+            assert_eq!(held.full_by(now), None);
+            let n = asked(held, Some(work.id), &[]);
+            assert!(matches!(&n[..], [AccountNeed::AllFull { .. }]), "{n:?}");
+        }
+        let n = asked(reset_ago(61), Some(work.id), &[]);
+        assert!(
+            matches!(&n[..], [AccountNeed::Limit { to, .. }] if to.id == Some(spare.id)),
+            "{n:?}"
+        );
+        // Nor back to one, until that minute has gone by.
+        let moved = [MovedOff {
+            engine: Engine::Claude,
+            from: Some(spare.id),
+            to: None,
+        }];
+        assert!(asked(reset_ago(30), None, &moved).is_empty());
+        let n = asked(reset_ago(61), None, &moved);
+        assert!(matches!(&n[..], [AccountNeed::Reset { .. }]), "{n:?}");
+    }
+
+    #[test]
     fn a_plans_windows_are_said_in_plain_words_extra_usage_left_out() {
         let w = |used: f64, minutes: u32| crate::usage::LimitWindow {
             used_percent: used,
@@ -1519,7 +2052,12 @@ mod tests {
             claude_probe_said(r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#),
             Probe::Failed(_)
         ));
-        assert!(matches!(claude_probe_said(""), Probe::Failed(_)));
+        assert_eq!(claude_probe_said(""), Probe::Failed(NO_ANSWER.into()));
+        assert!(!claude_probe_out_of_credit(full));
+        // Extra usage is spent only once the plan's own limit is reached.
+        let spent = r#"{"type":"result","is_error":true,"result":"You're out of extra usage"}"#;
+        assert_eq!(claude_probe_said(spent), Probe::Full);
+        assert!(claude_probe_out_of_credit(spent));
         // Plain words, as an older CLI may print them.
         assert_eq!(
             claude_probe_said("Your account is on hold"),
@@ -2130,6 +2668,286 @@ mod tests {
         s.started_at = Some(at(500));
         let seen = s.as_seen(chrono::Duration::zero(), at(200)).unwrap();
         assert_eq!(seen.started_at, None, "later than now: a wrong clock");
+        // A stop of that computer's hub, no reset said, with its next try.
+        let stopped = Standing {
+            hit_at: Some(at(90)),
+            hub_stop: Some(HubStop {
+                at: at(90),
+                again_at: at(105),
+            }),
+            ..Default::default()
+        };
+        let seen = stopped
+            .as_seen(chrono::Duration::minutes(5), at(100))
+            .unwrap();
+        assert_eq!(seen.hub_tries_at(at(100)), Some(at(110)));
+        // One it passed over, for what was no limit.
+        let passed = Standing {
+            passed_over: stopped.hub_stop,
+            ..Default::default()
+        };
+        let seen = passed
+            .as_seen(chrono::Duration::minutes(5), at(100))
+            .unwrap();
+        for known in [
+            seen.clone(),
+            Standing::default().merged(&seen),
+            stopped.clone().merged(&seen),
+        ] {
+            assert_eq!(known.passed_over_until(at(100)), Some(at(110)));
+        }
+        assert_eq!(seen.full(at(100)), None, "no stop of the plan's");
+        assert!(seen.at_limit(at(100)).is_some());
+        assert_eq!(seen.at_limit(at(110)), None);
+    }
+
+    fn fable_hold(at: DateTime<Utc>, until: DateTime<Utc>) -> ModelHold {
+        ModelHold {
+            model: "fable".into(),
+            window: Some(model_limit::INCLUDED_WINDOW.into()),
+            until,
+            said: true,
+            at,
+            over_at: None,
+        }
+    }
+
+    #[test]
+    fn an_account_held_for_one_model_has_room_for_what_is_known_to_run_another() {
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let opus = RunsOn::starting(Some("opus"));
+        let fable = RunsOn::starting(Some("fable"));
+        let unknown = RunsOn::default();
+        let barred = |s: &Standing, m: i64| s.model_bar(fable, at(m)).is_some();
+        let mut s = plan_with(None);
+        s.model_holds = vec![fable_hold(at(110), at(5_000))];
+        assert_eq!(s.full(at(200)), None, "nobody is moved off it");
+        assert_eq!(s.held(at(200)), None, "and its plan has room");
+        assert_eq!(s.model_bar(opus, at(200)), None);
+        for runs in [fable, unknown] {
+            assert!(s.model_bar(runs, at(200)).is_some(), "{runs:?}");
+            assert!(s.model_bar(runs, at(5_002)).is_none(), "its reset passed");
+        }
+        assert_eq!(
+            s.held_said(at(200), |u| u.format("%d %b").to_string()),
+            Some("held for Fable until 04 Jan".into())
+        );
+        // An Opus call served, and room in the plan's windows, say nothing of
+        // Fable's: the bar stays as long as the model is held.
+        let mut served = s.clone();
+        served.ok_at = Some(at(150));
+        served.read_at = Some(at(151));
+        assert!(served.plan_has_room(None));
+        assert!(barred(&served, 200));
+        assert_eq!(served.held_models(at(200)).len(), 1);
+        // A report of room for Fable ends both.
+        let room = [model_limit::ModelRoom {
+            model: "fable",
+            window: model_limit::INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        assert!(model_limit::end_holds(
+            &mut served.model_holds,
+            &room,
+            at(160)
+        ));
+        assert!(!barred(&served, 200));
+        // A new sign-in ends both.
+        s.signed_in_at = Some(at(160));
+        assert!(!barred(&s, 200));
+        assert!(s.held_models(at(200)).is_empty());
+        // So does one of this computer's Claude Code, which leaves the plan's
+        // stop, and a refusal from before it that is heard later says nothing.
+        let mut own = plan_with(None);
+        own.hit_at = Some(at(110));
+        own.hit_until = Some(at(5_000));
+        own.model_holds = vec![fable_hold(at(110), at(5_000))];
+        own.model_holds_from = Some(at(160));
+        assert!(!barred(&own, 200));
+        assert!(own.held_models(at(200)).is_empty());
+        assert!(own.full(at(200)).is_some());
+        let late = Standing {
+            model_holds: vec![fable_hold(at(159), at(5_000))],
+            ..Default::default()
+        };
+        assert!(!barred(&own.clone().merged(&late), 200));
+        let since = Standing {
+            model_holds: vec![fable_hold(at(161), at(5_000))],
+            ..Default::default()
+        };
+        assert!(barred(&own.merged(&since), 200));
+        // Until a day no provider said: held, and no reset is told.
+        let unsaid = Standing {
+            model_holds: vec![ModelHold {
+                window: None,
+                said: false,
+                ..fable_hold(at(110), at(5_000))
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            unsaid.held_said(at(200), |u| u.to_string()),
+            Some("held for Fable".into())
+        );
+        // A window with no reset said: the hub tries the model again after
+        // 15 minutes, and nothing is moved on for as long as it could last.
+        let mut tried = Standing {
+            model_holds: vec![ModelHold {
+                said: false,
+                ..fable_hold(at(110), at(125))
+            }],
+            ..Default::default()
+        };
+        assert!(tried.held_models(at(126)).is_empty(), "the hub may call it");
+        assert!(barred(&tried, 126));
+        let week = 7 * 24 * 60;
+        assert!(barred(&tried, 109 + week));
+        assert!(!barred(&tried, 112 + week));
+        let seen = tried.as_seen(chrono::Duration::zero(), at(126)).unwrap();
+        assert_eq!(seen.model_holds, tried.model_holds, "on another computer");
+        tried.signed_in_at = Some(at(120));
+        assert!(!barred(&tried, 126));
+        // Held for the model Desk's own checks run on: not called.
+        let probed = Standing {
+            model_holds: vec![ModelHold {
+                model: PROBE_MODEL.into(),
+                ..fable_hold(at(110), at(5_000))
+            }],
+            ..Default::default()
+        };
+        assert!(probed.at_limit(at(200)).is_some());
+    }
+
+    #[test]
+    fn another_computers_model_holds_are_learned_and_what_is_charged_there_never_is() {
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let five = chrono::Duration::minutes(5);
+        let there = Standing {
+            model_holds: vec![fable_hold(at(100), at(5_000))],
+            extra_usage: Some(ExtraUsageRead {
+                state: ExtraUsage::Off,
+                at: at(100),
+            }),
+            ..Default::default()
+        };
+        let seen = there.as_seen(five, at(110)).unwrap();
+        assert_eq!(
+            seen.model_holds,
+            [fable_hold(at(105), at(5_000))],
+            "its time shifted, the server's reset not"
+        );
+        assert_eq!(seen.extra_usage, None);
+        let mut here = Standing::default();
+        assert!(here.learn(&seen));
+        assert!(!here.learn(&seen), "told again");
+        assert_eq!(here.held_models(at(120)).len(), 1);
+        here.extra_usage = None;
+        here.learn(&there);
+        assert_eq!(here.extra_usage, None);
+        // Read with room here since: its older copy doesn't bring it back.
+        let room = [model_limit::ModelRoom {
+            model: "fable",
+            window: model_limit::INCLUDED_WINDOW.into(),
+            own: true,
+        }];
+        assert!(model_limit::end_holds(
+            &mut here.model_holds,
+            &room,
+            at(130)
+        ));
+        here.learn(&seen);
+        assert!(here.held_models(at(140)).is_empty());
+        let wrong_clock = there.as_seen(five, at(90)).unwrap();
+        assert!(wrong_clock.model_holds.is_empty(), "from the future");
+        let over = there.as_seen(five, at(5_000)).unwrap();
+        assert!(over.model_holds.is_empty(), "its reset passed");
+        // This computer's own sign-in, the same account: both are read here.
+        let merged = Standing::default().merged(&there);
+        assert_eq!(merged.extra_usage(at(110)), ExtraUsage::Off);
+        assert_eq!(merged.held_models(at(110)).len(), 1);
+    }
+
+    #[test]
+    fn extra_usage_is_unknown_when_read_long_ago_or_before_the_last_sign_in() {
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let mut s = Standing::default();
+        assert_eq!(s.extra_usage(at(100)), ExtraUsage::Unknown, "never read");
+        for state in [ExtraUsage::On, ExtraUsage::Unknown, ExtraUsage::Off] {
+            let when = s
+                .extra_usage
+                .map_or(at(100), |e| e.at + chrono::Duration::minutes(1));
+            assert!(s.read_extra_usage(state, when));
+            assert_eq!(s.extra_usage(at(110)), state);
+        }
+        assert!(!s.read_extra_usage(ExtraUsage::On, at(101)), "an older one");
+        assert_eq!(s.extra_usage(at(117)), ExtraUsage::Off);
+        assert_eq!(s.extra_usage(at(118)), ExtraUsage::Unknown, "too old");
+        s.signed_in_at = Some(at(103));
+        assert_eq!(s.extra_usage(at(110)), ExtraUsage::Unknown);
+    }
+
+    #[test]
+    fn a_session_stopped_on_a_model_moves_by_itself_only_where_nothing_can_be_charged() {
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let read = |state| Standing {
+            extra_usage: Some(ExtraUsageRead { state, at: at(100) }),
+            ..plan_with(None)
+        };
+        let goes = |s: &Standing, m: i64| s.by_itself("fable", at(m));
+        let off = read(ExtraUsage::Off);
+        assert_eq!(goes(&off, 101), ByItself::Moves);
+        assert_eq!(goes(&off, 115), ByItself::Moves);
+        assert_eq!(goes(&off, 116), ByItself::Asks, "read too long ago");
+        assert_eq!(goes(&read(ExtraUsage::On), 101), ByItself::Asks);
+        assert_eq!(goes(&read(ExtraUsage::Unknown), 101), ByItself::Asks);
+        assert_eq!(goes(&plan_with(None), 101), ByItself::Asks, "never read");
+        // Held for the same model, or at its plan's limit: not at all.
+        let mut held = off.clone();
+        held.model_holds = vec![fable_hold(at(50), at(5_000))];
+        assert_eq!(goes(&held, 101), ByItself::No);
+        assert_eq!(held.by_itself("opus", at(101)), ByItself::Moves);
+        for state in [ExtraUsage::Off, ExtraUsage::On, ExtraUsage::Unknown] {
+            // Stopped since the reading that showed room.
+            let mut full = read(state);
+            full.hit_at = Some(at(101));
+            full.hit_until = Some(at(5_000));
+            assert_eq!(goes(&full, 102), ByItself::No, "{state:?}");
+            // Read at its limit.
+            let mut spent = read(state);
+            spent.windows[0].used_percent = 100.0;
+            assert_eq!(goes(&spent, 102), ByItself::No, "{state:?}");
+            // Stopped before a reading with room in every window: that stop
+            // is over, and extra usage alone decides, as with none.
+            let mut over = read(state);
+            over.hit_at = Some(at(99));
+            over.hit_until = Some(at(5_000));
+            let moves = match state {
+                ExtraUsage::Off => ByItself::Moves,
+                ExtraUsage::On | ExtraUsage::Unknown => ByItself::Asks,
+            };
+            assert_eq!(goes(&over, 101), moves, "{state:?}");
+        }
+        // Another sign-in's reading says nothing of this one.
+        let mut again = off;
+        again.signed_in_at = Some(at(101));
+        assert_eq!(goes(&again, 102), ByItself::Asks);
+    }
+
+    #[test]
+    fn a_probes_reports_are_read_together() {
+        let out = concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day_opus":{"utilization":0.2}}}}"#,
+            "\nnot json\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            "\n",
+            r#"{"type":"result","result":"ok"}"#,
+        );
+        let (report, fields) = claude_probe_report(out);
+        assert_eq!(report.extra, Some(ExtraUsage::Off));
+        assert_eq!(report.room(Some("haiku"))[0].model, "opus");
+        assert!(fields.contains(&"status".to_string()));
+        assert!(fields.contains(&"unifiedWindows.seven_day_opus".to_string()));
+        assert_eq!(claude_probe_report("nothing").0, ClaudeReport::default());
     }
 
     #[test]

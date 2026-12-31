@@ -8,10 +8,11 @@ use chrono_tz::Tz;
 use regex::Regex;
 use serde_json::Value;
 use workforce_agent::llm::responses::{LimitSnapshot, LimitWindow};
+use workforce_common::model_limit::{claude_model_notice, ModelNotice, INCLUDED_WINDOW};
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::usage::{self, Window};
 
-use super::cooldown::{LimitSignal, LimitStatus};
+use super::cooldown::{LimitSignal, LimitStatus, OFF_PLAN};
 
 /// Utilisation from which a served call is reported as close to its limit.
 const WARN_UTILIZATION: f64 = 0.9;
@@ -150,10 +151,10 @@ pub fn chatgpt_usage(snapshot: &LimitSnapshot) -> Vec<Window> {
 
 /// Where Claude Code's limit notice names its reset: `resets 7pm
 /// (Europe/London)`, or `resets Sep 18, 9am (Europe/London)` for a weekly
-/// window.
+/// window, `resets Nov 18 at 2pm (Europe/London)` for one model's.
 static CLAUDE_RESET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bresets\s+(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)\s]+)\)",
+        r"(?i)\bresets\s+(?:([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(([^)\s]+)\)",
     )
     .expect("the reset pattern compiles")
 });
@@ -240,8 +241,32 @@ pub fn claude_limit_text(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> 
     })
 }
 
-fn notice_window(text: &str) -> Option<&'static str> {
+/// The window a Claude Code limit notice names when it isn't the plan's:
+/// one model's, extra usage's, or none at all ([`OFF_PLAN`]).
+pub(super) fn notice_window(text: &str) -> Option<&'static str> {
     usage::claude_notice_window(text)
+        .or_else(|| match claude_model_notice(text)? {
+            ModelNotice::Limit(_) => Some(INCLUDED_WINDOW),
+            ModelNotice::Credits(_) => Some(OFF_PLAN),
+        })
+        .or_else(|| is_off_plan(text).then_some(OFF_PLAN))
+}
+
+/// Whether the limit notice `text` opens with is no limit of the plan's.
+fn is_off_plan(text: &str) -> bool {
+    normalise_notice(text)
+        .lines()
+        .map(notice_of)
+        .find(|line| {
+            USAGE_LIMIT_OPENINGS
+                .iter()
+                .any(|opening| line.starts_with(opening))
+        })
+        .is_some_and(|line| {
+            OFF_PLAN_OPENINGS
+                .iter()
+                .any(|opening| line.starts_with(opening))
+        })
 }
 
 /// A Codex CLI limit failure (`codex exec --json` reports only text):
@@ -276,7 +301,9 @@ pub fn is_rate_limited(text: &str) -> bool {
 }
 
 /// How Claude Code opens a notice that a subscription window, a spend cap or
-/// usage credits stopped the round, lower-cased: the CLI's own list.
+/// usage credits stopped the round, lower-cased: the CLI's own list, but for
+/// a model that needs credits, which opens with its name
+/// ([`claude_model_notice`]).
 const USAGE_LIMIT_OPENINGS: &[&str] = &[
     "you've hit your",
     "you've reached your",
@@ -286,7 +313,15 @@ const USAGE_LIMIT_OPENINGS: &[&str] = &[
     "your seat type doesn't include",
     "your usage allocation has been disabled",
     "your group's usage limit is set to $0",
-    "fable 5 requires usage credits",
+    "this service is disabled for your org",
+];
+
+/// Those of [`USAGE_LIMIT_OPENINGS`] that say nothing of the plan's own
+/// limit: an administrator's setting.
+const OFF_PLAN_OPENINGS: &[&str] = &[
+    "your seat type doesn't include",
+    "your usage allocation has been disabled",
+    "your group's usage limit is set to $0",
     "this service is disabled for your org",
 ];
 
@@ -303,11 +338,12 @@ pub fn is_usage_capped(text: &str) -> bool {
 /// Whether `text` carries a usage-limit notice where the CLI puts one, at the
 /// start of a line, so narration that mentions a limit is not one.
 pub fn is_usage_limit_notice(text: &str) -> bool {
-    normalise_notice(text).lines().map(notice_of).any(|line| {
-        USAGE_LIMIT_OPENINGS
-            .iter()
-            .any(|opening| line.starts_with(opening))
-    })
+    claude_model_notice(text).is_some()
+        || normalise_notice(text).lines().map(notice_of).any(|line| {
+            USAGE_LIMIT_OPENINGS
+                .iter()
+                .any(|opening| line.starts_with(opening))
+        })
 }
 
 fn normalise_notice(text: &str) -> String {
@@ -672,9 +708,34 @@ mod tests {
             "a day already past this year is next year's"
         );
         assert_eq!(
+            claude_limit_text(
+                "You've hit your Fable limit · resets Nov 18 at 2pm (Europe/London). Switch to another model.",
+                at("2026-11-14T09:20:00Z")
+            )
+            .unwrap()
+            .resets_at,
+            Some(at("2026-11-18T14:00:00Z")),
+            "one model's notice says its day and time apart"
+        );
+        assert_eq!(
             claude_limit_text("This service is disabled for your org", now).map(|s| s.status),
             Some(LimitStatus::Rejected)
         );
+        for (notice, window) in [
+            ("Your seat type doesn't include access", Some(OFF_PLAN)),
+            ("Your usage allocation has been disabled", Some(OFF_PLAN)),
+            ("Your group's usage limit is set to $0", Some(OFF_PLAN)),
+            ("This service is disabled for your org", Some(OFF_PLAN)),
+            ("Fable 5 requires usage credits", Some(OFF_PLAN)),
+            ("Fable 5.2 requires usage credits", Some(OFF_PLAN)),
+            ("You've hit your Fable limit", Some(INCLUDED_WINDOW)),
+            ("You've hit your Opus limit", Some("seven_day_opus")),
+            ("Your org is out of usage", None),
+            ("You've hit your weekly limit", None),
+        ] {
+            let signal = claude_limit_text(notice, now).unwrap();
+            assert_eq!(signal.window.as_deref(), window, "{notice}");
+        }
         for narration in [
             "I checked the rate limit docs; resets 7pm (Europe/London)",
             "The banner says you have reached your plan limit",
@@ -838,6 +899,7 @@ mod tests {
             "You're out of usage credits. Switch to another model to continue.",
             "Your org is out of usage · contact your admin",
             "Fable 5 requires usage credits",
+            "Opus 5.6 requires usage credits",
             "You've reached your Fable limit. Switch to another model to continue.",
             "API Error: 429 overloaded\nYou've hit your session limit · resets 7pm",
             "API Error: You've hit your weekly limit · resets Sep 18, 9am",
@@ -853,6 +915,7 @@ mod tests {
             "I think the loop hit your limit on retries",
             "API Error: spend limit reached (daily; resets 2026-08-08 00:00 UTC)",
             "Error: You've hit your weekly limit",
+            "Fast mode requires usage credits",
             "",
         ] {
             assert!(!is_usage_capped(other), "{other}");

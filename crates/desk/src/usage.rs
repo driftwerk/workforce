@@ -130,4 +130,15 @@ pub struct UsageCheck {
     pub said: String,
     pub windows: Vec<LimitWindow>,
     pub until: Option<chrono::DateTime<chrono::Utc>>,
+    /// At its limit, so Desk doesn't read it: the person, warned that it may
+    /// be charged as extra usage, can have it read all the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_anyway: Option<AskAnyway>,
+}
+
+/// The login `POST /api/desk/accounts/check` reads on the person's yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AskAnyway {
+    /// The account; `null`, the CLI's own sign-in.
+    pub account: Option<uuid::Uuid>,
 }

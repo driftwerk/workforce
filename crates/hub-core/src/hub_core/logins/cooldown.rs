@@ -11,11 +11,70 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use parking_lot::RwLock;
+use workforce_common::model_limit::{claude_family, end_holds, keep_hold, ModelHold, ModelRoom};
 
 use super::resolve::{LoginKey, VaultSlot};
 
 /// How long a login cools when the limit came without a reset time.
-const UNKNOWN_RESET_COOLDOWN: TimeDelta = TimeDelta::minutes(15);
+pub(super) const UNKNOWN_RESET_COOLDOWN: TimeDelta = TimeDelta::minutes(15);
+
+/// The window named for a passing throttle, which is no plan's limit.
+pub const THROTTLED: &str = "throttled";
+/// The window named for a refusal that is no plan's limit either: a seat
+/// without the model, a group's cap of nothing, a service turned off.
+pub const OFF_PLAN: &str = "off_plan";
+
+/// Which model a login is asked for, as one may be held for one model alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// None in particular: how the login itself stands. Never for a call.
+    Any,
+    /// A call on a model of this family.
+    Model(&'static str),
+    /// A call whose model isn't known: any the login is held for may be it.
+    Unsaid,
+}
+
+impl Asks {
+    /// A call on `model`, as its caller names it.
+    pub fn of(model: Option<&str>) -> Self {
+        model
+            .and_then(claude_family)
+            .map_or(Self::Unsaid, Self::Model)
+    }
+
+    /// The hold among `holds` that keeps such a call off a login at `now`:
+    /// the last to end.
+    pub fn held(self, holds: &[ModelHold], now: DateTime<Utc>) -> Option<&ModelHold> {
+        holds
+            .iter()
+            .filter(|h| {
+                h.live(now)
+                    && match self {
+                        Self::Any => false,
+                        Self::Model(family) => h.model == family,
+                        Self::Unsaid => true,
+                    }
+            })
+            .max_by_key(|h| h.until)
+    }
+}
+
+/// What a login's cooldown ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoolsTo {
+    /// Its plan's limit resets.
+    Reset,
+    /// Nothing known: it is at its plan's limit, no reset said, and a call
+    /// here tries it again.
+    Unsaid,
+    /// Its extra usage is spent, which the plan's own limit comes before:
+    /// that one's reset isn't said, and a call here tries it again.
+    Credit,
+    /// It wasn't at its plan's limit (a passing throttle, a refusal of
+    /// another kind): a call here tries it again.
+    Passing,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LimitStatus {
@@ -66,11 +125,19 @@ pub struct Refusal {
     pub recheck_at: DateTime<Utc>,
 }
 
+/// A login's cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cooldown {
+    until: DateTime<Utc>,
+    /// When the refusal that cooled it was last heard.
+    noted: DateTime<Utc>,
+    to: CoolsTo,
+}
+
 #[derive(Default)]
 pub struct CooldownStore {
-    /// Each cooling login: until when, and when the refusal that cooled it
-    /// was last heard.
-    cooling: RwLock<HashMap<LoginKey, (DateTime<Utc>, DateTime<Utc>)>>,
+    /// Each cooling login.
+    cooling: RwLock<HashMap<LoginKey, Cooldown>>,
     /// What each slot held when it was refused for good.
     dead: RwLock<HashMap<String, Dead>>,
     /// Each slot and value whose account refusal was news, until the value
@@ -78,6 +145,9 @@ pub struct CooldownStore {
     told: RwLock<HashSet<(String, String)>>,
     /// Each login whose sign-in couldn't be read, until it is read again.
     unreadable: RwLock<HashMap<LoginKey, DateTime<Utc>>>,
+    /// The models each login is held for, where Desk doesn't keep them. A
+    /// call that served ends none: extra usage may have paid for it.
+    models: RwLock<HashMap<LoginKey, Vec<ModelHold>>>,
 }
 
 impl CooldownStore {
@@ -93,7 +163,7 @@ impl CooldownStore {
             return;
         }
         use workforce_common::usage::{window_reach, Reach};
-        let until = match window_reach(signal.window.as_deref()) {
+        let (until, to) = match window_reach(signal.window.as_deref()) {
             // One model's weekly window spent: the login serves the others.
             Reach::Model(_) => {
                 tracing::info!(
@@ -107,15 +177,35 @@ impl CooldownStore {
             // month's). A report that finds a plan window spent is
             // re-read as that window's stop ([`super::limits`]); any other
             // cools the login briefly.
-            Reach::Credit => now + UNKNOWN_RESET_COOLDOWN,
-            Reach::Plan => signal
-                .resets_at
-                .filter(|reset| *reset > now)
-                .unwrap_or(now + UNKNOWN_RESET_COOLDOWN),
+            Reach::Credit => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Credit),
+            Reach::Plan => {
+                let off_plan = matches!(signal.window.as_deref(), Some(THROTTLED | OFF_PLAN));
+                match signal.resets_at.filter(|reset| *reset > now) {
+                    Some(at) if off_plan => (at, CoolsTo::Passing),
+                    None if off_plan => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Passing),
+                    Some(reset) => (reset, CoolsTo::Reset),
+                    None => (now + UNKNOWN_RESET_COOLDOWN, CoolsTo::Unsaid),
+                }
+            }
         };
         let mut cooling = self.cooling.write();
-        let entry = cooling.entry(key.clone()).or_insert((until, now));
-        *entry = (entry.0.max(until), entry.1.max(now));
+        let entry = cooling.entry(key.clone()).or_insert(Cooldown {
+            until,
+            noted: now,
+            to,
+        });
+        // A limit with no reset said, still cooling, isn't over for a
+        // throttle since; a reset said since is its. Nor does a throttle
+        // still cooling say when a limit heard since resets.
+        let unsaid = entry.until > now && matches!(entry.to, CoolsTo::Unsaid | CoolsTo::Credit);
+        let passing = entry.until > now && entry.to == CoolsTo::Passing;
+        if (passing && to != CoolsTo::Passing) || (unsaid && to == CoolsTo::Reset) {
+            (entry.until, entry.to) = (until, to);
+        } else if until > entry.until && !(unsaid && to == CoolsTo::Passing) {
+            entry.to = to;
+        }
+        entry.until = entry.until.max(until);
+        entry.noted = entry.noted.max(now);
         tracing::warn!(
             kind = key.kind.label(),
             fingerprint = %key.fingerprint,
@@ -123,6 +213,36 @@ impl CooldownStore {
             %until,
             "subscription login at its usage limit"
         );
+    }
+
+    /// Hold `key` for one model alone.
+    pub fn note_model(&self, key: &LoginKey, hold: ModelHold, now: DateTime<Utc>) {
+        let (model, until) = (hold.model.clone(), hold.until);
+        let mut models = self.models.write();
+        if keep_hold(models.entry(key.clone()).or_default(), hold, now) {
+            tracing::warn!(
+                kind = key.kind.label(),
+                fingerprint = %key.fingerprint,
+                %model,
+                %until,
+                "subscription login at its limit for one model"
+            );
+        }
+    }
+
+    /// What keeps a call asking for `asks` off `key` at `now`.
+    pub fn held_for(&self, key: &LoginKey, asks: Asks, now: DateTime<Utc>) -> Option<ModelHold> {
+        asks.held(self.models.read().get(key)?, now).cloned()
+    }
+
+    /// A call on `key`, begun at `began`, was reported with `room`.
+    pub fn note_room(&self, key: &LoginKey, room: &[ModelRoom], began: DateTime<Utc>) {
+        if room.is_empty() || !self.models.read().contains_key(key) {
+            return;
+        }
+        if let Some(holds) = self.models.write().get_mut(key) {
+            end_holds(holds, room, began);
+        }
     }
 
     /// When `key` stops cooling, if it is cooling at `now`.
@@ -137,12 +257,17 @@ impl CooldownStore {
         key: &LoginKey,
         now: DateTime<Utc>,
     ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let (until, noted) = self.cooling.read().get(key).copied()?;
-        if until > now {
-            return Some((until, noted));
+        let kept = self.cooling.read().get(key).copied()?;
+        if kept.until > now {
+            return Some((kept.until, kept.noted));
         }
-        self.cooling.write().retain(|_, (until, _)| *until > now);
+        self.cooling.write().retain(|_, c| c.until > now);
         None
+    }
+
+    /// What `key`'s cooldown ends with: none while it doesn't cool.
+    pub fn cools_to(&self, key: &LoginKey) -> Option<CoolsTo> {
+        self.cooling.read().get(key).map(|c| c.to)
     }
 
     /// `key` was signed in again, or a call on it succeeded, at `since`: a
@@ -152,7 +277,7 @@ impl CooldownStore {
             .cooling
             .read()
             .get(key)
-            .is_some_and(|(_, noted)| *noted <= since);
+            .is_some_and(|c| c.noted <= since);
         if stale {
             self.cooling.write().remove(key);
             tracing::info!(
@@ -439,6 +564,21 @@ mod tests {
             Some(now + UNKNOWN_RESET_COOLDOWN),
             "not December"
         );
+        assert_eq!(store.cools_to(&key("credit")), Some(CoolsTo::Credit));
+        // No plan's limit, and no reset said: briefly too.
+        let seat = LimitSignal {
+            resets_at: None,
+            ..signal(OFF_PLAN)
+        };
+        store.note(&key("seat"), &seat, now);
+        assert_eq!(
+            store.until(&key("seat"), now),
+            Some(now + UNKNOWN_RESET_COOLDOWN)
+        );
+        assert_eq!(store.cools_to(&key("seat")), Some(CoolsTo::Passing));
+        // Nor does it end what a stop on the credit says of the plan.
+        store.note(&key("credit"), &seat, now + TimeDelta::minutes(1));
+        assert_eq!(store.cools_to(&key("credit")), Some(CoolsTo::Credit));
         let weekly = LimitSignal {
             status: LimitStatus::Rejected,
             resets_at: Some(now + TimeDelta::days(2)),
@@ -483,6 +623,29 @@ mod tests {
             Some(now + UNKNOWN_RESET_COOLDOWN),
             "a reset already past is no reset"
         );
+        for k in ["a", "b"] {
+            assert_eq!(store.cools_to(&key(k)), Some(CoolsTo::Unsaid));
+        }
+        // A throttle while it cools says nothing of that limit.
+        let throttled = LimitSignal {
+            window: Some(THROTTLED.into()),
+            ..rejected(Some(now + TimeDelta::minutes(20)))
+        };
+        store.note(&key("b"), &throttled, now);
+        assert_eq!(store.cools_to(&key("b")), Some(CoolsTo::Unsaid));
+        store.note(&key("c"), &throttled, now);
+        assert_eq!(store.cools_to(&key("c")), Some(CoolsTo::Passing));
+        // Nor does a throttle still cooling hide a limit heard since.
+        store.note(&key("c"), &rejected(None), now);
+        assert_eq!(store.cools_to(&key("c")), Some(CoolsTo::Unsaid));
+        // The reset, once one is said, is the plan's; and one said stands
+        // though a later refusal says none.
+        let week = now + TimeDelta::days(3);
+        for signal in [rejected(Some(week)), rejected(None)] {
+            store.note(&key("a"), &signal, now);
+            assert_eq!(store.until(&key("a"), now), Some(week));
+            assert_eq!(store.cools_to(&key("a")), Some(CoolsTo::Reset));
+        }
     }
 
     #[test]

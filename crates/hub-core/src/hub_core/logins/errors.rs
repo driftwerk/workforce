@@ -21,10 +21,12 @@ pub enum SubscriptionError {
     Disabled,
     #[error("{marker}: {0}", marker = SUBSCRIPTION_UNAVAILABLE_MARKER)]
     NoLogin(NoLogin),
-    #[error("{}: {login} is at its usage limit{}", SUBSCRIPTION_UNAVAILABLE_MARKER, until_suffix(.until))]
+    #[error("{}: {login} is at its usage limit{}{}", SUBSCRIPTION_UNAVAILABLE_MARKER, for_model(.model), until_suffix(.until))]
     LimitReached {
         login: String,
         until: Option<DateTime<Utc>>,
+        /// The one model it is at its limit for; `None` for all of them.
+        model: Option<String>,
     },
     #[error(
         "{}: {login} must be signed in again: {reason}",
@@ -95,6 +97,14 @@ pub const THROTTLE_COOLDOWN: TimeDelta = TimeDelta::minutes(1);
 fn until_suffix(until: &Option<DateTime<Utc>>) -> String {
     until
         .map(|t| format!(" until {}", t.to_rfc3339()))
+        .unwrap_or_default()
+}
+
+/// " for Fable", when one model alone is at its limit.
+fn for_model(model: &Option<String>) -> String {
+    model
+        .as_ref()
+        .map(|model| format!(" for {}", workforce_common::model_limit::family_name(model)))
         .unwrap_or_default()
 }
 

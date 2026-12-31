@@ -267,6 +267,9 @@ impl Desk {
         if let Some(wait) = self.line_gate(v, m) {
             return Err(match wait {
                 line::Wait::Paused => "Desk's breaker paused it: only your own messages go in.",
+                line::Wait::HeldModel => {
+                    "Its login is held for the model it runs on, or may run on, and a turn there may be charged: only your own messages go in."
+                }
                 line::Wait::PersonDriving => {
                     "You're driving it: hand it back for its boss's messages to go in."
                 }
@@ -567,6 +570,7 @@ impl Desk {
         if !m.waits() || self.line_overtaken(&m).await {
             return Ok(Took::Gone);
         }
+        self.hear_model(id, None).await;
         let view = self.view(id)?;
         if self.waited_on(&m) || self.line_gate(&view, &m).is_some() {
             return Ok(Took::Back);
@@ -738,6 +742,7 @@ impl Desk {
                 preference: None,
                 outside: None,
                 desks_words: false,
+                may_cost: false,
             };
             let (engine, dialog, mark) = {
                 let st = self.0.state.lock();

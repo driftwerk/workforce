@@ -4961,7 +4961,14 @@ impl WorkflowRuntime {
                     description: &cc_description,
                     resume: crate::mcp_gate::RouteResume::Nowhere,
                 };
-                if let Err(reason) = engine.preflight(&ctx) {
+                // A round that reached a job is collected whatever its model is
+                // held for. Its job was noted just before it was sent, so one
+                // the worker never got is started here, as it would have been.
+                let checked = match coding_round::collects(&instance, &exec.step_id) {
+                    true => engine.preflight(&ctx),
+                    false => engine.preflight_for(&ctx, exec.model.as_deref()),
+                };
+                if let Err(reason) = checked {
                     let msg = format!("Claude Code engine cannot run this step: {reason}");
                     error!(instance_id = %instance_id, step = %exec.step_id, %msg);
                     self.halt(
@@ -5236,10 +5243,10 @@ impl WorkflowRuntime {
 
                 let vault_ref = step_service.vault.as_deref();
                 let global_vault_ref = step_service.global_vault.as_deref();
-                let login = match step_service
-                    .logins
-                    .resolve(workforce_common::subscription::SubscriptionKind::Claude)
-                {
+                let login = match step_service.logins.resolve_on(
+                    workforce_common::subscription::SubscriptionKind::Claude,
+                    crate::subscription::cooldown::Asks::of(exec.model.as_deref()),
+                ) {
                     Ok(login) => login,
                     Err(no_login) => {
                         let msg = crate::agent_turn::connect::no_login_notice(
@@ -11461,6 +11468,36 @@ mod tests {
             assert_eq!(run.engine.runs(), vec![(mark, true, None)]);
             assert_eq!(done.status, InstanceStatus::Completed);
             assert!(note(&done).is_none());
+        }
+
+        #[tokio::test]
+        async fn a_login_held_for_the_steps_model_stops_a_new_round_but_not_one_to_collect() {
+            let run = run_with(
+                false,
+                Rounds {
+                    model_held: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = RoundKey::new();
+            let mark = format!("{}.0.1", key.round);
+            let id = run.interrupted(&key, Some(&mark));
+            let done = run.pick_up(&id).await;
+            assert_eq!(run.engine.runs(), vec![(mark, true, None)]);
+            assert_eq!(done.status, InstanceStatus::Completed);
+
+            // Neither a new round nor one noted before it reached a job.
+            for id in [run.saved(), run.interrupted(&RoundKey::new(), None)] {
+                let halted = run.pick_up(&id).await;
+                assert_eq!(halted.status, InstanceStatus::Failed);
+                assert!(
+                    failure(&halted).contains(crate::coding_testing::MODEL_HELD),
+                    "{}",
+                    failure(&halted)
+                );
+            }
+            assert_eq!(run.engine.runs().len(), 1, "no other round ran");
         }
 
         #[tokio::test]

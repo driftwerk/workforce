@@ -1940,7 +1940,11 @@ impl ClaudeChatService {
             resume: crate::mcp_gate::RouteResume::Nowhere,
         };
         let preflight = {
-            let check = || chat.engine.preflight(&ctx);
+            let ChatChoice { model, .. } = chat.effective(&ChatChoice {
+                model: preview.claude_chat_model().map(String::from),
+                effort: None,
+            });
+            let check = || chat.engine.preflight_for(&ctx, model.as_deref());
             match turn.identity_id.clone() {
                 Some(uid) => workforce_agent::runner::CURRENT_USER_ID.sync_scope(uid, check),
                 None => check(),

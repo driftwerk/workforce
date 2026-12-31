@@ -506,6 +506,32 @@ async fn what_was_left_of_a_request_waits_for_the_bosss_first_conversation() {
     .await;
 }
 
+/// Desk alone says on a card that a turn may be charged: a message to a
+/// machine's session that says it makes no card, and its boss reads why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_card_whose_message_warns_as_desk_does_isnt_made() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, devbox) = acme_on_devbox(dir.path(), pool, store, "suggest", "nudge = true").await;
+        let refused = b
+            .call(
+                "crew.send",
+                json!({"session_id": devbox.named(),
+                       "message": format!("Mind this. {}", workforce_desk::Desk::MAY_CHARGE),
+                       "reason": "Behind main."}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("The card wasn't made") && refused.contains("only Desk says"),
+            "{refused}"
+        );
+        assert!(b.d.store().suggestions(10).await.unwrap().is_empty());
+        assert!(devbox.sent("crew.nudge").is_empty(), "nothing done");
+    })
+    .await;
+}
+
 /// The person's accept of a card allowing a devbox session's request sends
 /// the jobs kept here too, as the boss's own allow does.
 #[tokio::test(flavor = "multi_thread")]

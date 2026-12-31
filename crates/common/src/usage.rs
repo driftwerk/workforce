@@ -111,7 +111,7 @@ pub enum ReadDue {
     /// Nothing was ever heard of it, or its plan never read.
     Never,
     /// A window at 100%, or a stop, holds it, with nothing heard for
-    /// [`READ_EVERY`]: a provider turns its read away.
+    /// [`READ_EVERY`].
     Full,
     /// A nearly full window with nothing heard for [`READ_EVERY`], or a
     /// reset of a nearly full window or a stop passed [`RESET_GRACE`] ago
@@ -180,7 +180,7 @@ pub enum Reach {
     /// One model's own weekly window (`opus`, `sonnet`): that model only.
     Model(&'static str),
     /// Extra usage, monthly credits or a spend cap: pay-as-you-go used up,
-    /// which stops no plan session.
+    /// which it only is once a window of the plan's own is.
     Credit,
 }
 
@@ -278,7 +278,7 @@ const ACCOUNT_REFUSAL_OPENINGS: &[&str] = &[
 /// A line as Claude Code's notice starts it, lower-cased: trimmed, past any
 /// blockquote marker or ellipsis a caller quoted it behind, and past the
 /// generic "API Error:" prefix.
-fn notice_line(line: &str) -> &str {
+pub(crate) fn notice_line(line: &str) -> &str {
     let line = line
         .trim()
         .trim_start_matches('…')

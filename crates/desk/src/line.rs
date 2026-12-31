@@ -275,6 +275,10 @@ pub enum Wait {
     Draft,
     /// Desk's breaker paused it: only the person's own messages go in.
     Paused,
+    /// Its login is held for the model it runs on, where a turn may be
+    /// charged: only the person's own messages go in, until the hold ends or
+    /// it moves or runs another model.
+    HeldModel,
     /// Its turn ended asking the person something: only they, the boss
     /// that runs it, or a boss giving its answer ([`Send::Answer`]) get in.
     Asking,
@@ -311,6 +315,7 @@ impl Wait {
             Self::Typing
             | Self::Draft
             | Self::Paused
+            | Self::HeldModel
             | Self::PersonDriving
             | Self::ModeEnding
             | Self::Restarting => true,

@@ -134,6 +134,7 @@ pub mod repos;
 mod repos_api;
 pub mod rooms;
 pub mod run;
+pub mod runs_on;
 pub mod said_done_store;
 pub mod scope;
 pub mod sees;

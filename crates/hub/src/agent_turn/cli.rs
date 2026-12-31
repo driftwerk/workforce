@@ -515,7 +515,10 @@ impl AgentTurnRig {
     ) -> Result<CliAttempt> {
         let route = spec(turn.cli, &turn.model);
         let unserved = |reason: String| CliAttempt::Unserved(RouteMiss::new(route.clone(), reason));
-        let login = match service.logins.resolve(turn.cli.login()) {
+        let login = match service.logins.resolve_on(
+            turn.cli.login(),
+            crate::subscription::cooldown::Asks::of(Some(&turn.model)),
+        ) {
             Ok(login) => login,
             Err(no_login) => return Ok(unserved(SubscriptionError::NoLogin(no_login).to_string())),
         };

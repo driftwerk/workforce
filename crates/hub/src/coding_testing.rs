@@ -241,6 +241,9 @@ pub(crate) async fn on_own_claude(service: &crate::serve::AgentService, person: 
 /// The answer every round of [`Rounds`] gives.
 pub(crate) const ANSWER: &str = "done\nPR_URL: https://github.com/o/r/pull/1";
 
+/// Why [`Rounds`] with `model_held` set refuses a round's model.
+pub(crate) const MODEL_HELD: &str = "every login is held for this model";
+
 /// An engine that keeps each round it was given, and whom it ran as. A
 /// keyed round records its job as the round's checkpoint before it runs, as
 /// dispatching one does. With `lost` set, the driver's transcript is gone for
@@ -252,6 +255,8 @@ pub(crate) struct Rounds {
     pub(crate) seen: Mutex<Vec<(CodingRound, TurnPrincipal)>>,
     pub(crate) lost: bool,
     pub(crate) failing: bool,
+    /// Whether every login is held for any round's model, though not whole.
+    pub(crate) model_held: bool,
     /// The engine it stands for; Claude Code unless set.
     pub(crate) label: Option<&'static str>,
     /// Whether its rounds do something (a command, an edit) before they end.
@@ -312,6 +317,16 @@ impl CodingEngine for Rounds {
     }
     fn preflight(&self, _: &RoundContext<'_>) -> Result<(), crate::coding_engine::Refusal> {
         Ok(())
+    }
+    fn preflight_for(
+        &self,
+        _: &RoundContext<'_>,
+        _: Option<&str>,
+    ) -> Result<(), crate::coding_engine::Refusal> {
+        match self.model_held {
+            true => Err(crate::coding_engine::Refusal::no_token(MODEL_HELD)),
+            false => Ok(()),
+        }
     }
     fn model_choices(&self) -> ModelChoices {
         ModelChoices {

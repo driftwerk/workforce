@@ -66,6 +66,8 @@ pub(crate) struct Replica {
     login: Login,
     person: String,
     pub(crate) spent: Mutex<Option<DateTime<Utc>>>,
+    /// Whether no reset was said for `spent`.
+    unsaid: Mutex<bool>,
     store: Arc<dyn BossStore>,
     told: Arc<Told>,
 }
@@ -96,7 +98,10 @@ impl Hub for Replica {
             c,
             "Desk",
             Some(&self.login),
-            *self.spent.lock(),
+            self.spent.lock().map(|until| FreesUp {
+                until,
+                told: !*self.unsaid.lock(),
+            }),
             3,
         ))
     }
@@ -181,6 +186,7 @@ impl Install {
             login: crate::hub_core::logins::test_support::claude_login(&self.token),
             person: self.person.clone(),
             spent: Mutex::new(None),
+            unsaid: Mutex::new(false),
             store: Arc::clone(&self.store),
             told: Arc::clone(&self.told),
         });
@@ -887,6 +893,33 @@ async fn a_spent_plan_lifts_as_soon_as_any_route_serves_long_before_its_reset() 
         install.told.said().last().map(String::as_str),
         Some("Back: a login can take my turns again. I'm picking up what came in while I was paused.")
     );
+}
+
+/// A model held on every login with no reset said: the boss pauses, never
+/// tells the time it is tried again as a reset, and is back all the same.
+#[tokio::test]
+async fn a_spent_plan_with_no_reset_said_names_no_time() {
+    let install = Install::new(memory(), Some((95.0, None)));
+    let (a, limits) = install.replica();
+    let c = install.conversation().await;
+    let key = BossKey::main("desk", &install.person);
+    *a.spent.lock() = Some(Utc::now() + chrono::Duration::days(7));
+    *a.unsaid.lock() = true;
+    assert_eq!(limits.before_round(&c).await.unwrap(), Round::Held);
+    assert_eq!(install.now(c.id).await.pause.unwrap().until, None);
+    limits.person_wrote(&key, "are you there?").await.unwrap();
+    let said = install.told.said();
+    assert!(
+        said[0].contains("Paused for now: I'm back by myself"),
+        "{said:?}"
+    );
+    assert!(
+        said[1].starts_with("I'm paused: every login I can run on is at its limit, so"),
+        "{said:?}"
+    );
+
+    *a.spent.lock() = None;
+    assert_eq!(limits.sweep().await, [c.id], "back once a login serves");
 }
 
 #[tokio::test]

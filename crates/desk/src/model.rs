@@ -340,8 +340,38 @@ pub struct SessionView {
     /// person approves it in its terminal, in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,
+    /// Set while a message to it may start a turn that is charged: its login
+    /// is held for a model it isn't known to be off. The rule that keeps
+    /// Desk's, a boss's and an agent's words from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_held: Option<ModelHeld>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// What a session's login is held for of the model it runs on, or may.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelHeld {
+    /// The model's family: "fable".
+    pub model: String,
+    /// When the hold ends; none where no reset was said.
+    pub until: Option<DateTime<Utc>>,
+    /// Why the person's yes isn't enough, and restarting the session comes
+    /// first. None where a yes is, or where Desk can't restart it: in a
+    /// terminal of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_for: Option<RestartFor>,
+}
+
+/// What keeps the person's yes from being enough for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartFor {
+    /// The computer has another sign-in now than the session runs on.
+    OtherSignIn,
+    /// Claude Code doesn't say who the computer is signed in as.
+    SignInUnread,
 }
 
 /// A session as Desk's list of them says it ([`crate::Desk::listed`]), for
@@ -557,6 +587,7 @@ impl SessionView {
             deps: None,
             waits: None,
             untrusted: None,
+            model_held: None,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }

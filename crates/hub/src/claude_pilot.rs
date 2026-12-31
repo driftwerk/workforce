@@ -257,6 +257,7 @@ async fn run_phase(
             completion,
             notice,
             stderr_tail: stderr_str.into_owned(),
+            model: model.map(str::to_string),
             ..ClaudeCodeResult::default()
         }
         .round_end(),

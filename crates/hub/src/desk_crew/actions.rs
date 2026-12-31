@@ -725,6 +725,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::AtLimit(why)
         | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
@@ -822,6 +823,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::AtLimit(why)
         | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
@@ -866,6 +868,12 @@ impl CrewHub {
         }
         if let Some(why) = self.denies_a_read(action) {
             return Gate::No(why.into());
+        }
+        // Not a card either: its yes would be refused.
+        if let Action::SwitchLogin { session, login } = action {
+            if let Some(why) = self.desk.switch_held(*session, *login) {
+                return Gate::No(why.into());
+            }
         }
         // A command on a machine: what no boss does is the person's at
         // every level, unbound too.
@@ -1295,6 +1303,7 @@ impl CrewHub {
                     ),
                 Wait::Draft => "the person's draft is waiting in its prompt: it gets this once they send or clear it".into(),
                 Wait::Paused => "Desk's breaker paused it: it gets it once the person lets it go on".into(),
+                Wait::HeldModel => "its login is held for the model it runs on, or may run on, where a turn may be charged: it gets it once that ends, the person moves it, or it has replied on another model".into(),
                 Wait::ModeEnding => "Desk starts it again in its own mode first, then it gets it".into(),
                 Wait::Restarting => "Desk starts it again in the permissions it now runs in first, then it gets it".into(),
                 Wait::PersonDriving => "the person is driving it, so your message waits until they stop giving it input for a little while or hand it back".into(),
@@ -1662,6 +1671,80 @@ impl CrewHub {
         }
     }
 
+    /// What the person is to read before they say yes to `action`: that what
+    /// it runs may be charged ([`workforce_desk::Desk::MAY_CHARGE`]).
+    fn charge_warning(&self, action: &Action) -> Option<String> {
+        match action {
+            Action::Handoff {
+                session,
+                engine,
+                account,
+            } => self.desk.handoff_may_charge(*session, *engine, *account),
+            // On the engine and model filled in by [`Self::as_it_starts`].
+            Action::StartSession {
+                engine: Some(engine),
+                model,
+                ..
+            }
+            | Action::AssignTicket {
+                to:
+                    Handout::NewSession {
+                        engine: Some(engine),
+                        model,
+                        ..
+                    },
+                ..
+            } => {
+                let model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+                self.desk.start_may_charge(*engine, None, model)
+            }
+            Action::SwitchLogin { session, login } => self.desk.switch_may_charge(*session, *login),
+            _ => None,
+        }
+    }
+
+    /// `action` with the engine and model the session it starts runs on
+    /// filled in, for the boss `by` acts for: what [`Self::charge_warning`]
+    /// goes by. As it is where it starts none, or can't.
+    pub(super) async fn as_it_starts(&self, action: &Action, by: &By) -> Action {
+        let mut starts = action.clone();
+        if !matches!(
+            &starts,
+            Action::StartSession { .. }
+                | Action::AssignTicket {
+                    to: Handout::NewSession { .. },
+                    ..
+                }
+        ) {
+            return starts;
+        }
+        // A plan's ticket runs as its plan says.
+        if self.resolve_ticket(&mut starts, None, None).await.is_err() {
+            return action.clone();
+        }
+        let Some((_, o)) = self.boss_for(by).await else {
+            return starts;
+        };
+        if let Action::StartSession { engine, model, .. }
+        | Action::AssignTicket {
+            to: Handout::NewSession { engine, model, .. },
+            ..
+        } = &mut starts
+        {
+            if let Ok((runs, on)) = self.runs_on(*engine, model.as_deref(), &o) {
+                *engine = Some(runs);
+                *model = Some(on.unwrap_or_default());
+            }
+        }
+        starts
+    }
+
+    /// Refuses the person's yes to a card that `said` nothing of a charge
+    /// `action` may bring now: they didn't agree to that.
+    pub(super) fn said_what_it_may_cost(&self, action: &Action, said: &str) -> Result<(), String> {
+        unsaid_charge(self.charge_warning(action), said)
+    }
+
     /// The action in plain words, naming who it is for: a suggestion's text.
     pub(crate) fn describe(&self, action: &Action) -> String {
         let request = |s: &Uuid| {
@@ -1674,6 +1757,16 @@ impl CrewHub {
                     what.trim_end_matches('?').to_string()
                 })
                 .unwrap_or_else(|| "go ahead".into())
+        };
+        let warned = || {
+            self.charge_warning(action)
+                .map(|said| format!(" {said}"))
+                .unwrap_or_default()
+        };
+        // The same, after words that end no sentence.
+        let then_warned = || match self.charge_warning(action) {
+            Some(said) => format!(". {said}"),
+            None => String::new(),
         };
         match action {
             Action::Nudge {
@@ -1738,7 +1831,11 @@ impl CrewHub {
                 None => format!("Restart {}", self.session_name(*session)),
             },
             Action::StartSession { folder, goal, .. } => {
-                format!("Start a session in {folder} to {}", crew::clip(goal, 200))
+                format!(
+                    "Start a session in {folder} to {}{}",
+                    crew::clip(goal, 200),
+                    then_warned()
+                )
             }
             Action::Assign { agent, task } => {
                 format!(
@@ -1751,7 +1848,7 @@ impl CrewHub {
                 Handout::Session(s) => format!("Give {ticket} to {}", self.session_name(*s)),
                 Handout::Agent(a) => format!("Give {ticket} to {}", self.agent_name(a)),
                 Handout::NewSession { folder, .. } => {
-                    format!("Start a session in {folder} for {ticket}")
+                    format!("Start a session in {folder} for {ticket}{}", then_warned())
                 }
             },
             Action::MoveTicket { ticket, state, .. } => {
@@ -1775,10 +1872,11 @@ impl CrewHub {
             Action::Handoff {
                 session, engine, ..
             } => format!(
-                "Continue {} in {}? {}",
+                "Continue {} in {}? {}{}",
                 self.session_name(*session),
                 engine.title(),
-                workforce_desk::handoff::egress(*engine)
+                workforce_desk::handoff::egress(*engine),
+                warned()
             ),
             Action::SetMode { session, mode } => format!(
                 "Put {} in {} mode",
@@ -1786,9 +1884,14 @@ impl CrewHub {
                 mode.title()
             ),
             Action::SwitchLogin { session, login } => format!(
-                "Move {} to the login {}, its conversation kept",
+                "Move {} to the login {}, its conversation kept{}{}",
                 self.session_name(*session),
-                self.login_name(*login)
+                self.login_name(*login),
+                match self.charge_warning(action) {
+                    Some(_) => ".",
+                    None => "",
+                },
+                warned()
             ),
             Action::ChangeOversight { agent, change } => {
                 let mut said = change.describe();
@@ -2729,6 +2832,9 @@ impl CrewHub {
                     engine: Some(*engine),
                     account: *account,
                     egress_confirmed: true,
+                    // Held only since the card was made: refused, as they
+                    // weren't told.
+                    may_cost: by.agrees(),
                     ..Default::default()
                 };
                 let done = apart(|| d.handoff(*session, &ask, by))
@@ -2736,6 +2842,7 @@ impl CrewHub {
                     // Desk's refusals are said whole, as its dialog says them.
                     .map_err(|e| match e {
                         workforce_desk::DeskError::Conflict(why)
+                        | workforce_desk::DeskError::AtLimit(why)
                         | workforce_desk::DeskError::Invalid(why) => why,
                         e => plain(e),
                     })?;
@@ -2752,6 +2859,7 @@ impl CrewHub {
                     .await
                     .map_err(|e| match e {
                         workforce_desk::DeskError::Conflict(why)
+                        | workforce_desk::DeskError::AtLimit(why)
                         | workforce_desk::DeskError::Invalid(why) => why,
                         e => plain(e),
                     })?;
@@ -3757,6 +3865,9 @@ impl CrewHub {
         by: &By,
         made_in: Option<MadeIn>,
     ) -> Result<crew::Suggestion, String> {
+        let starts = self.as_it_starts(action, by).await;
+        let text = self.describe(&starts);
+        only_desk_warns(self.charge_warning(&starts).is_some(), &text)?;
         let mut input = input.clone();
         if let Some(o) = input.as_object_mut() {
             o.remove("reason");
@@ -3768,7 +3879,7 @@ impl CrewHub {
         let suggestion = crew::Suggestion {
             id: crew::new_id(),
             at: crew::now(),
-            text: self.describe(action),
+            text,
             action: kept,
             state: crew::SuggestionState::Open,
             subject: self.subject_of(action),
@@ -3873,9 +3984,54 @@ fn told_line(action: &Action, by: &By) -> Option<(Uuid, String)> {
     }
 }
 
+/// Whether a card that `said` this told the person of a charge.
+pub(super) fn said_a_charge(said: &str) -> bool {
+    said.contains(workforce_desk::Desk::MAY_CHARGE)
+}
+
+/// Refuses a card whose words, as `said`, warn of a charge where Desk doesn't
+/// (`warned`): the person's yes to a card is read from that warning, so it is
+/// Desk's alone to give, whatever a goal or a name on the card says.
+pub(super) fn only_desk_warns(warned: bool, said: &str) -> Result<(), String> {
+    match !warned && said_a_charge(said) {
+        true => Err(format!(
+            "The card wasn't made: its words include \"{}\", which only Desk says, where it \
+             knows a login is held. Say it in other words; if it is in a session's name, ask \
+             the person to rename that session.",
+            workforce_desk::Desk::MAY_CHARGE
+        )),
+        false => Ok(()),
+    }
+}
+
+/// Refuses where `now` warns of a charge and the card, which `said` this,
+/// didn't.
+fn unsaid_charge(now: Option<String>, said: &str) -> Result<(), String> {
+    match now {
+        Some(now) if !said_a_charge(said) => Err(format!(
+            "{now} The suggestion didn't say so when it was made, so nothing was done."
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yes_to_a_card_that_said_nothing_of_a_charge_is_no_yes_to_one() {
+        let may = workforce_desk::Desk::MAY_CHARGE;
+        let now = || Some(format!("Next is held for Fable. {may}"));
+        let refused = unsaid_charge(now(), "Continue web in Claude Code?").unwrap_err();
+        assert!(refused.starts_with("Next is held for Fable."), "{refused}");
+        // Said, though the hold has changed since, or nothing to say.
+        let said = format!("Continue web in Claude Code? Next is held for Opus. {may}");
+        assert_eq!(unsaid_charge(now(), &said), Ok(()));
+        // What the handoff is told of their yes goes by the same words.
+        assert!(said_a_charge(&said) && !said_a_charge("Continue web in Claude Code?"));
+        assert_eq!(unsaid_charge(None, "Continue web in Claude Code?"), Ok(()));
+    }
 
     /// A session the boss starts runs on the person's default engine and
     /// model; one the person asked for runs as asked.

@@ -47,6 +47,7 @@ fn agent() -> By {
         preference: None,
         outside: None,
         desks_words: false,
+        may_cost: false,
     }
 }
 
@@ -55,7 +56,7 @@ fn denied(v: &Value) -> bool {
 }
 
 /// Spend `usd` kept for `session` now.
-async fn spent(d: &Desk, session: Uuid, usd: f64) {
+pub(super) async fn spent(d: &Desk, session: Uuid, usd: f64) {
     spent_on(d, session, usd, Billing::Key).await
 }
 
@@ -89,7 +90,7 @@ async fn spent_on(d: &Desk, session: Uuid, usd: f64, billing: Billing) {
         .unwrap();
 }
 
-fn budget(scope: BudgetScope, amount: f64) -> NewBudget {
+pub(super) fn budget(scope: BudgetScope, amount: f64) -> NewBudget {
     NewBudget {
         scope,
         group: None,
@@ -437,6 +438,7 @@ async fn no_one_but_the_person_resumes_or_restarts_a_held_session() {
             preference: None,
             outside: None,
             desks_words: false,
+            may_cost: false,
         };
         assert!(matches!(
             d.restart(id, None, crew.clone()).await,

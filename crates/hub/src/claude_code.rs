@@ -561,6 +561,10 @@ pub struct ClaudeCodeResult {
     pub limit: Option<crate::subscription::LimitSignal>,
     /// How full its login's plan windows were, as the round reported them.
     pub plan_usage: Vec<workforce_common::usage::Window>,
+    /// What its reports said of single models and of extra usage. `None` for
+    /// a round collected after a restart: its events were heard then, and
+    /// when they were said isn't known.
+    pub report: Option<workforce_common::model_limit::ClaudeReport>,
     /// The durable job the round ran as; `None` for a round nothing will
     /// collect after a restart. Keys its cost row, so a job collected again
     /// is recorded once.
@@ -623,6 +627,8 @@ impl ClaudeCodeResult {
             succeeded: self.completion == Completion::Success,
             started_at: chrono::Utc::now()
                 - chrono::Duration::from_std(self.duration).unwrap_or_default(),
+            model: self.model.as_deref(),
+            report: self.report.as_ref(),
             notice: &self.notice,
             stderr_tail: &self.stderr_tail,
             failure_line: self.failure_line(),
@@ -849,6 +855,8 @@ struct StreamCapture {
     /// How full the plan's windows were, as the last `rate_limit_event`
     /// that said so reported them.
     plan_usage: Vec<workforce_common::usage::Window>,
+    /// What every `rate_limit_event` said beyond that.
+    report: workforce_common::model_limit::ClaudeReport,
     /// Each model call's usage as its assistant events reported it, in
     /// order: the CLI repeats one call's usage on each of its content blocks.
     calls: Vec<(Option<String>, TokenUsage)>,
@@ -1015,6 +1023,7 @@ impl StreamCapture {
                 self.compacted = true;
             }
             Some("rate_limit_event") => {
+                self.report.hear(event);
                 self.limit = crate::subscription::limits::claude_rate_limit_event(event);
                 let windows = crate::subscription::limits::claude_usage(event);
                 if !windows.is_empty() {
@@ -2209,6 +2218,11 @@ fn assemble_result(
         handed_over: Vec::new(),
         limit,
         plan_usage: run.capture.plan_usage.clone(),
+        report: config
+            .jobs
+            .as_ref()
+            .is_none_or(|jobs| !jobs.pinned())
+            .then(|| run.capture.report.clone()),
         job: config.jobs.as_ref().map(RoundJobs::job),
         answered_follow_ups: run.capture.answered_follow_ups(),
     }
@@ -4119,6 +4133,18 @@ pub(crate) mod tests {
         /// CLI's own API-error message, the rejected window, an error result.
         pub(crate) fn rejected() -> Vec<Value> {
             rejected_until(chrono::Utc::now() + chrono::TimeDelta::hours(3))
+        }
+
+        /// A round refused for Fable alone: the plan's window for the models
+        /// it includes only so much of, named by the CLI's own message.
+        pub(crate) fn rejected_for_fable() -> Vec<Value> {
+            const SAID: &str = "You've reached your Fable 5 limit";
+            let mut events = rejected_until(chrono::Utc::now() + chrono::TimeDelta::days(3));
+            events[0]["message"]["content"][0]["text"] = SAID.into();
+            events[1]["rate_limit_info"]["rateLimitType"] =
+                workforce_common::model_limit::INCLUDED_WINDOW.into();
+            events[2]["result"] = SAID.into();
+            events
         }
 
         /// [`rejected`], its window resetting at `resets`.

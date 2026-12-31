@@ -12,16 +12,23 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use workforce_common::model_limit::{
+    claude_model_notice, family_name, stop_reach, ClaudeReport, ExtraUsage, ModelHold, ModelNotice,
+    CREDITS_HOLD,
+};
 use workforce_common::settings::{LoginPolicy, SecretStore};
 use workforce_common::subscription::{
     split_per_user_key, AgentOwner, CredentialTier, LoginOwner, Payer, Served, SharedServes,
     SubscriptionKind, SubscriptionRoute,
 };
+use workforce_common::usage::{window_reach, Reach};
 
 use super::chatgpt_auth::{unstored, AuthJson, API_KEY_FILE};
-use super::cooldown::{CooldownStore, LimitSignal, LimitStatus};
+use super::cooldown::{
+    Asks, CooldownStore, LimitSignal, LimitStatus, OFF_PLAN, THROTTLED, UNKNOWN_RESET_COOLDOWN,
+};
 use super::errors::{SubscriptionError, THROTTLE_COOLDOWN};
-use super::limits::{classify, Notice};
+use super::limits::{classify, claude_limit_text, notice_window, Notice};
 use crate::user_config::per_user_key;
 use crate::vault::Vault;
 
@@ -199,7 +206,28 @@ impl Login {
         SubscriptionError::LimitReached {
             login: self.describe(caller),
             until: cooldowns.until(&self.key, now),
+            model: None,
         }
+    }
+
+    /// Hold the login for the one model `hold` names: its calls on others go
+    /// on. Kept by Desk for one of the person's accounts there, else here.
+    fn hold_model(&self, hold: ModelHold, caller: &str) -> SubscriptionError {
+        let kept_by_desk = match &self.credential {
+            Credential::Pooled(id) => super::install_pool::of(&self.slot.vault)
+                .is_some_and(|pool| pool.model_held(id, &hold)),
+            Credential::Token(_) | Credential::ChatGpt(_) => false,
+        };
+        let limit = SubscriptionError::LimitReached {
+            login: self.describe(caller),
+            // Only a reset that was said is told as one.
+            until: hold.said.then_some(hold.until),
+            model: Some(hold.model.clone()),
+        };
+        if !kept_by_desk {
+            CooldownStore::global().note_model(&self.key, hold, Utc::now());
+        }
+        limit
     }
 
     /// The provider refused the login for good: skip its slot until it holds
@@ -279,6 +307,7 @@ impl Login {
     /// that timed out or hit its turn cap says nothing of its login.
     pub fn settle(&self, round: &RoundEnd<'_>, caller: &str) -> Option<SubscriptionError> {
         self.observe_usage(None, round.usage.clone());
+        self.hear_report(round);
         let refused = |resets_at| LimitSignal {
             status: LimitStatus::Rejected,
             resets_at,
@@ -291,8 +320,14 @@ impl Login {
         let limit = match (rejected, round.failed) {
             (Some(signal), _) => signal,
             (None, true) => match classify(self.kind, round.notice, round.stderr_tail) {
-                Notice::Capped => refused(None),
-                Notice::Throttled => refused(Some(Utc::now() + THROTTLE_COOLDOWN)),
+                Notice::Capped => LimitSignal {
+                    window: self.capped_window(round),
+                    ..refused(None)
+                },
+                Notice::Throttled => LimitSignal {
+                    window: Some(THROTTLED.into()),
+                    ..refused(Some(Utc::now() + THROTTLE_COOLDOWN))
+                },
                 Notice::Auth => return Some(self.refuse(round.failure_line.clone(), caller)),
                 Notice::Refused => return Some(self.turn_away(round.notice, caller)),
                 Notice::Other => return None,
@@ -306,7 +341,97 @@ impl Login {
                 return None;
             }
         };
+        if let Some(hold) = self.model_stop(&limit, round, Utc::now()) {
+            return Some(self.hold_model(hold, caller));
+        }
+        // Extra usage spent while the round's own report shows room in every
+        // window of the plan: no stop of the plan's.
+        let credit = window_reach(limit.window.as_deref()) == Reach::Credit;
+        let limit = match credit && plan_has_room(&round.usage) {
+            true => LimitSignal {
+                window: Some(OFF_PLAN.into()),
+                ..refused(None)
+            },
+            false => limit,
+        };
         Some(self.cool(&limit, caller))
+    }
+
+    /// The hold `limit` makes when it stopped one model alone: its window is
+    /// one model's, and which is known from the CLI's notice, else from the
+    /// model the round asked for; or the notice says the model needs usage
+    /// credits. `None` for anything else, which stops the whole login.
+    fn model_stop(
+        &self,
+        limit: &LimitSignal,
+        round: &RoundEnd<'_>,
+        now: DateTime<Utc>,
+    ) -> Option<ModelHold> {
+        if !matches!(self.kind, SubscriptionKind::Claude) {
+            return None;
+        }
+        let said = [round.notice, round.stderr_tail]
+            .into_iter()
+            .find_map(|text| Some((text, claude_model_notice(text)?)));
+        let asked = said.map(|(_, notice)| notice.family()).or(round.model);
+        let window = limit.window.as_deref();
+        let hold = |model: &str, window: Option<&str>, until, said| ModelHold {
+            model: model.to_string(),
+            window: window.map(str::to_string),
+            until,
+            said,
+            at: now,
+            over_at: None,
+        };
+        if let Reach::Model(model) = stop_reach(window, asked) {
+            let reset = limit
+                .resets_at
+                .or_else(|| claude_limit_text(said?.0, now)?.resets_at)
+                .filter(|reset| *reset > now);
+            return Some(hold(
+                model,
+                window,
+                reset.unwrap_or(now + UNKNOWN_RESET_COOLDOWN),
+                reset.is_some(),
+            ));
+        }
+        // A window of the plan's own, named as spent, stops every model.
+        let no_plan_window =
+            window.is_none_or(|w| w == OFF_PLAN) || window_reach(window) == Reach::Credit;
+        match said {
+            Some((_, ModelNotice::Credits(model))) if no_plan_window => {
+                Some(hold(model, None, now + CREDITS_HOLD, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the round's reports said of single models and of extra usage,
+    /// told to Desk for one of the person's accounts there.
+    fn hear_report(&self, round: &RoundEnd<'_>) {
+        let Some(report) = round.report else {
+            return;
+        };
+        let room = report.room(round.model);
+        CooldownStore::global().note_room(&self.key, &room, round.started_at);
+        if room.is_empty() && report.extra.is_none() {
+            return;
+        }
+        if let Credential::Pooled(id) = &self.credential {
+            if let Some(pool) = super::install_pool::of(&self.slot.vault) {
+                pool.reported(id, &room, report.extra, round.started_at);
+            }
+        }
+    }
+
+    /// The window a failed round's limit notice names when it isn't the
+    /// plan's: one model's, extra usage, or nothing of the plan's.
+    fn capped_window(&self, round: &RoundEnd<'_>) -> Option<String> {
+        [round.notice, round.stderr_tail]
+            .into_iter()
+            .filter(|_| matches!(self.kind, SubscriptionKind::Claude))
+            .find_map(notice_window)
+            .map(str::to_string)
     }
 
     /// A round on this login, begun at `began`, succeeded: a refusal heard
@@ -323,6 +448,16 @@ impl Login {
     }
 }
 
+/// Whether `windows`, as a round reported them, show room in every window of
+/// the plan's own.
+fn plan_has_room(windows: &[workforce_common::usage::Window]) -> bool {
+    let mut own = windows
+        .iter()
+        .filter(|w| w.minutes <= workforce_common::usage::SEVEN_DAY)
+        .peekable();
+    own.peek().is_some() && own.all(|w| w.used_percent < 100.0)
+}
+
 /// What a CLI round says about the login it ran on: the limit its report
 /// names, whether it failed, and what to read a failure by.
 pub struct RoundEnd<'a> {
@@ -334,6 +469,11 @@ pub struct RoundEnd<'a> {
     pub succeeded: bool,
     /// When it began: a refusal heard before then is behind a success.
     pub started_at: DateTime<Utc>,
+    /// The model it asked for, when it named one.
+    pub model: Option<&'a str>,
+    /// What its reports said of single models and of extra usage; `None`
+    /// where that can't be dated, as for a round collected after a restart.
+    pub report: Option<&'a ClaudeReport>,
     pub notice: &'a str,
     pub stderr_tail: &'a str,
     /// The line a refusal names as its reason.
@@ -351,6 +491,13 @@ pub enum Miss {
     /// The login is at its usage limit until then.
     Cooling {
         until: DateTime<Utc>,
+    },
+    /// The login is held for this one model until then, and serves others.
+    Held {
+        model: String,
+        until: DateTime<Utc>,
+        /// Whether `until` is a reset the provider said.
+        said: bool,
     },
     /// The login was refused for good and must be signed in again.
     Invalid,
@@ -370,6 +517,14 @@ pub enum Miss {
 }
 
 impl Miss {
+    /// Until when the login is at a limit, if that is why.
+    fn limited_until(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Cooling { until } | Self::Held { until, .. } => Some(*until),
+            _ => None,
+        }
+    }
+
     /// Whether signing in again makes the tier serve: nothing usable is
     /// stored there, and nothing but time or the policy stands in the way.
     pub fn needs_sign_in(&self) -> bool {
@@ -387,6 +542,21 @@ impl fmt::Display for Miss {
             Self::NoPayer => f.write_str("no person to look up"),
             Self::NotServed(serves) => write!(f, "shared login serves {serves:?} only"),
             Self::Cooling { until } => write!(f, "at its usage limit until {until}"),
+            Self::Held {
+                model,
+                until,
+                said: true,
+            } => write!(f, "at its {} limit until {until}", family_name(model)),
+            Self::Held {
+                model,
+                until,
+                said: false,
+            } => write!(
+                f,
+                "refused for {} with no reset said (tried again after {}, or once signed in again)",
+                family_name(model),
+                until.format("%-d %b %H:%M UTC")
+            ),
             Self::Invalid => f.write_str("must be signed in again"),
             Self::Refused {
                 reason,
@@ -411,16 +581,33 @@ pub struct NoLogin {
     pub misses: Vec<(CredentialTier, Miss)>,
 }
 
+/// When a login at a limit frees up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreesUp {
+    pub until: DateTime<Utc>,
+    /// Whether it may be told as the limit's end: not for a model held with
+    /// no reset said, whose `until` is only when it is tried again.
+    pub told: bool,
+}
+
 impl NoLogin {
-    /// The earliest time a cooling login frees up, if one is cooling.
+    /// The earliest time a login at its limit frees up, for the model asked
+    /// about, if one is.
     pub fn cooling_until(&self) -> Option<DateTime<Utc>> {
+        self.frees_up().map(|f| f.until)
+    }
+
+    /// [`Self::cooling_until`], and whether it may be told.
+    pub fn frees_up(&self) -> Option<FreesUp> {
         self.misses
             .iter()
-            .filter_map(|(_, miss)| match miss {
-                Miss::Cooling { until } => Some(*until),
-                _ => None,
+            .filter_map(|(_, miss)| {
+                Some(FreesUp {
+                    until: miss.limited_until()?,
+                    told: !matches!(miss, Miss::Held { said: false, .. }),
+                })
             })
-            .min()
+            .min_by_key(|f| f.until)
     }
 
     /// The earliest time a login passed over for now serves again: one
@@ -429,8 +616,8 @@ impl NoLogin {
         self.misses
             .iter()
             .filter_map(|(_, miss)| match miss {
-                Miss::Cooling { until } | Miss::Unreadable { until } => Some(*until),
-                _ => None,
+                Miss::Unreadable { until } => Some(*until),
+                miss => miss.limited_until(),
             })
             .min()
     }
@@ -452,9 +639,11 @@ impl fmt::Display for NoLogin {
 impl std::error::Error for NoLogin {}
 
 /// The first login in `policy.tiers` order that exists, may serve `payer`,
-/// was not refused for good, and is not cooling at `now`.
+/// was not refused for good, and at `now` is neither cooling nor held for
+/// the model it is asked for.
 pub fn resolve(
     kind: SubscriptionKind,
+    asks: Asks,
     vaults: &Vaults<'_>,
     payer: &Payer,
     owner: &AgentOwner,
@@ -465,7 +654,8 @@ pub fn resolve(
     let mut misses = Vec::new();
     for &tier in &policy.tiers {
         let found = if !tier.is_shared() || policy.shared_serves.admits(payer, owner) {
-            login_state(kind, tier, vaults, payer.person(), owner, cooldowns, now)
+            let person = payer.person();
+            login_state_for(kind, asks, tier, vaults, person, owner, cooldowns, now)
         } else {
             Err(Miss::NotServed(policy.shared_serves))
         };
@@ -475,7 +665,13 @@ pub fn resolve(
             Err(miss)
                 if tier == CredentialTier::SystemShared && kind == SubscriptionKind::Claude =>
             {
-                pooled(vaults, &miss, payer, owner, cooldowns, now).unwrap_or(Err(miss))
+                let passed = misses
+                    .iter()
+                    .map(|(_, earlier)| earlier)
+                    .chain([&miss])
+                    .any(|m| matches!(m, Miss::Held { .. }));
+                pooled(vaults, asks, passed, &miss, payer, owner, cooldowns, now)
+                    .unwrap_or(Err(miss))
             }
             found => found,
         };
@@ -498,9 +694,18 @@ pub fn resolve(
 /// the call's CLI starts. An account Desk knows is full is skipped, never
 /// cooled here from Desk's word; one cooling here is told to Desk, with
 /// when it was refused. A refusal from before the account's last sign-in
-/// or success no longer cools it.
+/// or success no longer cools it. One held for the model asked for is passed
+/// over too, whether Desk keeps that hold or this hub does.
+///
+/// Once a login was passed over for the model asked for (`passed`: one before
+/// the pool), the call leaves the login it would have run on for that model's
+/// limit, and extra usage could charge for it on the next. So one known to
+/// have extra usage off comes first; with none, the first usable serves, as
+/// it does for any other call.
 fn pooled(
     vaults: &Vaults<'_>,
+    asks: Asks,
+    mut passed: bool,
     miss: &Miss,
     payer: &Payer,
     owner: &AgentOwner,
@@ -512,7 +717,8 @@ fn pooled(
     if !pool_serves(pool.as_ref(), miss, payer, owner) {
         return None;
     }
-    let mut soonest: Option<DateTime<Utc>> = None;
+    let mut usable: Option<Login> = None;
+    let mut soonest: Option<Miss> = None;
     let mut unreadable: Option<DateTime<Utc>> = None;
     let mut refused = false;
     let mut turned_away: Option<super::cooldown::Refusal> = None;
@@ -538,19 +744,39 @@ fn pooled(
             unreadable = Some(unreadable.map_or(until, |u| u.min(until)));
             continue;
         }
+        let held = [
+            asks.held(&account.held, now).cloned(),
+            cooldowns.held_for(key, asks, now),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|h| h.until);
+        passed |= held.is_some();
         if let Some((until, at)) = cooling(&login, cooldowns, now) {
             if account.full_until.is_none_or(|f| f < until) {
-                pool.cooling(&account.id, until, at);
+                if let Some(to) = cooldowns.cools_to(key) {
+                    pool.cooling(&account.id, until, at, to);
+                }
             }
-            soonest = Some(soonest.map_or(until, |s| s.min(until)));
+            soonest = sooner(soonest, at_limit(held, Some(until)));
             continue;
         }
         // Desk knows it is full: skipped, and left for Desk to say when it
         // isn't (a sign-in, a success, its reset).
         if let Some(full) = account.full_until.filter(|u| *u > now) {
-            soonest = Some(soonest.map_or(full, |s| s.min(full)));
+            soonest = sooner(soonest, at_limit(held, Some(full)));
             continue;
         }
+        if held.is_some() {
+            soonest = sooner(soonest, at_limit(held, None));
+            continue;
+        }
+        if !passed || account.extra_usage == ExtraUsage::Off {
+            return Some(Ok(login));
+        }
+        usable.get_or_insert(login);
+    }
+    if let Some(login) = usable {
         return Some(Ok(login));
     }
     // An account passed over only for a sign-in that couldn't be read is
@@ -559,7 +785,7 @@ fn pooled(
         return Some(Err(Miss::Unreadable { until }));
     }
     match (soonest, turned_away, refused) {
-        (Some(until), _, _) => Some(Err(Miss::Cooling { until })),
+        (Some(miss), _, _) => Some(Err(miss)),
         (None, Some(refusal), _) => Some(Err(Miss::Refused {
             reason: refusal.reason,
             who: refusal.who,
@@ -567,6 +793,26 @@ fn pooled(
         (None, None, true) => Some(Err(Miss::Invalid)),
         (None, None, false) => None,
     }
+}
+
+/// Why a login at a limit misses: `held` for the model asked for, `cooling`
+/// for all of them, or both, in which case it frees up when the last ends.
+fn at_limit(held: Option<ModelHold>, cooling: Option<DateTime<Utc>>) -> Option<Miss> {
+    match (held, cooling) {
+        (Some(hold), cooling) if cooling.is_none_or(|until| until <= hold.until) => {
+            Some(Miss::Held {
+                model: hold.model,
+                until: hold.until,
+                said: hold.said,
+            })
+        }
+        (_, cooling) => cooling.map(|until| Miss::Cooling { until }),
+    }
+}
+
+/// Of two logins at a limit, the one that frees up first.
+fn sooner(a: Option<Miss>, b: Option<Miss>) -> Option<Miss> {
+    a.into_iter().chain(b).min_by_key(Miss::limited_until)
 }
 
 /// Pool account `id` on the hub whose install vault is `vault`, as a login
@@ -630,7 +876,11 @@ fn pool_serves(
 ) -> bool {
     let missing = matches!(
         miss,
-        Miss::Absent | Miss::Cooling { .. } | Miss::Invalid | Miss::Refused { .. }
+        Miss::Absent
+            | Miss::Cooling { .. }
+            | Miss::Held { .. }
+            | Miss::Invalid
+            | Miss::Refused { .. }
     );
     let theirs = match owner {
         AgentOwner::Unowned => true,
@@ -646,9 +896,24 @@ fn pool_serves(
 }
 
 /// The login `tier` holds for `person` (whom it may serve aside): usable, or
-/// why not — absent, unreadable, refused for good, or cooling at `now`.
+/// why not — absent, unreadable, refused for good, or cooling at `now`. One
+/// held for a single model is usable.
 pub fn login_state(
     kind: SubscriptionKind,
+    tier: CredentialTier,
+    vaults: &Vaults<'_>,
+    person: Option<Uuid>,
+    owner: &AgentOwner,
+    cooldowns: &CooldownStore,
+    now: DateTime<Utc>,
+) -> Result<Login, Miss> {
+    login_state_for(kind, Asks::Any, tier, vaults, person, owner, cooldowns, now)
+}
+
+/// [`login_state`], for a call that asks for `asks`.
+fn login_state_for(
+    kind: SubscriptionKind,
+    asks: Asks,
     tier: CredentialTier,
     vaults: &Vaults<'_>,
     person: Option<Uuid>,
@@ -668,8 +933,9 @@ pub fn login_state(
         Some(None) => return Err(Miss::Invalid),
         None => {}
     }
-    match cooling(&login, cooldowns, now) {
-        Some((until, _)) => Err(Miss::Cooling { until }),
+    let cooling = cooling(&login, cooldowns, now).map(|(until, _)| until);
+    match at_limit(cooldowns.held_for(&login.key, asks, now), cooling) {
+        Some(miss) => Err(miss),
         None => Ok(login),
     }
 }
@@ -855,10 +1121,11 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_core::logins::cooldown::{LimitSignal, LimitStatus};
+    use crate::hub_core::logins::cooldown::{CoolsTo, LimitSignal, LimitStatus};
     use crate::hub_core::logins::test_support::{login as chatgpt_login, member_login};
     use std::collections::BTreeSet;
     use uuid::Uuid;
+    use workforce_common::model_limit::{ModelRoom, INCLUDED_WINDOW};
 
     const ALICE: &str = "6f1c1c3e-2a51-4a8e-9a57-0d6b1c9f2b11";
     const BOB: &str = "0b7f3d52-8f0a-4c2f-9d44-3c1e6a1f4e22";
@@ -906,8 +1173,21 @@ mod tests {
             policy: &LoginPolicy,
             cooldowns: &CooldownStore,
         ) -> Result<Login, NoLogin> {
+            self.resolve_asking(kind, Asks::Unsaid, payer, owner, policy, cooldowns)
+        }
+
+        fn resolve_asking(
+            &self,
+            kind: SubscriptionKind,
+            asks: Asks,
+            payer: &Payer,
+            owner: &AgentOwner,
+            policy: &LoginPolicy,
+            cooldowns: &CooldownStore,
+        ) -> Result<Login, NoLogin> {
             resolve(
                 kind,
+                asks,
                 &self.vaults(),
                 payer,
                 owner,
@@ -1600,12 +1880,20 @@ mod tests {
         told: parking_lot::Mutex<Vec<(String, DateTime<Utc>)>>,
         /// When each was refused, as told.
         told_at: parking_lot::Mutex<Vec<DateTime<Utc>>>,
+        /// What each cools to, as told.
+        told_to: parking_lot::Mutex<Vec<CoolsTo>>,
         /// When each was last signed in or served, as Desk would say.
         cleared: parking_lot::Mutex<std::collections::HashMap<String, DateTime<Utc>>>,
         /// Which were told a call on them succeeded.
         served: parking_lot::Mutex<Vec<String>>,
         /// Whose tokens were read.
         read: parking_lot::Mutex<Vec<String>>,
+        /// The models each is held for, kept as Desk keeps them.
+        held: parking_lot::Mutex<Vec<(String, ModelHold)>>,
+        /// Whether each one's extra usage is on, as Desk would say.
+        extra: parking_lot::Mutex<std::collections::HashMap<String, ExtraUsage>>,
+        /// What each was told a call reported.
+        reported: parking_lot::Mutex<Vec<(String, Vec<ModelRoom>, Option<ExtraUsage>)>>,
     }
 
     impl Pool {
@@ -1615,9 +1903,13 @@ mod tests {
                 person: Uuid::parse_str(ALICE).unwrap(),
                 told: parking_lot::Mutex::new(Vec::new()),
                 told_at: parking_lot::Mutex::new(Vec::new()),
+                told_to: parking_lot::Mutex::new(Vec::new()),
                 cleared: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 served: parking_lot::Mutex::new(Vec::new()),
                 read: parking_lot::Mutex::new(Vec::new()),
+                held: parking_lot::Mutex::new(Vec::new()),
+                extra: parking_lot::Mutex::new(std::collections::HashMap::new()),
+                reported: parking_lot::Mutex::new(Vec::new()),
             })
         }
     }
@@ -1631,6 +1923,14 @@ mod tests {
                         id: (*id).into(),
                         full_until: *full_until,
                         cleared_at: self.cleared.lock().get(*id).copied(),
+                        held: self
+                            .held
+                            .lock()
+                            .iter()
+                            .filter(|(held, _)| held == id)
+                            .map(|(_, hold)| hold.clone())
+                            .collect(),
+                        extra_usage: self.extra.lock().get(*id).copied().unwrap_or_default(),
                     },
                 )
                 .collect()
@@ -1647,12 +1947,26 @@ mod tests {
         fn serves(&self, person: Uuid) -> bool {
             person == self.person
         }
-        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>) {
+        fn cooling(&self, id: &str, until: DateTime<Utc>, at: DateTime<Utc>, to: CoolsTo) {
             self.told.lock().push((id.into(), until));
             self.told_at.lock().push(at);
+            self.told_to.lock().push(to);
         }
         fn served(&self, id: &str, _at: DateTime<Utc>) {
             self.served.lock().push(id.into());
+        }
+        fn model_held(&self, id: &str, hold: &ModelHold) -> bool {
+            self.held.lock().push((id.into(), hold.clone()));
+            true
+        }
+        fn reported(
+            &self,
+            id: &str,
+            room: &[ModelRoom],
+            extra: Option<ExtraUsage>,
+            _began: DateTime<Utc>,
+        ) {
+            self.reported.lock().push((id.into(), room.to_vec(), extra));
         }
     }
 
@@ -1844,6 +2158,23 @@ mod tests {
             vec![refused_at],
             "as of when it was refused, not now"
         );
+        assert_eq!(pool.told_to.lock().clone(), vec![CoolsTo::Reset]);
+        // The next is refused with no reset said: Desk is told so, never
+        // that the limit ends when a call here tries it again.
+        let next = super::super::install_pool::login_key("gmail");
+        let unsaid = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: None,
+        };
+        cooldowns.note(&next, &unsaid, Utc::now());
+        assert!(call(&pool).is_err());
+        let told: Vec<_> = pool.told.lock().iter().map(|(id, _)| id.clone()).collect();
+        let to = pool.told_to.lock().clone();
+        assert_eq!(
+            (told.last().map(String::as_str), to.last()),
+            (Some("gmail"), Some(&CoolsTo::Unsaid))
+        );
         // Signed in again since (or a call on it succeeded): over here too.
         pool.cleared.lock().insert(
             "starmoire".into(),
@@ -1905,6 +2236,440 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_rounds_notice_that_is_no_plan_limit_only_passes_the_login_over() {
+        let f = Fixture::new();
+        let pool = Pool::of(vec![("seatless", "sk-ant-oat01-seatless", None)]);
+        let login = pooled_for(
+            &f,
+            &pool,
+            &alice(),
+            &AgentOwner::Unowned,
+            &install_policy(),
+            &CooldownStore::default(),
+        )
+        .unwrap();
+        let read = |five: f64, week: f64| {
+            [(300, five), (10_080, week)]
+                .map(|(minutes, used_percent)| workforce_common::usage::Window {
+                    used_percent,
+                    resets_at: None,
+                    minutes,
+                })
+                .to_vec()
+        };
+        let credit = "You're out of extra usage";
+        let streamed = LimitSignal {
+            status: LimitStatus::Rejected,
+            resets_at: None,
+            window: Some("overage".into()),
+        };
+        for (notice, limit, usage, to) in [
+            (
+                "Your seat type doesn't include access to this model",
+                None,
+                Vec::new(),
+                CoolsTo::Passing,
+            ),
+            (credit, None, Vec::new(), CoolsTo::Credit),
+            // Spent while a plan window is full, or while each has room.
+            (credit, None, read(100.0, 40.0), CoolsTo::Credit),
+            (credit, None, read(99.0, 40.0), CoolsTo::Passing),
+            ("", Some(streamed), read(20.0, 40.0), CoolsTo::Passing),
+        ] {
+            let round = RoundEnd {
+                limit,
+                usage,
+                failed: true,
+                succeeded: false,
+                started_at: Utc::now(),
+                model: Some("fable"),
+                report: None,
+                notice,
+                stderr_tail: "",
+                failure_line: String::new(),
+            };
+            assert!(login.settle(&round, "desk").is_some());
+            let store = CooldownStore::global();
+            assert_eq!(store.cools_to(&login.key), Some(to), "{notice}");
+            store.clear_since(&login.key, Utc::now() + chrono::Duration::seconds(1));
+        }
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    /// A round on `model` refused with `notice`, its stream naming `window`
+    /// (`None`: no limit event), which resets at `resets_at`.
+    fn stopped<'a>(
+        model: Option<&'a str>,
+        window: Option<&str>,
+        resets_at: Option<DateTime<Utc>>,
+        notice: &'a str,
+    ) -> RoundEnd<'a> {
+        RoundEnd {
+            limit: window.map(|window| LimitSignal {
+                status: LimitStatus::Rejected,
+                resets_at,
+                window: Some(window.into()),
+            }),
+            usage: Vec::new(),
+            failed: true,
+            succeeded: false,
+            started_at: Utc::now(),
+            model,
+            report: None,
+            notice,
+            stderr_tail: "",
+            failure_line: String::new(),
+        }
+    }
+
+    /// A login of its own token, so tests sharing the global store don't
+    /// meet on one key.
+    fn own_login() -> Login {
+        crate::hub_core::logins::test_support::claude_login(&format!(
+            "sk-ant-oat01-{}",
+            Uuid::new_v4().simple()
+        ))
+    }
+
+    #[test]
+    fn a_stop_holds_one_model_only_when_its_window_and_the_model_are_known() {
+        const FABLE: &str = "You've reached your Fable 5 limit";
+        let reset = Utc::now() + chrono::Duration::days(3);
+        let store = CooldownStore::global();
+        for (model, window, notice, held) in [
+            // The window that doesn't say which model: its notice does, else
+            // the call does.
+            (None, INCLUDED_WINDOW, FABLE, Some("fable")),
+            (Some("opus"), INCLUDED_WINDOW, FABLE, Some("fable")),
+            (Some("claude-fable-5-2"), INCLUDED_WINDOW, "", Some("fable")),
+            // Windows that name their model.
+            (None, "seven_day_opus", "", Some("opus")),
+            (Some("sonnet"), "seven_day_sonnet", "", Some("sonnet")),
+            // No model known, a window not known, or the plan's own.
+            (None, INCLUDED_WINDOW, "", None),
+            (Some("default"), INCLUDED_WINDOW, "", None),
+            (Some("fable"), "seven_day_something_new", "", None),
+            (Some("fable"), "seven_day", FABLE, None),
+            (Some("fable"), "five_hour", "", None),
+        ] {
+            let login = own_login();
+            let err = login
+                .settle(&stopped(model, Some(window), Some(reset), notice), "desk")
+                .unwrap();
+            let case = format!("{model:?} on {window}: {err}");
+            let now = Utc::now();
+            match held {
+                Some(family) => {
+                    assert_eq!(store.until(&login.key, now), None, "{case}");
+                    let hold = store
+                        .held_for(&login.key, Asks::of(Some(family)), now)
+                        .expect(&case);
+                    assert_eq!((hold.until, hold.said), (reset, true), "{case}");
+                    assert!(store
+                        .held_for(&login.key, Asks::of(Some("haiku")), now)
+                        .is_none());
+                    assert!(store.held_for(&login.key, Asks::Unsaid, now).is_some());
+                    assert!(store.held_for(&login.key, Asks::Any, now).is_none());
+                    assert!(err.to_string().contains(&family_name(family)), "{case}");
+                }
+                None => {
+                    assert_eq!(store.until(&login.key, now), Some(reset), "{case}");
+                    assert!(store.held_for(&login.key, Asks::Unsaid, now).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_that_needs_credits_is_held_for_a_week_with_no_reset_told() {
+        let login = own_login();
+        let round = stopped(Some("fable"), None, None, "Fable 5 requires usage credits");
+        let err = login.settle(&round, "desk").unwrap();
+        assert!(
+            matches!(&err, SubscriptionError::LimitReached { until: None, model: Some(m), .. } if m == "fable"),
+            "{err}"
+        );
+        let (store, now) = (CooldownStore::global(), Utc::now());
+        assert_eq!(store.until(&login.key, now), None, "the login isn't cooled");
+        let hold = store
+            .held_for(&login.key, Asks::of(Some("fable")), now)
+            .unwrap();
+        assert!(!hold.said);
+        assert!(hold.until > now + CREDITS_HOLD - chrono::Duration::minutes(1));
+        let miss = at_limit(Some(hold), None).unwrap();
+        assert!(miss.to_string().contains("no reset said"), "{miss}");
+        let none = NoLogin {
+            kind: SubscriptionKind::Claude,
+            payer: Payer::Unset,
+            misses: vec![(CredentialTier::SystemShared, miss)],
+        };
+        assert!(none.frees_up().is_some_and(|f| !f.told));
+        // A plan window refused beside it is the plan's.
+        let login = own_login();
+        let reset = now + chrono::Duration::hours(3);
+        let round = stopped(
+            Some("fable"),
+            Some("five_hour"),
+            Some(reset),
+            "Fable 5 requires usage credits",
+        );
+        login.settle(&round, "desk").unwrap();
+        assert_eq!(store.until(&login.key, now), Some(reset));
+    }
+
+    #[test]
+    fn a_models_window_with_no_reset_said_is_tried_again_soon_and_bars_sessions_longer() {
+        let login = own_login();
+        let round = stopped(
+            None,
+            Some(INCLUDED_WINDOW),
+            None,
+            "You've reached your Fable 5 limit",
+        );
+        login.settle(&round, "desk").unwrap();
+        let (store, now) = (CooldownStore::global(), Utc::now());
+        let fable = Asks::of(Some("fable"));
+        let hold = store.held_for(&login.key, fable, now).unwrap();
+        assert!(!hold.said);
+        let later = now + chrono::Duration::minutes(16);
+        assert!(store.held_for(&login.key, fable, later).is_none());
+        assert!(hold.bars(later), "as Desk counts it");
+    }
+
+    #[test]
+    fn a_hold_outlives_a_served_call_and_ends_at_a_report_of_room() {
+        let login = own_login();
+        let reset = Utc::now() + chrono::Duration::days(3);
+        let round = stopped(Some("fable"), Some(INCLUDED_WINDOW), Some(reset), "");
+        login.settle(&round, "desk").unwrap();
+        let held = || {
+            CooldownStore::global()
+                .held_for(&login.key, Asks::of(Some("fable")), Utc::now())
+                .is_some()
+        };
+        let report = |used: f64| {
+            let mut report = ClaudeReport::default();
+            report.hear(&serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+                    INCLUDED_WINDOW: {"utilization": used}}},
+            }));
+            report
+        };
+        let (full, room) = (report(1.0), report(0.4));
+        let served = |model, report| RoundEnd {
+            limit: None,
+            failed: false,
+            succeeded: true,
+            started_at: Utc::now(),
+            model: Some(model),
+            report,
+            ..stopped(None, None, None, "")
+        };
+        for round in [
+            served("fable", None),
+            served("fable", Some(&full)),
+            // The window has room, but the call doesn't say for which model.
+            served("opus", Some(&room)),
+        ] {
+            assert!(login.settle(&round, "desk").is_none());
+            assert!(held(), "extra usage may have paid for it");
+        }
+        // Begun before the refusal: it says nothing of it.
+        let early = RoundEnd {
+            started_at: Utc::now() - chrono::Duration::hours(1),
+            ..served("fable", Some(&room))
+        };
+        login.settle(&early, "desk");
+        assert!(held());
+        login.settle(&served("fable", Some(&room)), "desk");
+        assert!(!held(), "room for that model ends it");
+    }
+
+    #[test]
+    fn a_call_on_the_held_model_goes_to_the_next_account_and_others_stay() {
+        let f = Fixture::new();
+        let cooldowns = CooldownStore::default();
+        let pool = Pool::of(vec![
+            ("held-one", "sk-ant-oat01-held-one", None),
+            ("held-two", "sk-ant-oat01-held-two", None),
+        ]);
+        super::super::install_pool::set(
+            &f.global,
+            Some(Arc::clone(&pool) as Arc<dyn super::super::install_pool::InstallPool>),
+        );
+        let call = |asks: Asks| {
+            f.resolve_asking(
+                SubscriptionKind::Claude,
+                asks,
+                &alice(),
+                &AgentOwner::Unowned,
+                &install_policy(),
+                &cooldowns,
+            )
+        };
+        let on = |asks: Asks| token(&call(asks).unwrap()).to_string();
+        let (fable, opus) = (Asks::of(Some("fable")), Asks::of(Some("claude-opus-5-6")));
+        let reset = Utc::now() + chrono::Duration::days(3);
+        let first = call(fable).unwrap();
+        assert_eq!(token(&first), "held-one");
+        first
+            .settle(
+                &stopped(Some("fable"), Some(INCLUDED_WINDOW), Some(reset), ""),
+                "desk",
+            )
+            .unwrap();
+        assert!(pool.told.lock().is_empty(), "Desk isn't told it is full");
+        assert!(
+            CooldownStore::global()
+                .held_for(&first.key, fable, Utc::now())
+                .is_none(),
+            "Desk alone keeps it"
+        );
+        assert_eq!(on(fable), "held-two");
+        assert_eq!(on(opus), "held-one", "another model stays");
+        assert_eq!(on(Asks::Any), "held-one", "the login itself serves");
+        assert_eq!(on(Asks::Unsaid), "held-two", "it may be the held one");
+        // Every account held: the call says so, and when it could go on.
+        let sooner = Utc::now() + chrono::Duration::days(1);
+        call(fable)
+            .unwrap()
+            .settle(
+                &stopped(Some("fable"), Some(INCLUDED_WINDOW), Some(sooner), ""),
+                "desk",
+            )
+            .unwrap();
+        let err = call(fable).unwrap_err();
+        assert_eq!(err.cooling_until(), Some(sooner), "{err}");
+        assert!(err.to_string().contains("Fable limit"), "{err}");
+        assert_eq!(on(opus), "held-one");
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
+    fn past_a_held_login_one_known_to_have_extra_usage_off_comes_first() {
+        let f = Fixture::new();
+        let ids = ["extra-held", "extra-second", "extra-third"];
+        let pool = Pool::of(ids.map(|id| (id, "sk-ant-oat01-extra", None)).to_vec());
+        super::super::install_pool::set(
+            &f.global,
+            Some(Arc::clone(&pool) as Arc<dyn super::super::install_pool::InstallPool>),
+        );
+        let hold = ModelHold {
+            model: "fable".into(),
+            window: Some(INCLUDED_WINDOW.into()),
+            until: Utc::now() + chrono::Duration::days(3),
+            said: true,
+            at: Utc::now(),
+            over_at: None,
+        };
+        pool.held.lock().push(("extra-held".into(), hold.clone()));
+        let cooldowns = CooldownStore::default();
+        let on = |model: &str| {
+            let login = f
+                .resolve_asking(
+                    SubscriptionKind::Claude,
+                    Asks::of(Some(model)),
+                    &alice(),
+                    &AgentOwner::Unowned,
+                    &install_policy(),
+                    &cooldowns,
+                )
+                .unwrap();
+            token(&login).to_string()
+        };
+        use ExtraUsage::{Off, On, Unknown};
+        // A reading too old to trust reaches here as unknown: Desk says so.
+        for (second, third, fable) in [
+            (Off, Off, "extra-second"),
+            (On, Off, "extra-third"),
+            (Unknown, Off, "extra-third"),
+            (Off, Unknown, "extra-second"),
+            // None known to be off: on to the next, as for any call.
+            (On, Unknown, "extra-second"),
+            (Unknown, On, "extra-second"),
+        ] {
+            *pool.extra.lock() = [("extra-second", second), ("extra-third", third)]
+                .map(|(id, extra)| (id.to_string(), extra))
+                .into();
+            assert_eq!(on("fable"), fable, "{second:?}, {third:?}");
+            assert_eq!(on("opus"), "extra-held", "no login is passed over for it");
+        }
+        // The same past the hub's own login, held for it before the pool.
+        pool.held.lock().clear();
+        *pool.extra.lock() = [("extra-third".to_string(), Off)].into();
+        f.global.set(CLAUDE, "sk-ant-oat01-own-held").unwrap();
+        let own = LoginKey::of(&Credential::Token("sk-ant-oat01-own-held".into())).unwrap();
+        cooldowns.note_model(&own, hold, Utc::now());
+        assert_eq!(on("fable"), "extra-third");
+        assert_eq!(on("opus"), "sk-ant-oat01-own-held");
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
+    fn a_login_held_and_cooling_frees_up_when_the_last_ends() {
+        let now = Utc::now();
+        let hold = |days| ModelHold {
+            model: "fable".into(),
+            window: Some(INCLUDED_WINDOW.into()),
+            until: now + chrono::Duration::days(days),
+            said: true,
+            at: now,
+            over_at: None,
+        };
+        let plan = now + chrono::Duration::days(2);
+        for (held, cooling, until) in [
+            (Some(hold(1)), Some(plan), plan),
+            (Some(hold(3)), Some(plan), hold(3).until),
+            (Some(hold(3)), None, hold(3).until),
+            (None, Some(plan), plan),
+        ] {
+            let miss = at_limit(held, cooling).unwrap();
+            assert_eq!(miss.limited_until(), Some(until), "{miss}");
+        }
+        assert_eq!(at_limit(None, None), None);
+    }
+
+    #[test]
+    fn what_a_round_reported_of_single_models_and_extra_usage_reaches_desk() {
+        let f = Fixture::new();
+        let pool = Pool::of(vec![("reported", "sk-ant-oat01-reported", None)]);
+        let login = pooled_for(
+            &f,
+            &pool,
+            &alice(),
+            &AgentOwner::Unowned,
+            &install_policy(),
+            &CooldownStore::default(),
+        )
+        .unwrap();
+        let mut report = ClaudeReport::default();
+        report.hear(&serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "overageStatus": "rejected",
+                "overageDisabledReason": "org_level_disabled",
+                "unifiedWindows": {"seven_day_opus": {"utilization": 0.2}},
+            },
+        }));
+        let round = |report| RoundEnd {
+            report,
+            failed: false,
+            succeeded: true,
+            ..stopped(Some("opus"), None, None, "")
+        };
+        login.settle(&round(Some(&report)), "desk");
+        // One that can't be dated is told to nobody.
+        login.settle(&round(None), "desk");
+        let told = pool.reported.lock().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].2, Some(ExtraUsage::Off));
+        assert_eq!((told[0].1[0].model, told[0].1[0].own), ("opus", true));
+        super::super::install_pool::set(&f.global, None);
+    }
+
+    #[test]
     fn a_round_that_succeeds_on_a_pool_account_ends_its_cooldown_and_tells_desk() {
         let f = Fixture::new();
         let cooldowns = CooldownStore::default();
@@ -1937,6 +2702,8 @@ mod tests {
             failed: false,
             succeeded,
             started_at: began,
+            model: None,
+            report: None,
             notice: "",
             stderr_tail: "",
             failure_line: String::new(),

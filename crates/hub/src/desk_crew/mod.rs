@@ -2082,7 +2082,7 @@ impl CrewHub {
 
 /// What `machine`'s refusal `body` of a call says: that it doesn't hold
 /// the plan's grant yet, that the worktree there is taken (by the session
-/// it names by its id, if any), or why else.
+/// it names by its id, if any), that its login is held, or why else.
 pub(crate) fn machine_refusal(
     machine: &str,
     body: &serde_json::Value,
@@ -2098,6 +2098,7 @@ pub(crate) fn machine_refusal(
             let holder = body["holder"].as_str().and_then(|h| h.parse().ok());
             MachineRefused::WorktreeTaken(why, holder)
         }
+        c if c == workforce_desk::api::AT_LIMIT => MachineRefused::AtLimit(why),
         _ => MachineRefused::Refused(why),
     }
 }
@@ -2304,8 +2305,12 @@ impl Crew for CrewHub {
             return done;
         }
         let action = actions::Action::from_suggestion(&suggestion.action)?;
-        let mut by = By::you();
+        // A yes to a card that warned of a charge is a yes to that, and it is
+        // looked at again as what it starts does.
+        let mut by = By::you().agreeing(actions::said_a_charge(&suggestion.text));
         by.suggestion_id = Some(suggestion.id.clone());
+        let starts = self.as_it_starts(&action, &by).await;
+        self.said_what_it_may_cost(&starts, &suggestion.text)?;
         // An interrupt suggested for a stand-down not read in time: of that
         // turn alone, while it is unread. One whose mark can't be read is
         // set aside, never taken as an interrupt of whatever turn runs now.

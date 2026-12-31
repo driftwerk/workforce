@@ -350,6 +350,179 @@ async fn an_answer_that_cant_go_leaves_its_waiting_item_open() {
     .await;
 }
 
+/// A boss closes an item with an answer: only a whole message the person
+/// wrote it since, letter for letter, is theirs. Anything it words itself is
+/// its own message to the session, and never kept as their answer. The
+/// person's own answer from the card is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_a_boss_words_itself_never_passes_as_the_persons() {
+    use super::holds::call;
+    use super::plans::person_says;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let boss = overseer.agent_id.as_str();
+        let opened = async |session: Option<uuid::Uuid>, text: &str| {
+            let mut new = NewItem::ask(boss, OpenKind::Ask, session, text);
+            if let Some(s) = session {
+                new.dedupe_key = super::super::waiting::stall_key(s);
+            }
+            match d.store().item_open(&new).await.unwrap() {
+                Opened::New(open) => open.id,
+                Opened::Again(_) => panic!("a new item"),
+            }
+        };
+        let close = async |id: uuid::Uuid, answer: &str| {
+            let input = json!({ "item_id": id.to_string(), "answer": answer });
+            let closed = call(&crew, "crew.close_item", input).await;
+            assert!(closed.success, "{:?}", closed.error);
+        };
+        let kept = async |id: uuid::Uuid| {
+            let item = d.store().open_item(id).await.unwrap().unwrap();
+            assert_eq!(item.state, OpenState::Closed);
+            (item.closed_by.unwrap(), item.closed_why.unwrap())
+        };
+        // Written before the item was opened: no answer to it.
+        person_says(&overseer, "Use the later window tonight please");
+
+        let theirs = "Tonight at ten, once the backup is done";
+        for (answer, by) in [
+            ("Use the later window tonight please", PartyKind::Manager),
+            ("Tonight at ten", PartyKind::Manager),
+            ("They want it tonight at ten", PartyKind::Manager),
+            (theirs, PartyKind::You),
+        ] {
+            let s = new_session(&d, dir.path(), "cutover").await;
+            let id = opened(Some(s.id), "Which window?").await;
+            person_says(&overseer, theirs);
+            close(id, answer).await;
+            let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+            let sent = thread.iter().find(|m| m.text.contains(answer)).unwrap();
+            assert_eq!(sent.from.kind, by, "{answer}");
+            let (closed_by, why) = kept(id).await;
+            let persons = by == PartyKind::You;
+            assert_eq!(closed_by == ClosedBy::Person, persons, "{answer}: {why}");
+        }
+
+        // On no session: kept as the boss's reading, or as their answer.
+        let id = opened(None, "Which region?").await;
+        person_says(&overseer, "Frankfurt for this one, thanks");
+        close(id, "Frankfurt").await;
+        let (by, why) = kept(id).await;
+        assert_eq!(by, ClosedBy::Boss, "{why}");
+        assert!(!workforce_desk::open_item::settled_why(&why), "{why}");
+        let id = opened(None, "Which region after that?").await;
+        person_says(&overseer, "Frankfurt for that one too");
+        close(id, "Frankfurt for that one too").await;
+        let (by, why) = kept(id).await;
+        assert_eq!(by, ClosedBy::Person, "{why}");
+
+        // Their own answer from the card.
+        let s = new_session(&d, dir.path(), "cutover").await;
+        let id = opened(Some(s.id), "Which window?").await;
+        crew.answer_item(id, "Tonight").await.unwrap();
+        let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+        let sent = thread.iter().find(|m| m.text.contains("Tonight")).unwrap();
+        assert_eq!((sent.from.kind, sent.words), (PartyKind::You, None));
+    })
+    .await;
+}
+
+/// A boss's own answer that can't go to the session leaves the item open: to
+/// a question put to the person directly, which only they answer, and from a
+/// boss that may not message sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bosss_own_answer_that_may_not_go_leaves_the_question_open() {
+    use super::holds::call;
+    use workforce_desk::line::{Send, Target as LineTarget};
+    let no_nudge = ACT.replace("nudge = true", "nudge = false");
+    for (config, to_person) in [(ACT, true), (no_nudge.as_str(), false)] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", config, &[]).await;
+            let s = new_session(&d, dir.path(), "cutover").await;
+            let boss = overseer.agent_id.as_str();
+            let mut new = NewItem::ask(boss, OpenKind::Ask, Some(s.id), "Which window?");
+            new.dedupe_key = super::super::waiting::stall_key(s.id);
+            if to_person {
+                let ask = Send::Ask {
+                    to: LineTarget::Person,
+                    text: "Which window?".into(),
+                    wait: Duration::ZERO,
+                    chose: None,
+                    parts: Default::default(),
+                };
+                let from = workforce_desk::LineSender::Session(s.id);
+                let asked = d.line_send(from, ask).await.unwrap();
+                new.line_message = Some(asked.id);
+                new.dedupe_key = format!("asked:{}", asked.id);
+            }
+            let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
+                panic!("a new item");
+            };
+            let own = "I'd take the late window";
+            let input = json!({ "item_id": open.id.to_string(), "answer": own });
+            let refused = call(&crew, "crew.close_item", input).await;
+            assert!(!refused.success);
+            let why = refused.error.unwrap();
+            assert!(
+                why.contains("Nor was it sent as yours") && why.contains("The item is still open"),
+                "{why}"
+            );
+            let item = d.store().open_item(open.id).await.unwrap().unwrap();
+            assert_eq!(item.state, OpenState::Open);
+            let thread = d.line_thread(s.id, None, Some(50)).await.unwrap();
+            assert!(!thread.iter().any(|m| m.text.contains(own)), "{thread:?}");
+        })
+        .await;
+    }
+}
+
+/// A short "yes" answers what the boss said last where it was written: the
+/// DM, or that one thread of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_yes_in_a_thread_goes_by_what_the_boss_said_last_in_that_thread() {
+    use super::goals::says_in_thread;
+    use super::holds::call;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let boss = overseer.agent_id.as_str();
+        let thread = || workforce_core::desk::dm_thread_channel(&uuid::Uuid::new_v4().to_string());
+        let dm = || DESK_CHANNEL.to_string();
+        // Where the boss speaks once more after their "yes".
+        for (n, (wrote_in, then_in, theirs)) in [
+            (thread(), Some(dm()), true),
+            (thread(), Some(thread()), true),
+            (dm(), Some(thread()), true),
+            (thread(), None, false),
+            (dm(), None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let new = NewItem::ask(boss, OpenKind::Ask, None, &format!("Upgrade tier {n}?"));
+            let Opened::New(open) = d.store().item_open(&new).await.unwrap() else {
+                panic!("a new item");
+            };
+            says_in_thread(&overseer, &wrote_in, "Shall I upgrade it?", false);
+            says_in_thread(&overseer, &wrote_in, "yes", true);
+            let then_in = then_in.unwrap_or_else(|| wrote_in.clone());
+            says_in_thread(&overseer, &then_in, "The nightly build is green.", false);
+            let input = json!({ "item_id": open.id.to_string(), "answer": "yes" });
+            let closed = call(&crew, "crew.close_item", input).await;
+            assert!(closed.success, "{:?}", closed.error);
+            let item = d.store().open_item(open.id).await.unwrap().unwrap();
+            let by = match theirs {
+                true => ClosedBy::Person,
+                false => ClosedBy::Boss,
+            };
+            assert_eq!(item.closed_by, Some(by), "case {n}");
+        }
+    })
+    .await;
+}
+
 /// An answer the hub stopped before sending, after closing its waiting
 /// item as answered, is open again at start; one that went stays closed.
 #[tokio::test(flavor = "multi_thread")]

@@ -970,6 +970,9 @@ impl CrewHub {
     /// person's own message in the session, the crew's tick reads it as
     /// them settling it there and closes the item with that, in its own
     /// words and a line of its own. If the answer doesn't go, it reopens.
+    ///
+    /// Only for the person's own words: what a boss composes goes as its own
+    /// message ([`Self::close_item_tool`]).
     pub(super) async fn answer_wait(&self, i: &OpenItem, answer: &str) -> Result<(), String> {
         let store = self.desk.store();
         let why = format!("You answered: {answer}");

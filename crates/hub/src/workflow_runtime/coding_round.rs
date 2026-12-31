@@ -106,6 +106,13 @@ pub(super) fn clear_note(instance: &mut WorkflowInstance) -> bool {
         .is_some_and(|vars| vars.remove(NOTE_KEY).is_some())
 }
 
+/// Whether `step` has a round noted that reached a job: picking the step up
+/// goes on with that round's job. One noted but not yet at a job is still to
+/// run.
+pub(super) fn collects(instance: &WorkflowInstance, step: &str) -> bool {
+    note_of(instance).is_some_and(|note| note.step == step && note.checkpoint.is_some())
+}
+
 /// The job a noted round last reached, or would start with, for ending it.
 pub(super) fn noted_job(instance: &WorkflowInstance) -> Option<JobId> {
     let note = note_of(instance)?;
@@ -262,6 +269,15 @@ mod tests {
         assert_eq!(note.step, "build");
         assert_ne!(note.key.round, left.key.round);
         assert_eq!(step_round(&instance, "build", false), StepRound::Unkeyed);
+    }
+
+    #[test]
+    fn only_the_steps_own_round_that_reached_a_job_is_collected() {
+        assert!(!collects(&instance(), "build"));
+        assert!(!collects(&noted("build", None).0, "build"), "yet to run");
+        let (reached, _) = noted("build", Some("x.0.0"));
+        assert!(collects(&reached, "build"));
+        assert!(!collects(&reached, "plan"), "another step's");
     }
 
     #[test]

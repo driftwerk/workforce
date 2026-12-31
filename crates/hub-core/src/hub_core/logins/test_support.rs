@@ -166,6 +166,8 @@ impl super::install_pool::InstallPool for DeskAccounts {
                 id: id.clone(),
                 full_until: None,
                 cleared_at: None,
+                held: Vec::new(),
+                extra_usage: Default::default(),
             })
             .collect()
     }
@@ -178,5 +180,12 @@ impl super::install_pool::InstallPool for DeskAccounts {
         self.person == Some(person)
     }
 
-    fn cooling(&self, _: &str, _: chrono::DateTime<Utc>, _: chrono::DateTime<Utc>) {}
+    fn cooling(
+        &self,
+        _: &str,
+        _: chrono::DateTime<Utc>,
+        _: chrono::DateTime<Utc>,
+        _: super::cooldown::CoolsTo,
+    ) {
+    }
 }

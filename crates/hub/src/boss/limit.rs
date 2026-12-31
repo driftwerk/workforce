@@ -27,7 +27,7 @@ use super::store::{
 use super::BossKey;
 use crate::cost_governor::{Admission, CostGovernor, OnPlan};
 use crate::desk_crew::at_time;
-use crate::hub_core::logins::resolve::Login;
+use crate::hub_core::logins::resolve::{FreesUp, Login};
 use crate::hub_core::plan_guard::{plan_words, points, Held};
 
 pub mod desk;
@@ -62,7 +62,7 @@ pub struct Reading {
     /// Its plan past the person's limit, whatever the setting.
     pub held: Option<Held>,
     /// Every route it could run on is spent until then.
-    pub spent_until: Option<DateTime<Utc>>,
+    pub spent: Option<FreesUp>,
     /// The sessions it runs that are starting or working.
     pub running: usize,
     /// The person's budget of it past its warning, the tightest.
@@ -70,14 +70,14 @@ pub struct Reading {
 }
 
 /// Where `c`'s boss, called `name`, stands on `governor` for its next turn
-/// on `login` (`None`: not on a plan), every route spent until
-/// `spent_until`, with `running` sessions starting or working.
+/// on `login` (`None`: not on a plan), every route spent as `spent` says,
+/// with `running` sessions starting or working.
 pub fn reading_of(
     governor: &CostGovernor,
     c: &Conversation,
     name: &str,
     login: Option<&Login>,
-    spent_until: Option<DateTime<Utc>>,
+    spent: Option<FreesUp>,
     running: usize,
 ) -> Reading {
     let (agent, person) = (c.key.agent.as_str(), c.key.person.as_str());
@@ -92,7 +92,7 @@ pub fn reading_of(
         work,
         admitted,
         held: login.and_then(|l| governor.plan_holds(l, Utc::now())),
-        spent_until,
+        spent,
         running,
         budget: governor.budget_warning(agent),
     }
@@ -136,12 +136,18 @@ struct Hold {
     card: bool,
 }
 
+/// The end of a spent plan, where one was said: a pause has no other, and
+/// lifts by itself either way.
+fn said_end(spent: FreesUp) -> Option<DateTime<Utc>> {
+    spent.told.then_some(spent.until)
+}
+
 /// The pause `r` calls for, if any: a spent plan first, then a runaway, a
 /// spent budget, and the person's limit where the setting holds it there.
 fn hold(r: &Reading) -> Option<Hold> {
     let pause = |why, until, card| Some(Hold { why, until, card });
-    if let Some(until) = r.spent_until {
-        return pause(PauseWhy::Plan, Some(until), false);
+    if let Some(spent) = r.spent {
+        return pause(PauseWhy::Plan, said_end(spent), false);
     }
     match &r.admitted {
         Admission::Proceed | Admission::Warn(_) => None,
@@ -160,7 +166,7 @@ fn hold(r: &Reading) -> Option<Hold> {
 /// stops it (the rate it reads from the shared store is back down).
 fn lifts(pause: &Pause, r: &Reading, hold: chrono::Duration, now: DateTime<Utc>) -> bool {
     match pause.why {
-        PauseWhy::Plan => r.spent_until.is_none(),
+        PauseWhy::Plan => r.spent.is_none(),
         PauseWhy::Limit => !matches!(r.admitted, Admission::Waits(_)),
         PauseWhy::Budget => !matches!(r.admitted, Admission::Deny(_) | Admission::Held(_)),
         PauseWhy::Runaway => {
@@ -244,13 +250,15 @@ fn paused_words(hold: &Hold, r: &Reading, watches: usize, now: DateTime<Utc>, tz
     };
     match (hold.why, &r.held) {
         (PauseWhy::Plan, held) => format!(
-            "I've hit {} limit, and no other login of yours could take my turns. Paused until {}, or sooner: I'm back by myself as soon as any login or provider can serve me (another account with room, a new sign-in, or a switch of provider). {unsteered} I'll act on it when I'm back.",
+            "I've hit {} limit, and no other login of yours could take my turns. {} I'm back by myself as soon as any login or provider can serve me (another account with room, a new sign-in, or a switch of provider). {unsteered} I'll act on it when I'm back.",
             held.as_ref().map_or_else(
                 || "your plan's".to_string(),
                 |h| format!("your {} plan's", plan_words(h.standing.plan))
             ),
-            hold.until
-                .map_or_else(|| "it resets".into(), |u| at_time(u, now, tz))
+            hold.until.map_or_else(
+                || "Paused for now:".to_string(),
+                |u| format!("Paused until {}, or sooner:", at_time(u, now, tz))
+            )
         ),
         (PauseWhy::Runaway, _) => format!(
             "I've stopped myself: {why} {unsteered} Say \"go on\" when you want me back."
@@ -817,7 +825,10 @@ impl Limits {
         }
         let (now, tz) = (Utc::now(), self.hub.timezone());
         Ok(Some(match pause.why {
-            PauseWhy::Plan => spent_words(r.and_then(|r| r.spent_until).or(pause.until), now, tz),
+            PauseWhy::Plan => {
+                let until = r.and_then(|r| r.spent).map_or(pause.until, said_end);
+                spent_words(until, now, tz)
+            }
             _ => format!("It stays paused: {}.", still_words(pause, now, tz)),
         }))
     }

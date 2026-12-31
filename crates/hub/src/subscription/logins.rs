@@ -8,7 +8,7 @@ use workforce_agent::runner::{CURRENT_SESSION_ID, CURRENT_SESSION_KEY};
 use workforce_common::settings::OwnerType;
 use workforce_common::subscription::{AgentOwner, CredentialTier, Payer, SubscriptionKind};
 
-use super::cooldown::CooldownStore;
+use super::cooldown::{Asks, CooldownStore};
 use super::resolve::{holding, resolve, Login, NoLogin, Vaults};
 use crate::def_write_auth::TeamStoreHandle;
 use crate::resolved_config::ConfigCell;
@@ -176,9 +176,10 @@ impl AgentLogins {
     /// The login that pays for a `kind` call made now: the caller's own
     /// first, then the agent's shared one, as the agent's `[llm.logins]`
     /// allows, skipping logins at their usage limit or refused for good.
-    pub fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
+    /// It asks for `asks`: one held for that model is skipped too.
+    pub fn resolve_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin> {
         let payer = crate::user_config::current_payer();
-        let login = self.resolve_for(kind, &payer)?;
+        let login = self.resolve_for(kind, asks, &payer)?;
         if payer == Payer::Unset && is_unowned_by_design() {
             tracing::debug!(
                 agent = %self.agent_id,
@@ -199,16 +200,22 @@ impl AgentLogins {
         Ok(login)
     }
 
-    /// The login [`Self::resolve`] would serve a `kind` call made now with,
-    /// asked before one is made: it serves nothing, so it says nothing of
-    /// an identity gap.
-    pub fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
-        self.resolve_for(kind, &crate::user_config::current_payer())
+    /// The login [`Self::resolve_on`] would serve a `kind` call made now
+    /// with, asked before one is made: it serves nothing, so it says nothing
+    /// of an identity gap.
+    pub fn probe_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin> {
+        self.resolve_for(kind, asks, &crate::user_config::current_payer())
     }
 
-    fn resolve_for(&self, kind: SubscriptionKind, payer: &Payer) -> Result<Login, NoLogin> {
+    fn resolve_for(
+        &self,
+        kind: SubscriptionKind,
+        asks: Asks,
+        payer: &Payer,
+    ) -> Result<Login, NoLogin> {
         resolve(
             kind,
+            asks,
             &self.vaults(),
             payer,
             &self.owner(),
@@ -307,12 +314,12 @@ impl crate::hosts::LoginHost for AgentLogins {
         AgentLogins::agent_id(self)
     }
 
-    fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
-        AgentLogins::resolve(self, kind)
+    fn resolve_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin> {
+        AgentLogins::resolve_on(self, kind, asks)
     }
 
-    fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
-        AgentLogins::probe(self, kind)
+    fn probe_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin> {
+        AgentLogins::probe_on(self, kind, asks)
     }
 
     fn holding(&self, kind: SubscriptionKind, accepts: &dyn Fn(&Login) -> bool) -> Option<Login> {
@@ -417,7 +424,7 @@ mod tests {
     async fn own_login(logins: &AgentLogins, person: &str) -> Result<Login, NoLogin> {
         personal_logins_only(
             workforce_agent::runner::CURRENT_USER_ID.scope(person.to_string(), async {
-                logins.probe(SubscriptionKind::Claude)
+                logins.probe_on(SubscriptionKind::Claude, Asks::Unsaid)
             }),
         )
         .await

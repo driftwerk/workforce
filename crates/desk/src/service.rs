@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
+use workforce_common::model_limit::{self, ModelHold};
 
 use crate::adopt::{self, External, HubInternal};
 use crate::asking::{self, Asked, Call, Denied, Reading};
@@ -39,6 +40,7 @@ use crate::rooms::{
     Posted, Room, RoomMessage, RoomPatch, SearchFilters, SearchHit, Span, DESK, MAX_HOPS,
     THREAD_GONE, TURN_BUDGET, YOU,
 };
+use crate::runs_on::RunsOn;
 use crate::store::DeskStore;
 use crate::transcript;
 use crate::usage::{LocalPlan, PlanSink};
@@ -134,6 +136,7 @@ mod memory_line;
 #[cfg(test)]
 mod memory_line_tests;
 mod memory_recall;
+mod model_moves;
 #[cfg(test)]
 mod model_tests;
 mod modes;
@@ -306,6 +309,11 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// A move to a login that may be at its plan's limit, where it could use
+    /// extra usage: answered as a 409 with its own `code`, so a client warns
+    /// the person and asks again with their yes ([`MayCost::PersonSaidYes`]).
+    #[error("{0}")]
+    AtLimit(String),
     /// `session`, started for a ticket, runs, though what was asked with it
     /// wasn't all done.
     #[error("{why}")]
@@ -316,6 +324,19 @@ pub enum DeskError {
     TooLong { most: u32, why: String },
     #[error(transparent)]
     Internal(#[from] eyre::Report),
+}
+
+/// Whether what is asked for may use extra usage, which is charged. Only a
+/// move by hand makes it so: what Desk, an agent or a boss asks for never
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MayCost {
+    No,
+    /// A move by hand from an app that can't show the warning: checked with
+    /// a call, as it was before the warning, whatever the login's limit.
+    OlderApp,
+    /// The person's own yes, given once warned.
+    PersonSaidYes,
 }
 
 type Answer = oneshot::Sender<Value>;
@@ -991,14 +1012,36 @@ struct State {
     /// Sessions signed in again inside (`/login`): on the CLI's own
     /// sign-in until they start afresh.
     relogged: HashSet<Uuid>,
+    /// Those of them whose reports since that `/login` aren't taken back from
+    /// their account yet: never kept as signed in again, so that a hub that
+    /// stops meanwhile looks for it anew at its next start.
+    relogged_unsettled: HashSet<Uuid>,
+    /// Which sign-in each session on the CLI's own runs on, by its identity
+    /// key ([`Live::own_key`]), for the hub's next start to take it back
+    /// with.
+    own_keys: HashMap<Uuid, String>,
     /// The CLI sign-ins the person said are none of their accounts.
     own_none: HashSet<String>,
     /// Whether the CLI's own sign-in was read yet: until it is, its
     /// readings wait, never filed as nobody's.
     own_read: bool,
+    /// Whether the last read of it said who it is, or that it is signed out:
+    /// until one does, a hold on any Claude login may be on this one.
+    own_known: bool,
+    /// The last `/login` heard of while it wasn't known: what the sign-in the
+    /// next read names was held for before then is over.
+    own_login_at: Option<DateTime<Utc>>,
+    /// When a sign-in there was last heard of: a read begun before it doesn't
+    /// say who it is now.
+    own_login_heard: Option<std::time::Instant>,
+    /// Whether no read has ended since one was heard of: its readings wait.
+    own_login_unread: bool,
     own_waiting: Vec<(Value, Option<Uuid>, DateTime<Utc>)>,
     /// The last `/login` each session's transcript showed.
     logins_seen: HashMap<Uuid, String>,
+    /// When a `/login` in each session was last handled, kept for the hub's
+    /// next start: its transcript tells of the same one again.
+    logins_at: HashMap<Uuid, DateTime<Utc>>,
     /// Who wrote each credential's standing as it is now: its last reading,
     /// its last stop on the limit. Only what a session wrote itself is taken
     /// back when it turns out to have run on another sign-in.
@@ -1013,6 +1056,9 @@ struct State {
     /// and when: a refusal later read as not the plan's undoes only that,
     /// never another session's stop on the same account.
     limit_marks: HashMap<Uuid, LimitMark>,
+    /// The model each session last ran on, as its transcript said when it
+    /// was last read.
+    last_models: HashMap<Uuid, transcript::LastModel>,
     /// Sessions whose rate limit's transcript line is still to be read.
     verdict_pending: HashSet<Uuid>,
     /// Account needs the person put off.
@@ -1034,9 +1080,33 @@ struct State {
     /// it runs on the new one, why it moved: with the login it moves to, so
     /// a later move elsewhere is never told it.
     switch_notes: HashMap<Uuid, (Option<Uuid>, String)>,
-    /// Logins (`None`: the CLI's own sign-in) whose probe didn't answer, when
-    /// and their names: left out of moves for a while.
+    /// Logins (`None`: the CLI's own sign-in) whose probe before a move
+    /// failed, when and their names: left out of moves for a while. One whose
+    /// call taught nothing is in `told_nothing` instead.
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
+    /// Sessions the person moved to a login at its limit, or left on one,
+    /// warned that it may use extra usage. Never kept across a restart.
+    kept_at_limit: HashMap<Uuid, Yes>,
+    /// Waiting switches the person asked for by hand from an app that can't
+    /// warn them, to a login at its limit where a check served: to which.
+    older_moves: HashMap<Uuid, Option<Uuid>>,
+    /// When each login was last asked whether its extra usage is off, for a
+    /// move there ([`model_moves`]).
+    extra_asked: HashMap<Option<Uuid>, DateTime<Utc>>,
+    /// Sessions of a removed account whose person was told that they wait
+    /// for a login with room.
+    waiting_told: HashSet<Uuid>,
+    /// Held over each call Desk makes to check or read a login, one at a time
+    /// for each plan, with what the last found ([`Desk::read_claude`]).
+    probing: HashMap<Option<Uuid>, Arc<tokio::sync::Mutex<Option<failover::Probed>>>>,
+    /// The last call to check or read each login that may have been charged
+    /// and taught nothing of its plan: it didn't answer (in time), or said
+    /// none of the plan's windows. A move's check since that failed any other
+    /// way too.
+    told_nothing: HashMap<identities::Raw, failover::Untaught>,
+    /// When each session's last turn began, as far as Desk heard since it
+    /// started.
+    turns_began: HashMap<Uuid, DateTime<Utc>>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
     /// When the app last said its window is in front of the person
@@ -1048,6 +1118,15 @@ struct State {
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
     no_room_told: Option<String>,
+    /// What they were told of sessions left on a login held for their model
+    /// (kept).
+    held_told: model_moves::HeldTold,
+    /// The sessions whose line words a hold on their login's model kept when
+    /// last looked at.
+    held_waits: HashSet<Uuid>,
+    /// What each open session's view last told of its login's hold for its
+    /// model, as it changed or by [`Desk::tell_model_held`].
+    held_shown: HashMap<Uuid, crate::model::ModelHeld>,
     /// Each turned-away account's refusal the person was told of: its
     /// reason and when it was found, kept so a restart (which forgets what
     /// the hub's calls were told) doesn't tell it again as news.
@@ -1095,7 +1174,26 @@ pub(super) struct LimitMark {
     side: identities::Raw,
     at: DateTime<Utc>,
     before: (Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<u32>),
+    /// The hold it made when it stopped one model alone, and the one that
+    /// model had before: then the side's last stop is as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<(ModelHold, Option<ModelHold>)>,
 }
+
+/// The person's yes to what a session may cost.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Yes {
+    /// What it was given for: an account, or the CLI's own sign-in as who it
+    /// was then. `None`: the CLI's own, while that wasn't known.
+    of: Option<identities::Raw>,
+    /// Until when Desk doesn't move the session off.
+    until: DateTime<Utc>,
+}
+
+/// How long a model stopped with no reset said is held before a call of
+/// the hub's own may try it again. No session is put on it any sooner for
+/// that ([`ModelHold::bars_until`]).
+const MODEL_TRIED_AGAIN: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// How often a busy session's tool is recorded as `working`.
 const WORKING_EVERY: Duration = Duration::from_secs(60);
@@ -1197,6 +1295,13 @@ pub(super) enum Since {
 
 /// How often the engines' versions and sign-ins are read again.
 const ENGINES_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often Claude Code's sign-in is read again while a login is held for
+/// one model and it isn't known who this computer is signed in as. It only
+/// asks the CLI for its status: no call to a model, so nothing is charged.
+const UNREAD_EVERY: Duration = Duration::from_secs(60);
+/// How lately Claude Code's sign-in was read for a turn to go by it, while a
+/// login is held for one model: several that ask at once share one read.
+const JUST_READ: Duration = Duration::from_secs(5);
 /// How long a CLI may take to say its version or who it is signed in as.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(20);
 /// How long a stopped session's process has after each signal before the
@@ -1444,6 +1549,8 @@ struct Inner {
     reader: Mutex<Option<Weak<dyn crew::Crew>>>,
     /// How long it may take ([`READ_LATER`]; shorter in tests).
     read_wait: Mutex<Duration>,
+    /// The longest a call to check or read a login may take.
+    probe_wait: Mutex<Duration>,
     /// Held while the accounts' needs are acted on.
     accounts_moving: tokio::sync::Mutex<()>,
     /// Desk's own moves off logins that can't serve, one run at a time,
@@ -1457,6 +1564,9 @@ struct Inner {
     usage_kick: tokio::sync::Notify,
     /// The accounts' standing as last written ([`accounts::STANDING`]).
     standing_kept: Mutex<Option<accounts::KeptStanding>>,
+    /// Held over each write of it, and of [`identities::OWN_KEYS`], so an
+    /// older one never lands last.
+    standing_writes: tokio::sync::Mutex<()>,
     /// The budgets and every subject's breaker.
     breakers: Mutex<breaker::BreakerRun>,
     /// Reads the local agents' spend for budgets: the hub's telemetry.
@@ -2156,12 +2266,18 @@ impl Desk {
             serde_json::from_value(kept(identities::OWN_NONE).await).unwrap_or_default();
         let relogged: HashSet<Uuid> =
             serde_json::from_value(kept(identities::RELOGGED).await).unwrap_or_default();
+        let own_keys: HashMap<Uuid, String> =
+            serde_json::from_value(kept(identities::OWN_KEYS).await).unwrap_or_default();
+        let logins_at: HashMap<Uuid, DateTime<Utc>> =
+            serde_json::from_value(kept(identities::LOGINS_AT).await).unwrap_or_default();
         let put_off: HashSet<String> =
             serde_json::from_value(kept(accounts::PUT_OFF).await).unwrap_or_default();
         let refused_told: HashMap<Uuid, accounts::Told> =
             serde_json::from_value(kept(accounts::REFUSED_TOLD).await).unwrap_or_default();
         let no_room_told: Option<String> =
             serde_json::from_value(kept(failover::NO_ROOM_TOLD).await).unwrap_or_default();
+        let held_told: model_moves::HeldTold =
+            serde_json::from_value(kept(model_moves::HELD_TOLD).await).unwrap_or_default();
         let profiles: HashMap<String, crate::engine::ClaudeProfile> =
             serde_json::from_value(kept(identities::PROFILES).await).unwrap_or_default();
         let prints: HashMap<identities::Raw, crate::identity::Prints> =
@@ -2293,6 +2409,8 @@ impl Desk {
                 links: account_links,
                 own_none,
                 relogged,
+                own_keys,
+                logins_at,
                 prints,
                 standing,
                 own_standing,
@@ -2303,6 +2421,7 @@ impl Desk {
                 put_off,
                 refused_told,
                 no_room_told,
+                held_told,
                 profiles,
                 ..State::default()
             }),
@@ -2329,12 +2448,14 @@ impl Desk {
             handoff: Default::default(),
             reader: Mutex::new(None),
             read_wait: Mutex::new(READ_LATER),
+            probe_wait: Mutex::new(failover::PROBE_WAIT),
             accounts_moving: tokio::sync::Mutex::new(()),
             failing_over: tokio::sync::Mutex::new(()),
             fail_over_again: std::sync::atomic::AtomicBool::new(false),
             usage_reads: tokio::sync::Mutex::new(()),
             usage_kick: tokio::sync::Notify::new(),
             standing_kept: Mutex::new(Some(kept_standing.clone())),
+            standing_writes: tokio::sync::Mutex::new(()),
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
@@ -2436,6 +2557,10 @@ impl Desk {
         });
         if let Some(every) = desk.0.opts.adopt_every {
             tokio::spawn(desk.clone().adopt_loop(every));
+        }
+        {
+            let desk = desk.clone();
+            tokio::spawn(async move { desk.read_last_models().await });
         }
         if restores_by_itself(desk.0.opts.restore, restarted) {
             let ids = desk
@@ -2719,6 +2844,8 @@ impl Desk {
             if scan.is_some() {
                 st.scan_pending.insert(id);
             }
+            // The sign-in it was started on, whoever the CLI is by now.
+            let own_key = st.own_keys.get(&id).cloned();
             let pty = Arc::new(pty);
             let exited = Arc::downgrade(&pty);
             if record.engine == Engine::Claude {
@@ -2764,7 +2891,7 @@ impl Desk {
                     plan_approved: None,
                     flights: HashMap::new(),
                     behind: Vec::new(),
-                    own_key: None,
+                    own_key,
                     started_at,
                     breaker: Default::default(),
                     after_dialog: None,
@@ -2874,6 +3001,7 @@ impl Desk {
         view.untrusted = live
             .filter(|l| l.untrusted && r.state == SessionState::Starting)
             .map(|_| dialogs::untrusted_words(&r.cwd));
+        view.model_held = Self::model_held(state, r.id, Utc::now());
         view
     }
 
@@ -2896,10 +3024,18 @@ impl Desk {
         st.records.insert(r.id, r.clone());
         // Closed: whatever it was signed in to inside is over.
         if r.state == SessionState::Closed && st.relogged.remove(&r.id) {
-            let ids: Vec<Uuid> = st.relogged.iter().copied().collect();
-            self.keep_state(identities::RELOGGED, serde_json::json!(ids));
+            st.relogged_unsettled.remove(&r.id);
+            self.keep_state(identities::RELOGGED, Self::relogged_kept(st));
+        }
+        if r.state == SessionState::Closed && st.own_keys.remove(&r.id).is_some() {
+            self.keep_own_keys();
         }
         let view = Self::view_of(st, &r);
+        // Told below: [`Self::tell_model_held`] goes by what was last said.
+        match view.model_held.clone() {
+            Some(held) if r.state != SessionState::Closed => st.held_shown.insert(r.id, held),
+            _ => st.held_shown.remove(&r.id),
+        };
         if before.as_ref().is_none_or(|b| b.state != view.state) {
             st.state_since.insert(r.id, view.updated_at);
         }
@@ -2953,7 +3089,7 @@ impl Desk {
         if hit_limit {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
-            let raw = Self::raw_running(st, id);
+            let raw = Self::raw_stopped(st, id);
             Self::mark_hit(
                 st,
                 id,
@@ -3165,13 +3301,23 @@ impl Desk {
     }
 
     /// Reads every engine's version and sign-in now and every
-    /// [`ENGINES_EVERY`], until the desk stops.
+    /// [`ENGINES_EVERY`], until the desk stops; Claude Code's sooner while
+    /// sessions wait on it ([`UNREAD_EVERY`]).
     async fn read_engines(self) {
         let mut tick = tokio::time::interval(ENGINES_EVERY);
+        let first = tokio::time::Instant::now() + UNREAD_EVERY;
+        let mut soon = tokio::time::interval_at(first, UNREAD_EVERY);
+        soon.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.0.cancel.cancelled() => return,
                 _ = tick.tick() => {}
+                _ = soon.tick() => {
+                    if self.holds_wait_on_sign_in() {
+                        self.read_engine_now(Engine::Claude).await;
+                    }
+                    continue;
+                }
             }
             let asked = std::time::Instant::now();
             let reads = Engine::ALL
@@ -3188,6 +3334,48 @@ impl Desk {
         self.read_engine_since(engine, std::time::Instant::now(), Since::Began)
             .await;
         self.spend_signed_in();
+    }
+
+    /// Whether this computer's own sign-in is read again before words of
+    /// `by`'s start a turn of `engine` on login `side`: another may have been
+    /// made in a terminal since. Only where that can matter: they aren't the
+    /// person's own, the turn is on that sign-in, and a login is held for a
+    /// model, or a yes to that sign-in is kept.
+    pub(super) fn own_read_due(&self, by: Option<&By>, engine: Engine, side: Option<Uuid>) -> bool {
+        if Giver::of(by) == Giver::Person || engine != Engine::Claude || side.is_some() {
+            return false;
+        }
+        let st = self.0.state.lock();
+        let own = |yes: &Yes| !matches!(yes.of, Some(identities::Raw::Account(_)));
+        Self::any_held(&st, Utc::now()) || st.kept_at_limit.values().any(own)
+    }
+
+    /// Reads it where that is due ([`Self::own_read_due`]), unless a read has
+    /// just ended, whatever that said. It asks the CLI for its version and
+    /// its status: no call to a model.
+    pub(super) async fn own_read_first(&self, by: Option<&By>, engine: Engine, side: Option<Uuid>) {
+        if !self.own_read_due(by, engine, side) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = now.checked_sub(JUST_READ).unwrap_or(now);
+        self.read_engine_since(Engine::Claude, since, Since::Ended)
+            .await;
+        self.spend_signed_in();
+    }
+
+    /// What a turn in session `id`, as it runs, is on.
+    pub(super) fn turn_on(&self, id: Uuid) -> Option<(Engine, Option<Uuid>)> {
+        let st = self.0.state.lock();
+        let r = st.records.get(&id)?;
+        Some((r.engine, Self::running_on(&st, id)))
+    }
+
+    /// [`Self::own_read_first`], for words typed into session `id`.
+    pub(super) async fn own_read_first_in(&self, id: Uuid, by: Option<&By>) {
+        if let Some((engine, side)) = self.turn_on(id) {
+            self.own_read_first(by, engine, side).await;
+        }
     }
 
     /// Reads `engine` and keeps what it said, unless a read since `asked`
@@ -3219,15 +3407,25 @@ impl Desk {
             return;
         }
         let began = std::time::Instant::now();
+        let began_at = Utc::now();
         let read = self.read_engine(engine, &program).await;
+        let was_out = self.engine_read(engine) == Some(engine::SignIn::Out);
+        let back_in = was_out && matches!(read.sign_in, engine::SignIn::In { .. });
         if engine == Engine::Claude {
             let own = match &read.sign_in {
                 engine::SignIn::Unknown => None,
                 said => Some(said.claude_identity()),
             };
-            self.own_identity_read(own);
+            if !self.own_identity_read_since(own, began) {
+                // From before a sign-in: whoever heard of it reads again.
+                return;
+            }
         }
         self.0.engines.lock().insert(engine, read);
+        if engine == Engine::Claude && back_in {
+            // What was refused as it was read may be this one's.
+            self.own_signed_in_again(began_at);
+        }
         *last = Some(EngineRead {
             began,
             ended: std::time::Instant::now(),
@@ -3358,8 +3556,10 @@ impl Desk {
                 Some(id) => Self::raw_running(&st, id),
                 None => Self::raw_of(&st, None),
             };
-            // The CLI's own sign-in, not read yet: held until it is.
-            if matches!(raw, identities::Raw::Own(_)) && !st.own_read {
+            // The CLI's own sign-in, not read yet, or not since a `/login`:
+            // held until it is.
+            let unread = !st.own_read || st.own_login_unread;
+            if matches!(raw, identities::Raw::Own(_)) && unread {
                 if st.own_waiting.len() >= OWN_WAITING_MAX {
                     st.own_waiting.remove(0);
                 }
@@ -4118,12 +4318,26 @@ impl Desk {
         new: NewSession,
         deps: bool,
     ) -> Result<SessionView, DeskError> {
-        self.start_session(new, None, None, Some(By::you()), true, deps)
+        self.create_asked(new, deps, false).await
+    }
+
+    /// [`Self::create_chosen`]; `may_cost`: the person was warned that it may
+    /// be charged, and said yes. Without it a start on a held login is
+    /// refused with that warning.
+    pub async fn create_asked(
+        &self,
+        new: NewSession,
+        deps: bool,
+        may_cost: bool,
+    ) -> Result<SessionView, DeskError> {
+        let by = By::you().agreeing(may_cost);
+        self.start_session(new, None, None, Some(by), true, deps)
             .await
     }
 
     /// [`Self::create_chosen`] for a plan's ticket another computer handed
-    /// as the person's, its first prompt carrying in `outside`.
+    /// as the person's, its first prompt carrying in `outside`. Nobody is
+    /// asked here: refused on a held login, and that computer told why.
     pub async fn create_chosen_carrying(
         &self,
         new: NewSession,
@@ -4134,13 +4348,17 @@ impl Desk {
             outside,
             ..By::you().in_desks_words()
         };
+        let on = (new.engine, new.account, new.model.clone());
         self.start_session(new, None, None, Some(by), true, deps)
             .await
+            .map_err(|e| self.held_elsewhere(e, on))
     }
 
     /// Starts a session the person asked for in Desk, as the session `id`:
     /// work handed on from the person's own computer, which kept its brief
-    /// for that id. An id Desk has, or had, is refused.
+    /// for that id. An id Desk has, or had, is refused, and so is one this
+    /// computer's login is held for: nobody is asked here
+    /// ([`Self::only_the_person_starts_on_held`]).
     pub async fn create_handed(&self, new: NewSession, id: Uuid) -> Result<SessionView, DeskError> {
         if id.is_nil() || self.0.store.get(id).await?.is_some() {
             return Err(DeskError::Conflict(format!(
@@ -4148,8 +4366,10 @@ impl Desk {
             )));
         }
         let by = By::you().in_desks_words();
+        let on = (new.engine, new.account, new.model.clone());
         self.start_session(new, Some(id), None, Some(by), true, false)
             .await
+            .map_err(|e| self.held_elsewhere(e, on))
     }
 
     /// Starts a session for `boss`, which runs it from the start: it is in
@@ -4241,6 +4461,9 @@ impl Desk {
         };
         let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
+        // Before its login is chosen, where it names none.
+        self.own_read_first(by.as_ref(), new.engine, new.account.flatten())
+            .await;
         let group = new
             .group
             .as_deref()
@@ -4320,7 +4543,16 @@ impl Desk {
             ));
         }
         let model = session_model(new.engine, new.model.as_deref())?;
-        let account = self.account_for(new.engine, new.account)?;
+        let named_login = new.account.is_some();
+        let runs = RunsOn::starting(model.as_deref());
+        let account = self.account_for(new.engine, new.account, runs)?;
+        // Every start passes here, whoever asks for it.
+        self.only_the_person_starts_on_held(
+            by.as_ref(),
+            new.engine,
+            new.account,
+            model.as_deref(),
+        )?;
         if new.engine == Engine::Claude {
             self.started_on(account);
         }
@@ -4528,6 +4760,9 @@ impl Desk {
             Some(by) => by.event(Kind::Started, Some(me), format!("started {}", view.label())),
             None => Event::new(Kind::Started, me.clone(), Some(me), "started"),
         });
+        if named_login || self.0.opts.account_keys.is_none() {
+            self.started_on_held(&view);
+        }
         if let Some(boss) = boss {
             self.started_note(&view, boss).await;
         }
@@ -4781,12 +5016,14 @@ impl Desk {
             self.breaker_refuses_prompt(id, by.as_ref())?;
         }
         let carrier = by.clone();
-        self.resume_checked(id, prompt, by, carrier.as_ref(), restoring)
+        self.resume_checked(id, prompt, by, carrier.as_ref(), restoring, false)
             .await
     }
 
     /// [`Self::resume`], the breaker already asked; `restoring` when it is
-    /// Desk's restore, which brings back what ran together before.
+    /// Desk's restore, which brings back what ran together before; `decided`
+    /// when its login's hold was asked of the prompt already, before what ran
+    /// was stopped: refused now, it would be left so.
     async fn resume_checked(
         &self,
         id: Uuid,
@@ -4794,15 +5031,30 @@ impl Desk {
         by: Option<By>,
         carrier: Option<&By>,
         restoring: bool,
+        decided: bool,
     ) -> Result<SessionView, DeskError> {
         if self.engine_of(id).is_none() {
             self.load(id).await?;
+        }
+        // The note of what a restart stopped is Desk's own words, whoever
+        // starts it: it is kept, never refused.
+        let note = prompt.is_none() && self.0.state.lock().cut_off.contains_key(&id);
+        if note || (prompt.is_some() && !decided) {
+            let giver = by.as_ref().or(carrier).filter(|_| !note);
+            if let Ok(r) = self.record(id) {
+                self.own_read_first(giver, r.engine, r.account).await;
+            }
         }
         // Its run before ends whole first ([`Self::on_exit`]), and it is
         // read after: what that end said is never saved over.
         let lock = self.run_lock(id);
         let ending = lock.lock().await;
         let r = self.load(id).await?;
+        self.read_last_model(id).await;
+        self.hear_model(id, None).await;
+        if prompt.is_some() && !decided {
+            self.held_model_refuses_start(id, by.as_ref().or(carrier))?;
+        }
         if self.0.state.lock().live.contains_key(&id) {
             return Err(DeskError::Conflict("session is already running".into()));
         }
@@ -4931,7 +5183,11 @@ impl Desk {
         let held = self
             .breaker_refuses_prompt(id, by.as_ref().or(carrier))
             .is_err()
-            || (prompt.is_none() && self.held(&breaker::session_subject(id)).is_some());
+            || (prompt.is_none()
+                && (self.held(&breaker::session_subject(id)).is_some()
+                    // Nor where its turn may be charged, on a login held for
+                    // its model.
+                    || self.held_model_refuses_start(id, None).is_err()));
         // A slash command runs only as the first thing typed: told after it.
         let command = prompt
             .as_deref()
@@ -5048,6 +5304,10 @@ impl Desk {
             });
             return Err(e);
         }
+        // Back on a login held for its model: the person is told, or it moves.
+        if self.held_model_refuses_start(id, None).is_err() {
+            self.fail_over_soon();
+        }
         let view = self.view(id)?;
         let stopped = view.restarted.map(|r| r.stopped);
         // [`Self::restart`] says it, as its restart.
@@ -5125,12 +5385,18 @@ impl Desk {
         prompt: Option<String>,
         by: By,
     ) -> Result<SessionView, DeskError> {
-        self.record(id)?;
+        let r = self.record(id)?;
         self.boss_holds(id, Some(&by))?;
         self.dialog_holds(id, Some(&by))?;
         self.mode_lets(id, Some(&by))?;
         // A session Desk's breaker holds goes on only by the person.
         self.breaker_refuses_prompt(id, Some(&by))?;
+        // Decided here alone, while it still runs.
+        if prompt.is_some() {
+            self.own_read_first(Some(&by), r.engine, r.account).await;
+            self.hear_model(id, None).await;
+            self.held_model_refuses_start(id, Some(&by))?;
+        }
         self.person_resumes(id, Some(&by)).await;
         let running = self.0.state.lock().live.contains_key(&id);
         if running {
@@ -5150,7 +5416,7 @@ impl Desk {
         }
         self.0.state.lock().acted.insert(id);
         let view = self
-            .resume_checked(id, prompt.clone(), None, Some(&by), false)
+            .resume_checked(id, prompt.clone(), None, Some(&by), false, true)
             .await?;
         let text = match &prompt {
             Some(p) => format!("restarted {}{}", view.label(), given::with_prompt(p)),
@@ -5244,6 +5510,8 @@ impl Desk {
             st.records.remove(&id);
             st.forgotten.insert(id);
             st.seen_transcripts.remove(&id);
+            st.last_models.remove(&id);
+            st.held_waits.remove(&id);
             st.state_since.remove(&id);
             st.attention.remove(&id);
             st.working_noted.remove(&id);
@@ -5256,7 +5524,12 @@ impl Desk {
             st.resetting.remove(&id);
             st.deps.remove(&id);
             st.switch_by.remove(&id);
+            let login = st.logins_at.remove(&id).is_some();
+            if st.own_keys.remove(&id).is_some() || login {
+                self.keep_own_keys();
+            }
             st.switch_notes.remove(&id);
+            st.older_moves.remove(&id);
             st.live.remove(&id)
         };
         if let Some(live) = &live {
@@ -5759,6 +6032,8 @@ impl Desk {
             .await
             .map_err(DeskError::Internal)?;
         let typed = crate::line::typed(mark, &by.party, by.hop, text);
+        self.own_read_first_in(id, Some(&by)).await;
+        self.hear_model(id, None).await;
         self.prompt_typed(id, &typed, text, Some(by))
     }
 
@@ -5791,8 +6066,21 @@ impl Desk {
         text: &str,
         by: Option<&By>,
     ) -> Result<SessionView, DeskError> {
+        self.held_model_refuses(id, by)?;
+        self.type_asked(id, text, by)
+    }
+
+    /// [`Self::type_prompt`] for what the person themself asked for, though
+    /// the words are Desk's: whether a login held for its model keeps it out
+    /// is its caller's to check.
+    pub(super) fn type_asked(
+        &self,
+        id: Uuid,
+        text: &str,
+        by: Option<&By>,
+    ) -> Result<SessionView, DeskError> {
         let given = Given::new(text, Giver::of(by));
-        let view = self.type_in(id, text, by)?;
+        let view = self.type_through(id, text, by)?;
         // A marked one is kept with its mark.
         if crate::line::opening_mark(text).is_none() {
             self.gave(id, given);
@@ -5807,6 +6095,16 @@ impl Desk {
 
     /// [`Self::type_prompt`], who gave it kept by its caller.
     pub(super) fn type_in(
+        &self,
+        id: Uuid,
+        text: &str,
+        by: Option<&By>,
+    ) -> Result<SessionView, DeskError> {
+        self.held_model_refuses(id, by)?;
+        self.type_through(id, text, by)
+    }
+
+    fn type_through(
         &self,
         id: Uuid,
         text: &str,
@@ -6012,8 +6310,21 @@ impl Desk {
     /// Allows the tool call auto mode refused, that its turn stopped on, for
     /// the rest of the session, and tells it to carry on. Desk's PreToolUse
     /// hook answers the same call `allow` from then on, which runs it
-    /// without the classifier. The person's alone to do.
-    pub fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+    /// without the classifier. The person's alone to do. Refused, and still
+    /// theirs to allow later, while its login is held for its model.
+    pub async fn allow_asked(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        // Desk's words, on their click.
+        self.own_read_first_in(id, None).await;
+        self.hear_model(id, None).await;
+        let r = self.record(id)?;
+        let offered = r.state == SessionState::Asking
+            && (r.asked.as_ref())
+                .and_then(|a| a.denied.as_ref())
+                .is_some_and(|d| d.allowable);
+        if offered {
+            // Before it is taken, so nothing they may allow is lost.
+            self.held_model_refuses_allow(id)?;
+        }
         let mut denied = None;
         let mut refusal = None;
         self.change(id, |r, l| {
@@ -6043,7 +6354,8 @@ impl Desk {
             Some(input) => format!("{} `{input}`", denied.name()),
             None => denied.name().to_string(),
         };
-        self.prompt(id, &given::allowed(&what), None)?;
+        // The person's click, in Desk's words.
+        self.type_asked(id, &given::allowed(&what), None)?;
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(
@@ -6587,7 +6899,13 @@ impl Desk {
             Some(_) => self.account_token(r.engine, r.account).await?,
             // No sign-in of the CLI's own here: on an account, kept as the
             // session's so its plan readings and switches are that account's.
-            None => match self.instead_of_own(r.engine).await? {
+            None => match self
+                .instead_of_own(r.engine, {
+                    let last = self.0.state.lock().last_models.get(&r.id).copied();
+                    RunsOn::new(model, last.unwrap_or_default())
+                })
+                .await?
+            {
                 Some((account, token)) => {
                     self.change(r.id, |r, _| r.account = Some(account));
                     Some(token)
@@ -8363,7 +8681,11 @@ impl Desk {
             }),
             Hook::Woken => {
                 self.breaker_turn(id, false);
-                self.0.state.lock().turn_failures.remove(&id);
+                {
+                    let mut st = self.0.state.lock();
+                    st.turn_failures.remove(&id);
+                    st.turns_began.insert(id, Utc::now());
+                }
                 self.change(id, |r, l| {
                     r.state = SessionState::Working;
                     if let Some(l) = l {
@@ -8533,8 +8855,12 @@ impl Desk {
     /// A turn started on `p`: the person's own words when `person`.
     fn prompted(&self, id: Uuid, p: String, person: bool) {
         self.line_turn_started(id);
-        // Asked again: how its last turn failed is behind it.
-        self.0.state.lock().turn_failures.remove(&id);
+        {
+            // Asked again: how its last turn failed is behind it.
+            let mut st = self.0.state.lock();
+            st.turn_failures.remove(&id);
+            st.turns_began.insert(id, Utc::now());
+        }
         self.change(id, |r, l| {
             r.state = SessionState::Working;
             // What Desk said of a restart first is not what was asked.
@@ -8668,7 +8994,7 @@ impl Desk {
             let st = self.0.state.lock();
             st.records
                 .contains_key(&id)
-                .then(|| Self::raw_running(&st, id))
+                .then(|| Self::raw_stopped(&st, id))
         };
         let heard = said
             .as_deref()
@@ -8725,14 +9051,14 @@ impl Desk {
                     tokio::task::spawn_blocking(move || {
                         transcript::read_tail(Path::new(&p))
                             .ok()
-                            .map(|t| (t.last_login, t.ok_at))
+                            .map(|t| (t.last_login, t.ok_at, t.model))
                     })
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or_default()
                 };
-                let (login, mut ok_at) = read(p.clone()).await;
+                let (login, mut ok_at, mut model) = read(p.clone()).await;
                 desk.login_in_transcript(id, login).await;
                 // The hook fires before Claude Code writes the reply: its
                 // line is waited for a little, else the last one before it
@@ -8740,13 +9066,15 @@ impl Desk {
                 if ended_well {
                     for wait in [250, 1000, 3000] {
                         tokio::time::sleep(Duration::from_millis(wait)).await;
-                        let (_, later) = read(p.clone()).await;
+                        let (_, later, ran) = read(p.clone()).await;
+                        model = ran;
                         if later > ok_at {
                             ok_at = later;
                             break;
                         }
                     }
                 }
+                desk.model_heard(id, model);
                 if let Some(ok) = ok_at.filter(|_| ended_well) {
                     let raw = {
                         let st = desk.0.state.lock();
@@ -8794,8 +9122,26 @@ impl Desk {
 
     /// What a restart of `id` stopped and couldn't tell it first (a hold of
     /// its breaker, a slash command typed first): told now, between turns,
-    /// once nothing holds it.
+    /// once nothing holds it. It starts a turn: while a login is held for a
+    /// model, who the CLI is signed in as and which model it runs on are read
+    /// again first.
     fn tell_kept_cut_off(&self, id: Uuid) {
+        let kept = self.0.state.lock().cut_off.contains_key(&id);
+        let due = |(engine, side)| self.own_read_due(None, engine, side);
+        let read = self.turn_on(id).is_some_and(due);
+        if !kept || (!read && self.model_to_read(id, None).is_none()) {
+            return self.tell_cut_off_now(id);
+        }
+        let desk = self.clone();
+        tokio::spawn(async move {
+            desk.own_read_first_in(id, None).await;
+            desk.hear_model(id, None).await;
+            desk.tell_cut_off_now(id);
+        });
+    }
+
+    /// [`Self::tell_kept_cut_off`], going by the model last heard.
+    fn tell_cut_off_now(&self, id: Uuid) {
         let cut = {
             let mut st = self.0.state.lock();
             // Between turns, asking no one (nor being read for whether it
@@ -8863,35 +9209,44 @@ impl Desk {
             identities::Waiting::Hit(id, hit.cloned(), now).wait(st);
             return None;
         }
-        // Only the plan's own window fills the account. A model's weekly
-        // window holds that model alone; extra usage or credits spent stops
-        // no plan session.
+        let (raw, held) = &Self::stopped_on(st, id, raw);
+        // It can't go on there, whatever the person said yes to.
+        Self::yes_spent(st, id, held);
+        // The plan's own window fills the account, and extra usage spent says
+        // one is full. A model's weekly window holds that model alone.
         let mut crossed = None;
         match hit.map(|h| h.reach()) {
             Some(crate::limit::Reach::Credit) => {
-                // Extra usage is spent only once the plan's own windows are
-                // too: if the last reading shows one at 100%, the account is
-                // full on it; else (or no reading) it isn't.
-                let full = Self::standing_mut(st, raw).plan_window_full(now);
-                let Some(full) = full else {
-                    tracing::info!(session = %id, window = hit.and_then(|h| h.window.as_deref()), "a session stopped on extra usage; no plan window reads full");
+                // Extra usage is spent only once a window of the plan's own
+                // is too: the one last read at 100%, until it resets; else
+                // one not known, with no reset said. Never until the
+                // credit's own reset (the month's).
+                let standing = match Self::side_of_raw(st, raw) {
+                    Some(side) => Self::standing_of(st, side),
+                    None => Self::standing_mut(st, raw).clone(),
+                };
+                let full = standing.plan_window_full(now);
+                // Not when the plan is known to have room: then it says
+                // nothing of the plan, and holds nothing.
+                if full.is_none() && standing.plan_has_room(st.turns_began.get(&id).copied()) {
+                    tracing::info!(session = %id, "a session stopped on extra usage while its plan has room; the account isn't full");
                     return None;
-                };
-                tracing::info!(session = %id, "a session stopped on extra usage with a plan window full: the account is full");
-                let kind = match full.minutes {
-                    Some(300) => "five_hour",
-                    _ => "seven_day",
-                };
+                }
+                tracing::info!(session = %id, window = ?full.and_then(|f| f.minutes), "a session stopped on extra usage: the account is at its plan's limit");
                 crossed = Some(crate::limit::LimitHit {
-                    window: Some(kind.into()),
-                    resets_at: full.until,
+                    window: full.map(|f| match f.minutes {
+                        Some(300) => "five_hour".into(),
+                        _ => "seven_day".into(),
+                    }),
+                    resets_at: full.and_then(|f| f.until),
                     at: hit.and_then(|h| h.at),
+                    model: None,
                 });
             }
             Some(crate::limit::Reach::Model(model)) => {
-                // Desk has no model of its own per session to hold, and the
-                // plan has room for the others.
-                tracing::info!(session = %id, %model, "a session stopped on one model's weekly limit; the account isn't full");
+                // The plan has room for the others: that model alone is held.
+                let kept = hit.is_some_and(|hit| Self::hold_model(st, held, hit, model, now));
+                tracing::info!(session = %id, %model, kept, "a session stopped on one model's limit; the account isn't full");
                 return None;
             }
             _ => {}
@@ -8923,6 +9278,39 @@ impl Desk {
         standing.hit_window = hit.and_then(|h| h.minutes());
         Self::wrote_hit(st, raw, identities::Writer::Session(id));
         Some(at)
+    }
+
+    /// Holds `raw` for `model` alone, as `hit` stopped it: until the reset it
+    /// said, else until tried again, and a model that needs usage credits
+    /// for as long as any window lasts. The rule the hub's own calls go by.
+    /// Whether that is news.
+    fn hold_model(
+        st: &mut State,
+        raw: &identities::Raw,
+        hit: &crate::limit::LimitHit,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let at = hit.at.filter(|at| *at <= now).unwrap_or(now);
+        // The window is the plan's or none: the message asked for credits.
+        let by_window = matches!(
+            model_limit::stop_reach(hit.window.as_deref(), Some(model)),
+            crate::limit::Reach::Model(_)
+        );
+        let reset = hit.resets_at.filter(|reset| by_window && *reset > at);
+        let unsaid = match by_window {
+            true => at + MODEL_TRIED_AGAIN,
+            false => at + model_limit::CREDITS_HOLD,
+        };
+        let hold = ModelHold {
+            model: model.to_string(),
+            window: hit.window.clone().filter(|_| by_window),
+            until: reset.unwrap_or(unsaid),
+            said: reset.is_some(),
+            at,
+            over_at: None,
+        };
+        model_limit::keep_hold(&mut Self::standing_mut(st, raw).model_holds, hold, now)
     }
 
     /// A call on `raw` succeeded at `at` (a session's turn ended well): a
@@ -8992,17 +9380,31 @@ impl Desk {
         hit: Option<&crate::limit::LimitHit>,
         now: DateTime<Utc>,
     ) {
-        let s = Self::standing_mut(st, raw);
+        let (plan, held) = Self::stopped_on(st, id, raw);
+        let s = Self::standing_mut(st, &plan);
         let before = (s.hit_at, s.hit_until, s.hit_window);
-        let Some(at) = Self::mark_hit(st, id, raw, hit, now) else {
+        let holds = Self::standing_mut(st, &held).model_holds.clone();
+        let marked = Self::mark_hit(st, id, raw, hit, now);
+        let made = Self::standing_mut(st, &held)
+            .model_holds
+            .iter()
+            .find(|h| marked.is_none() && !holds.contains(h))
+            .cloned();
+        let Some(at) = marked.or(made.as_ref().map(|h| h.at)) else {
             return;
         };
+        let model = made.map(|made| {
+            let was = holds.into_iter().find(|h| h.model == made.model);
+            (made, was)
+        });
+        let side = if model.is_some() { held } else { plan };
         st.limit_marks.insert(
             id,
             LimitMark {
-                side: raw.clone(),
+                side,
                 at,
                 before,
+                model,
             },
         );
     }
@@ -9037,6 +9439,7 @@ impl Desk {
                 window: None,
                 resets_at: Some(resets_at),
                 at: None,
+                model: None,
             }),
             None => failure,
         }
@@ -9051,13 +9454,14 @@ impl Desk {
             for wait in [250, 1000, 3000, 8000] {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 let p = path.clone();
-                let said = tokio::task::spawn_blocking(move || {
-                    transcript::read_tail(&p).ok().and_then(|t| t.failure)
-                })
-                .await
-                .ok()
-                .flatten();
-                let Some(said) = said else {
+                let said = tokio::task::spawn_blocking(move || transcript::read_tail(&p).ok())
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(tail) = &said {
+                    desk.model_heard(id, tail.model);
+                }
+                let Some(said) = said.and_then(|t| t.failure) else {
                     continue;
                 };
                 desk.failure_known(id, account.clone(), said);
@@ -9070,11 +9474,112 @@ impl Desk {
         });
     }
 
+    /// The model session `id` last ran on, as its transcript just said.
+    fn model_heard(&self, id: Uuid, model: transcript::LastModel) {
+        let news = {
+            let mut st = self.0.state.lock();
+            model != transcript::LastModel::Unsaid
+                && st.records.contains_key(&id)
+                && st.last_models.insert(id, model) != Some(model)
+        };
+        // On another than its login is held for: what waited for that goes in.
+        if news {
+            self.tell_model_held(Some(id));
+            self.held_words_go_to(id);
+        }
+    }
+
+    /// Reads which model each Claude Code session here last ran on, after a
+    /// start: until then what it runs on isn't known.
+    async fn read_last_models(&self) {
+        let ids: Vec<Uuid> = self.0.state.lock().records.keys().copied().collect();
+        for id in ids {
+            self.read_last_model(id).await;
+        }
+    }
+
+    /// Reads which model session `id` last ran on, where it wasn't heard yet.
+    async fn read_last_model(&self, id: Uuid) {
+        let unheard = |desk: &Self| !desk.0.state.lock().last_models.contains_key(&id);
+        let path = self
+            .record(id)
+            .ok()
+            .filter(|r| r.engine == Engine::Claude)
+            .and_then(|r| r.transcript);
+        let Some(path) = path.filter(|_| unheard(self)) else {
+            return;
+        };
+        let read =
+            tokio::task::spawn_blocking(move || transcript::read_tail(Path::new(&path)).ok())
+                .await
+                .ok()
+                .flatten();
+        // One heard meanwhile stands: it is newer.
+        if let Some(tail) = read.filter(|_| unheard(self)) {
+            self.model_heard(id, tail.model);
+        }
+    }
+
+    /// Reads again which model session `id` last ran on, while the login it
+    /// runs on, or `to` it would, is held for one: asked just before a turn
+    /// there is let start. A `/model` typed between turns is said by its
+    /// transcript alone, and after a start nothing was heard yet.
+    pub async fn hear_model(&self, id: Uuid, to: Option<Option<Uuid>>) {
+        let Some((path, before)) = self.model_to_read(id, to) else {
+            return;
+        };
+        let read =
+            tokio::task::spawn_blocking(move || transcript::read_tail(Path::new(&path)).ok())
+                .await
+                .ok()
+                .flatten();
+        // One heard meanwhile stands: it is newer.
+        let stands = self.0.state.lock().last_models.get(&id).copied() != before;
+        if let Some(tail) = read.filter(|_| !stands) {
+            self.model_heard(id, tail.model);
+        }
+    }
+
+    /// The transcript [`Self::hear_model`] is to read, and what was last heard
+    /// of the model; none while no login it asks about is held for one.
+    fn model_to_read(
+        &self,
+        id: Uuid,
+        to: Option<Option<Uuid>>,
+    ) -> Option<(String, Option<transcript::LastModel>)> {
+        let st = self.0.state.lock();
+        let r = st.records.get(&id).filter(|r| r.engine == Engine::Claude)?;
+        let now = Utc::now();
+        let ons = [
+            Some(Self::on_session(&st, id)),
+            Some(Self::on_login(&st, r.account)),
+            to.map(|to| Self::on_login(&st, to)),
+            // Signed in again inside, it may be on the one there is now.
+            Self::running_on(&st, id)
+                .is_none()
+                .then(|| Self::on_login(&st, None)),
+        ];
+        let held = ons
+            .into_iter()
+            .flatten()
+            .any(|on| Self::model_hold_on(&st, on, now, |_| true).is_some());
+        let path = r.transcript.clone().filter(|_| held)?;
+        Some((path, st.last_models.get(&id).copied()))
+    }
+
     /// Takes back the stop session `id` marked on its account, when it was
     /// the account's last: back to what the stop before it said.
     fn undo_mark(st: &mut State, id: Uuid) {
         if let Some(mark) = st.limit_marks.remove(&id) {
             let s = Self::standing_mut(st, &mark.side);
+            if let Some((made, was)) = mark.model {
+                // As it was, unless something newer was kept over it.
+                if let Some(i) = s.model_holds.iter().position(|h| *h == made) {
+                    s.model_holds.remove(i);
+                    s.model_holds.extend(was);
+                }
+                return;
+            }
             if s.hit_at == Some(mark.at) {
                 (s.hit_at, s.hit_until, s.hit_window) = mark.before;
                 if let Some(by) = st.written_by.get_mut(&mark.side) {
@@ -9097,21 +9602,24 @@ impl Desk {
         use crate::limit::TurnFailure;
         let settled = {
             let mut st = self.0.state.lock();
+            let (plan_on, _) = Self::stopped_on(&st, id, &account);
             let pending = st.verdict_pending.remove(&id);
             // Asked again since: the turn it was is behind it, though the
             // account's standing still learns when it resets.
             let current = st.turn_failures.get(&id).cloned();
             match (current, said) {
-                (Some(TurnFailure::Limit(_)), TurnFailure::Limit(hit)) => {
-                    if hit.reach() == crate::limit::Reach::Plan {
-                        let standing = Self::standing_mut(&mut st, &account);
+                (Some(TurnFailure::Limit(was)), TurnFailure::Limit(hit)) => {
+                    let plan = crate::limit::Reach::Plan;
+                    if hit.reach() == plan && was.reach() == plan {
+                        let standing = Self::standing_mut(&mut st, &plan_on);
                         if hit.at.is_none_or(|at| standing.counts(at)) {
                             standing.hit_until = hit.resets_at.or(standing.hit_until);
                             standing.hit_window = hit.minutes().or(standing.hit_window);
                         }
                     } else {
                         // Words read as the plan's; the transcript names a
-                        // model's or extra usage: the account isn't full.
+                        // model's, which fills no account, or extra usage. Or
+                        // the words named a model, and it was the plan's.
                         Self::undo_mark(&mut st, id);
                         Self::mark_session_hit(&mut st, id, &account, Some(&hit));
                     }
@@ -9132,8 +9640,15 @@ impl Desk {
                     st.turn_failures.insert(id, TurnFailure::Failed(error));
                     true
                 }
+                (None, TurnFailure::Limit(hit))
+                    if matches!(hit.reach(), crate::limit::Reach::Model(_)) =>
+                {
+                    Self::undo_mark(&mut st, id);
+                    Self::mark_session_hit(&mut st, id, &account, Some(&hit));
+                    false
+                }
                 (None, TurnFailure::Limit(hit)) => {
-                    let standing = Self::standing_mut(&mut st, &account);
+                    let standing = Self::standing_mut(&mut st, &plan_on);
                     if standing.hit_at.is_some()
                         && hit.reach() == crate::limit::Reach::Plan
                         && hit.at.is_none_or(|at| standing.counts(at))
@@ -9638,6 +10153,7 @@ impl Desk {
                             preference: None,
                             outside: None,
                             desks_words: false,
+                            may_cost: false,
                         };
                         if let Err(e) = self.interrupt(id, Some(breaker)) {
                             tracing::warn!(%id, error = %e, "couldn't end a held Codex turn");
@@ -10065,6 +10581,7 @@ impl Desk {
                     });
                     if let Some(t) = &tail {
                         self.login_in_transcript(id, t.last_login.clone()).await;
+                        self.model_heard(id, t.model);
                     }
                     if !unchanged {
                         // Its transcript says when its turn ended on an API
@@ -10147,6 +10664,7 @@ impl Desk {
                         self.0.state.lock().turn_failures.insert(r.id, f);
                     }
                     self.save(r);
+                    self.model_heard(new_id, tail.model);
                     if let Some(ok) = ok_at {
                         let raw = Self::raw_running(&self.0.state.lock(), new_id);
                         self.ok_seen(&raw, ok);
@@ -11134,10 +11652,15 @@ mod tests {
                 began,
                 "its process started when it did, not when it was taken back"
             );
-            // Once the CLI's sign-in is read (the stand-in CLI never says:
-            // its read gives up after a while).
+            // It counts on the CLI's own sign-in as soon as the login is
+            // found; what it reports is filed once that sign-in is read (the
+            // stand-in CLI never says: its read gives up after a while).
             for _ in 0..1600 {
-                if second.0.state.lock().relogged.contains(&s.id) {
+                let filed = {
+                    let st = second.0.state.lock();
+                    st.relogged.contains(&s.id) && st.scan_pending.is_empty()
+                };
+                if filed {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -13243,6 +13766,7 @@ mod tests {
                 preference: None,
                 outside: None,
                 desks_words: false,
+                may_cost: false,
             };
             d.prompt_for(s.id, "run the deploy", scout.clone())
                 .await
@@ -14067,8 +14591,8 @@ mod tests {
             assert_eq!(item.state, crew::ItemState::NeedsYou);
 
             // Allowed and continued: the same call runs without asking from then on.
-            d.allow_asked(s.id, Some(By::you())).unwrap();
-            assert!(d.allow_asked(s.id, None).is_err(), "allowed once");
+            d.allow_asked(s.id, Some(By::you())).await.unwrap();
+            assert!(d.allow_asked(s.id, None).await.is_err(), "allowed once");
             post(&d, s.id, json!({"hook_event_name": "UserPromptSubmit", "prompt": "I allowed it, run it again"})).await;
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Working, None), "the prompt answered it");
@@ -14082,7 +14606,7 @@ mod tests {
                 json!({}),
                 "only the call allowed"
             );
-            assert!(d.allow_asked(s.id, None).is_err(), "nothing asked now");
+            assert!(d.allow_asked(s.id, None).await.is_err(), "nothing asked now");
         })
         .await;
     }
@@ -14107,7 +14631,7 @@ mod tests {
             assert_eq!(v.state, SessionState::Asking);
             let denied = v.asked.unwrap().denied.unwrap();
             assert!(!denied.allowable, "only the person can get past a safety check");
-            assert!(d.allow_asked(s.id, None).is_err());
+            assert!(d.allow_asked(s.id, None).await.is_err());
             d.dismiss_asked(s.id, Some(By::you())).unwrap();
             let v = d.view(s.id).unwrap();
             assert_eq!((v.state, v.asked), (SessionState::Done, None));

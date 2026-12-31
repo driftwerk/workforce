@@ -159,8 +159,11 @@ pub(crate) fn pause_words(
                 .into()
         }
         PauseWhy::Plan => format!(
-            "Paused: every login your plan could use is at its limit; nobody is steering your sessions. {}, or as soon as any login or provider can serve me.",
-            back("Back")
+            "Paused: every login your plan could use is at its limit; nobody is steering your sessions. {} as soon as any login or provider can serve me.",
+            match pause.until {
+                Some(until) => format!("Back at {}, or", at(until)),
+                None => "Back".to_string(),
+            }
         ),
         PauseWhy::Limit => format!(
             "Paused at your plan limit, as you asked. {} or when usage is under it, or say \"go on\".",

@@ -21,6 +21,7 @@ use crate::claude_code::{self, ClaudeAuth, ClaudeCodeConfig, CliHealth};
 use crate::coding_sandbox::CodingSandbox;
 use crate::mcp_turn::{ClientTimeout, RoundTools};
 use crate::serve::AgentService;
+use crate::subscription::cooldown::Asks;
 use crate::subscription::limits;
 
 pub const LABEL: &str = "claude-code";
@@ -111,8 +112,15 @@ impl CodingEngine for ClaudeCodeEngine {
         LABEL
     }
 
+    /// The round's model isn't known here: a login held for one model alone
+    /// still serves others, and [`Self::run`] checks the round's own.
     fn preflight(&self, ctx: &RoundContext<'_>) -> Result<(), Refusal> {
-        ctx.login(SubscriptionKind::Claude).map(drop)
+        ctx.login_on(SubscriptionKind::Claude, Asks::Any).map(drop)
+    }
+
+    fn preflight_for(&self, ctx: &RoundContext<'_>, model: Option<&str>) -> Result<(), Refusal> {
+        ctx.login_on(SubscriptionKind::Claude, Asks::of(model))
+            .map(drop)
     }
 
     fn limit_reached(&self, text: &str) -> bool {
@@ -147,7 +155,7 @@ impl CodingEngine for ClaudeCodeEngine {
         let login = match collected {
             Some(login) => login,
             None => ctx
-                .login(SubscriptionKind::Claude)
+                .login_on(SubscriptionKind::Claude, Asks::of(round.model.as_deref()))
                 .map_err(|refusal| eyre!(refusal.reason))?,
         };
         let mcp = ctx
@@ -665,6 +673,55 @@ pub(super) mod tests {
             workforce_common::settings::FallbackTrigger::RateLimited,
             "a chain moves past the cooling login as past a limit"
         );
+    }
+
+    #[tokio::test]
+    async fn the_early_check_of_a_round_misses_no_hold_on_its_model() {
+        use crate::coding_engine::fallback::{FallbackEngine, Link};
+        use workforce_common::model_limit::{ModelHold, INCLUDED_WINDOW};
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_in(tmp.path(), |_| {}).await;
+        service
+            .vault
+            .as_ref()
+            .unwrap()
+            .set(SubscriptionKind::Claude.vault_key(), &unique("held"))
+            .unwrap();
+        crate::user_config::as_principal(&alice(), async {
+            let login = service.logins.resolve(SubscriptionKind::Claude).unwrap();
+            let now = chrono::Utc::now();
+            crate::subscription::CooldownStore::global().note_model(
+                &login.key,
+                ModelHold {
+                    model: "fable".into(),
+                    window: Some(INCLUDED_WINDOW.into()),
+                    until: now + chrono::Duration::days(3),
+                    said: true,
+                    at: now,
+                    over_at: None,
+                },
+                now,
+            );
+            let ctx = context(&service);
+            let chain = FallbackEngine::new(
+                vec![Link::lead(std::sync::Arc::new(ClaudeCodeEngine))],
+                false,
+            );
+            for engine in [&ClaudeCodeEngine as &dyn CodingEngine, &chain] {
+                assert!(engine.preflight(&ctx).is_ok(), "no model asked about");
+                assert!(engine.preflight_for(&ctx, Some("opus")).is_ok());
+                for held in [Some("fable"), None] {
+                    let refused = engine.preflight_for(&ctx, held).unwrap_err();
+                    assert_eq!(
+                        refused.trigger,
+                        workforce_common::settings::FallbackTrigger::RateLimited,
+                        "{}",
+                        refused.reason
+                    );
+                }
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

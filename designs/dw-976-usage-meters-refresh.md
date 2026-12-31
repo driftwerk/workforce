@@ -47,7 +47,7 @@ The hub's ChatGPT logins have the same gap. Their readings come only from the re
   - The probe switches to `--output-format stream-json --verbose`. One call then gives both:
     - the windows, from the event;
     - the verdict (serves, full or refused), from the final `result` line.
-  - A full account refuses the call, so reading it costs nothing.
+  - A full account refuses the call only while extra usage is off. With it on, the call is served and charged, and nothing Desk has says for certain which it is. So a login that may be at its limit is never called without the person's yes (VEL-208).
   - The account endpoint (`/api/oauth/usage`) is not used, because the subscription token is used only through the CLI.
 - **ChatGPT, on this Mac: Codex's own `account/rateLimits/read`.**
   - Desk already sends it to a running session's app-server.
@@ -63,19 +63,30 @@ All of these rules are pure functions over what is already kept, so they are tes
 
 - **Due** (`common::usage::read_due`, shared by Desk and the hub): each read of a plan with room costs a real call, so only logins whose meters can be wrong are read. A login is due when:
   - nothing has ever been heard of it (or nothing since it was signed in again);
-  - it is full, nearly full (a plan window at `NEARLY_FULL`, 80%, the plan guard's threshold), or stopped, and nothing has been heard of it for `READ_EVERY` (15 minutes). A full account's probe is refused, so costs nothing; this is what catches a provider resetting early;
+  - it is full, nearly full (a plan window at `NEARLY_FULL`, 80%, the plan guard's threshold), or stopped, and nothing has been heard of it for `READ_EVERY` (15 minutes). A Claude login that may be at its limit is the exception: it is left alone until its reset, so a provider resetting it early shows when a session on it reports room, or when the person presses Check anyway;
   - a reset it was waiting on (a full or nearly full window's `resets_at`, or the reset a stop said) passed `RESET_GRACE` (one minute) ago with nothing heard since.
 
   "Heard" means its last reading (`read_at`), its last successful call (`ok_at`), or Desk's own last read that answered. A login with room is left alone: the app already shows a window as empty once its reset passes.
 - **Idle only:** a Claude login with a session working on it is never probed; its turns report the plan as they end.
 - **At sign-in:** an account is read once as soon as it is added or signed in again.
-- **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
+- **On Check now:** every login (of one kind, when the route is given `?kind=`) is read at once, and the backoff is ignored, except a Claude login that may be at its limit: it is said as last heard, that it wasn't checked and why, with `askAnyway`. A login heard within the last minute, Claude or Codex, is not read again; its last reading is reported.
+- **On Check anyway:** `POST /api/desk/accounts/check` reads one named login at its limit once, whether or not its reset is known, on the yes of the person who holds the hub, warned that it may be charged.
 - **Not read:**
+  - a Claude login that may be at its limit: a window last read at 100%, or a stop, until a minute after its reset, or until a later reading shows room;
+  - a Claude login whose last read didn't answer (in time), or served without saying the plan's windows: with extra usage on it may have been charged, so the timer doesn't repeat it until a session on the login reports its plan, a later check says how it stands, or it is signed in again. Check now does read it;
   - an account whose sign-in is gone;
   - an account the provider turned away, until its re-check time (`REFUSED_RECHECK`). Check now does try it.
   - an account whose backoff has not run out.
-- **Backoff:** each failed read (no answer, an unreadable sign-in, a CLI that couldn't run) doubles the wait: 15 minutes, 30 minutes, 1 hour, 2 hours, then capped at 4 hours. A read that answers resets it.
+- **Backoff:** each failed read (a printed error, an unreadable sign-in, a CLI that couldn't run) doubles the wait: 15 minutes, 30 minutes, 1 hour, 2 hours, then capped at 4 hours. A read that answers resets it.
 - **A failed read hides nothing:** only a move's own probe holds a login back from moves when it doesn't answer, or marks a sign-in it couldn't read. A background read or Check now that fails only backs off; a real refusal still marks the account turned away.
+- **A move's own check waits longer each time too:** after a call that didn't answer, or served without saying the plan's windows, the check before a move that isn't the person's own (Desk's or a boss's) waits 10 minutes, then 20, 40 and so on, up to 4 hours. The two are counted apart, and only those checks count.
+  - A login that didn't answer is left out of those moves while it waits. A turn served there ends the wait and its count.
+  - A login that served is moved to on that answer for `READ_EVERY` (15 minutes), as long as a reading stands. Then it is left out until its next check is due.
+  - An answer that says the windows, a reading or a new sign-in ends the wait.
+  - A check that fails any other way (a printed error) leaves the login out for 10 minutes; after a call that taught nothing it waits and counts as one that didn't answer.
+  - When a wait ends, a read's too, the loop has Desk look at the needs again, once, which may lead to a check. It does so only while Desk is in front of the person, a login never read since its sign-in too, though the timer reads such a login with nobody there. A wait that ends while the login may be at its limit, or is passed over, is kept until that ends. A wait that ends with nobody there is kept until they are back, so sessions that all stopped can stay so until then or until something else has Desk look.
+  - A move by hand still checks.
+- **One call at a time on each plan:** a move's check and a read of the same plan, on an account or on this computer's sign-in when it is known to be that account, wait for each other, and the one that waited goes by what the other found. When that call taught nothing of the plan, the plan's other sign-in isn't called either.
 - **One read at a time:** a single `usage_reads` lock is held over each round. Inside a round, every due login is read at once, at most eight per engine. If Check now arrives while the loop is mid-round, it waits for that round to finish and then reads only what is still stale.
 
 ## What a read does
@@ -91,7 +102,7 @@ All of these rules are pure functions over what is already kept, so they are tes
      - auto-switch (`accounts_moved`) runs, which asks "switch back?" for sessions that were moved off.
 
   This holds even when the reset time didn't move, which is how an early reset looks.
-- **Full.** The windows are filed. An account with no window at 100% is marked stopped as before. Nothing moves to it.
+- **Full.** The windows are filed. A served answer whose windows are at 100% counts as full for moves and reads too: extra usage paid for it. An account with no window at 100% is marked stopped as before. Nothing moves to it.
 - **Refused.** It is marked turned away until the re-check, as before.
 - **Failed.** It is not marked. The backoff grows, and the reason is reported in plain words. An unreadable sign-in says: "Desk couldn't read Work's sign-in just now".
 

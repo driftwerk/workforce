@@ -4059,6 +4059,136 @@ async fn a_machine_ticket_whose_worktree_there_is_taken_pauses_its_plan_once() {
     .await;
 }
 
+/// A machine whose login is held refuses a plan's ticket: it goes back to To
+/// do with why, its boss is told once, and its plan runs on without starting
+/// it again until someone moves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_ticket_refused_on_a_held_login_waits_in_to_do_until_it_is_moved() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let held = "Its login is held for Fable. Nothing was started";
+        let (poller, starts) = refusing_devbox(
+            &crew,
+            json!({ "error": held, "code": workforce_desk::api::AT_LIMIT }),
+        );
+        let (id, key) = approved_on_devbox(&overseer, &d).await;
+        let told = format!("devbox didn't start {key}: {held}");
+        eventually("the boss told", async || {
+            (said(&llm, &told).await >= 1).then_some(())
+        })
+        .await;
+        let refused = async |times: usize| {
+            // Longer than the waits after a few starts that failed.
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(starts.lock().len(), times, "not tried again by itself");
+            let p = d.plan(id).await.unwrap();
+            assert_eq!(p.summary.plan.paused, None, "its plan runs on");
+            let t = &p.tickets[0].ticket.ticket;
+            assert_eq!(t.state, TicketState::Todo);
+            assert!(t.assignee.is_none());
+            let runs = d.store().plan_runs(id).await.unwrap();
+            let why = runs[0].1.held_back.clone().unwrap_or_default();
+            assert!(why.contains(held), "{why}");
+            t.id
+        };
+        let ticket = refused(1).await;
+        assert_eq!(said(&llm, &told).await, 1);
+
+        // Moved off To do and back, it is started once more.
+        for state in [TicketState::Backlog, TicketState::Todo] {
+            let mv = workforce_desk::Move {
+                state,
+                before: None,
+                after: None,
+            };
+            d.move_ticket(ticket, mv, &By::you()).await.unwrap();
+        }
+        eventually("tried once more", async || {
+            (starts.lock().len() == 2).then_some(())
+        })
+        .await;
+        refused(2).await;
+        poller.abort();
+    })
+    .await;
+}
+
+/// The boss of a ticket another computer refused on a held login reads when
+/// the hold ends as that computer said it: with its date and in UTC, or that
+/// no end was given and the latest it can be.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_reads_when_the_hold_that_refused_a_ticket_ends() {
+    for said_end in [true, false] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let cli = super::charged_cards::signed_in_cli(dir.path());
+            let (overseer, state, d, llm) = hub_running(dir.path(), pool, ACTS, cli).await;
+            eventually("Desk to read its engines", async || {
+                d.engines()
+                    .iter()
+                    .any(|v| v.engine == Engine::Claude && v.installed == Some(true))
+                    .then_some(())
+            })
+            .await;
+            let now = chrono::Utc::now();
+            let hold = workforce_common::model_limit::ModelHold {
+                model: "fable".into(),
+                window: None,
+                until: now + chrono::Duration::minutes(5),
+                said: said_end,
+                at: now,
+                over_at: None,
+            };
+            let end = hold.bars_until().format("%-d %b %H:%M UTC");
+            let says = match said_end {
+                true => format!("until {end}"),
+                false => format!("no end time was given, at the latest {end}"),
+            };
+            // What a computer with that hold answers.
+            d.hold_own_sign_in(hold);
+            let refused = d.create_handed(
+                NewSession {
+                    fresh_worktree: false,
+                    worktree_beside: false,
+                    engine: Engine::Claude,
+                    view: None,
+                    name: "web".into(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    goal: "Fix it".into(),
+                    worktree: None,
+                    prompt: None,
+                    approvals: None,
+                    approve_for_me: false,
+                    fast: false,
+                    model: None,
+                    account: None,
+                    env: Default::default(),
+                    group: None,
+                    review_of: None,
+                },
+                uuid::Uuid::new_v4(),
+            );
+            let why = refused.await.unwrap_err().to_string();
+            assert!(why.contains(&says), "{says}: {why}");
+
+            let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+            let (poller, _starts) = refusing_devbox(
+                &crew,
+                json!({ "error": why, "code": workforce_desk::api::AT_LIMIT }),
+            );
+            let (_, key) = approved_on_devbox(&overseer, &d).await;
+            eventually("the boss told when it ends", async || {
+                (said(&llm, &format!("{why}. {key} is back in To do")).await >= 1).then_some(())
+            })
+            .await;
+            poller.abort();
+        })
+        .await;
+    }
+}
+
 /// At Act fully a ticket whose worktree on its machine is held by
 /// something else doesn't pause its plan: it is tried again later like any
 /// start that failed, and only the fifth refusal pauses it.
@@ -4442,6 +4572,240 @@ async fn a_machine_that_stops_answering_holds_up_a_plan_pass_only_briefly() {
             began.elapsed()
         );
         poller.abort();
+    })
+    .await;
+}
+
+/// What a boss reads once of a ticket of its plan that waits on a held login.
+const WAITS_ON_HELD: &str = "doesn't count this as a failed start";
+
+/// A hold of this computer's sign-in for Fable for `lasts`, its end `said`.
+fn fable_for(lasts: chrono::Duration, said: bool) -> workforce_common::model_limit::ModelHold {
+    let now = chrono::Utc::now();
+    workforce_common::model_limit::ModelHold {
+        model: "fable".into(),
+        window: None,
+        until: now + lasts,
+        said,
+        at: now,
+        over_at: None,
+    }
+}
+
+/// [`hub_with`] at Act, its Claude Code signed in, and read.
+async fn hub_signed_in(
+    dir: &Path,
+    pool: workforce_postgres::PostgresPool,
+) -> (
+    Arc<AgentService>,
+    Arc<GatewayState>,
+    Desk,
+    wiremock::MockServer,
+) {
+    let cli = super::charged_cards::signed_in_cli(dir);
+    hub_running(dir, pool, ACTS, cli).await
+}
+
+/// The plan `id` runs on, its one ticket waiting in To do with no session.
+async fn waiting_in_to_do(d: &Desk, id: uuid::Uuid) {
+    let p = d.plan(id).await.unwrap();
+    assert_eq!(p.summary.plan.paused, None, "its plan runs on");
+    assert_eq!(p.tickets[0].ticket.ticket.state, TicketState::Todo);
+    assert!(started(d).is_empty(), "nothing was started");
+}
+
+/// A ticket on a held login waits until the hold ends and then starts, once,
+/// however many failed starts would have paused its plan by then. Its boss is
+/// told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_on_a_held_login_starts_once_the_hold_ends_and_never_pauses_its_plan() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_signed_in(dir.path(), pool).await;
+        let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        // Longer than the waits after five starts that failed.
+        let hold = fable_for(chrono::Duration::seconds(9), true);
+        let ends = hold.until;
+        d.hold_own_sign_in(hold);
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(chrono::Utc::now() < ends, "too slow to tell");
+        waiting_in_to_do(&d, id).await;
+
+        eventually("the ticket started", async || {
+            (!started(&d).is_empty()).then_some(())
+        })
+        .await;
+        assert!(chrono::Utc::now() >= ends, "not before the hold ended");
+        said_only(&llm, WAITS_ON_HELD, 1).await;
+        assert_eq!(started(&d).len(), 1);
+        assert_eq!(d.plan(id).await.unwrap().summary.plan.paused, None);
+    })
+    .await;
+}
+
+/// Where no end was given, a ticket is looked at again at a slow pace, its
+/// boss told no more than once, and starts as soon as the hold is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_on_a_login_held_with_no_end_given_is_told_of_once_over_several_looks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_signed_in(dir.path(), pool).await;
+        let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        d.hold_own_sign_in(fable_for(chrono::Duration::minutes(10), false));
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        // Two of its looks, an hour apart as `FAST` counts.
+        tokio::time::sleep(FAST.minute * 60 * 2 + Duration::from_secs(1)).await;
+        waiting_in_to_do(&d, id).await;
+        said_only(&llm, WAITS_ON_HELD, 1).await;
+
+        d.hold_own_sign_in(fable_for(-chrono::Duration::minutes(1), true));
+        eventually("the ticket started", async || {
+            (started(&d).len() == 1).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A restart of the hub while a ticket waits on a held login neither tries it
+/// early, whatever was kept of its next look, nor tells its boss again; it
+/// starts once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_while_a_ticket_waits_on_a_held_login_starts_it_once_and_not_early() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_signed_in(dir.path(), pool).await;
+        let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        d.hold_own_sign_in(fable_for(chrono::Duration::days(2), true));
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let stop = CancellationToken::new();
+        let first = CrewHub::start(state.clone(), d.clone(), FAST, stop.clone());
+        said_only(&llm, WAITS_ON_HELD, 1).await;
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(first);
+        let state_of = async || {
+            let kept = d.store().state("hub.crew.plan_failed").await.unwrap();
+            kept.expect("kept").value
+        };
+        let mut kept = state_of().await;
+        for f in kept.as_object_mut().unwrap().values_mut() {
+            assert_eq!(f["count"], json!(0));
+            assert!(f["look"].is_string(), "{f}");
+            f["look"] = json!("2026-01-01T00:00:00Z");
+        }
+        d.store()
+            .put_state("hub.crew.plan_failed", &kept)
+            .await
+            .unwrap();
+
+        let _second = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        waiting_in_to_do(&d, id).await;
+        said_only(&llm, WAITS_ON_HELD, 1).await;
+        d.hold_own_sign_in(fable_for(-chrono::Duration::minutes(1), true));
+        eventually("the ticket started", async || {
+            (!started(&d).is_empty()).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(started(&d).len(), 1, "once");
+    })
+    .await;
+}
+
+/// While a ticket waits on a held login, a start refused for anything else is
+/// counted and told to its boss, and one refused for the hold isn't. Its wait
+/// after what failed outlasts the hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_during_a_hold_counts_and_its_wait_outlasts_the_hold() {
+    use workforce_desk::StartRefused;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_signed_in(dir.path(), pool).await;
+        let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+        d.hold_own_sign_in(fable_for(chrono::Duration::days(2), true));
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let kept = async || {
+            let kept = d.store().state("hub.crew.plan_failed").await.unwrap();
+            let kept = kept.map(|k| k.value).unwrap_or_default();
+            let first = kept.as_object().and_then(|k| k.values().next());
+            first.cloned()
+        };
+        let waiting = eventually("the ticket waits", async || kept().await).await;
+        assert_eq!(waiting["count"], json!(0));
+        assert!(waiting["look"].is_string(), "{waiting}");
+
+        let plan = d.plan(id).await.unwrap().summary.plan;
+        let ticket = d.plan_tickets(id).await.unwrap().remove(0);
+        let other = "Desk can't read who runs what";
+        for count in 1..=4 {
+            let e = StartRefused::Failed(workforce_desk::DeskError::Conflict(other.into()));
+            crew.plan_not_started(&plan, &ticket, 0, e).await;
+            let now = kept().await.unwrap();
+            assert_eq!(now["count"], json!(count));
+            assert_eq!(now["look"], waiting["look"], "it waits on the hold still");
+        }
+        let failed = kept().await.unwrap();
+        let held = d.plan_start_held(Engine::Claude, None).unwrap();
+        crew.plan_not_started(&plan, &ticket, 0, StartRefused::Held(held))
+            .await;
+        let now = kept().await.unwrap();
+        assert_eq!((&now["count"], &now["next"]), (&json!(4), &failed["next"]));
+        waiting_in_to_do(&d, id).await;
+
+        d.hold_own_sign_in(fable_for(-chrono::Duration::minutes(1), true));
+        let session = eventually("the ticket started", async || started(&d).pop()).await;
+        let next: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(failed["next"].clone()).unwrap();
+        assert!(session.created_at >= next, "not before its wait was over");
+        said_only(&llm, &format!("didn't start: {other}"), 1).await;
+    })
+    .await;
+}
+
+/// Any other failure to start is counted as ever, a login held for another
+/// model or not: the plan pauses at the fifth.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ticket_that_fails_for_another_reason_still_pauses_its_plan_at_the_fifth() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_signed_in(dir.path(), pool).await;
+        let gone = dir.path().join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let new = NewPlan {
+            draft: Draft {
+                goal: "Make the suite green".into(),
+                tickets: vec![DraftTicket {
+                    title: "Fix flaky test".into(),
+                    folder: gone.to_string_lossy().into_owned(),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                }],
+            },
+            board: None,
+            parallel: None,
+            engine: Engine::Claude,
+            group: None,
+            budget: None,
+            result: None,
+            goal_ticket: None,
+        };
+        let by = By::manager("desk", "Desk", "Sam asked for a green suite.");
+        let boss = Party::manager("desk", "Desk");
+        let p = d.propose_plan(new, &boss, &by).await.unwrap();
+        let id = p.summary.plan.id;
+        d.hold_own_sign_in(fable_for(chrono::Duration::days(2), true));
+        d.approve_plan(id, 1, &By::you()).await.unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let _crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let why = paused_failing(&d, id).await;
+        assert!(why.contains("couldn't start 5 times"), "{why}");
+        assert_eq!(newly_said(&llm, WAITS_ON_HELD).await, 0);
     })
     .await;
 }

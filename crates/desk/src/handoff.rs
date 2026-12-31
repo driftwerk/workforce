@@ -75,6 +75,10 @@ pub struct Ask {
     /// the source's group asks each time.
     #[serde(default)]
     pub egress_confirmed: bool,
+    /// The person, told that a turn there may be charged, hands the work on
+    /// (or back) all the same.
+    #[serde(default)]
+    pub may_cost: bool,
     /// Continue on one of the person's machines, as Desk names it: the
     /// session that continues the work starts there, in `folder`, through
     /// Desk on this computer, which keeps its brief.

@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 
+use super::accounts_tests::api;
 use super::handoff_tests::{started_with, to, world, ACME, GLOBEX};
+use super::Desk;
 use crate::crew::By;
 use crate::engine::Engine;
 use crate::handoff::{After, Ask};
@@ -41,6 +43,29 @@ async fn work_handed_to_a_machine_is_briefed_there_in_its_group() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let w = world(&pool, dir.path(), false).await;
+        // This computer's sign-in is held for a model: what is said of it is
+        // of work started here.
+        {
+            let now = chrono::Utc::now();
+            let mut st = w.d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds =
+                vec![workforce_common::model_limit::ModelHold {
+                    model: "fable".into(),
+                    window: None,
+                    until: now + chrono::Duration::days(2),
+                    said: true,
+                    at: now,
+                    over_at: None,
+                }];
+        }
+        for (ask, warned) in [
+            (to(Engine::Claude), true),
+            (on_machine(to(Engine::Claude)), false),
+        ] {
+            let preview = w.d.handoff_preview(w.acme, &ask, false).await.unwrap();
+            assert_eq!(preview.may_charge.is_some(), warned, "{:?}", ask.machine);
+        }
         let done =
             w.d.handoff_to_machine(w.acme, &on_machine(to(Engine::Claude)), By::you())
                 .await
@@ -209,7 +234,10 @@ fn said(words: &str) -> Kept {
 async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
+        // Its sign-in is read at once, as a held one is before a start.
+        std::fs::write(dir.path().join("claude-signs-in"), "").unwrap();
         let w = world(&pool, dir.path(), false).await;
+        w.d.read_engine_now(Engine::Claude).await;
         let there = Uuid::new_v4();
         let item = format!("session:{MACHINE}/{there}");
         w.d.change_layout(|l| l.put(&item, ACME, None))
@@ -238,12 +266,86 @@ async fn a_machines_sessions_work_continues_here_from_what_was_kept() {
                 .await
                 .unwrap();
         assert!(preview.brief.contains("zebracorn"), "{}", preview.brief);
+        // The login it names is held for a model: it says so first.
+        let named = Ask {
+            account: Some(None),
+            ..to(Engine::Claude)
+        };
+        let warned = async || {
+            w.d.machine_handoff_preview(MACHINE, there, &named)
+                .await
+                .unwrap()
+                .may_charge
+        };
+        assert_eq!(warned().await, None);
+        let hold = |holds| {
+            let mut st = w.d.0.state.lock();
+            let own = Desk::raw_of(&st, None);
+            Desk::standing_mut(&mut st, &own).model_holds = holds;
+        };
+        let now = chrono::Utc::now();
+        hold(vec![workforce_common::model_limit::ModelHold {
+            model: "fable".into(),
+            window: None,
+            until: now + chrono::Duration::days(2),
+            said: true,
+            at: now,
+            over_at: None,
+        }]);
+        let warning = warned().await.unwrap();
+        assert!(
+            warning.contains("held for Fable") && warning.ends_with(Desk::MAY_CHARGE),
+            "{warning}"
+        );
         let folder = dir.path().join("acme-api").to_string_lossy().into_owned();
         let ask = Ask {
             egress_confirmed: true,
             folder: Some(folder.clone()),
             goal: Some("Queue the zebracorn job".into()),
             ..to(Engine::Claude)
+        };
+        // Naming no login says so too, as this hub keeps no accounts, and
+        // nothing starts here without the person's yes to it.
+        let unnamed = w.d.machine_handoff_preview(MACHINE, there, &ask).await;
+        assert_eq!(unnamed.unwrap().may_charge, Some(warning));
+        let had = w.d.list().len();
+        let refused =
+            w.d.handoff_from_machine(MACHINE, there, &ask, By::you())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(refused, crate::service::DeskError::AtLimit(_)),
+            "{refused:?}"
+        );
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        // Nor on a yes from anyone but the person's own Desk.
+        let app = crate::api::sessions_router(w.d.clone(), crate::testing::hub_token_alone());
+        let uri = format!("/api/desk/machines/{MACHINE}/sessions/{there}/handoff");
+        let sent = |yes: bool| {
+            json!({
+                "engine": "claude", "egressConfirmed": true, "folder": &folder,
+                "goal": "Queue the zebracorn job", "mayCost": yes,
+            })
+        };
+        let (code, said) = api(&app, "POST", &uri, Some(sent(false))).await;
+        assert_eq!((code, &said["code"]), (409, &json!("at_limit")), "{said}");
+        let (code, said) = api(&app, "POST", &uri, Some(sent(true))).await;
+        assert_eq!(code, 401, "{said}");
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        // That Desk is no administrator: let in with the yes alone.
+        let paired = crate::api::sessions_router(w.d.clone(), crate::testing::paired_desk());
+        let (code, said) = api(&paired, "POST", &uri, Some(sent(false))).await;
+        assert_eq!(code, 403, "{said}");
+        let gone = format!(
+            "/api/desk/machines/{MACHINE}/sessions/{}/handoff",
+            Uuid::new_v4()
+        );
+        let (code, said) = api(&paired, "POST", &gone, Some(sent(true))).await;
+        assert!(code != 401 && code != 403, "let in: {code} {said}");
+        assert_eq!(w.d.list().len(), had, "nothing was started");
+        let ask = Ask {
+            may_cost: true,
+            ..ask
         };
         let done =
             w.d.handoff_from_machine(MACHINE, there, &ask, By::you())

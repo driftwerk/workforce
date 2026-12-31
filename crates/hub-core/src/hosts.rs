@@ -32,6 +32,7 @@ use crate::hub_core::jobs::JobRunnerCacheStats;
 use crate::hub_core::jobs::{
     ChainId, ChainStep, ChainSummary, JobId, JobManifest, JobOutput, JobReader, JobType,
 };
+use crate::hub_core::logins::cooldown::Asks;
 use crate::hub_core::logins::resolve::{Login, NoLogin, Vaults};
 use crate::hub_core::monitors::{MonitorSummary, Probe};
 use crate::hub_core::pipelines::HubReads;
@@ -264,11 +265,21 @@ pub trait JobHost: Send + Sync {
 /// tools and surfaces ask through the service.
 pub trait LoginHost: Send + Sync {
     fn agent_id(&self) -> &str;
-    /// The login a call of `kind` runs on for the current payer.
-    fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin>;
-    /// The login [`Self::resolve`] would run a `kind` call on, asked
-    /// before any is made: said nothing of.
-    fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin>;
+    /// The login a call of `kind` that asks for `asks` runs on for the
+    /// current payer.
+    fn resolve_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin>;
+    /// [`Self::resolve_on`], for a call whose model isn't known: never one
+    /// held for any.
+    fn resolve(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
+        self.resolve_on(kind, Asks::Unsaid)
+    }
+    /// The login [`Self::resolve_on`] would run a call on, asked before any
+    /// is made: said nothing of.
+    fn probe_on(&self, kind: SubscriptionKind, asks: Asks) -> Result<Login, NoLogin>;
+    /// The login some `kind` call could run on, whatever its model.
+    fn probe(&self, kind: SubscriptionKind) -> Result<Login, NoLogin> {
+        self.probe_on(kind, Asks::Any)
+    }
     /// A stored login of `kind` that `accepts`, cooling or not.
     fn holding(&self, kind: SubscriptionKind, accepts: &dyn Fn(&Login) -> bool) -> Option<Login>;
     fn owner(&self) -> AgentOwner;

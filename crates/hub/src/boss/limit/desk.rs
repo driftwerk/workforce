@@ -106,7 +106,7 @@ impl Hub for DeskHub {
     async fn reading(&self, c: &Conversation) -> Option<Reading> {
         let (crew, service, _) = self.boss(c)?;
         let payer = c.key.person.parse::<uuid::Uuid>().ok();
-        let (login, spent_until) =
+        let (login, spent) =
             crate::user_config::billed_to(payer, crate::turn_loop::route_plan(&service, None))
                 .await;
         Some(reading_of(
@@ -114,7 +114,7 @@ impl Hub for DeskHub {
             c,
             &crate::desk_crew::name_of(&service),
             login.as_ref(),
-            spent_until,
+            spent,
             crew.desk().charges_busy(service.agent_id.as_str()),
         ))
     }

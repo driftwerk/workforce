@@ -2651,6 +2651,7 @@ mod terminal_asks;
 mod idle;
 mod inside;
 
+mod charged_cards;
 mod close_asked;
 mod closing;
 mod conversing;

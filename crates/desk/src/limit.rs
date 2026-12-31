@@ -22,6 +22,9 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use workforce_common::model_limit::{
+    claude_model_notice, family_name, stop_reach, ModelNotice, INCLUDED_WINDOW,
+};
 
 /// The plan's own limit stopped a turn: which window, and when it resets
 /// when Claude Code said.
@@ -36,6 +39,9 @@ pub struct LimitHit {
     /// A line read again later (a restart, a transcript re-read) keeps its
     /// own time, so it is never taken for a fresh refusal.
     pub at: Option<DateTime<Utc>>,
+    /// The model the refused call ran on: the one the message names, else
+    /// the last reply's. None when neither is known.
+    pub model: Option<ModelNotice>,
 }
 
 /// How a turn ended that didn't end well, as Claude Code reported it.
@@ -68,18 +74,35 @@ pub fn says_extra_usage(said: &str) -> bool {
 }
 
 impl LimitHit {
-    /// What this limit stops.
+    /// What this limit stops: one model alone where both its window and the
+    /// model are known, or where the message says the model needs usage
+    /// credits and names no window of the plan's own.
     pub fn reach(&self) -> Reach {
-        reach_of(self.window.as_deref())
+        let window = self.window.as_deref();
+        match (
+            stop_reach(window, self.model.map(ModelNotice::family)),
+            self.model,
+        ) {
+            (Reach::Model(model), _) => Reach::Model(model),
+            (reach, Some(ModelNotice::Credits(model)))
+                if window.is_none() || reach == Reach::Credit =>
+            {
+                Reach::Model(model)
+            }
+            (reach, _) => reach,
+        }
     }
 
-    /// The limit a message names: its window when it is not the plan's, and
-    /// no reset (words give none that is read).
+    /// The limit a message names: its window when it is not the plan's, the
+    /// model when it names one, and no reset (words give none that is read).
     pub fn in_words(said: &str) -> LimitHit {
+        let model = claude_model_notice(said);
+        let own = matches!(model, Some(ModelNotice::Limit(_))).then_some(INCLUDED_WINDOW);
         LimitHit {
-            window: window_in_words(said).map(str::to_string),
+            window: window_in_words(said).or(own).map(str::to_string),
             resets_at: None,
             at: None,
+            model,
         }
     }
 
@@ -124,7 +147,12 @@ impl TurnFailure {
     /// How it failed, in plain words, as its card and its boss read it.
     pub fn said(&self) -> String {
         match self {
-            TurnFailure::Limit(_) => "It stopped on its plan's usage limit".into(),
+            TurnFailure::Limit(hit) => match hit.reach() {
+                Reach::Model(model) => {
+                    format!("It stopped on its login's limit for {}", family_name(model))
+                }
+                Reach::Plan | Reach::Credit => "It stopped on its plan's usage limit".into(),
+            },
             TurnFailure::Failed(_) if self.refused() => {
                 "The provider turned its account away".into()
             }
@@ -163,18 +191,20 @@ pub fn refusal_reason(said: Option<&str>) -> &'static str {
 
 /// What a `StopFailure` says: its `error`, and the message it showed.
 pub fn of_stop_failure(error: &str, said: Option<&str>) -> TurnFailure {
-    match error {
-        "rate_limit" if said.is_some_and(|s| says_plan_limit(s) || says_extra_usage(s)) => {
-            TurnFailure::Limit(LimitHit::in_words(said.unwrap_or_default()))
-        }
-        _ if REFUSAL_CODES.contains(&error)
-            || said
-                .is_some_and(|s| workforce_common::usage::claude_account_refusal(s).is_some()) =>
-        {
-            TurnFailure::Failed(ACCOUNT_REFUSED.into())
-        }
-        _ => TurnFailure::Failed(error.to_string()),
+    let model = said.and_then(claude_model_notice);
+    let limit = matches!(model, Some(ModelNotice::Credits(_)))
+        || (error == "rate_limit"
+            && (model.is_some()
+                || said.is_some_and(|s| says_plan_limit(s) || says_extra_usage(s))));
+    if limit {
+        return TurnFailure::Limit(LimitHit::in_words(said.unwrap_or_default()));
     }
+    let refused = REFUSAL_CODES.contains(&error)
+        || said.is_some_and(|s| workforce_common::usage::claude_account_refusal(s).is_some());
+    TurnFailure::Failed(match refused {
+        true => ACCOUNT_REFUSED.into(),
+        false => error.to_string(),
+    })
 }
 
 /// Whether Claude Code's message says the plan's own limit was reached:
@@ -205,10 +235,23 @@ pub fn in_transcript_line(v: &Value) -> Option<TurnFailure> {
     let info = v.pointer("/apiErrorParams/rate_limit_info");
     let plan = v.get("apiError").and_then(Value::as_str) == Some("usage_limit_reached")
         || quota.is_some_and(|q| q.get("status").and_then(Value::as_str) == Some("rejected"));
+    let said = v.pointer("/message/content/0/text").and_then(Value::as_str);
+    let model = said.and_then(claude_model_notice);
+    let at = v
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.to_utc());
+    // A model that needs usage credits: its line may not mark a plan's limit.
+    if !plan && matches!(model, Some(ModelNotice::Credits(_))) {
+        return Some(TurnFailure::Limit(LimitHit {
+            at,
+            ..LimitHit::in_words(said.unwrap_or_default())
+        }));
+    }
     if !plan {
         let error = v.get("error").and_then(Value::as_str).unwrap_or("unknown");
         let code = v.get("apiErrorCode").and_then(Value::as_str);
-        let said = v.pointer("/message/content/0/text").and_then(Value::as_str);
         let refused = REFUSAL_CODES.contains(&error)
             || code.is_some_and(|c| REFUSAL_CODES.contains(&c))
             || said.is_some_and(|s| workforce_common::usage::claude_account_refusal(s).is_some());
@@ -225,11 +268,8 @@ pub fn in_transcript_line(v: &Value) -> Option<TurnFailure> {
         resets_at: field("resetsAt")
             .and_then(Value::as_i64)
             .and_then(|s| DateTime::from_timestamp(s, 0)),
-        at: v
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.to_utc()),
+        at,
+        model,
     }))
 }
 
@@ -300,6 +340,7 @@ mod tests {
             window: Some(w.into()),
             resets_at: None,
             at: None,
+            model: None,
         };
         assert_eq!(hit("five_hour").minutes(), Some(300));
         assert_eq!(hit("seven_day").minutes(), Some(10_080));
@@ -318,7 +359,8 @@ mod tests {
             TurnFailure::Limit(LimitHit {
                 window: None,
                 resets_at: None,
-                at: None
+                at: None,
+                model: None,
             })
         );
         assert!(
@@ -393,7 +435,7 @@ mod tests {
             ),
             (
                 "You've reached your Fable limit. Switch to another model to continue.",
-                false,
+                true,
             ),
             ("Your org is out of usage · contact your admin", false),
             ("A wording not seen yet", false),
@@ -451,6 +493,65 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_is_one_models_when_its_message_or_the_last_reply_says_which() {
+        let words = |error: &str, said: &str| {
+            of_stop_failure(error, Some(said))
+                .limit()
+                .map(LimitHit::reach)
+        };
+        assert_eq!(
+            words("rate_limit", "You've hit your Fable limit · resets Tue 4am"),
+            Some(Reach::Model("fable"))
+        );
+        // Its other wording, which the event alone is enough for too: that
+        // model's, never the plan's, and only as a rate limit.
+        let reached = "You've reached your Fable limit. Switch to another model to continue.";
+        assert_eq!(words("rate_limit", reached), Some(Reach::Model("fable")));
+        assert_eq!(words("unknown", reached), None);
+        assert_eq!(
+            words("rate_limit", "You've hit your weekly limit"),
+            Some(Reach::Plan)
+        );
+        // Needs usage credits, whatever Claude Code calls the error.
+        for error in ["rate_limit", "billing_error", "unknown"] {
+            assert_eq!(
+                words(error, "Fable 5 requires usage credits"),
+                Some(Reach::Model("fable")),
+                "{error}"
+            );
+        }
+        assert_eq!(words("unknown", "Fable 5 needs a rest"), None);
+
+        let hit = |window: Option<&str>, model| LimitHit {
+            window: window.map(str::to_string),
+            resets_at: None,
+            at: None,
+            model,
+        };
+        let ran_on = Some(ModelNotice::Limit("fable"));
+        let credits = Some(ModelNotice::Credits("fable"));
+        for (window, model, reach) in [
+            (Some(INCLUDED_WINDOW), ran_on, Reach::Model("fable")),
+            (Some(INCLUDED_WINDOW), None, Reach::Plan),
+            (Some("seven_day_opus"), None, Reach::Model("opus")),
+            (Some("something_new"), ran_on, Reach::Plan),
+            (Some("five_hour"), ran_on, Reach::Plan),
+            (None, ran_on, Reach::Plan),
+            (None, credits, Reach::Model("fable")),
+            (Some("overage"), credits, Reach::Model("fable")),
+            (Some("overage"), ran_on, Reach::Credit),
+            // The plan's own window is spent, whatever else it says.
+            (Some("five_hour"), credits, Reach::Plan),
+        ] {
+            assert_eq!(hit(window, model).reach(), reach, "{window:?} {model:?}");
+        }
+        assert_eq!(
+            TurnFailure::Limit(hit(None, credits)).said(),
+            "It stopped on its login's limit for Fable"
+        );
+    }
+
+    #[test]
     fn a_transcript_stop_on_extra_usage_is_not_the_plans() {
         // As Claude Code writes a refusal once the plan's windows are
         // spent and the month's extra usage with them: reset on 1 Dec.
@@ -495,6 +596,7 @@ mod tests {
                 window: Some("five_hour".into()),
                 resets_at: DateTime::from_timestamp(1_792_137_600, 0),
                 at: None,
+                model: None,
             }))
         );
         // The line's own time is the refusal's: read again later (after a

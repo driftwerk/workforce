@@ -485,7 +485,7 @@ fn person_says_in_a_thread(boss: &AgentService, text: &str) {
 }
 
 /// The person, else the boss, writes `text` in the DM thread `channel`.
-fn says_in_thread(boss: &AgentService, channel: &str, text: &str, person: bool) {
+pub(super) fn says_in_thread(boss: &AgentService, channel: &str, text: &str, person: bool) {
     let mut thread = boss
         .sessions
         .get_or_create(channel, PERSON, "desk")

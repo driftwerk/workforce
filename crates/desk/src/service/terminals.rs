@@ -705,6 +705,10 @@ impl Desk {
         {
             let mut st = self.0.state.lock();
             st.exited.remove(&id);
+            // Its process is a new one, on the sign-in there is now.
+            if st.own_keys.remove(&id).is_some() {
+                self.keep_own_keys();
+            }
             st.live.insert(id, live);
         }
         match existing {
@@ -798,11 +802,11 @@ impl Desk {
                         .get(&terminal)
                         .and_then(|t| t.env.get(HOOK_TOKEN).cloned())
                         .unwrap_or_default();
-                    (pty, token)
+                    (pty, token, st.own_keys.get(&id).cloned())
                 })
             };
             match found {
-                Some((pty, token)) => {
+                Some((pty, token, own_key)) => {
                     self.0.state.lock().live.insert(
                         id,
                         Live {
@@ -839,7 +843,7 @@ impl Desk {
                             plan_approved: None,
                             flights: HashMap::new(),
                             behind: Vec::new(),
-                            own_key: None,
+                            own_key,
                             started_at: chrono::Utc::now(),
                             breaker: Default::default(),
                             after_dialog: None,

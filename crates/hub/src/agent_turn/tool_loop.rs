@@ -198,8 +198,10 @@ impl TurnChain {
                                 };
                             }
                             Ok(CliAttempt::Unserved(miss))
-                                if next_login(service, *cli, *personal, &miss, &mut tried)
-                                    .await =>
+                                if next_login(
+                                    service, *cli, model, *personal, &miss, &mut tried,
+                                )
+                                .await =>
                             {
                                 tracing::warn!(agent = %service.agent_id, route = %miss.route, reason = %miss.reason, "advisor route's login can't serve; trying the next login");
                                 spent += started.elapsed();
