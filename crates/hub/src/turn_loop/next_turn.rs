@@ -9,14 +9,26 @@ use std::time::Duration;
 
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskTurn, DeskTurnContext};
+use workforce_common::session::{Session, SessionStore};
 use workforce_common::trust::TrustLevel;
 
-use crate::hub_core::live_turns::{Ending, Heard};
+use crate::hub_core::live_turns::{Ending, Heard, HeardLog, LiveTurn, TurnBusy};
 use crate::serve::AgentService;
+use crate::session_turn_claim::{held, SessionTurnClaim};
+use crate::shutdown::Settling;
+use crate::turn_loop::kept_if::{kept_if, Look};
 
 /// How long the next turn waits for the turns before it to let the session
 /// go.
 const WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// How often a DM another copy of the hub holds is looked at again.
+const RECHECK: Duration = Duration::from_millis(500);
+
+/// How long a refused turn's sender waits for its follow-ups to be kept:
+/// past it, another copy has the DM, and they are kept once that one lets it
+/// go.
+const KEPT_WITHIN: Duration = Duration::from_secs(2);
 
 /// What a turn does with the follow-ups its run never read: those to keep
 /// with the ones it read (before its answer), and those to keep after its
@@ -151,6 +163,172 @@ pub(crate) struct NextTurn {
     pub prompt: String,
 }
 
+/// Has the follow-ups `heard` holds of a turn of `owner`'s DM that ended
+/// before its own message was kept answered as the DM's next turn: kept
+/// there, each once, as a turn's unread ones are ([`unread_plan`]), while no
+/// other turn has the DM on any copy of the hub ([`keep_left`]). `looks`
+/// gives the look at those with some ids: they are neither kept nor answered
+/// when it refuses them, and not answered when it does by the time that turn
+/// runs. The turn, `live` until they are kept, has its inbox closed, so none
+/// is taken in after these and no other turn begins here before them.
+pub(crate) async fn answer_heard(
+    service: &Arc<AgentService>,
+    owner: &str,
+    heard: &HeardLog,
+    live: LiveTurn,
+    looks: impl Fn(Vec<String>) -> Look + Send,
+) -> eyre::Result<()> {
+    let channel = workforce_common::channels::DESK_CHANNEL;
+    let (desk, trust_level) = heard_in(None, channel, None);
+    let after = unread_plan(desk.as_ref(), heard.take()).after;
+    let Some((next, prompt)) = desk.as_ref().and_then(|desk| next_of(desk, &after)) else {
+        return Ok(());
+    };
+    // Each once, however often it was sent.
+    let ids = |of: &[Heard]| -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in of.iter().filter_map(|h| h.external_id.as_ref()) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    };
+    let (look, last) = (looks(ids(&after)), looks(ids(&after[after.len() - 1..])));
+    let left = LeftInDm {
+        agent: service.agent_id.as_str().to_string(),
+        owner: owner.to_string(),
+        after,
+        trust_level,
+        desk,
+    };
+    let (service, owner) = (Arc::clone(service), owner.to_string());
+    let settling = Settling::begin();
+    let mut answers = Box::pin(async move {
+        let _held = (live, settling);
+        let next = NextTurn {
+            session_id: keep_left(&service.sessions, left, &look).await?,
+            channel: channel.to_string(),
+            user: owner.clone(),
+            run_as: owner,
+            trust_level,
+            desk: next,
+            prompt,
+        };
+        tokio::spawn(kept_if(Some(last), answer_left(service, next)));
+        eyre::Ok(())
+    });
+    tokio::select! {
+        biased;
+        kept = &mut answers => kept,
+        () = tokio::time::sleep(KEPT_WITHIN) => {
+            tokio::spawn(async move {
+                if let Err(e) = answers.await {
+                    tracing::warn!(error = %format!("{e:#}"), "a refused turn's follow-ups weren't answered");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+/// The follow-ups a turn of `owner`'s DM with `agent` left (`after`), and
+/// the Desk turn they are heard in.
+pub(crate) struct LeftInDm {
+    pub agent: String,
+    pub owner: String,
+    pub after: Vec<Heard>,
+    pub trust_level: Option<TrustLevel>,
+    pub desk: Option<DeskTurnContext>,
+}
+
+/// Keeps what `left` says after all the DM holds, unless `look` refuses it:
+/// the session it is in. The DM is claimed from before it is read until they
+/// are saved, waiting out the turn another copy of the hub has there: kept
+/// ahead of that turn's answer, they would pass for answered by it. A claim
+/// is no bar to a turn of this copy's: its live turn there must be the
+/// caller's.
+pub(crate) async fn keep_left(
+    sessions: &Arc<dyn SessionStore>,
+    left: LeftInDm,
+    look: &Look,
+) -> eyre::Result<String> {
+    let LeftInDm {
+        agent,
+        owner,
+        after,
+        trust_level,
+        desk,
+    } = left;
+    let claimed = claimed_dm(sessions, &agent, &owner).await;
+    // Never dropped for want of the claim: a hub that stops keeps them as
+    // the DM stands.
+    let (mut dm, claim) = match claimed {
+        Some((dm, claim)) => (dm, Some(claim)),
+        None => (dm_of(sessions, &agent, &owner)?, None),
+    };
+    let kept = async {
+        look().await?;
+        let from = dm.messages.len();
+        super::records::keep_heard(&mut dm, after, trust_level, desk.as_ref());
+        let said = crate::serve::save_left_archiving(sessions, &mut dm, from..)?;
+        // Kept in the conversation, they are answered archived or not.
+        crate::serve::archive_answered(sessions.as_ref(), &dm.id, &said);
+        eyre::Ok(dm.id.clone())
+    }
+    .await;
+    if let Some(claim) = claim {
+        claim.release().await;
+    }
+    kept
+}
+
+fn dm_of(sessions: &Arc<dyn SessionStore>, agent: &str, owner: &str) -> eyre::Result<Session> {
+    sessions.get_or_create(workforce_common::channels::DESK_CHANNEL, owner, agent)
+}
+
+/// Whether a DM that couldn't be claimed for `error` is tried again: another
+/// turn has it, or the store failed in a way that may pass (a busy pool, a
+/// lost connection, a restart).
+pub(crate) fn may_come(error: &eyre::Report) -> bool {
+    held(error) || workforce_postgres::passes(error)
+}
+
+/// `owner`'s DM with `agent` as it stands once claimed. None when it can't
+/// be within [`WAIT`], or the hub stops first.
+async fn claimed_dm(
+    sessions: &Arc<dyn SessionStore>,
+    agent: &str,
+    owner: &str,
+) -> Option<(Session, SessionTurnClaim)> {
+    let claim = || -> eyre::Result<(Session, SessionTurnClaim)> {
+        let dm = dm_of(sessions, agent, owner)?;
+        let claim = SessionTurnClaim::acquire_or_held(sessions, &dm.id)?;
+        let now = dm_of(sessions, agent, owner)?;
+        match now.id == dm.id {
+            true => Ok((now, claim)),
+            // It went on in another session meanwhile.
+            false => Err(TurnBusy.into()),
+        }
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        match claim() {
+            Ok(claimed) => return Some(claimed),
+            Err(e) if may_come(&e) => {}
+            Err(e) => {
+                tracing::warn!(agent, error = %format!("{e:#}"), "a DM couldn't be claimed for its follow-ups");
+                return None;
+            }
+        }
+        tokio::select! {
+            () = crate::shutdown::begun() => return None,
+            () = tokio::time::sleep_until(deadline) => return None,
+            () = tokio::time::sleep(RECHECK) => {}
+        }
+    }
+}
+
 /// Answers the follow-up `next` names as the session's next turn, once the
 /// turn before it has let the session go, and tells the person's Desks of
 /// the answer. No client is needed: a Desk that is there reads it by its
@@ -180,6 +358,8 @@ async fn attempt(service: &Arc<AgentService>, next: &NextTurn) -> eyre::Result<S
     let (mut live, inbox) = service
         .begin_live_turn(&next.session_id, SelfServe::Unanswerable, Some(&next.desk))
         .await?;
+    // Before a command in it runs.
+    super::kept_if::looked().await?;
     let progress = HELD_ONLY
         .scope(
             (),

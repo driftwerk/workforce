@@ -306,6 +306,10 @@ pub enum DeskError {
     /// trying it again.
     #[error("{why}")]
     WorktreeTaken { why: String, holder: Option<Uuid> },
+    /// `session`, started for a ticket, runs, though what was asked with it
+    /// wasn't all done.
+    #[error("{why}")]
+    Running { session: Uuid, why: String },
     /// A grant asked to last longer than this engine gives, `most` hours.
     /// Answered as a 400 with its own `code` and `mostHours`.
     #[error("{why}")]
@@ -449,6 +453,23 @@ impl Live {
     fn holder(&self) -> Option<&Raised> {
         let pending = self.pending.as_ref()?;
         self.held.as_ref().filter(|h| h.pending == pending.id)
+    }
+
+    /// Whether its pending wait is a question its dialog asks
+    /// ([`Desk::asks_in_dialog`]).
+    fn asks_in_dialog(&self) -> bool {
+        let Some(p) = self.pending.as_ref() else {
+            return false;
+        };
+        self.holder().is_some_and(|h| h.question)
+            || self
+                .open_question
+                .as_ref()
+                .is_some_and(|(q, _)| q.id == p.id)
+            || self
+                .codex_question
+                .as_ref()
+                .is_some_and(|(_, q)| q.id == p.id)
     }
 
     /// Whether a hook from `inside` (a sub-agent, or the main thread) about
@@ -1018,6 +1039,11 @@ struct State {
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
+    /// When the app last said its window is in front of the person
+    /// (`/api/desk/presence`); none once it said it isn't. Only Desk's main
+    /// window says so (a detached grid's window doesn't, nor does a phone),
+    /// and the last to say wins.
+    attended_at: Option<DateTime<Utc>>,
     /// This computer's Codex plan as Desk last read it.
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
@@ -1351,11 +1377,15 @@ enum Persist {
 
 #[cfg(test)]
 impl Desk {
-    /// Returns once everything queued to be written so far is written.
+    /// Returns once the queue has been through everything sent to be written
+    /// so far; fails the test when that takes over 30 seconds.
     pub(super) async fn persisted(&self) {
         let (done, wrote) = oneshot::channel();
         self.0.persist.send(Persist::Barrier(done)).unwrap();
-        wrote.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), wrote)
+            .await
+            .expect("Desk's queued saves weren't through after 30 seconds")
+            .expect("Desk's save queue ended before its saves were through");
     }
 }
 
@@ -1434,6 +1464,10 @@ struct Inner {
     /// Judges where a boss acts fully, each time it is asked: the hub's
     /// crew ([`crate::charge::FullJudge`]).
     full_judge: Mutex<Option<Arc<dyn crate::charge::FullJudge>>>,
+    /// How many calls of sessions served bosses run were judged
+    /// ([`Desk::served_refuses`]).
+    #[cfg(test)]
+    served_judged: std::sync::atomic::AtomicU32,
     /// The person's timezone, which budgets' periods are in.
     budget_tz: Mutex<Option<chrono_tz::Tz>>,
     /// Held while a session's line messages are delivered: one typed in
@@ -2304,6 +2338,8 @@ impl Desk {
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
+            #[cfg(test)]
+            served_judged: std::sync::atomic::AtomicU32::new(0),
             budget_tz: Mutex::new(None),
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
@@ -2368,14 +2404,17 @@ impl Desk {
         // computer, and what it lost goes on by itself.
         let restarted = running.as_ref().is_some_and(|r| !r.is_empty());
         let taken = desk.adopt_held(held).await;
-        // Devin sessions that ended while the hub was away: what Devin saved
-        // is written back, and their files (their hook tokens) go. Not when
+        // Sessions that ended while the hub was away: what Devin saved is
+        // written back, and their files (their hook tokens) go. Not when
         // the holder couldn't say what it still runs: a session it does
         // would lose its files under it.
         match running {
-            Some(running) => desk.sweep_devin_files(&running).await,
+            Some(running) => {
+                desk.sweep_devin_files(&running).await;
+                desk.sweep_claude_files(&running).await;
+            }
             None => tracing::warn!(
-                "the PTY holder couldn't say what it still runs; Devin sessions' files are left for the next start"
+                "the PTY holder couldn't say what it still runs; sessions' files are left for the next start"
             ),
         }
         desk.handoffs_recover().await;
@@ -2810,6 +2849,7 @@ impl Desk {
             live.and_then(|l| l.current_tool.clone()),
             live.and_then(|l| l.pending.clone()),
         );
+        view.asks_in_dialog = live.is_some_and(Live::asks_in_dialog);
         view.group = Self::group_ref(&state.layout, &groups::session_item(r.id));
         (view.account, view.switching_to) = Self::account_refs(state, r);
         view.background = live.and_then(|l| l.background.view());
@@ -2914,28 +2954,11 @@ impl Desk {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
             let raw = Self::raw_running(st, id);
-            // What Claude Code said; else what the words name, if not the
-            // plan's own window.
-            let in_words = view
-                .failure
-                .is_none()
-                .then(|| {
-                    transitions.iter().find_map(|t| match t {
-                        Transition::Finished { reply } => {
-                            Some(crate::limit::LimitHit::in_words(reply))
-                        }
-                        _ => None,
-                    })
-                })
-                .flatten();
             Self::mark_hit(
                 st,
                 id,
                 &raw,
-                view.failure
-                    .as_ref()
-                    .and_then(|f| f.limit())
-                    .or(in_words.as_ref()),
+                view.failure.as_ref().and_then(|f| f.limit()),
                 Utc::now(),
             );
             let desk = self.clone();
@@ -3506,6 +3529,7 @@ impl Desk {
                 _ = self.0.cancel.cancelled() => return,
                 _ = tick.tick() => {}
             }
+            self.keep_claude_files().await;
             if sampled.is_none_or(|at| at.elapsed() >= self.0.opts.sight.every) {
                 sampled = Some(std::time::Instant::now());
                 self.sight_pass().await;
@@ -4215,6 +4239,7 @@ impl Desk {
             Some(id) => id,
             None => Uuid::new_v4(),
         };
+        let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
         let group = new
             .group
@@ -4344,6 +4369,7 @@ impl Desk {
             ),
             (None, _) => (cwd, None),
         };
+        steps.reached("worktree");
         // A review reads a worktree beside the session that works in it.
         let held =
             worktree_hold::held_folder(&cwd, branch.is_some()).filter(|_| new.review_of.is_none());
@@ -4351,6 +4377,7 @@ impl Desk {
             Some(folder) => Some(self.worktree_hold(folder).await),
             None => None,
         };
+        steps.reached("hold");
         let ready = match deps {
             true => {
                 let at = deps::canonical(&cwd).await;
@@ -4358,6 +4385,7 @@ impl Desk {
             }
             false => None,
         };
+        steps.reached("deps");
         let own = new.prompt.clone().unwrap_or_default();
         let prompt = match (new.prompt, &ready) {
             (Some(p), Some((_, f))) => {
@@ -4421,6 +4449,7 @@ impl Desk {
         // Where it belongs, before it can do or spend anything.
         let mut placed = self.start_placed(id, group.as_deref(), boss).await;
         drop(placing);
+        steps.reached("placed");
         // A session named before it starts (a plan's) is written down
         // before its process is: after a stop between the two, its id is
         // known, and the process the holder kept for it is adopted rather
@@ -4453,9 +4482,11 @@ impl Desk {
         let given = prompt
             .as_deref()
             .map(|p| Given::around("", &own, &p[own.len()..], Giver::of(by.as_ref())));
+        steps.reached("recorded");
         if placed.is_ok() {
             placed = self.give(id, given.as_ref()).await;
         }
+        steps.reached("given");
         // A Claude Code session a boss that acts on its own starts opens in
         // auto, kept while it runs it and still acts on its own.
         if let (Ok(()), Some(b), Engine::Claude) = (&placed, boss, new.engine) {
@@ -4463,10 +4494,12 @@ impl Desk {
                 placed = self.start_in_auto(id, &b.id).await;
             }
         }
+        steps.reached("auto");
         let launched = match placed {
             Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
             Err(e) => Err(e),
         };
+        steps.reached("launched");
         if let Err(e) = launched {
             if let Some(r) = &new.review_of {
                 if let Err(e) = self.0.store.pr_review_unlink(id).await {
@@ -4498,6 +4531,7 @@ impl Desk {
         if let Some(boss) = boss {
             self.started_note(&view, boss).await;
         }
+        steps.started();
         Ok(view)
     }
 
@@ -4772,8 +4806,8 @@ impl Desk {
         if self.0.state.lock().live.contains_key(&id) {
             return Err(DeskError::Conflict("session is already running".into()));
         }
-        // Over by now. A Devin session's files are written under it too.
-        let _writing = (r.engine == Engine::Devin).then_some(ending);
+        // Over by now. A session's files are written under it too.
+        let _writing = matches!(r.engine, Engine::Devin | Engine::Claude).then_some(ending);
         // Started again and again by anyone but the person, a session that
         // ends the same way each time would only go on ending.
         if by
@@ -5234,11 +5268,12 @@ impl Desk {
         // A Devin session's files go once it has ended: now, when it wasn't
         // running; else as it exits ([`Self::on_exit`]).
         if live.is_none() {
+            let lock = self.run_lock(id);
+            let _ending = lock.lock().await;
             if devin {
-                let lock = self.run_lock(id);
-                let _ending = lock.lock().await;
                 self.devin_ended(id).await;
             }
+            self.claude_ended(id);
             self.run_forgotten(id);
         }
         drop(live);
@@ -6602,8 +6637,24 @@ impl Desk {
                 let theme = follows.then_some("auto");
                 let session_id = r.cli_session_id.as_deref().unwrap_or_default();
                 let hook_url = format!("{}/hook/{}/{token}", self.0.hook_base, r.id);
+                let program = self.program_of(Engine::Claude)?;
+                let files = claude::SessionFiles::of(&self.0.opts.run_dir, r.id);
+                files
+                    .write(
+                        &self.0.opts.run_dir,
+                        &claude::SessionSettings {
+                            hook_url: &hook_url,
+                            approval_timeout_secs: self.0.opts.approval_timeout.as_secs(),
+                            theme,
+                            fail_closed,
+                        },
+                    )
+                    .map_err(DeskError::Internal)?;
+                let usage_url =
+                    (!claude::plugin_reads_file(env.get(PLUGIN_DIRS).map(String::as_str)))
+                        .then_some(hook_url.as_str());
                 let spec = claude::spawn(&claude::ClaudeSpawn {
-                    program: self.program_of(Engine::Claude)?,
+                    program,
                     cwd,
                     name: &r.name,
                     launch: if resume {
@@ -6612,10 +6663,9 @@ impl Desk {
                         claude::Launch::New { session_id }
                     },
                     prompt,
-                    hook_url: &hook_url,
-                    approval_timeout_secs: self.0.opts.approval_timeout.as_secs(),
+                    files: &files,
+                    usage_url,
                     env: &env,
-                    theme,
                     mode,
                     model,
                     fail_closed,
@@ -6778,8 +6828,13 @@ impl Desk {
         });
         let spec = match account_token {
             Some(account_token) => {
-                let fifo = crate::token_pipe::TokenFifo::new(&self.0.opts.run_dir)
-                    .map_err(DeskError::Internal)?;
+                let fifo = match crate::token_pipe::TokenFifo::new(&self.0.opts.run_dir) {
+                    Ok(fifo) => fifo,
+                    Err(e) => {
+                        self.claude_ended(r.id);
+                        return Err(DeskError::Internal(e));
+                    }
+                };
                 let spec = fifo.wrap(spec);
                 let id = r.id;
                 tokio::task::spawn_blocking(move || {
@@ -6802,7 +6857,8 @@ impl Desk {
                     self.devin_ended_to(r.id, devin_config::person_path(&env))
                         .await;
                 }
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                self.claude_ended(r.id);
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };
@@ -7411,6 +7467,69 @@ impl Desk {
         st.run_ending.remove(&id);
     }
 
+    /// Session `id`'s run is over (or never began): the files a Claude Code
+    /// session runs with go. Another engine's has none.
+    fn claude_ended(&self, id: Uuid) {
+        claude::SessionFiles::of(&self.0.opts.run_dir, id).end();
+    }
+
+    /// Sees that the hook file of every Claude Code session running here
+    /// (not in a terminal) is there and says where its hooks post.
+    async fn keep_claude_files(&self) {
+        let hook_url = |id: Uuid, l: &Live| format!("{}/hook/{id}/{}", self.0.hook_base, l.token);
+        let running: Vec<(Uuid, String)> = {
+            let st = self.0.state.lock();
+            st.live
+                .iter()
+                .filter(|(_, l)| l.terminal.is_none())
+                .filter(|(id, _)| {
+                    st.records
+                        .get(id)
+                        .is_some_and(|r| r.engine == Engine::Claude)
+                })
+                .map(|(id, l)| (*id, hook_url(*id, l)))
+                .collect()
+        };
+        let run_dir = &self.0.opts.run_dir;
+        for (id, url) in running {
+            let files = claude::SessionFiles::of(run_dir, id);
+            if files.hook_says(&url) {
+                continue;
+            }
+            // Read again under its lock: it may have ended, or started again
+            // with another address, meanwhile. One starting or ending now is
+            // left for the next look, never waited for.
+            let lock = self.run_lock(id);
+            let Ok(_ending) = lock.try_lock() else {
+                continue;
+            };
+            let now = self.0.state.lock().live.get(&id).map(|l| hook_url(id, l));
+            if now.as_deref() != Some(url.as_str()) {
+                continue;
+            }
+            if let Err(e) = files.restore_hook(run_dir, &url) {
+                tracing::warn!(%id, error = %e, "couldn't write a session's hook file again");
+            }
+        }
+    }
+
+    /// Ends the files of Claude Code sessions that ended while the hub was
+    /// away, as [`Self::sweep_devin_files`] does Devin's. Only this hub's own
+    /// sessions': another hub of this user's shares the folder.
+    async fn sweep_claude_files(&self, running: &HashSet<Uuid>) {
+        for id in claude::sessions_with_files(&self.0.opts.run_dir) {
+            if running.contains(&id) {
+                continue;
+            }
+            let lock = self.run_lock(id);
+            let _ending = lock.lock().await;
+            let ours = matches!(self.0.store.get(id).await, Ok(Some(_)));
+            if ours && !self.0.state.lock().live.contains_key(&id) {
+                self.claude_ended(id);
+            }
+        }
+    }
+
     async fn on_exit(
         self,
         id: Uuid,
@@ -7463,6 +7582,7 @@ impl Desk {
                 if engine == Engine::Devin {
                     self.devin_ended(id).await;
                 }
+                self.claude_ended(id);
                 self.run_forgotten(id);
             }
             return;
@@ -7481,6 +7601,7 @@ impl Desk {
             }
             self.devin_ended(id).await;
         }
+        self.claude_ended(id);
         let clean = live.ended || live.stopping;
         let closing = live.closing;
         let exited = (!clean && !closing)
@@ -7625,7 +7746,9 @@ impl Desk {
                     .ship_check(id, "Bash", &serde_json::json!({ "command": command }))
                     .await
                 {
-                    Some(charge::ServedCheck::Deny(why)) => Some(why),
+                    Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                        Some(why)
+                    }
                     Some(charge::ServedCheck::Ask(_)) | None => None,
                 },
             ),
@@ -7656,6 +7779,7 @@ impl Desk {
     /// a sub-agent's tool calls while the session's own turn is done are
     /// its background work, not the session working.
     async fn apply_hook(&self, id: Uuid, hook: Hook, inside: Option<String>) -> Value {
+        let came = tokio::time::Instant::now();
         let empty = || Value::Object(Default::default());
         // The calls each thread has running, whatever comes of its hook
         // below: what a permission it then asks for is matched to, and
@@ -7722,7 +7846,7 @@ impl Desk {
             }
         }
         // A call the person allowed for the session runs without asking.
-        let allowed = match &hook {
+        let person_allowed = || match &hook {
             Hook::ToolStart { call, .. } => self
                 .0
                 .state
@@ -7732,21 +7856,45 @@ impl Desk {
                 .is_some_and(|l| l.allowed.contains(call)),
             _ => false,
         };
+        // Its boss's home not heard from: waited for, briefly, before
+        // anything below is judged, and what is left of the hook's time then
+        // bounds all of it.
+        let waited = match (&hook, person_allowed()) {
+            (Hook::ToolStart { call, input, .. }, false) => {
+                self.wait_for_home(id, &call.tool, input, came).await
+            }
+            _ => None,
+        };
+        let allowed = person_allowed();
+        let (until, unheard) = match waited {
+            Some((until, unheard)) => (Some(until), unheard.filter(|_| !allowed)),
+            None => (None, None),
+        };
         // Desk's breaker holding it from this turn refuses the call, why
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
         // is watched (when loops are).
+        let mut unread = None;
         let shipped = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(charge::ServedCheck::Deny(why)),
-                None => self.ship_check(id, &call.tool, input).await,
+                None if unheard.is_some() => unheard,
+                None => match self.ship_check_by(id, &call.tool, input, until).await {
+                    charge::Shipped::Checked(checked) => checked,
+                    charge::Shipped::NotFully(boss) => {
+                        unread = Some(boss);
+                        None
+                    }
+                },
             },
             _ => None,
         };
         let (held, asked) = match shipped {
-            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
             Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
             None => (None, None),
         };
@@ -7757,16 +7905,42 @@ impl Desk {
         // Sub-agents' calls too.
         let served = match (&hook, held.is_some() || asked.is_some() || allowed) {
             (Hook::ToolStart { call, input, .. }, false) => {
-                let mode = self.0.state.lock().modes_seen.get(&id).copied();
-                self.served_refuses(id, &call.tool, input, None, mode)
+                self.served_check(id, &call.tool, input, until).await
             }
             _ => None,
+        };
+        // A served boss's merge or push passed over above, as that boss
+        // didn't act fully just then, and about to run all the same: checked
+        // now, within the hook's time. One the person allowed is theirs to
+        // run unchecked, unless its boss acts fully now.
+        let late = match (&hook, unread) {
+            (Hook::ToolStart { call, input, .. }, Some(boss))
+                if served.is_none()
+                    && crate::grant::is_served(&boss)
+                    && (!allowed || self.acts_fully(&boss)) =>
+            {
+                let by = came + charge::HOOK_BY;
+                self.ship_check_late(id, &call.tool, input, &boss, by).await
+            }
+            _ => None,
+        };
+        let (held, asked) = match late {
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
+            None => (held, asked),
         };
         let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
             (None, Some(why), ..) => claude::ask_call(&why),
             (None, None, true, _) => claude::allow_call(),
-            (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
+            (
+                None,
+                None,
+                false,
+                Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)),
+            ) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
             (None, None, false, None) => empty(),
         };
@@ -8448,10 +8622,7 @@ impl Desk {
         let said_whole = said.clone().filter(|_| unsure);
         // It ended well: a call on its sign-in succeeded, so a stop on that
         // sign-in from before is over.
-        let ended_well = !failed
-            && said
-                .as_deref()
-                .is_none_or(|s| !crate::limit::says_plan_limit(s));
+        let ended_well = !failed;
         let reader = unsure.then(|| self.reader()).flatten();
         let running = self.running_now(id).await;
         let found = self.0.state.lock().sight.get(&id).map(|s| s.found.clone());
@@ -10275,6 +10446,74 @@ async fn persist_loop(
     }
 }
 
+/// The steps a session's start reached, and how long each took, said once
+/// it ends however it ends: started, failed, or given up on while it waits.
+struct StartSteps {
+    id: Uuid,
+    begun: std::time::Instant,
+    reached: workforce_common::marks::Marks<std::time::Instant>,
+    started: bool,
+}
+
+impl StartSteps {
+    fn new(id: Uuid) -> Self {
+        Self {
+            id,
+            begun: std::time::Instant::now(),
+            reached: workforce_common::marks::Marks::default(),
+            started: false,
+        }
+    }
+
+    fn reached(&mut self, step: &'static str) {
+        self.reached.reached(step);
+    }
+
+    fn started(mut self) {
+        self.started = true;
+    }
+
+    /// Each step as `step=ms`, from the one before it.
+    fn taken(&self) -> String {
+        self.reached.taken(self.begun)
+    }
+}
+
+impl Drop for StartSteps {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: crate::STARTS,
+            session = %self.id,
+            started = self.started,
+            took_ms = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX),
+            steps = %self.taken(),
+            "a session's start ended"
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_steps_tests {
+    use super::StartSteps;
+    use std::time::Duration;
+    use uuid::Uuid;
+    use workforce_common::marks::Marks;
+
+    /// Each step is timed from the one before it, the first from the start.
+    #[test]
+    fn each_step_is_timed_from_the_one_before() {
+        let mut steps = StartSteps::new(Uuid::new_v4());
+        let begun = steps.begun;
+        steps.reached = Marks::of([
+            ("worktree", begun + Duration::from_millis(120)),
+            ("hold", begun + Duration::from_millis(170)),
+            ("launched", begun + Duration::from_millis(1170)),
+        ]);
+        assert_eq!(steps.taken(), "worktree=120,hold=50,launched=1000");
+        steps.started();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10382,6 +10621,32 @@ mod tests {
 
     pub(super) async fn desk(pool: workforce_postgres::PostgresPool, dir: &Path) -> Desk {
         desk_on(pool, options(dir)).await
+    }
+
+    /// The write that moves a ticket to `state`, for [`as_written`].
+    pub(super) fn moved_to(state: crate::board::TicketState) -> String {
+        format!(
+            "UPDATE tickets SET state = '{}', state_at = now(), version = version + 1 \
+             WHERE id = $1",
+            state.as_str()
+        )
+    }
+
+    /// The write that pins a ticket, for [`as_written`].
+    pub(super) const PINNED: &str =
+        "UPDATE tickets SET pinned = true, version = version + 1 WHERE id = $1";
+
+    /// What `doing` comes to while a write of tickets that `sql` makes, of
+    /// `about`, lands between its read of them and its own write.
+    pub(super) async fn as_written<T: std::marker::Send + 'static>(
+        pool: &workforce_postgres::PostgresPool,
+        (about, sql): (Uuid, &str),
+        doing: impl std::future::Future<Output = T> + std::marker::Send + 'static,
+    ) -> T {
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(tx.execute(sql, &[&about]).await.unwrap() > 0);
+        workforce_postgres::test_support::once_waited_on(tx, doing).await
     }
 
     /// A desk keeping `options`.
@@ -10582,7 +10847,7 @@ mod tests {
             );
 
             d.dismiss_restore();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            d.persisted().await;
             assert!(d.restore_offer().is_empty());
             let saved = DeskStore::from_pool(pool)
                 .get(working.id)
@@ -10617,7 +10882,7 @@ mod tests {
             .unwrap();
             let s = new_session(&first, dir.path()).await;
             first.change(s.id, |r, _| r.cli_session_id = Some("cli-1".into()));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
             tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -10972,7 +11237,7 @@ mod tests {
                 r.external_pid = Some(pid);
                 r.state = SessionState::Idle;
             });
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            first.persisted().await;
             first_cancel.cancel();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let kept = DeskStore::from_pool(pool.clone())
@@ -11007,7 +11272,7 @@ mod tests {
             assert_ne!(v.state, SessionState::Closed, "its process still runs");
             assert!(v.live);
             assert_eq!(second.attach(s.id).unwrap().pid(), Some(pid as u32));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            second.persisted().await;
             let saved = DeskStore::from_pool(pool).get(s.id).await.unwrap().unwrap();
             assert_ne!(saved.state, SessionState::Closed);
             assert_eq!((saved.origin, saved.external_pid), (Origin::Desk, None));
@@ -11218,7 +11483,7 @@ mod tests {
             d.reconcile_external(Vec::new()).await;
             let v = d.view(s.id).unwrap();
             assert_eq!((v.origin, v.state), (Origin::Desk, SessionState::Idle));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            d.persisted().await;
             let saved = DeskStore::from_pool(pool).get(s.id).await.unwrap().unwrap();
             assert_eq!((saved.origin, saved.external_pid), (Origin::Desk, None));
             holder_cancel.cancel();
@@ -11276,7 +11541,7 @@ mod tests {
             let pid = first.attach(s.id).unwrap().pid().unwrap();
             sessions.push((s, pid));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        first.persisted().await;
         first_cancel.cancel();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let holder = Holder::connect(&socket, crate::holder::tests::TOKEN)
@@ -11489,7 +11754,7 @@ mod tests {
             let settings = |text: &str| -> Value {
                 let lines: Vec<&str> = text.lines().collect();
                 let at = lines.iter().position(|l| *l == "--settings").unwrap();
-                serde_json::from_str(lines[at + 1]).unwrap()
+                serde_json::from_str(&std::fs::read_to_string(lines[at + 1]).unwrap()).unwrap()
             };
 
             // No theme of the person's: it follows the terminal.
@@ -11643,6 +11908,7 @@ mod tests {
             for s in [&plain, &in_worktree] {
                 assert_eq!(trusted(&s.cwd), Value::Bool(true), "{} is trusted", s.cwd);
             }
+            d.persisted().await;
             let kept = DeskStore::from_pool(pool.clone());
             assert!(kept.get(plain.id).await.unwrap().unwrap().folder_chosen);
             assert!(!kept.get(agent.id).await.unwrap().unwrap().folder_chosen);
@@ -11787,16 +12053,19 @@ mod tests {
                     .flatten()
                     .find(|e| e.file_name().to_string_lossy().starts_with("env-"))
                     .and_then(|e| std::fs::read_to_string(e.path()).ok())
-                    .filter(|env| env.contains("DESK_USAGE_URL"));
+                    .filter(|env| env.contains("DESK_HOOK_FILE"));
                 if let Some(env) = found {
                     break env;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             };
+            let file = format!("/{}.claude-hook", s.id.simple());
             assert!(
-                spawned.contains(&format!("DESK_USAGE_URL=http://127.0.0.1:{}/hook/{}/", d.0.hook_port, s.id)),
+                spawned.lines().any(|l| l.starts_with("DESK_HOOK_FILE=") && l.ends_with(&file)),
                 "{spawned}"
             );
+            let token = d.0.state.lock().live[&s.id].token.clone();
+            assert!(!spawned.contains(&token), "only the file says it");
             assert!(spawned.contains("CLAUDE_CODE_PLUGIN_DIRS=/plugins/desk"), "{spawned}");
 
             let limits = json!([{"kind": "five_hour", "percentUsed": 62, "resetsAt": "2026-10-29T19:10:00Z"}]);
@@ -12811,6 +13080,51 @@ mod tests {
             assert!(back.live);
             assert_eq!(back.last_prompt.as_deref(), Some("continue"));
             assert!(d.resume(s.id, None, None).await.is_err());
+        })
+        .await;
+    }
+
+    /// A Claude Code session's files are there while it runs (its hook file
+    /// written again if it goes missing or changes), and go when it ends, a hub that was
+    /// away meanwhile clearing them at its start.
+    #[tokio::test]
+    async fn a_sessions_files_live_as_long_as_it_runs() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let s = new_session(&d, dir.path()).await;
+            let files = claude::SessionFiles::of(&d.0.opts.run_dir, s.id);
+            assert!(files.settings.exists() && files.hook.exists());
+
+            let token = d.0.state.lock().live[&s.id].token.clone();
+            let url = format!("{}/hook/{}/{token}", d.0.hook_base, s.id);
+            assert!(files.hook_says(&url));
+            std::fs::write(&files.hook, "").unwrap();
+            d.keep_claude_files().await;
+            assert!(files.hook_says(&url), "written again");
+
+            // The start-up sweep clears its own ended session's, never what
+            // runs, nor another hub's.
+            let ended = new_session(&d, dir.path()).await;
+            let ended_files = claude::SessionFiles::of(&d.0.opts.run_dir, ended.id);
+            drop(d.0.state.lock().live.remove(&ended.id));
+            d.persisted().await;
+            let others = claude::SessionFiles::of(&d.0.opts.run_dir, Uuid::new_v4());
+            std::fs::write(&others.hook, "").unwrap();
+            d.sweep_claude_files(&HashSet::from([ended.id])).await;
+            assert!(ended_files.hook.exists(), "the holder still runs it");
+            d.sweep_claude_files(&HashSet::new()).await;
+            assert!(!ended_files.hook.exists() && !ended_files.settings.exists());
+            assert!(others.hook.exists() && files.hook.exists());
+
+            d.stop(s.id, None).unwrap();
+            for _ in 0..200 {
+                if !files.settings.exists() && !files.hook.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("an ended session's files stayed");
         })
         .await;
     }

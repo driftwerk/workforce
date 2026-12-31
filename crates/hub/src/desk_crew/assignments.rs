@@ -41,8 +41,10 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use workforce_common::oversight::{Level, Runtime};
 use workforce_desk::assignment::{self, short, Assignment, AssignmentState, Job, Rule, Target};
 use workforce_desk::assignment_store::{Reserved, Restored, NEVER_WENT_IN};
+use workforce_desk::charge::{repo_name, RepoName};
 use workforce_desk::crew::{self, By, Event, Kind, Party, PartyKind};
 use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{DeskEvent, SessionState};
@@ -50,6 +52,7 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
+use super::job_finished::{checkable, named_as, needs_host, with_named, Finished};
 use super::picture::Deciding;
 use super::refusal::{Refusal, Refused};
 use super::CrewHub;
@@ -59,7 +62,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments): state done when its session did it, or cancelled when it no longer should; note says why, in a sentence the person reads. Closing it lets you give that job to another session. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge its order asked for alone, by its pull request, named by number, merged on GitHub; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -101,6 +104,31 @@ pub(super) fn with_held(
         o.remove(field);
     }
     Err(input)
+}
+
+/// What a boss is told when its allow went to `machine` without the jobs
+/// its sessions hold, too many to send with it, and was refused as `why`.
+pub(super) fn unheld(machine: &str, why: &str) -> String {
+    format!(
+        "{why} Your sessions hold too many jobs that can't be undone to send with it, so {machine} couldn't check it against them. It's the person's to answer."
+    )
+}
+
+/// Whether `pending` looks like it can't be taken back: one R5 compares
+/// with the jobs other sessions hold ([`CrewHub::request_conflict`]). Its
+/// command is read whole, a line at a time: what Desk shows of it is its
+/// first line, cut short, and what follows runs too.
+pub(super) fn cant_be_undone(pending: &workforce_desk::model::PendingApproval) -> bool {
+    let command = pending.request.as_ref().map(|r| match &r.input["command"] {
+        Value::Array(words) => words
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        c => c.as_str().unwrap_or_default().to_string(),
+    });
+    assignment::irreversible(&format!("{} {}", pending.tool, pending.detail))
+        || command.is_some_and(|c| c.replace("\\\n", " ").lines().any(assignment::irreversible))
 }
 
 /// What a boss's order says of the job it hands out: the job it declares,
@@ -394,7 +422,10 @@ fn job_of(
             })
         }
         Declared::NoJob => Ok(None),
-        Declared::Unsaid => Ok(old.and_then(|o| o.job_key.as_deref()).and_then(Job::of_key)),
+        Declared::Unsaid => Ok(old.and_then(|o| match o.job {
+            Some(_) => o.kept_job(),
+            None => o.job_key.as_deref().and_then(Job::of_key),
+        })),
     }
 }
 
@@ -596,6 +627,61 @@ impl CrewHub {
         (repo, place)
     }
 
+    /// The repository `action`'s order is done in, with the host its origin
+    /// names: its session's (`session`), or that of the folder it starts
+    /// one in.
+    async fn origin_of(&self, action: &Action, session: Option<Uuid>) -> Option<RepoName> {
+        let folder = match action {
+            Action::StartSession { folder, .. }
+            | Action::AssignTicket {
+                to: Handout::NewSession { folder, .. },
+                ..
+            } => Some(folder.clone()),
+            _ => None,
+        };
+        let desk = self.desk.clone();
+        tokio::task::spawn_blocking(move || match (session, folder) {
+            (Some(s), _) => desk.origin_of_session(s),
+            (None, Some(f)) => workforce_desk::Desk::origin_of_folder(&f),
+            (None, None) => None,
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The repository `machine`'s session `id` works in, with the host its
+    /// remote names, as Desk there says it to the boss `boss`. None when it
+    /// doesn't say in a short while: its order goes all the same.
+    async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
+        let read = async {
+            let listed = self
+                .machine_sessions_within(machine, None, boss, json!({ "ids": [id] }))
+                .await
+                .ok()?;
+            let sessions: Vec<crew::MachineSession> = serde_json::from_value(listed).ok()?;
+            let at = sessions.into_iter().find(|s| s.id == id)?.cwd;
+            let folder = self
+                .machine_ask(machine, boss, "desk.folders", json!({ "path": at }))
+                .await
+                .ok()?;
+            repo_name(folder["remote"].as_str()?)
+        };
+        tokio::time::timeout(super::machine_grants::MACHINE_READ_WITHIN, read)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `boss` can move a job with `replaces`: one that runs as one
+    /// conversation can't, as its orders record no job (DW-868 §5.2).
+    fn moves_jobs(&self, boss: &str) -> bool {
+        let conversing = self
+            .overseer_named(boss)
+            .is_some_and(|(_, o)| o.runtime == Runtime::Conversation);
+        !(conversing && self.state.boss.is_some())
+    }
+
     /// Whether `session` is gone: closed, removed, or not on Desk.
     fn holder_gone(&self, a: &Assignment) -> bool {
         if a.machine.is_some() {
@@ -652,7 +738,7 @@ impl CrewHub {
                 h.delivered_at.map_or_else(|| "already".into(), at)
             ),
             Rule::Held => format!(
-                "Not sent: {name} already waits to be given this job ({id}): it goes to it once its old holder answers its stand-down. To change what it is given, close {id} (crew.assignment) and send again."
+                "Not sent: {name} already waits to be given this job ({id}): it goes to it once its old holder answers its stand-down. To change what it is given, wait until it went and send with replaces: \"{id}\"."
             ),
             Rule::SameJob if self.holder_gone(h) => format!(
                 "Not sent: {name} held this job ({id}, {}), and its session has gone. Send again with replaces: \"{id}\" to move it at once; check first that it hadn't started it.",
@@ -778,7 +864,12 @@ impl CrewHub {
         a.urgent = order.urgent;
         a.claims = true;
         a.turn = self.current_turn();
-        a.action = Some(sent_as(action));
+        let named = named_as(
+            &order.job,
+            self.origin_of(action, s).await.as_ref(),
+            old.as_ref(),
+        );
+        a.action = Some(with_named(sent_as(action), named.as_ref()));
         let mut guard = None;
         let mut moving = None;
         let mut why = String::new();
@@ -843,7 +934,13 @@ impl CrewHub {
             }));
         };
         let held = self
-            .move_from(by, &old, &a, &name, kept_form(action))
+            .move_from(
+                by,
+                &old,
+                &a,
+                &name,
+                kept_form(action).map(|k| with_named(k, named.as_ref())),
+            )
             .await
             .map_err(|why| Refused::new(Refusal::JobHeld, why))?;
         if let Some(said) = held {
@@ -928,7 +1025,7 @@ impl CrewHub {
                 )
             }
             StoodDown::Person => format!(
-                "held {} for {name}: {old_name} may have started {} already, and the person is driving it, so Desk asked them to tell it to stand down. Your order goes to {name} once they have dealt with it, or let it go (crew.assignment, state release, once you know it hasn't started).",
+                "held {} for {name}: {old_name} may have started {} already, and the person is driving it, so Desk asked them to tell it to stand down. Your order goes to {name} once they have dealt with it, or you let it go (state release), once you know it hasn't started.",
                 short(new.id),
                 old.about()
             ),
@@ -1039,9 +1136,9 @@ impl CrewHub {
     }
 
     /// The reserved order `r` was sent (`line`, its line message; `started`,
-    /// the session it started) or wasn't. Kept again once if it couldn't
-    /// be; otherwise it stays being sent, and the crew minute's look
-    /// settles it from the line.
+    /// the session it started, which has the job though it was refused its
+    /// ticket) or wasn't. Kept again once if it couldn't be; otherwise it
+    /// stays being sent, and the crew minute's look settles it from the line.
     pub(super) async fn assign_after(
         &self,
         r: &Reservation,
@@ -1140,6 +1237,13 @@ impl CrewHub {
             tracing::warn!(error = %format!("{e:#}"), "a relayed assignment couldn't be kept");
             "Not sent: Desk couldn't record who holds this job just now, so it sent nothing. Try again in a moment.".to_string()
         };
+        // Asked only for what a close reads it for, as it is a trip there;
+        // and before the old assignment is read, whose order may go in while
+        // this waits: its holder is told to stand down by what it is then.
+        let origin = match needs_host(&order.job) {
+            true => self.origin_on(boss, machine, id).await,
+            false => None,
+        };
         let old = match order.replaces.as_deref() {
             None => None,
             Some(named) => Some(
@@ -1178,8 +1282,11 @@ impl CrewHub {
         a.turn = self.current_turn();
         // Relayed, so it carries no line message here: never settled as
         // unsent for that ([`workforce_desk::DeskStore::assignments_reconcile`]).
-        a.action =
-            Some(json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine }));
+        let kept = with_named(
+            json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine }),
+            named_as(&order.job, origin.as_ref(), old.as_ref()).as_ref(),
+        );
+        a.action = Some(kept.clone());
         if let Some(o) = &old {
             a.replaces = Some(o.id);
         }
@@ -1209,7 +1316,6 @@ impl CrewHub {
         if let Some(o) = moving {
             if let Some((service, _)) = self.overseer_named(boss) {
                 let by = self.by_boss(&service, &why);
-                let kept = json!({ "tool": tool, "input": relayed_input(input, None), "machine": machine });
                 held = self.move_from(&by, o, &a, &name, Some(kept)).await?;
             }
         }
@@ -1282,6 +1388,38 @@ impl CrewHub {
             })
     }
 
+    /// `input`, `agent`'s call of `tool` to `machine`'s sessions under
+    /// `grant`, as every route relays it: an allow with the jobs kept here
+    /// that can't be undone ([`HELD_JOBS`]), which the machine compares the
+    /// request with (R5). And whether they were left out, too many to send
+    /// with it: the machine then refuses what can't be undone. `Err` when
+    /// they couldn't be read: nothing is relayed.
+    pub(super) async fn with_jobs_held(
+        &self,
+        agent: &str,
+        machine: &str,
+        grant: &str,
+        tool: &str,
+        input: Value,
+        ceiling: &super::served::Ceiling,
+    ) -> Result<(Value, bool), String> {
+        if tool != "crew.approve" {
+            return Ok((input, false));
+        }
+        let held = self.held_irreversible(agent).await.map_err(|why| {
+            format!(
+                "Not allowed: {why}, so this can't be checked against them. It's the person's to answer."
+            )
+        })?;
+        let sent = with_held(input, HELD_JOBS, &held, machine, |v| {
+            super::relay::carries(machine, grant, tool, v, agent, ceiling)
+        });
+        Ok(match sent {
+            Ok(sent) => (sent, false),
+            Err(sent) => (sent, true),
+        })
+    }
+
     /// Why `boss` may not allow the request `pending` of `session` itself,
     /// if it may not: it looks irreversible, and another session holds an
     /// irreversible job in the same repository (R5), or which repository
@@ -1290,6 +1428,12 @@ impl CrewHub {
     /// `boss`'s: two bosses never release one repository at once.
     /// `elsewhere`: the home's, for a boss relayed from it; None when they
     /// should have come with it and didn't, which is the person's too.
+    ///
+    /// A merge of one pull request beside the merge of another is no
+    /// conflict, when that merge is all the other job's order asks for that
+    /// can't be undone ([`assignment::merges_only`], said by its home of one
+    /// held there; one not said to be is a conflict), and the session's is
+    /// its own and its checks passed ([`Self::own_checked_merge`]).
     pub(super) async fn request_conflict(
         &self,
         boss: &str,
@@ -1297,8 +1441,7 @@ impl CrewHub {
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
     ) -> Option<String> {
-        let asked = format!("{} {}", pending.tool, pending.detail);
-        if !assignment::irreversible(&asked) {
+        if !cant_be_undone(pending) {
             return None;
         }
         let Some(elsewhere) = elsewhere else {
@@ -1308,8 +1451,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let live = match self.desk.store().assignments_live().await {
-            Ok(l) => l,
+        let live: Vec<Assignment> = match self.desk.store().assignments_live().await {
+            // As a home's come: what each asks for read from its whole text.
+            Ok(l) => l.into_iter().map(Assignment::compared).collect(),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
                 return Some(
@@ -1324,23 +1468,104 @@ impl CrewHub {
             .0
             .and_then(|r| Job::new("release", &r, "0"))
             .map(|j| j.target);
-        let theirs = live.iter().chain(elsewhere.iter()).find(|a| {
-            a.irreversible
-                && a.state.live()
-                && a.session != session
-                && match (a.job_key.as_deref().and_then(Job::of_key), &repo) {
-                    (Some(j), Some(r)) => j.target == *r,
-                    // Where one of them acts isn't known: the person's.
-                    _ => true,
-                }
+        let job = |a: &Assignment| a.job_key.as_deref().and_then(Job::of_key);
+        let beside: Vec<&Assignment> = live
+            .iter()
+            .chain(elsewhere)
+            .filter(|a| {
+                a.irreversible
+                    && a.state.live()
+                    && a.session != session
+                    && match (job(a), &repo) {
+                        (Some(j), Some(r)) => j.target == *r,
+                        // Where one of them acts isn't known: the person's.
+                        _ => true,
+                    }
+            })
+            .collect();
+        if beside.is_empty() {
+            return None;
+        }
+        let mine: Vec<Job> = live
+            .iter()
+            .chain(elsewhere)
+            // One still held for its old holder isn't given to it yet.
+            .filter(|a| matches!(a.state, AssignmentState::Sending | AssignmentState::Open))
+            .filter(|a| a.session == session)
+            .filter_map(job)
+            .collect();
+        // By its job and by its order's words, both: a job is moved with its
+        // key to an order that asks for something else, and `r4` keys a
+        // merge as `4`.
+        let merges = |a: &Assignment| {
+            let j = job(a)?;
+            let n = j.merges().filter(|n| a.merges_only == Some(*n))?;
+            Some((j.target, n))
+        };
+        // Read only once it could matter: when a merge is beside it.
+        let merging = match beside.iter().any(|a| merges(a).is_some()) {
+            true => Some(self.own_checked_merge(session, pending, &mine).await),
+            false => None,
+        };
+        let theirs = beside.into_iter().find(|a| {
+            !matches!(
+                (merges(a), &merging),
+                (Some((target, n)), Some(Ok((t, own)))) if target == *t && n != *own
+            )
         })?;
+        // Why merging another pull request beside theirs is no way past it.
+        let unproven = match (merges(theirs), &merging) {
+            (Some(_), Some(Err(why))) => format!(
+                "; were it known to be another pull request's merge, its own and with its checks passed, it could go, but {}",
+                why.trim_end_matches('.')
+            ),
+            _ => String::new(),
+        };
         tracing::info!(%session, %boss, holder = %theirs.id, "a request beside a job another session holds goes to the person");
         Some(format!(
-            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice",
+            "{} holds {} ({}), which can't be undone, so allowing this here could run it twice{unproven}",
             self.holder_name(theirs),
             theirs.about(),
             short(theirs.id)
         ))
+    }
+
+    /// The repository and number of the pull request `pending` merges, when
+    /// that is all it does, its checks were read and passed at the head it
+    /// is pinned to ([`workforce_desk::Desk::merge_checked`]), and it is
+    /// `session`'s own: a merge it was given (`mine`, its live jobs), the
+    /// one it was started for, or the branch its folder has checked out.
+    /// Else why not.
+    async fn own_checked_merge(
+        &self,
+        session: Uuid,
+        pending: &workforce_desk::model::PendingApproval,
+        mine: &[Job],
+    ) -> Result<(String, i64), String> {
+        let merge = self.desk.merge_checked(session, pending).await?;
+        let (target, number) = (
+            format!("{}/{}", merge.pr.owner, merge.pr.repo),
+            merge.pr.number,
+        );
+        let own = merge.checked_out
+            || mine
+                .iter()
+                .any(|j| j.target == target && j.merges() == Some(number))
+            || self
+                .desk
+                .store()
+                .session_pull_of(session)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|pr| pr == merge.pr);
+        match own {
+            true => Ok((target, number)),
+            false => Err(format!(
+                "nothing shows {} is this session's own: give it the job (kind merge, target {target}, key {number})",
+                merge.pr
+            )),
+        }
     }
 
     /// Sends the held assignment `id` in the background: see
@@ -1371,6 +1596,7 @@ impl CrewHub {
             self.wake_for(
                 &boss,
                 session,
+                id,
                 format!(
                     "{} for {name} wasn't sent after its old holder stood down: {why}",
                     short(id)
@@ -1443,6 +1669,7 @@ impl CrewHub {
                 self.wake_for(
                     &a.boss,
                     a.session,
+                    id,
                     format!(
                         "{} for {} was held until its old holder stood down, and wasn't sent then: {why}",
                         short(id),
@@ -1452,35 +1679,15 @@ impl CrewHub {
             }
         }
     }
-    /// Wakes `boss` with `line` about `session`'s assignment.
-    fn wake_for(self: &Arc<Self>, boss: &str, session: Uuid, line: String) {
-        self.wake_about(boss, session, format!("assignment:{session}"), line);
+    /// Wakes `boss` with `line` about `session`'s assignment `id`.
+    fn wake_for(&self, boss: &str, session: Uuid, id: Uuid, line: String) {
+        self.wake_about(boss, session, format!("assignment:{id}"), line);
     }
 
     /// Wakes `boss` with `line` about `session`, raised as `about`.
-    fn wake_about(self: &Arc<Self>, boss: &str, session: Uuid, about: String, line: String) {
-        let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, line, "an assignment's news has no boss here to wake");
-            return;
-        };
-        let group = self
-            .desk
-            .view(session)
-            .ok()
-            .and_then(|v| v.group.map(|g| g.id));
-        let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
-            routine: false,
-        };
-        let crew = Arc::clone(self);
-        tokio::spawn(async move {
-            crew.wake(service, o, vec![t]).await;
-        });
+    pub(super) fn wake_about(&self, boss: &str, session: Uuid, about: String, line: String) {
+        let t = self.news_about(boss, session, about, line);
+        self.wake_on_its_own(boss, "a check-in", t);
     }
 
     /// `m` came on a line: what it says of the assignments it carries or
@@ -1873,7 +2080,7 @@ impl CrewHub {
         )
         .await;
         tracing::info!(assignment = %a.id, "a held assignment's stand-down went unanswered: it is the person's");
-        self.wake_for(&a.boss, a.session, line);
+        self.wake_for(&a.boss, a.session, a.id, line);
     }
 
     /// What `a`'s session's account (`account`, else read) says it did of
@@ -1884,7 +2091,7 @@ impl CrewHub {
         a: &Assignment,
         account: Option<&workforce_desk::account::Account>,
     ) -> Option<String> {
-        let job = a.job_key.as_deref().and_then(Job::of_key)?;
+        let job = a.kept_job()?;
         let done_when = match job.kind.as_str() {
             "merge" => "merged",
             "release" | "deploy" | "promote" | "rollback" | "dispatch" => "deployed",
@@ -1990,10 +2197,11 @@ impl CrewHub {
             return Vec::new();
         }
         let looked = self.looked_up(&live).await;
-        let mut parts: Vec<(String, bool)> = vec![(
-            "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n".into(),
-            false,
-        )];
+        let head = match self.moves_jobs(boss) {
+            true => "Your open assignments, newest first (one session holds a job at a time; move one with replaces):\n",
+            false => "Your open assignments, newest first:\n",
+        };
+        let mut parts: Vec<(String, bool)> = vec![(head.into(), false)];
         for a in &live {
             let (line, quotes) = self.assignment_said(a, &looked).await;
             let outside = quotes || !self.ordered_clean(a).await;
@@ -2042,7 +2250,15 @@ impl CrewHub {
     async fn assignment_said(&self, a: &Assignment, looked: &Looked) -> (String, bool) {
         let mut quotes = false;
         let tz = self.desk.timezone();
-        let at = |t: DateTime<Utc>| t.with_timezone(&tz).format("%H:%M").to_string();
+        // One from another day says which: it may be weeks old.
+        let today = Utc::now().with_timezone(&tz).date_naive();
+        let at = |t: DateTime<Utc>| {
+            let t = t.with_timezone(&tz);
+            match t.date_naive() == today {
+                true => t.format("%H:%M").to_string(),
+                false => t.format("%-d %b %Y %H:%M").to_string(),
+            }
+        };
         let mut times = vec![format!("sent {}", at(a.sent_at))];
         if let Some(d) = a.delivered_at {
             times.push(format!("delivered {}", at(d)));
@@ -2060,7 +2276,7 @@ impl CrewHub {
                     .replaces
                     .and_then(|o| looked.olds.iter().find(|x| x.id == o));
                 format!(
-                    "held: waits for {} to stand down (let it go with crew.assignment, state release, once you know it hasn't started)",
+                    "held: waits for {} to stand down (let it go, state release, once you know it hasn't started)",
                     from.map_or_else(|| "its old holder".into(), |o| self.holder_name(o))
                 )
             }
@@ -2073,15 +2289,22 @@ impl CrewHub {
             }
         }
         if self.holder_gone(a) {
-            state.push_str(" · holder gone: replaces moves it at once");
+            state.push_str(match self.moves_jobs(&a.boss) {
+                true => " · holder gone: replaces moves it at once",
+                false => " · holder gone",
+            });
         } else if a.state == AssignmentState::Open && a.machine.is_none() {
             let account = looked.accounts.iter().find(|x| x.session == a.session);
             if let Some(account) = account {
                 if let Some(done) = self.looks_done(a, Some(account)).await {
                     quotes = true;
-                    state.push_str(&format!(
-                        " · looks done (“{done}”): close it with crew.assignment"
-                    ));
+                    // Said only where Desk can check it: a close it always
+                    // refuses is nothing to send the boss after.
+                    let next = match checkable(a) {
+                        true => "close it, and Desk checks",
+                        false => "Desk can't check it, so the person closes it",
+                    };
+                    state.push_str(&format!(" · looks done (“{done}”): {next}"));
                 }
             }
         }
@@ -2141,7 +2364,16 @@ impl CrewHub {
                     quotes |= a.closed_by.as_deref() != Some("desk");
                 }
             }
-            let row = json!({ "line": row, "text": crew::clip(&a.text, 600) });
+            let session = match &a.machine {
+                Some(m) => format!("{m}/{}", a.session),
+                None => a.session.to_string(),
+            };
+            let row = json!({
+                "line": row,
+                "job": a.job_key,
+                "session_id": session,
+                "text": crew::clip(&a.text, 600),
+            });
             match !quotes && self.ordered_clean(a).await {
                 true => mine.push(row),
                 false => rest.push(row),
@@ -2163,8 +2395,9 @@ impl CrewHub {
         Ok(json!({ "assignments": parts.join("\n") }))
     }
 
-    /// `crew.assignment`: the boss closes one of its own, or lets a held
-    /// one go once it knows its old holder didn't start it, through the
+    /// `crew.assignment`: the boss closes one of its own, once Desk has
+    /// checked that its work is finished ([`Self::job_finished`]), or lets a
+    /// held one go once it knows its old holder didn't start it, through the
     /// same gate as a message to its session.
     pub(super) async fn assignment_tool(
         &self,
@@ -2172,12 +2405,27 @@ impl CrewHub {
         input: &Value,
     ) -> Result<Value, String> {
         let boss = b.service.agent_id.as_str();
-        let state = match input["state"].as_str().map(str::trim) {
-            Some("done") => Some(AssignmentState::Done),
-            Some("cancelled" | "canceled") => Some(AssignmentState::Cancelled),
-            Some("release") => None,
-            _ => return Err("Say state: done, cancelled, or release (a held one).".into()),
+        let closes = match input["state"].as_str().map(str::trim) {
+            Some("done") => true,
+            Some("release") => false,
+            Some("cancelled" | "canceled") => {
+                let moves = match self.moves_jobs(boss) {
+                    true => "To give its job to another session, send the order there with replaces; if nobody should do it any more",
+                    false => "If nobody should do it any more, or another session should",
+                };
+                return Err(format!("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. {moves}, ask the person to close it."));
+            }
+            _ => return Err("Say state: done, or release (a held one).".into()),
         };
+        match self.level_now(boss, &b.oversight).0 {
+            Level::Watch => return Err("You only watch the crew: tell the person instead.".into()),
+            Level::Suggest => {
+                return Err(
+                    "Not done: you suggest; the person decides. Tell the person instead.".into(),
+                )
+            }
+            Level::Act | Level::Full => {}
+        }
         let note = input["note"]
             .as_str()
             .or(input["reason"].as_str())
@@ -2195,12 +2443,19 @@ impl CrewHub {
                 format!("{named} isn't one of your open assignments; crew.assignments lists them.")
             })?;
         let id = a.id;
+        let by = self.by_bound(b, note);
+        let subject = self.desk.view(a.session).ok().map(|v| Party::session(&v));
+        if !closes && a.state != AssignmentState::Held {
+            return Err(format!("{} isn't held: it went already.", short(id)));
+        }
         let as_message = Action::Nudge {
             to: To::Session(a.session),
             message: note.to_string(),
             reply_to: None,
         };
-        if a.machine.is_none() {
+        // As a message to its session would be, while there is one to send
+        // it to: a job whose holder has gone is only a record to close.
+        if a.machine.is_none() && !(closes && self.holder_gone(&a)) {
             match self.gate(&as_message, &b.oversight) {
                 super::actions::Gate::Run => {}
                 super::actions::Gate::Suggest(why) | super::actions::Gate::No(why) => {
@@ -2211,49 +2466,74 @@ impl CrewHub {
                 }
             }
         }
-        let by = self.by_bound(b, note);
-        let Some(state) = state else {
-            if a.state != AssignmentState::Held {
-                return Err(format!("{} isn't held: it went already.", short(id)));
-            }
-            let let_go = self
-                .desk
-                .store()
-                .assignment_let_go(id, note)
-                .await
-                .map_err(|_| "It couldn't be let go just now.".to_string())?;
-            if !let_go {
-                return Err(format!("{} isn't held any more.", short(id)));
-            }
-            self.note_assignment(
-                Kind::AssignmentClosed,
-                &by.party,
-                &a,
-                format!("let {} go: {note}", short(id)),
-            );
-            return Ok(
-                json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
-            );
-        };
+        if closes {
+            return self.close_finished(b, &a, note, &by, subject).await;
+        }
+        let let_go = self
+            .desk
+            .store()
+            .assignment_let_go(id, note)
+            .await
+            .map_err(|_| "It couldn't be let go just now.".to_string())?;
+        if !let_go {
+            return Err(format!("{} isn't held any more.", short(id)));
+        }
+        self.desk.note(by.event(
+            Kind::AssignmentClosed,
+            subject,
+            format!("let {} go: {note}", short(id)),
+        ));
+        Ok(
+            json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
+        )
+    }
+
+    /// Closes `a`, one of the boss `b`'s, as done, when Desk finds its work
+    /// finished; else it stays open, and the boss is told why. Who closed
+    /// it (`by`, about `subject`), when, why (`note`) and what the check
+    /// found are kept with it and in Activity, where the person reads them.
+    async fn close_finished(
+        &self,
+        b: &super::tools::Bound,
+        a: &Assignment,
+        note: &str,
+        by: &By,
+        subject: Option<Party>,
+    ) -> Result<Value, String> {
+        let id = short(a.id);
+        let Finished { found, ticket } = self.job_finished(b, a).await.map_err(|why| {
+            tracing::info!(assignment = %a.id, boss = %a.boss, %why, "a boss's close was refused: its work isn't known to be finished");
+            format!(
+                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}. If you know it is, ask the person to close it.",
+                a.about(),
+                why.trim_end_matches('.')
+            )
+        })?;
+        let why = format!("{note} (Desk checked: {found})");
         let closed = self
             .desk
             .store()
-            .assignment_close(id, state, "boss", note)
+            .assignment_close_checked(a.id, a.state, ticket, &why)
             .await
-            .map_err(|_| "It couldn't be closed just now.".to_string())?
-            .ok_or("That assignment is closed already.")?;
-        self.note_assignment(
-            Kind::AssignmentClosed,
-            &by.party,
-            &closed,
-            format!(
-                "closed {} ({}) as {}",
-                short(id),
-                closed.about(),
-                state.as_str()
-            ),
+            .map_err(|e| {
+                tracing::warn!(assignment = %a.id, error = %format!("{e:#}"), "a boss's assignment couldn't be closed");
+                "It couldn't be closed just now.".to_string()
+            })?
+            .ok_or_else(|| {
+                format!("Not closed: {id} changed while Desk was checking it. List your assignments and see where it stands.")
+            })?;
+        tracing::info!(assignment = %a.id, boss = %a.boss, %found, "a boss closed its assignment");
+        let holder = match self.holder_gone(a) {
+            true => "a session that has gone".to_string(),
+            false => self.holder_name(a),
+        };
+        let said = format!(
+            "closed {id} ({}) as done; Desk checked: {found}. {holder} held it, and wasn't told",
+            closed.about(),
         );
-        Ok(json!({ "done": format!("closed {} as {}", short(id), state.as_str()) }))
+        self.desk
+            .note(by.event(Kind::AssignmentClosed, subject, said.clone()));
+        Ok(json!({ "done": said }))
     }
 }
 
@@ -2334,6 +2614,44 @@ pub(super) fn assignments_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_read_whole_for_what_cant_be_taken_back() {
+        let asks = |command: &str| {
+            let input = json!({ "command": command });
+            // What Desk shows of it: its first line, cut short.
+            let first = command.lines().next().unwrap_or_default();
+            let detail: String = first.chars().take(159).collect();
+            let tool = format!("Bash({detail})");
+            cant_be_undone(&workforce_desk::model::PendingApproval {
+                id: Uuid::new_v4(),
+                tool,
+                detail,
+                since: Utc::now(),
+                answerable: true,
+                choices: Vec::new(),
+                why: None,
+                options: None,
+                request: Some(workforce_desk::model::Request {
+                    tool: "Bash".into(),
+                    input,
+                    cwd: None,
+                    read_only: false,
+                }),
+                call: None,
+                agent: None,
+                cli_session: None,
+            })
+        };
+        assert!(asks("gh pr merge 7 --squash"));
+        assert!(asks("cd /work/web\ngh pr merge 7 --squash"));
+        assert!(asks("cd /work/web && \\\n  gh pr \\\n  merge 7 --squash"));
+        assert!(asks(&format!(
+            "cd /work/{} && gh pr merge 7",
+            "a".repeat(200)
+        )));
+        assert!(!asks("cargo test\ngit status"));
+    }
 
     #[test]
     fn the_jobs_held_go_with_a_call_to_a_machine_only_when_they_fit() {

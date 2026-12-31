@@ -16,6 +16,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use eyre::Result;
+use futures::FutureExt;
 use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{
@@ -32,9 +33,13 @@ use workforce_desk::Speaker;
 use workforce_nats::chat::ChatProgress;
 
 use super::CrewHub;
+use crate::desk_phones::reach::Unreached;
+use crate::gateway::AgentViewer;
+use crate::hub_core::live_turns::{HeardLog, LiveTurn};
 use crate::live_turns::{Ending, Shown};
 use crate::serve::AgentService;
 use crate::spoken_text::{Saying, PLAIN_VOICE};
+use crate::turn_loop::kept_if::Look;
 
 /// What a crew turn the person stopped fails with: told by its type,
 /// never its words.
@@ -52,6 +57,24 @@ impl std::error::Error for TurnStopped {}
 /// Whether `e` is a crew turn the person stopped.
 pub(super) fn stopped(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnStopped>())
+}
+
+/// What a crew turn that began and then failed fails with: why, in words.
+/// What it did before that stands.
+#[derive(Debug)]
+struct TurnFailed(String);
+
+impl std::fmt::Display for TurnFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnFailed {}
+
+/// Whether `e` is a crew turn that began and then failed.
+pub(super) fn failed(e: &eyre::Report) -> bool {
+    e.chain().any(|c| c.is::<TurnFailed>())
 }
 
 /// What a crew turn the plan guard held fails with: why, as it says.
@@ -110,6 +133,61 @@ pub(super) async fn told_when_asked<F: Future>(
 }
 
 impl CrewHub {
+    /// Has the follow-ups `owner` typed into a turn of their DM `sid`
+    /// answered next, when its own message was refused: `heard`, its inbox
+    /// closed. The turn, `live` till then, ends once they are kept.
+    async fn answer_heard(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        live: LiveTurn,
+        sid: &str,
+        heard: Option<HeardLog>,
+    ) {
+        let Some(heard) = heard else { return };
+        let looks = self.person_looks(service, owner, sid);
+        let next = crate::turn_loop::next_turn::answer_heard(service, owner, &heard, live, looks);
+        if let Err(e) = next.await {
+            tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a refused turn's follow-ups weren't answered");
+        }
+    }
+
+    /// Whether the agent's access policy lets `owner` talk with it, as the
+    /// look a turn on what they typed is kept by, given the ids of those
+    /// messages. When it doesn't they are told so of each in their DM `sid`,
+    /// on whichever copy of the hub their Desk is connected to.
+    fn person_looks(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        sid: &str,
+    ) -> impl Fn(Vec<String>) -> Look + Send + 'static {
+        let (crew, agent) = (self.me(), service.agent_id.clone());
+        let (owner, sid) = (owner.to_string(), sid.to_string());
+        let shown = Shown::of(&self.state.broadcast_tx, service, &sid);
+        move |ids| {
+            let (crew, agent) = (Arc::clone(&crew), agent.clone());
+            let (owner, sid, shown) = (owner.clone(), sid.clone(), shown.clone());
+            Arc::new(move || {
+                let caller = crate::desk_phones::person_caller(&owner);
+                let refusal = AgentViewer::new(&crew.state, caller).access_refusal(agent.as_str());
+                let (sid, shown, ids) = (sid.clone(), shown.clone(), ids.clone());
+                async move {
+                    let Some(why) = refusal else { return Ok(()) };
+                    for id in ids {
+                        let refused = ChatProgress::Error {
+                            message: why.clone(),
+                            about: Some(id),
+                        };
+                        shown.say(&sid, refused).await;
+                    }
+                    Err(Unreached::Denied(why).into())
+                }
+                .boxed()
+            })
+        }
+    }
+
     /// Runs `prompt` as a turn in `service`'s Desk DM with `owner`, at `hop`
     /// hand-offs; `listed` are the requests a wake-up names. A prompt with
     /// an `author` (a nudge or task sent on) is a message of the DM: kept as
@@ -130,7 +208,11 @@ impl CrewHub {
 
     /// [`Self::run_dm_turn`] on `text`, a message of the person's own that
     /// has the id `id`: kept under it, and answered to be heard when it was
-    /// `spoken`.
+    /// `spoken`. Sent from a phone, it is refused ([`Unreached`]) unless
+    /// that phone reaches the agent once the turn has the DM, and still does
+    /// as the message is about to be kept. What the person typed into the
+    /// turn meanwhile is then the DM's next turn, if they may still talk
+    /// with the agent.
     pub(super) async fn run_dm_turn_as(
         &self,
         service: &Arc<AgentService>,
@@ -290,6 +372,19 @@ impl CrewHub {
             Ok(begun) => begun,
             Err(busy) => return Err(busy.into()),
         };
+        // Looked at with the DM held, before anything of the turn is shown
+        // or kept and before a command in it runs.
+        let look = speaker()
+            .filter(|_| said_as.is_some())
+            .map(|phone| self.phone_look(service, phone));
+        let heard = inbox.heard.clone();
+        if let Some(look) = &look {
+            if let Err(refused) = look().await {
+                drop(inbox);
+                self.answer_heard(service, owner, live, &sid, heard).await;
+                return Err(refused);
+            }
+        }
         let phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
         if hop > 0 {
             self.hops.lock().insert(sid.clone(), hop);
@@ -363,7 +458,12 @@ impl CrewHub {
                 return Err(eyre::Report::new(HeldByPlan(why)));
             }
         }
-        shown.say(&sid, ChatProgress::Typing).await;
+        // A message looked at again before it is kept shows nothing until it
+        // is.
+        let shows_once_kept = look.is_some();
+        if !shows_once_kept {
+            shown.say(&sid, ChatProgress::Typing).await;
+        }
         if let Some(desk) = desk.as_ref().filter(|_| said_as.is_some()) {
             keep_saying(service, &sid, &Saying::of(&desk.turn));
         }
@@ -371,31 +471,34 @@ impl CrewHub {
             work.clone(),
             workforce_agent::runner::with_desk(
                 Some(scope),
-                service.process_message_with_progress(
-                    channel,
-                    owner,
-                    None,
-                    prompt,
-                    relay.as_deref(),
-                    Some(&sid),
-                    None,
-                    told,
-                    None,
-                    None,
-                    Some(inbox),
-                    None,
-                    None,
-                    None,
-                    model.as_deref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(TrustLevel::Paired),
-                    Some(live.cancel_token()),
-                    None,
-                    None,
+                crate::turn_loop::kept_if::kept_if(
+                    look,
+                    service.process_message_with_progress(
+                        channel,
+                        owner,
+                        None,
+                        prompt,
+                        relay.as_deref(),
+                        Some(&sid),
+                        None,
+                        told,
+                        None,
+                        None,
+                        Some(inbox),
+                        None,
+                        None,
+                        None,
+                        model.as_deref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(TrustLevel::Paired),
+                        Some(live.cancel_token()),
+                        None,
+                        None,
+                    ),
                 ),
             ),
         ))
@@ -404,14 +507,21 @@ impl CrewHub {
             Ok(progress) => progress,
             Err(e) => {
                 self.tell_if_stopped(service, work.as_ref()).await;
-                // Held on another copy of the hub, the DM shows that turn.
-                if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
+                if e.downcast_ref::<Unreached>().is_some() {
+                    // Before the DM is free for a turn on what was typed.
+                    drop(phoned);
+                    self.answer_heard(service, owner, live, &sid, heard).await;
+                } else if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
+                    // Held on another copy of the hub, the DM shows that turn.
                     let end = crate::desk_surface::turn_end(service, &sid, &desk, None);
                     shown.say(&sid, ChatProgress::TurnEnd(end)).await;
                 }
                 return Err(e);
             }
         };
+        if shows_once_kept {
+            shown.say(&sid, ChatProgress::Typing).await;
+        }
         let session_id = progress.session_id.clone();
         if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
             let _ = asked.send(());
@@ -440,9 +550,17 @@ impl CrewHub {
         };
         let answer = match &conducted.ending {
             Ending::Finished(Ok(result)) => Ok(result.response.clone()),
-            Ending::Finished(Err(e)) => Err(eyre::eyre!("{e:#}")),
+            Ending::Finished(Err(e)) => Err(
+                match e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<crate::session_turn_claim::TurnClaimHeld>())
+                {
+                    Some(held) => eyre::Report::new(held.clone()),
+                    None => eyre::Report::new(TurnFailed(format!("{e:#}"))),
+                },
+            ),
             Ending::Stopped => Err(eyre::Report::new(TurnStopped)),
-            Ending::Failed(e) => Err(eyre::eyre!("{e}")),
+            Ending::Failed(e) => Err(eyre::Report::new(TurnFailed(e.clone()))),
         };
         let end = desk.map(|desk| {
             let end = crate::desk_surface::turn_end(service, &session_id, &desk, None);

@@ -48,11 +48,13 @@ use crate::broadcast::BroadcastMessage;
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::tests::{
-    agent, calls_tool_once, desk, desk_at_home, desk_remembering, eventually, hold_session, hook,
-    hook_url, hub_with, new_session, write_config, Anyone,
+    agent, agent_configured, calls_tool_once, desk, desk_at_home, desk_remembering, eventually,
+    hold_session, hook, hook_url, hub_with, new_session, write_config, Anyone, Compacting,
+    ModelHeld, TurnsHeld,
 };
 use crate::desk_floor::Choice;
 use crate::desk_phones::reach::Unreached;
+use crate::hub_core::live_turns::{Applied, Control};
 use crate::scope_gate::ScopeGate;
 use crate::serve::AgentService;
 
@@ -99,6 +101,16 @@ pub(super) async fn hub(pool: PostgresPool, dir: &std::path::Path) -> Hub {
 /// [`hub`], Scout overseeing as `oversight` says.
 async fn hub_overseen(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
     hub_until(pool, dir, oversight, CancellationToken::new()).await
+}
+
+/// [`hub_overseen`], Scout's DM compacting once it is filled
+/// ([`Hub::filled_dm`]).
+async fn hub_compacting(pool: PostgresPool, dir: &std::path::Path, oversight: &str) -> Hub {
+    let scout = agent_configured(dir, "scout", "Shipped.", &[], Compacting::soon).await;
+    let desk = desk(pool.clone(), dir).await;
+    let person = Identity::new("Sam", IdentityRole::SystemAdmin);
+    let stop = CancellationToken::new();
+    hub_of(scout, person, None, desk, pool, dir, oversight, stop).await
 }
 
 /// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
@@ -1085,6 +1097,51 @@ impl Hub {
         *scout.owner_override.write() = Some((Some(self.person.clone()), OwnerType::User));
     }
 
+    /// Has what is new to Scout checked against `topic`, which asks its
+    /// model.
+    fn scoped(&self, topic: &str) {
+        let scope = ScopeFilterConfig {
+            custom_prompt: Some(topic.into()),
+            ..Default::default()
+        };
+        let gate = ScopeGate::new(HashMap::new());
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        scout.set_scope_gate(Arc::clone(&gate));
+        gate.upsert("scout".into(), scope);
+    }
+
+    /// The person's DM with Scout, filled past where it compacts: its session.
+    fn filled_dm(&self) -> String {
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        let sessions = scout.sessions.as_ref();
+        let dm = sessions
+            .get_or_create(DESK_CHANNEL, &self.person, "scout")
+            .unwrap();
+        let id = dm.id.clone();
+        Compacting::fill(sessions, dm);
+        id
+    }
+
+    /// How many times Scout's model was asked to answer in a turn that holds
+    /// `text`.
+    async fn asked_to_answer(&self, text: &str) -> usize {
+        let sent = self._llm.received_requests().await.unwrap();
+        sent.iter()
+            .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+            .filter(|b| b["stream"] == true && b["messages"].to_string().contains(text))
+            .count()
+    }
+
+    /// Sends Scout a message from `phone`: where it is.
+    fn sends_scout(&self, phone: Uuid) -> tokio::sync::watch::Receiver<Said> {
+        let state = &self.phones.state;
+        let scout = state.registry.get("scout").unwrap();
+        let crew = crate::desk_crew::for_state(state).unwrap();
+        let (person, text) = (self.person.clone(), "Go on.".to_string());
+        crew.phone_said(scout, person, phone, Uuid::new_v4(), text, false)
+            .unwrap()
+    }
+
     /// Has phone `id` run things, or not, from here on.
     async fn switches(&self, id: Uuid, may_run: bool) {
         let phones = self.other.store();
@@ -1355,20 +1412,13 @@ async fn a_message_another_copy_is_answering_is_said_once() {
 /// asked of a new one, never of one on its way or in the DM.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_again_is_not_checked_against_the_agents_scope_again() {
-    const TOPIC: &str = "Questions about the release train";
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(pool, dir.path()).await;
         let phone = hub.paired(true).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         let scout = hub.phones.state.registry.get("scout").unwrap();
-        let gate = ScopeGate::new(HashMap::new());
-        scout.set_scope_gate(Arc::clone(&gate));
-        let scope = ScopeFilterConfig {
-            custom_prompt: Some(TOPIC.into()),
-            ..Default::default()
-        };
-        gate.upsert("scout".into(), scope);
+        hub.scoped(TOPIC);
         let checks = async || {
             let sent = hub._llm.received_requests().await.unwrap();
             sent.iter()
@@ -1456,83 +1506,464 @@ enum Meanwhile {
     Demoted,
 }
 
+impl Meanwhile {
+    /// Each, with Scout's oversight and whether the phone may run things
+    /// before it, and why the phone's message is refused after it.
+    fn each() -> [(&'static str, bool, Self, Unreached); 6] {
+        let boss = "[oversight]\nenabled = true\n";
+        let refused = Unreached::Refused;
+        let denied = Unreached::Denied(KEPT_FROM.into());
+        let bosses_only = PhoneRefused::BossesOnly;
+        [
+            ("", true, Self::SwitchedOff, refused(bosses_only)),
+            ("", true, Self::Removed, refused(PhoneRefused::Removed)),
+            ("", true, Self::KeptFromScout, Unreached::Unseen),
+            ("", true, Self::KeptFromTheirs, denied),
+            (boss, false, Self::KeptFromScout, Unreached::Unseen),
+            (boss, false, Self::Demoted, refused(bosses_only)),
+        ]
+    }
+
+    /// Has it happen to `phone` on `hub`.
+    async fn happens(self, hub: &Hub, phone: Uuid) {
+        match self {
+            Self::SwitchedOff => hub.switches(phone, false).await,
+            Self::Removed => {
+                let removed = hub.other.store().phone_remove(&hub.person, phone);
+                assert!(removed.await.unwrap());
+            }
+            Self::KeptFromScout => hub.keep_from_scout(),
+            Self::KeptFromTheirs => {
+                hub.owns_scout();
+                hub.keep_from_scout();
+            }
+            Self::Demoted => {
+                let scout = hub.phones.state.registry.get("scout").unwrap();
+                write_config(&scout, "[oversight]\nenabled = false\n");
+            }
+        }
+    }
+}
+
+/// Where a message ends up once it no longer waits.
+async fn settled(mut at: tokio::sync::watch::Receiver<Said>) -> Said {
+    let settled = at.wait_for(|at| *at != Said::Waiting);
+    let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
+    settled.expect("in time").unwrap().clone()
+}
+
 /// A message waiting on a busy agent is said only if its phone still
 /// reaches that agent once its turn comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_message_is_refused_once_its_phone_doesnt_reach_the_agent() {
-    let boss = "[oversight]\nenabled = true\n";
-    let refused = Unreached::Refused;
-    for (oversight, may_run, meanwhile, why) in [
-        (
-            "",
-            true,
-            Meanwhile::SwitchedOff,
-            refused(PhoneRefused::BossesOnly),
-        ),
-        ("", true, Meanwhile::Removed, refused(PhoneRefused::Removed)),
-        ("", true, Meanwhile::KeptFromScout, Unreached::Unseen),
-        (
-            "",
-            true,
-            Meanwhile::KeptFromTheirs,
-            Unreached::Denied(KEPT_FROM.into()),
-        ),
-        (boss, false, Meanwhile::KeptFromScout, Unreached::Unseen),
-        (
-            boss,
-            false,
-            Meanwhile::Demoted,
-            refused(PhoneRefused::BossesOnly),
-        ),
-    ] {
+    for (oversight, may_run, meanwhile, why) in Meanwhile::each() {
         with_test_pool(build_pool, |pool| async move {
             let dir = tempfile::tempdir().unwrap();
             let hub = hub_overseen(pool, dir.path(), oversight).await;
             let phone = hub.paired(may_run).await;
             let scout = hub.phones.state.registry.get("scout").unwrap();
-            let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
             let dm = scout
                 .sessions
                 .get_or_create(DESK_CHANNEL, &hub.person, "scout")
                 .unwrap();
             let held = hold_session(&scout, &dm.id).await;
-            let mut at = crew
-                .phone_said(
-                    Arc::clone(&scout),
-                    hub.person.clone(),
-                    phone,
-                    Uuid::new_v4(),
-                    "Go on.".into(),
-                    false,
-                )
-                .unwrap();
+            let at = hub.sends_scout(phone);
             // By now it waits on the turn that has the DM.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            match meanwhile {
-                Meanwhile::SwitchedOff => hub.switches(phone, false).await,
-                Meanwhile::Removed => {
-                    let removed = hub.other.store().phone_remove(&hub.person, phone);
-                    assert!(removed.await.unwrap());
-                }
-                Meanwhile::KeptFromScout => hub.keep_from_scout(),
-                Meanwhile::KeptFromTheirs => {
-                    hub.owns_scout();
-                    hub.keep_from_scout();
-                }
-                Meanwhile::Demoted => write_config(&scout, "[oversight]\nenabled = false\n"),
-            }
+            meanwhile.happens(&hub, phone).await;
             drop(held);
-            let settled = at.wait_for(|at| *at != Said::Waiting);
-            let settled = tokio::time::timeout(Duration::from_secs(60), settled).await;
-            assert_eq!(
-                *settled.expect("in time").unwrap(),
-                Said::Refused(why),
-                "{meanwhile:?}"
-            );
+            assert_eq!(settled(at).await, Said::Refused(why), "{meanwhile:?}");
             assert!(hub.dm().is_empty(), "{meanwhile:?}");
         })
         .await;
     }
+}
+
+/// A message of a phone's is offered to the turn running in Scout's DM, what
+/// its phone reaches changes, and the turn goes on, or is stopped when it
+/// `stops`: the message is neither shown to the model, kept, nor in the
+/// boss's picture, and its phone is told why. With nothing changed it is
+/// kept once, in a boss's picture once, and shown to the model of a turn
+/// that goes on.
+async fn offered_to_a_running_turn(stops: bool) {
+    let boss = "[oversight]\nenabled = true\n";
+    let may_join = Meanwhile::each().into_iter().filter(|(_, runs, ..)| *runs);
+    let refused = may_join
+        .chain([(boss, true, Meanwhile::KeptFromScout, Unreached::Unseen)])
+        .map(|(oversight, _, meanwhile, why)| (oversight, Some(meanwhile), Said::Refused(why)));
+    let unchanged = ["", boss].map(|oversight| (oversight, None, Said::Kept));
+    let wrong = parking_lot::Mutex::new(Vec::new());
+    let wrong = &wrong;
+    for (oversight, meanwhile, ends) in refused.chain(unchanged) {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub_overseen(pool, dir.path(), oversight).await;
+            let phone = hub.paired(true).await;
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+            let sessions = &scout.sessions;
+            let dm = sessions.get_or_create(DESK_CHANNEL, &hub.person, "scout");
+            let dm = dm.unwrap().id;
+            let mut held = ModelHeld::answering(&hub._llm, "Look at the build.").await;
+            let turn = {
+                let (crew, scout, person) = (crew.clone(), scout.clone(), hub.person.clone());
+                let you = Some(workforce_desk::Speaker::you());
+                tokio::spawn(async move {
+                    crew.run_dm_turn(&scout, &person, "Look at the build.", 0, None, you)
+                        .await
+                        .is_ok()
+                })
+            };
+            held.begun().await;
+            let at = hub.sends_scout(phone);
+            let offered = async || (!scout.live_turns.follow_ups(&dm).is_empty()).then_some(());
+            eventually("the message offered", offered).await;
+            if let Some(meanwhile) = meanwhile {
+                meanwhile.happens(&hub, phone).await;
+            }
+            if stops {
+                scout.live_turns.apply(&dm, Control::Cancel).await;
+            }
+            held.go_on();
+            let answered = turn.await.unwrap();
+            let said = settled(at).await;
+            let shown = hub.asked_to_answer("Go on.").await > 0;
+            let kept = hub.dm().iter().filter(|m| m.1 == "Go on.").count();
+            let pictured = crew.desk().picture_recent_for("scout", 20);
+            let pictured = pictured.iter().filter(|row| row.text.contains("Go on."));
+            let came_to = (said, shown, kept, pictured.count(), answered);
+            let lets = meanwhile.is_none();
+            let once = usize::from(lets);
+            let in_picture = usize::from(lets && oversight == boss);
+            if came_to != (ends, lets && !stops, once, in_picture, !stops) {
+                wrong.lock().push((oversight, meanwhile, came_to));
+            }
+        })
+        .await;
+    }
+    let wrong = wrong.lock();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One offered to a running turn is looked at as the turn's run takes it in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_offered_to_a_running_turn_is_looked_at_as_it_is_taken_in() {
+    offered_to_a_running_turn(false).await;
+}
+
+/// So it is before what a stopped turn leaves is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_offered_to_a_turn_that_is_stopped_is_looked_at_before_it_is_kept() {
+    offered_to_a_running_turn(true).await;
+}
+
+/// So it is once its turn has the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_at_its_turn() {
+    // Every case is tried, and those that came out otherwise are listed.
+    let wrong = parking_lot::Mutex::new(Vec::new());
+    let wrong = &wrong;
+    for (oversight, may_run, meanwhile, why) in Meanwhile::each() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let stopped = CancellationToken::new();
+            stopped.cancel();
+            let hub = hub_until(pool, dir.path(), oversight, stopped).await;
+            let phone = hub.paired(may_run).await;
+            let crew = crate::desk_crew::for_state(&hub.phones.state).unwrap();
+            let begins = TurnsHeld::of(&crew).await;
+            let at = hub.sends_scout(phone);
+            begins.one_waits().await;
+            assert_eq!(*at.borrow(), Said::Waiting);
+            meanwhile.happens(&hub, phone).await;
+            begins.go_on();
+            let (said, kept) = (settled(at).await, hub.dm().len());
+            if (&said, kept) != (&Said::Refused(why), 0) {
+                wrong.lock().push((oversight, meanwhile, said, kept));
+            }
+        })
+        .await;
+    }
+    let wrong = wrong.lock();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// So it is just before the message is kept: nothing of the message
+/// is kept, shown or answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_just_before_it_is_kept() {
+    let wrong = parking_lot::Mutex::new(Vec::new());
+    let wrong = &wrong;
+    for (oversight, may_run, meanwhile, why) in Meanwhile::each() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub_compacting(pool, dir.path(), oversight).await;
+            let phone = hub.paired(may_run).await;
+            let dm = hub.filled_dm();
+            let before = hub.dm();
+            let mut shown = hub.phones.state.broadcast_tx.subscribe();
+            let mut compacting = Compacting::held(&hub._llm).await;
+            let at = hub.sends_scout(phone);
+            compacting.begun().await;
+            assert_eq!(*at.borrow(), Said::Waiting);
+            meanwhile.happens(&hub, phone).await;
+            compacting.go_on();
+            let said = settled(at).await;
+            let frames: Vec<String> = std::iter::from_fn(|| shown.try_recv().ok())
+                .filter(|frame| frame.session_id == dm)
+                .map(|frame| frame.msg_type)
+                .collect();
+            let answered = hub.asked_to_answer("Go on.").await;
+            let kept = hub.dm() != before;
+            if (&said, kept, answered) != (&Said::Refused(why), false, 0) || !frames.is_empty() {
+                let came_to = (said, kept, answered, frames);
+                wrong.lock().push((oversight, meanwhile, came_to));
+            }
+        })
+        .await;
+    }
+    let wrong = wrong.lock();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A follow-up the person types while a message from their phone is looked
+/// at is kept once and answered, whether that message is or not, while the
+/// person may talk with the agent. When they may not, it is neither, and
+/// they are told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_typed_before_a_phones_message_is_kept_is_answered_or_refused_itself() {
+    let changes = Meanwhile::each().map(|(oversight, may_run, meanwhile, why)| {
+        (oversight, may_run, Some(meanwhile), Said::Refused(why))
+    });
+    let unchanged = ("", true, None, Said::Kept);
+    for (oversight, may_run, meanwhile, said) in changes.into_iter().chain([unchanged]) {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub_compacting(pool, dir.path(), oversight).await;
+            let phone = hub.paired(may_run).await;
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            let dm = hub.filled_dm();
+            let mut shown = hub.phones.state.broadcast_tx.subscribe();
+            let mut compacting = Compacting::held(&hub._llm).await;
+            let at = hub.sends_scout(phone);
+            compacting.begun().await;
+            let id = Uuid::new_v4().to_string();
+            let typed = || workforce_nats::chat::TurnControl::FollowUp {
+                text: "And the docs.".into(),
+                user: hub.person.clone(),
+                place: None,
+                queue: false,
+                id: Some(id.clone()),
+            };
+            // Sent twice, as a client that heard nothing back does.
+            for _ in 0..2 {
+                let taken = scout.live_turns.apply(&dm, typed().into()).await;
+                assert_eq!(taken, Applied::Injected);
+            }
+            if let Some(meanwhile) = meanwhile {
+                meanwhile.happens(&hub, phone).await;
+            }
+            compacting.go_on();
+            let kept = said == Said::Kept;
+            assert_eq!(settled(at).await, said, "{meanwhile:?}");
+
+            let count = |text: &str| hub.dm().iter().filter(|m| m.1 == text).count();
+            let mut errors = || -> Vec<(String, Option<String>)> {
+                std::iter::from_fn(|| shown.try_recv().ok())
+                    .filter(|frame| frame.session_id == dm && frame.msg_type == "error")
+                    .map(|frame| (frame.content, frame.id))
+                    .collect()
+            };
+            if let Some(Meanwhile::KeptFromScout | Meanwhile::KeptFromTheirs) = meanwhile {
+                let refused = (KEPT_FROM.to_string(), Some(id.clone()));
+                assert_eq!(errors(), [refused], "{meanwhile:?}");
+                assert_eq!(count("And the docs."), 0, "{meanwhile:?}");
+                assert!(!scout.live_turns.running(&dm), "{meanwhile:?}");
+                assert_eq!(hub.asked_to_answer("And the docs.").await, 0);
+                return;
+            }
+            let answered = async || {
+                let said = hub.dm();
+                let typed = said.iter().position(|m| m.2.as_ref() == Some(&id))?;
+                let free = !scout.live_turns.running(&dm);
+                let answer = said[typed..].iter().any(|m| m.0 == MessageRole::Assistant);
+                (free && answer).then_some(())
+            };
+            eventually("the follow-up answered", answered).await;
+            assert_eq!(count("And the docs."), 1, "{meanwhile:?}");
+            assert_eq!(count("Go on."), usize::from(kept), "{meanwhile:?}");
+            assert!(errors().is_empty(), "{meanwhile:?}");
+        })
+        .await;
+    }
+}
+
+/// One whose phone reaches the agent throughout is kept and answered, though
+/// its DM is compacted first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_is_answered_once_its_dm_is_compacted() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_compacting(pool, dir.path(), "").await;
+        let phone = hub.paired(true).await;
+        let dm = hub.filled_dm();
+        let mut shown = hub.phones.state.broadcast_tx.subscribe();
+        let mut compacting = Compacting::held(&hub._llm).await;
+        let at = hub.sends_scout(phone);
+        compacting.begun().await;
+        compacting.go_on();
+        assert_eq!(settled(at).await, Said::Kept);
+        let typing = async || {
+            let mut frames = std::iter::from_fn(|| shown.try_recv().ok());
+            frames
+                .any(|frame| frame.session_id == dm && frame.msg_type == "typing")
+                .then_some(())
+        };
+        eventually("the agent shown typing", typing).await;
+        let answer = async || {
+            let last = hub.dm().pop()?;
+            (last.0 == MessageRole::Assistant && last.1 == "Shipped.").then_some(())
+        };
+        eventually("the answer", answer).await;
+        assert_eq!(hub.asked_to_answer("Go on.").await, 1);
+    })
+    .await;
+}
+
+/// What Scout is for, as its scope says.
+const TOPIC: &str = "Questions about the release train";
+
+/// A boss that runs as one conversation is given a phone's new message only
+/// while that phone reaches it, once the message is found to be what the
+/// boss is for: else it is refused as on arrival, nothing of it kept or
+/// shown, and the boss isn't told of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
+    let refused = Unreached::Refused;
+    let wrong = parking_lot::Mutex::new(Vec::new());
+    let wrong = &wrong;
+    for (may_run, meanwhile, why) in [
+        (false, Meanwhile::Removed, refused(PhoneRefused::Removed)),
+        (false, Meanwhile::KeptFromScout, Unreached::Unseen),
+        (
+            true,
+            Meanwhile::KeptFromTheirs,
+            Unreached::Denied(KEPT_FROM.into()),
+        ),
+        (false, Meanwhile::Demoted, refused(PhoneRefused::BossesOnly)),
+    ] {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub_conversing(pool, dir.path()).await;
+            let (conversation, store) = hub.conversation().await;
+            let phone = hub.paired(may_run).await;
+            let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+            hub.scoped(TOPIC);
+            let mut shown = hub.phones.state.broadcast_tx.subscribe();
+            let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
+            let id = Uuid::new_v4();
+            let says = ask(&app, "POST", SAY, json!({ "id": id, "text": "Go on." }));
+            let changes = async {
+                held.begun().await;
+                meanwhile.happens(&hub, phone).await;
+                held.go_on();
+            };
+            let (said, ()) = tokio::join!(says, changes);
+
+            let refusal = why.into_response();
+            let status = refusal.status();
+            let body = to_bytes(refusal.into_body(), usize::MAX).await.unwrap();
+            let refusal: (StatusCode, Value) = (status, serde_json::from_slice(&body).unwrap());
+            let kept = hub.dm();
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            let told = store.noticed(conversation, &format!("dm:{mark}")).await;
+            let told = told.unwrap().is_some();
+            let dm = conversation.to_string();
+            let frames: Vec<String> = std::iter::from_fn(|| shown.try_recv().ok())
+                .filter(|frame| frame.session_id == dm)
+                .map(|frame| frame.msg_type)
+                .collect();
+            if said != refusal || !kept.is_empty() || told || !frames.is_empty() {
+                wrong.lock().push((meanwhile, said, kept, told, frames));
+            }
+        })
+        .await;
+    }
+    let wrong = wrong.lock();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One whose phone reaches the boss throughout is kept once, sent again or
+/// not. A boss takes the messages of a phone that may not run things too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversing_boss_keeps_a_message_once_while_its_phone_reaches_it() {
+    for meanwhile in [None, Some(Meanwhile::SwitchedOff)] {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = hub_conversing(pool, dir.path()).await;
+            let (conversation, store) = hub.conversation().await;
+            let phone = hub.paired(true).await;
+            let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+            hub.scoped(TOPIC);
+            let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
+            let id = Uuid::new_v4();
+            let body = json!({ "id": id, "text": "Go on." });
+            let says = ask(&app, "POST", SAY, body.clone());
+            let changes = async {
+                held.begun().await;
+                if let Some(meanwhile) = meanwhile {
+                    meanwhile.happens(&hub, phone).await;
+                }
+                held.go_on();
+            };
+            let (said, ()) = tokio::join!(says, changes);
+            let kept = (StatusCode::OK, json!({ "kept": true }));
+            assert_eq!(said, kept, "{meanwhile:?}");
+            assert_eq!(ask(&app, "POST", SAY, body).await, kept, "{meanwhile:?}");
+
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            let told = store.noticed(conversation, &format!("dm:{mark}")).await;
+            assert!(told.unwrap().is_some(), "{meanwhile:?}");
+            let theirs = (MessageRole::User, "Go on.".to_string(), Some(mark));
+            assert_eq!(hub.dm(), [theirs], "{meanwhile:?}");
+        })
+        .await;
+    }
+}
+
+/// A message sent twice, kept from one of them, is answered as kept on the
+/// other too, whatever its phone reaches by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_a_conversing_boss_was_given_is_answered_as_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_conversing(pool, dir.path()).await;
+        hub.conversation().await;
+        let phone = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
+        hub.scoped(TOPIC);
+        let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
+        let id = Uuid::new_v4();
+        let body = json!({ "id": id, "text": "Go on." });
+        let kept = (StatusCode::OK, json!({ "kept": true }));
+        let says = ask(&app, "POST", SAY, body.clone());
+        let again = async {
+            held.begun().await;
+            // Unchecked, as the model is held.
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            scout.set_scope_gate(ScopeGate::new(HashMap::new()));
+            let again = ask(&app, "POST", SAY, body.clone()).await;
+            Meanwhile::KeptFromScout.happens(&hub, phone).await;
+            held.go_on();
+            again
+        };
+        let (first, again) = tokio::join!(says, again);
+        assert_eq!((first, again), (kept.clone(), kept));
+        let mark = theirs_mark(Some(phone), &id.to_string());
+        let theirs = (MessageRole::User, "Go on.".to_string(), Some(mark));
+        assert_eq!(hub.dm(), [theirs]);
+    })
+    .await;
 }
 
 /// The voice whose token a phone would keep once removed is refused; the
@@ -1711,6 +2142,11 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
             said().await,
             Some(json!({ "type": "notices_changed" })),
             "its person's Needs you may have moved"
+        );
+        assert_eq!(
+            said().await,
+            Some(json!({ "type": "threads_changed" })),
+            "and with it a thread's mark"
         );
         let themed = BroadcastMessage::desk_signal(DeskSignal::Appearance, Some(&hub.person));
         hub.phones.state.broadcast_tx.send(themed).unwrap();

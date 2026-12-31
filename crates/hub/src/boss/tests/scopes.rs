@@ -6,7 +6,7 @@ use workforce_desk::open_item::{NewItem, OpenKind};
 
 use super::*;
 use crate::boss::conversation;
-use crate::boss::store::{ItemKind, PauseWhy};
+use crate::boss::store::{ChannelState, ItemKind, PauseWhy};
 
 /// The person's conversation with the boss over `scope`.
 async fn of_scope(store: &dyn BossStore, scope: &str) -> Option<Conversation> {
@@ -160,12 +160,16 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
 }
 
 /// A boss that leaves its scope sets main aside with its threads beside
-/// it: each thread moves with main once, never set aside on its own.
+/// it: each thread moves with main once, never set aside on its own. Only
+/// the test sweeps: the hub's own first sweep could retire the thread before
+/// its boss leaves, which
+/// [`a_thread_retired_before_its_boss_leaves_moves_unpaused_and_runs_no_turn`]
+/// covers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
         let store = kept.store.as_ref();
         let main = hub.conversation().await;
         let thread = store
@@ -190,7 +194,74 @@ async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
             "{}",
             moved.key.scope
         );
-        assert_eq!(moved.pause.map(|p| p.why), Some(PauseWhy::Config));
+        assert_eq!(
+            moved.pause.as_ref().map(|p| p.why),
+            Some(PauseWhy::Config),
+            "{moved:?}"
+        );
+    })
+    .await;
+}
+
+/// A sweep of a boss over its scope retires the threads of main's DM. One
+/// retired just before its boss leaves moves with main and is not paused,
+/// as only main's children not archived are. It runs no turn for want of a
+/// pause: its boss no longer runs its family, so the runner refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_retired_before_its_boss_leaves_moves_unpaused_and_runs_no_turn() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let main = hub.conversation().await;
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+        hub.ready().await;
+        let retired = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(
+            retired.child.map(|k| k.state),
+            Some(ChannelState::Archived),
+            "retired by the sweep"
+        );
+
+        hub.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        write_config(&hub.overseer, &conversing("group = \"acme\"\n"));
+        hub.ready().await;
+
+        let left = store.conversation(main.id).await.unwrap().unwrap();
+        assert!(conversation::set_aside(&left), "{}", left.key.scope);
+        assert_eq!(left.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
+        let moved = store.conversation(thread.id).await.unwrap().unwrap();
+        assert_eq!(moved.key, left.key.child(None, "row-1"));
+        assert_eq!(moved.pause, None, "{moved:?}");
+
+        // Woken for something new, the thread is refused by the runner that
+        // runs the boss's conversation of the scope it is over now.
+        let acme = of_scope(store, "acme").await.expect("its own");
+        let (late, heard) = ("Ticket 1 finished late.", "Ticket 2 finished.");
+        hub.record(&moved, NoticeKind::TurnEnd, late).await;
+        hub.record(&acme, NoticeKind::TurnEnd, heard).await;
+        let runner = hub.replica();
+        runner.woken(moved.id).await.unwrap();
+        runner.woken(acme.id).await.unwrap();
+        eventually("the boss's own conversation run", async || {
+            let rows = kept.inbox(acme.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        })
+        .await;
+        let rows = kept.inbox(moved.id).await;
+        assert!(
+            matches!(rows.as_slice(), [r] if r.state == "pending" && r.gives == 0),
+            "{rows:?}"
+        );
+        let sent = hub.sent().await;
+        assert!(sent.iter().any(|body| body.contains(heard)));
+        assert!(!sent.iter().any(|body| body.contains(late)));
     })
     .await;
 }
@@ -208,6 +279,15 @@ async fn sweeps_making_the_conversation_at_once_make_one_and_set_none_aside() {
             matches!(theirs.as_slice(), [c] if c.key == BossKey::main(BOSS, PERSON) && c.pause.is_none()),
             "{theirs:?}"
         );
+        let watches = kept
+            .store
+            .children(theirs[0].id, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.child.as_ref().is_some_and(|k| k.watch))
+            .count();
+        assert_eq!(watches, 1, "and one Watch beside it");
     })
     .await;
 }

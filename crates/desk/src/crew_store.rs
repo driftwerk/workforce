@@ -525,9 +525,43 @@ impl DeskStore {
                 ))
             })
             .collect::<Result<_>>()?;
+        // Not held while the cards' rows are read on others: as many page
+        // reads at once as the pool has connections would each wait for
+        // another's.
+        drop(client);
         self.decisions_now(&mut out).await;
         self.items_now(&mut out).await;
+        self.forms_now(&mut out).await;
         Ok(out)
+    }
+
+    /// The items' cards in `extras` with their forms as they are now: the
+    /// questions as last asked, a plain ask asked again as a form too, each
+    /// with the person's answer once given. Kept as posted when the items
+    /// can't be read.
+    async fn forms_now(&self, extras: &mut HashMap<String, Extras>) {
+        let ids: Vec<uuid::Uuid> = extras
+            .values()
+            .filter_map(|e| e.item.as_ref())
+            .filter_map(|i| i.item_id.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let items = match self.open_items_of(&ids).await {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::warn!(error = %e, "a form's questions couldn't be read for how they stand");
+                return;
+            }
+        };
+        let forms: HashMap<String, Vec<crate::questions::Question>> =
+            items.iter().map(|i| (i.id.to_string(), i.form())).collect();
+        for i in extras.values_mut().filter_map(|e| e.item.as_mut()) {
+            if let Some(form) = forms.get(&i.item_id) {
+                i.questions = form.clone();
+            }
+        }
     }
 
     /// What an update says waits on the person (`needsYou`, the brief's
@@ -696,6 +730,27 @@ impl DeskStore {
                 "SELECT * FROM check_ins WHERE agent_id = $1 AND reply IS NOT NULL \
                  ORDER BY at DESC, id DESC LIMIT 1",
                 &[&agent_id],
+            )
+            .await?
+            .as_ref()
+            .map(check_in)
+            .transpose()
+    }
+
+    /// The latest check-in of `agent_id` since `since` with a reply whose
+    /// prompt carries `marker`.
+    pub async fn answered_check_in(
+        &self,
+        agent_id: &str,
+        marker: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Option<CheckIn>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                "SELECT * FROM check_ins WHERE agent_id = $1 AND at >= $3 AND reply IS NOT NULL \
+                 AND position($2 in prompt) > 0 ORDER BY at DESC, id DESC LIMIT 1",
+                &[&agent_id, &marker, &since],
             )
             .await?
             .as_ref()
@@ -1001,6 +1056,29 @@ mod tests {
             assert_eq!(
                 store.latest_check_in("desk").await.unwrap(),
                 Some(c.clone())
+            );
+            let before = c.at - chrono::Duration::seconds(1);
+            assert_eq!(
+                store
+                    .answered_check_in("desk", "happened", before)
+                    .await
+                    .unwrap(),
+                Some(c.clone())
+            );
+            assert_eq!(
+                store
+                    .answered_check_in("desk", "update 1", before)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                store
+                    .answered_check_in("desk", "happened", c.at + chrono::Duration::seconds(1))
+                    .await
+                    .unwrap(),
+                None,
+                "only since the update was written"
             );
             let hour_ago = Utc::now() - chrono::Duration::hours(1);
             assert_eq!(store.wake_ups_since("desk", hour_ago).await.unwrap(), 1);

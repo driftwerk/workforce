@@ -980,7 +980,7 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
         let hub = hub_overseen(pool, dir.path(), BOSS).await;
         let phone = hub.paired(true).await;
         let (store, scout) = (hub.other.store(), hub.scout());
-        let ids = [(); 3].map(|()| Uuid::new_v4());
+        let ids = [(); 4].map(|()| Uuid::new_v4());
         let marks = ids.map(|id| theirs_mark(Some(phone), &id.to_string()));
         let mut begun = Vec::new();
         for id in ids {
@@ -990,9 +990,9 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
         }
         assert!(begun.iter().all(Option::is_some));
         let turn = Writing::begins(&hub, &hub.sid(), None).await;
-        let [with, read, unread] = &marks;
+        let [with, read, unread, refused] = &marks;
         turn._turn.heard_log().begin_with(vec![Some(with.clone())]);
-        for mark in [read, unread] {
+        for mark in [read, unread, refused] {
             let said = InjectedMessage::UserMessage {
                 text: "And the docs?".into(),
                 user: hub.person.clone(),
@@ -1002,8 +1002,11 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
             let joined = scout.live_turns.apply(&sid, Control::Inject(said));
             assert_eq!(joined.await, Applied::Injected);
         }
+        turn._turn.heard_log().judged(refused, false);
+        let joined = turn._turn.asked_as().unwrap().1;
+        assert!(!joined.contains(refused), "it isn't among what joined it");
         let result = crate::boss::closing::tests::result("It is.", &[read]);
-        turn_over(&scout, &turn._turn, &Ending::Finished(Ok(result))).await;
+        turn_over(&scout, &turn._turn, &Ending::Finished(Ok(Box::new(result)))).await;
         // Said only now that the turn had it.
         let late = store.phone_message_has_turn("scout", (phone, ids[2]), begun[2], false);
         assert_eq!(late.await.unwrap(), None);
@@ -1017,8 +1020,41 @@ async fn a_message_a_turn_never_read_waits_again_once_that_has_answered() {
             [
                 (MessageState::Answered, 1),
                 (MessageState::Answered, 1),
+                (MessageState::Waiting, 0),
                 (MessageState::Waiting, 0)
             ]
+        );
+    })
+    .await;
+}
+
+/// A message a turn may not have waits again however that turn ends, while
+/// one that joined it failed with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_a_turn_may_not_have_waits_again_though_the_turn_failed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), BOSS).await;
+        let phone = hub.paired(true).await;
+        let (store, scout) = (hub.other.store(), hub.scout());
+        let turn = Writing::begins(&hub, &hub.sid(), None).await;
+        let log = turn._turn.heard_log();
+        let ids = [(); 2].map(|()| Uuid::new_v4());
+        let [joined, refused] = ids.map(|id| theirs_mark(Some(phone), &id.to_string()));
+        for (id, mark) in ids.into_iter().zip([&joined, &refused]) {
+            store.phone_message_said(phone, "scout", id).await.unwrap();
+            let begins = store.phone_message_begins("scout", (phone, id));
+            begins.await.unwrap();
+            log.beside(mark.clone());
+        }
+        log.judged(&refused, false);
+        let failed = Ending::Failed("the run broke".into());
+        turn_over(&scout, &turn._turn, &failed).await;
+        let kept = store.phone_messages(phone, "scout", &ids).await.unwrap();
+        let state = |id: Uuid| kept.iter().find(|m| m.id == id).unwrap().state;
+        assert_eq!(
+            ids.map(state),
+            [MessageState::Failed, MessageState::Waiting]
         );
     })
     .await;
@@ -2123,7 +2159,7 @@ impl Hub {
 /// The words a boss ends a turn on what the person said with reach the phone
 /// as one message, said aloud, that answers each of theirs, one an earlier
 /// turn was given among them; as they were written they were a note to
-/// itself, and the conversation shows them once, that note weighed routine.
+/// itself, and the conversation shows them once.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_words_a_boss_ends_a_turn_on_are_heard_once_as_the_answer_to_each_message() {
     with_test_pool(build_pool, |pool| async move {
@@ -2164,13 +2200,11 @@ async fn the_words_a_boss_ends_a_turn_on_are_heard_once_as_the_answer_to_each_me
         assert_eq!(reply["answers"], json!(ids));
         let (_, read) = ask(&app, "GET", "/api/desk/conversations/scout", Value::Null).await;
         let shown = read["messages"].as_array().unwrap().iter();
-        let (notes, shown): (Vec<&Value>, Vec<&Value>) = shown
+        let shown: Vec<&Value> = shown
             .filter(|m| m["text"] == "Shipped.")
-            .partition(|m| m["mark"]["note"] == true);
-        let shown: Vec<&Value> = shown.iter().map(|m| &m["id"]).collect();
+            .map(|m| &m["id"])
+            .collect();
         assert_eq!(shown, [&reply["id"]], "{read}");
-        let weights: Vec<&Value> = notes.iter().map(|m| &m["mark"]["weight"]).collect();
-        assert_eq!(weights, [&json!("routine")], "{read}");
         let kept = hub.other.store();
         let kept = kept.phone_messages(phone, "scout", &ids).await.unwrap();
         assert_eq!(kept.len(), 2);

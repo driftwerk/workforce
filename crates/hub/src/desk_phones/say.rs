@@ -220,7 +220,18 @@ impl Message<'_> {
         })
     }
 
-    /// Said to a boss that runs as one conversation.
+    /// Whether the boss's conversation in the DM `dm` was given it already,
+    /// known by `dedupe`.
+    async fn heard(&self, dm: &str, dedupe: &str) -> Result<bool, Response> {
+        let Some((bosses, c)) = self.crew.bosses().zip(dm.parse::<Uuid>().ok()) else {
+            return Ok(false);
+        };
+        let noticed = bosses.store.noticed(c, dedupe).await;
+        Ok(noticed.map_err(|e| self.unread(&e))?.is_some())
+    }
+
+    /// Said to a boss that runs as one conversation. A new one is given it
+    /// only while its phone reaches the boss, looked at once it is admitted.
     async fn given(&self, state: &GatewayState) -> Result<Response, Response> {
         let unkept = || refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT);
         let turn = DeskTurn {
@@ -238,13 +249,20 @@ impl Message<'_> {
             theirs_mark(Some(self.phone.id()), &id),
             Via::desk(&context.turn.place),
         );
-        let noticed = match self.crew.bosses().zip(dm.id.parse::<Uuid>().ok()) {
-            Some((bosses, c)) => bosses.store.noticed(c, &via.dedupe(&mark)).await,
-            None => Ok(None),
-        };
-        let read = match noticed.map_err(|e| self.unread(&e))? {
-            Some(_) => self.read(),
-            None => self.admitted().await?,
+        let dedupe = via.dedupe(&mark);
+        let read = match self.heard(&dm.id, &dedupe).await? {
+            true => self.read(),
+            false => {
+                let read = self.admitted().await?;
+                let reaches = self.crew.phone_reaches(self.service, self.phone.id());
+                if let Err(why) = reaches.await {
+                    // Sent twice, the other may have been given meanwhile.
+                    if !self.heard(&dm.id, &dedupe).await? {
+                        return Err(why.into_response());
+                    }
+                }
+                read
+            }
         };
         let words = Words {
             id: mark,
@@ -257,10 +275,18 @@ impl Message<'_> {
             unseen: None,
             spoken: self.spoken,
         };
-        given(state, self.service, &dm.id, self.person, &context, words)
+        let told = given(state, self.service, &dm.id, self.person, &context, words)
             .await
-            .ok_or_else(unkept)?
-            .map_err(|why| refused(StatusCode::SERVICE_UNAVAILABLE, &why))?;
+            .ok_or_else(unkept)?;
+        if let Err(why) = told {
+            if !self.heard(&dm.id, &dedupe).await? {
+                let reaches = self.crew.phone_reaches(self.service, self.phone.id());
+                return Err(match reaches.await {
+                    Err(unreached) => unreached.into_response(),
+                    Ok(_) => refused(StatusCode::SERVICE_UNAVAILABLE, &why),
+                });
+            }
+        }
         if !self.stays(state).await.map_err(|e| self.unread(&e))? {
             return Ok(taken_back());
         }

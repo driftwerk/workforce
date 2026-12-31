@@ -2841,17 +2841,17 @@ impl Desk {
     }
 
     /// Resumes plan `id` while the person's plan limit pauses it, as Desk:
-    /// whether it did.
-    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<bool, DeskError> {
+    /// as it stands then, `None` when the plan limit doesn't pause it.
+    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<Option<PlanDetail>, DeskError> {
         let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         if p.paused != Some(Paused::PlanLimit) {
-            return Ok(false);
+            return Ok(None);
         }
         let by = By::desk("The person's plan limit no longer holds its boss.");
         self.resume_read(p, &[Paused::PlanLimit], &by)
             .await
-            .map(|_| true)
+            .map(Some)
     }
 
     /// Resumes plan `id` if Desk paused it because its boss was held or the
@@ -3561,7 +3561,7 @@ impl Desk {
             Some(id) => Some(self.plan_of(id).await?),
             None => None,
         };
-        let still = t.state == TicketState::Doing && t.assignee.is_none();
+        let still = awaits_its_session(&t);
         let held = p
             .as_ref()
             .and_then(|p| self.plan_starts_held(self.live_group(p), p.id))
@@ -3677,7 +3677,7 @@ impl Desk {
     /// where they put it), and its link goes.
     async fn undo_start(&self, s: &Starting) {
         if let Ok(mut back) = self.ticket_of(s.ticket).await {
-            if back.state == TicketState::Doing && back.assignee.is_none() {
+            if awaits_its_session(&back) {
                 let at = crew::now();
                 if self
                     .to_column(&mut back, TicketState::Todo, at)
@@ -4023,10 +4023,10 @@ impl Desk {
         let Ok(now) = self.ticket_of(id).await else {
             return;
         };
-        if now.assignee.is_some() || now.state != TicketState::Doing {
-            return;
-        }
-        if let Err(e) = self.assign_machine_session(now, &key, started, by).await {
+        if let Err(e) = self
+            .assign_machine_session(now, &key, started, by, awaits_its_session)
+            .await
+        {
             tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its machine's session");
         }
     }
@@ -4115,7 +4115,7 @@ impl Desk {
     }
 
     /// Gives `t` to the session started for it, as it is now: the person's
-    /// move meanwhile stands, and the session runs either way.
+    /// move meanwhile stands, and the session, which runs either way, is told.
     async fn plan_link(&self, t: Ticket, view: SessionView, by: &By) {
         let id = t.id;
         let key = match self.key_of(&t).await {
@@ -4129,13 +4129,24 @@ impl Desk {
                 return;
             }
         };
-        if now.assignee.is_some() || now.state != TicketState::Doing {
-            return;
-        }
-        if let Err(e) = self.assign_session(now, &key, view, by, false).await {
-            tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its session");
+        let session = view.id;
+        match self
+            .assign_session_while(now, &key, view, by, false, awaits_its_session)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => self.tell_not_given(session, id, by).await,
+            Err(e) => {
+                tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its session")
+            }
         }
     }
+}
+
+/// Whether `t`, whose session was started, is still to be given to it: in
+/// Doing, with no one on it.
+fn awaits_its_session(t: &Ticket) -> bool {
+    t.state == TicketState::Doing && t.assignee.is_none()
 }
 
 /// `v`, a plan's ticket, as the plan's rules read it. A need of it

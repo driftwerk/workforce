@@ -1,10 +1,11 @@
 //! A family's standing children kept up whatever the person's `channels`
 //! setting says (DW-1231 §3.5): the setting no longer switches anything.
-//! The Watch stands while their Desk shows children, opened again when it
-//! was closed and back from a pause an earlier build put on with channels
-//! off; a helper an earlier build paused or closed as a channel is taken up
-//! again. Every step is read from the store on each pass and taken by one
-//! caller, so any replica, any number of times, leaves the family the same.
+//! The Watch always stands beside a person's own main conversation
+//! (DW-1302 §3.2), opened again when it was closed and back from a pause
+//! an earlier build put on with channels off; a helper an earlier build
+//! paused or closed as a channel is taken up again. Every step is read
+//! from the store on each pass and taken by one caller, so any replica,
+//! any number of times, leaves the family the same.
 
 use eyre::Result;
 use workforce_common::session::SessionStore;
@@ -12,13 +13,16 @@ use workforce_common::session::SessionStore;
 use crate::boss::store::{ChannelState, Conversation, PauseWhy};
 use crate::boss::Bosses;
 
-/// Keeps up `main`'s Watch, made or opened again while its Desk shows
-/// children (`shown`), and its helpers an earlier build left as channels.
+/// Keeps up `main`'s Watch, made or opened again when it keeps one
+/// ([`super::keeps_watch`]) and handed what of main's pending notices is
+/// its lane, however main stands, so a paused main never holds it back;
+/// its helpers an earlier build left as channels,
+/// and its ended helpers that hold a question still open, ended again so
+/// it is asked of main ([`crate::boss::BossStore::helpers_left`]).
 pub(crate) async fn kept_up(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
     main: &Conversation,
-    shown: bool,
 ) -> Result<()> {
     if main.child.is_some() {
         return Ok(());
@@ -31,30 +35,32 @@ pub(crate) async fn kept_up(
             _ => {}
         }
     }
-    let watching = children.iter().any(|c| {
-        c.child
-            .as_ref()
-            .is_some_and(|k| k.watch && k.state == ChannelState::Open)
-    });
-    if shown && !watching {
-        super::keep_watch(bosses, sessions, main).await?;
+    let lapsed = super::claims_lapsed(bosses, bosses.store.now().await?);
+    for helper in bosses.store.helpers_left(main.id, lapsed).await? {
+        crate::boss::helpers::ended(bosses, &helper).await?;
+    }
+    if !super::keeps_watch(main) {
+        return Ok(());
+    }
+    let watch = match children.iter().find(|c| c.is_open_watch()) {
+        Some(watch) => watch.id,
+        None => super::keep_watch(bosses, sessions, main).await?.id,
+    };
+    if bosses.store.hand_to_watch(main.id, watch).await? > 0 {
+        bosses.bus.kick(watch).await;
     }
     Ok(())
 }
 
-/// Lifts `watch`'s pause for channels off, and wakes it for what waited.
+/// Lifts `watch`'s pause for channels off, or a Stop of its own, as its
+/// pause is main's (DW-1302 §3.3), and wakes it for what waited.
 async fn watch_back(bosses: &Bosses, watch: &Conversation) -> Result<()> {
-    let paused = watch
-        .pause
-        .as_ref()
-        .is_some_and(|p| p.why == PauseWhy::Channels);
-    if paused
-        && bosses
-            .store
-            .resume(watch.id, &[PauseWhy::Channels])
-            .await?
-            .is_some()
-    {
+    const ITS_OWN: [PauseWhy; 2] = [PauseWhy::Channels, PauseWhy::Stop];
+    let paused = [&watch.pause, &watch.beneath]
+        .into_iter()
+        .flatten()
+        .any(|p| ITS_OWN.contains(&p.why));
+    if paused && bosses.store.resume(watch.id, &ITS_OWN).await?.is_some() {
         bosses.bus.kick(watch.id).await;
     }
     Ok(())

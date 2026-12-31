@@ -93,7 +93,7 @@ async fn shipping_with(
 
 /// GitHub, as the person's own `gh` reads it under `base`, says
 /// `acme/web`'s one check at `head` is `status`, concluded `conclusion`.
-fn checks_say(base: &Path, head: &str, status: &str, conclusion: &str) {
+pub(super) fn checks_say(base: &Path, head: &str, status: &str, conclusion: &str) {
     let at = |what: &str| {
         base.join("github")
             .join(format!("repos_acme_web_commits_{head}_{what}"))
@@ -111,7 +111,7 @@ fn checks_say(base: &Path, head: &str, status: &str, conclusion: &str) {
 /// `acme/web` checked out at `base/web` on `dw-761`, a commit ahead of
 /// `main` and pushed, and a detached worktree of it at that commit in
 /// `base/web-review`: its head.
-fn pull_request(base: &Path) -> String {
+pub(super) fn pull_request(base: &Path) -> String {
     let web = base.join("web");
     repo(&web, "git@github.com:acme/web.git");
     git(&web, &["checkout", "-q", "-b", "dw-761"]);

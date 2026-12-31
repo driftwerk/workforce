@@ -246,6 +246,11 @@ pub struct SessionView {
     pub last_reply: Option<String>,
     pub current_tool: Option<String>,
     pub pending: Option<PendingApproval>,
+    /// Whether what it waits on (`pending`) is a question its dialog asks,
+    /// not a permission request ([`crate::Desk::asks_in_dialog`]), as it was
+    /// when `pending` was read: asked again later, that one may be over.
+    #[serde(skip)]
+    pub asks_in_dialog: bool,
     pub approvals: Approvals,
     /// Codex's own reviewer answers its approvals ("Approve for me").
     pub approve_for_me: bool,
@@ -525,6 +530,7 @@ impl SessionView {
             last_reply: r.last_reply.clone(),
             current_tool,
             pending,
+            asks_in_dialog: false,
             approvals: r.approvals,
             approve_for_me: r.approve_for_me,
             fast: r.fast,

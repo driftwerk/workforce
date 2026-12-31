@@ -13,7 +13,10 @@
 //! whether it may run things changes, as which agents take its messages does
 //! then: it reads `/api/agents` again too),
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
-//! work channel or thread begins a turn the person didn't start there,
+//! work channel or thread begins a turn the person didn't start there or
+//! ends one, `{"type": "threads_changed", "agent_id", "channel"}` beside each,
+//! a delivery to a DM thread and a read moved on one, and with neither field
+//! beside `notices_changed`, since what waits on the person marks threads,
 //! `{"type": "talks_changed"}` when one of their talks between agents
 //! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
 //! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
@@ -45,13 +48,27 @@ pub(crate) struct LinkQuery {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum LinkFrame<'a> {
-    Hello { features: Vec<String> },
+    Hello {
+        features: Vec<String>,
+    },
     DeskDelivered(&'a DeskDelivered),
     FloorChanged,
     UsageChanged,
-    ReadChanged { agent_id: &'a str, channel: &'a str },
+    ReadChanged {
+        agent_id: &'a str,
+        channel: &'a str,
+    },
     NoticesChanged,
-    ChannelsChanged { agent_id: &'a str, channel: &'a str },
+    ChannelsChanged {
+        agent_id: &'a str,
+        channel: &'a str,
+    },
+    ThreadsChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        channel: Option<&'a str>,
+    },
     LibraryChanged,
     CalendarsChanged,
     PipelinesChanged,
@@ -74,6 +91,7 @@ impl<'a> LinkFrame<'a> {
             | Self::ReadChanged { .. }
             | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
+            | Self::ThreadsChanged { .. }
             | Self::AppearanceChanged
             | Self::VoicesChanged
             | Self::Pong => true,
@@ -83,6 +101,29 @@ impl<'a> LinkFrame<'a> {
             | Self::PipelinesChanged
             | Self::TalksChanged
             | Self::DraftsChanged => false,
+        }
+    }
+
+    /// The `threads_changed` sent beside it, when what it says moved a DM
+    /// thread's replies, mark or unread: of that thread when it names one,
+    /// else of every thread.
+    fn threads_moved(&self) -> Option<Self> {
+        let of = |agent_id: &'a str, channel: &'a str| Self::ThreadsChanged {
+            agent_id: Some(agent_id),
+            channel: Some(channel),
+        };
+        let a_thread = |channel: &str| workforce_core::desk::dm_thread_parent(channel).is_some();
+        match self {
+            Self::ChannelsChanged { agent_id, channel } => Some(of(agent_id, channel)),
+            Self::ReadChanged { agent_id, channel } if a_thread(channel) => {
+                Some(of(agent_id, channel))
+            }
+            Self::DeskDelivered(d) if a_thread(&d.channel) => Some(of(&d.agent_id, &d.channel)),
+            Self::NoticesChanged => Some(Self::ThreadsChanged {
+                agent_id: None,
+                channel: None,
+            }),
+            _ => None,
         }
     }
 
@@ -328,9 +369,14 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             }
             broadcast = broadcasts.recv() => match broadcast {
                 Ok(msg) => {
-                    let frame = admitted(&msg, &listener)
-                        .filter(|f| by.phone().is_none() || f.for_phones());
-                    if let Some(frame) = frame {
+                    let frames = admitted(&msg, &listener)
+                        .filter(|f| by.phone().is_none() || f.for_phones())
+                        .map(|f| [f.threads_moved(), Some(f)])
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .rev();
+                    for frame in frames {
                         if !send(&mut sender, &frame).await {
                             return;
                         }
@@ -417,6 +463,65 @@ mod tests {
             );
             assert!(moved.for_links_only());
         }
+    }
+
+    /// What moves a DM thread's replies, mark or unread says so beside
+    /// itself; what moves no thread doesn't.
+    #[test]
+    fn a_change_to_a_thread_says_threads_changed_beside_itself() {
+        let thread = "desk:thread:7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        let moved = |frame: LinkFrame<'_>| {
+            frame
+                .threads_moved()
+                .map(|f| serde_json::to_value(f).unwrap())
+        };
+        let of_thread = Some(serde_json::json!({
+            "type": "threads_changed", "agent_id": "scout", "channel": thread,
+        }));
+        assert_eq!(
+            moved(LinkFrame::ChannelsChanged {
+                agent_id: "scout",
+                channel: thread
+            }),
+            of_thread
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: thread
+            }),
+            of_thread
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: "desk"
+            }),
+            None
+        );
+        let into_thread = DeskDelivered {
+            agent_id: "scout".into(),
+            channel: thread.into(),
+            ..delivered()
+        };
+        assert_eq!(moved(LinkFrame::DeskDelivered(&into_thread)), of_thread);
+        assert_eq!(moved(LinkFrame::DeskDelivered(&delivered())), None);
+        assert_eq!(
+            moved(LinkFrame::NoticesChanged),
+            Some(serde_json::json!({ "type": "threads_changed" }))
+        );
+        for unmoved in [
+            LinkFrame::FloorChanged,
+            LinkFrame::TalksChanged,
+            LinkFrame::Pong,
+        ] {
+            assert_eq!(moved(unmoved), None);
+        }
+        assert!(LinkFrame::ThreadsChanged {
+            agent_id: None,
+            channel: None
+        }
+        .for_phones());
     }
 
     #[test]

@@ -155,6 +155,121 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
     );
 }
 
+/// A helper is briefed with its own request's words alone: the others the
+/// person made are listed as being answered elsewhere, by their handles,
+/// and none of their words is given it, not even in main's conversation it
+/// is shown, so it answers only its own.
+#[tokio::test]
+async fn a_helper_is_briefed_with_its_own_request_and_told_the_others_are_not_its_own() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let mut said = Vec::new();
+    for (id, words) in [
+        ("m1", "Why is the export slow?\nIt took an hour last night."),
+        ("m2", "Rename the billing job.\nCall it invoices-nightly."),
+    ] {
+        let seq = store
+            .record(&NewNotice {
+                conversation: f.main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: format!("dm:{id}"),
+                text: words.into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        said.push(seq);
+    }
+    store
+        .give(f.main.id, &said, &f.main.latest_turn())
+        .await
+        .unwrap();
+    let given = store
+        .person_words(f.main.id, Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    asks::track(store, &f.main, &given).await.unwrap();
+    let mut dm = f.sessions.get(&f.main.id.to_string()).unwrap().unwrap();
+    dm.messages.push(SessionMessage::user(
+        "Why is the export slow?\nIt took an hour last night.",
+        Some("m1"),
+        None,
+        None,
+    ));
+    dm.messages.push(SessionMessage {
+        id: person::row_id(f.main.id, "m2"),
+        ..SessionMessage::user(
+            "Rename the billing job.\nCall it invoices-nightly.",
+            None,
+            None,
+            None,
+        )
+    });
+    dm.add_assistant_message("Looking into both now.", 4);
+    f.sessions.save(&dm).unwrap();
+    let own = store
+        .item(asks::ask_id(f.main.id, "dm:m1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let other = asks::ask_id(f.main.id, "dm:m2");
+
+    let (helper, briefed) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &own,
+        "Find why.",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+
+    assert!(briefed);
+    let brief = store
+        .pending(helper.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.notice.text)
+        .find(|text| text.contains("You are at work on ask"))
+        .expect("its brief");
+    assert!(
+        brief.contains("It took an hour last night."),
+        "its own words: {brief}"
+    );
+    assert!(
+        brief.contains(super::super::runner::NOT_YOURS) && brief.contains(&work::handle(other)),
+        "the other request listed as not its own: {brief}"
+    );
+    assert!(
+        !brief.contains("Call it invoices-nightly."),
+        "none of the other request's words: {brief}"
+    );
+    assert!(
+        brief.contains("Looking into both now."),
+        "main's conversation all the same: {brief}"
+    );
+    assert!(
+        !brief.contains(super::super::runner::OWN_AGAIN_HEAD),
+        "none of the person's words of the day: {brief}"
+    );
+    assert!(
+        !brief.contains(work::INDEX),
+        "no list of its own to keep: {brief}"
+    );
+    let listed = &brief[brief.find(super::super::runner::NOT_YOURS).unwrap()..];
+    assert!(
+        !listed.contains(&work::handle(own.id)),
+        "its own request is no other's: {listed}"
+    );
+}
+
 /// `c`, its child as `child` makes it.
 fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversation {
     Conversation {
@@ -164,7 +279,7 @@ fn child_of(c: &Conversation, child: impl FnOnce(Child) -> Child) -> Conversatio
 }
 
 #[tokio::test]
-async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_starts_one() {
+async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_main_on_watch_s_else_starts_one() {
     let f = family().await;
     let ask = f
         .bosses
@@ -189,8 +304,8 @@ async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_or_the_watch_else_st
                 ..k
             })),
             main,
-            Row::Heard,
-            "the Watch",
+            Row::Main,
+            "the Watch's, which hears only notices",
         ),
         (
             Some(child_of(&open, |k| Child {
@@ -314,6 +429,23 @@ impl Family {
         .unwrap()
     }
 
+    /// The keys of the person's words main is told of once `helper`'s
+    /// `turn-1` was lost and it failed.
+    async fn wrote_once_failed(&self, helper: &Conversation) -> Vec<String> {
+        let store = self.bosses.store.as_ref();
+        store.release(helper.id, Some("turn-1")).await.unwrap();
+        failed(&self.bosses, helper, "its model failed")
+            .await
+            .unwrap();
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert!(is_ended(&now));
+        let told = store.pending(self.main.id, 50).await.unwrap();
+        told.into_iter()
+            .map(|n| n.notice.dedupe)
+            .filter(|d| channels::event_of(d) == Some(Event::Wrote))
+            .collect()
+    }
+
     /// Main's helpers, archived or not.
     async fn helpers(&self) -> Vec<Conversation> {
         self.bosses
@@ -413,6 +545,139 @@ async fn a_reply_to_an_ended_helper_starts_it_again_on_the_same_thread() {
     assert_eq!(f.helpers().await.len(), 1);
 }
 
+/// A helper told the person one of their messages was done, and then its
+/// turn failed: main is told the words it still owes, and never those it
+/// answered, which main would answer again.
+#[tokio::test]
+async fn words_a_helper_answered_before_its_turn_failed_are_not_told_main() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Why is the export slow?")
+        .await
+        .unwrap();
+    let next = f.heard("row-1", "m2", "And the import?");
+    store.record(&next).await.unwrap().unwrap();
+    let given = store.pending(helper.id, 10).await.unwrap();
+    let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+    assert_eq!(
+        store.give(helper.id, &seqs, "turn-1").await.unwrap().len(),
+        seqs.len()
+    );
+    asks::track(store, &helper, &given).await.unwrap();
+    let theirs = store.item(f.ask_of("row-1", "m2")).await.unwrap().unwrap();
+    let closed = answered(&f.bosses, &helper, &[theirs], true, "It is fine.").await;
+    assert_eq!(closed.unwrap().len(), 1);
+
+    let wrote = f.wrote_once_failed(&helper).await;
+    assert_eq!(wrote.len(), 1, "{wrote:?}");
+    assert!(
+        wrote[0].ends_with("thread:row-1:m1"),
+        "only what is still owed: {wrote:?}"
+    );
+}
+
+/// A helper said it was on it, marked the ask done with `crew.work`, and
+/// its turn failed before it told the person the answer: they still wait on
+/// it, so main is told their words, and their ask is open, unreplied.
+#[tokio::test]
+async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Is PR 12 merged yet?")
+        .await
+        .unwrap();
+    let given = store.pending(helper.id, 10).await.unwrap();
+    let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+    store.give(helper.id, &seqs, "turn-1").await.unwrap();
+    asks::track(store, &helper, &given).await.unwrap();
+    let ask = f.ask_of("row-1", "m1");
+    let theirs = store.item(ask).await.unwrap().unwrap();
+    answered(&f.bosses, &helper, &[theirs], false, "On it.")
+        .await
+        .unwrap();
+    let open = store.item(ask).await.unwrap().unwrap();
+    assert!(open.state.is_open() && open.replied_at.is_some());
+    store
+        .save_item(&WorkItem {
+            state: ItemState::Done,
+            evidence: Some("PR 12 merged".into()),
+            done_at: Some(Utc::now()),
+            ..open
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let wrote = f.wrote_once_failed(&helper).await;
+    assert_eq!(wrote.len(), 1, "{wrote:?}");
+    assert!(wrote[0].ends_with("thread:row-1:m1"), "{wrote:?}");
+    let owed = store.item(ask).await.unwrap().unwrap();
+    assert!(asks::unreplied(&owed), "{owed:?}");
+    assert_eq!(owed.held_by, None, "main's");
+}
+
+/// The request a helper was started on is said to main one way as it fails:
+/// done when it answered it, and only as the person's words to answer when
+/// it marked it done and never did.
+#[tokio::test]
+async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
+    for (shown, hears) in [
+        (asks::HELPER_ANSWERED, Event::Answered),
+        ("PR 12 merged", Event::Wrote),
+    ] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        let own = ask_of(store, &helper).await.unwrap().unwrap();
+        assert_eq!(own.id, f.ask_of("row-1", "m1"), "started on it");
+        store.replied(&[own.id], Utc::now()).await.unwrap();
+        store
+            .save_item(&WorkItem {
+                state: ItemState::Done,
+                evidence: Some(shown.into()),
+                done_at: Some(Utc::now()),
+                ..own
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        failed(&f.bosses, &helper, "its model failed")
+            .await
+            .unwrap();
+
+        let told = store.pending(f.main.id, 50).await.unwrap();
+        let told: Vec<&str> = told
+            .iter()
+            .filter_map(|n| channels::event_of(&n.notice.dedupe))
+            .map(|event| event.as_str())
+            .collect();
+        assert_eq!(told, [hears.as_str()], "said once: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_thread_reply_s_ask_is_kept_as_main_keeps_the_person_s_words() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let words = "Pay GB82WEST12345698765432 today.\nUse the usual reference.";
+    let helper = f.reply("row-1", "m1", words).await.unwrap();
+    let kept = store.item(f.ask_of("row-1", "m1")).await.unwrap().unwrap();
+    let masked = workforce_common::financial::masked_text(words);
+    assert_ne!(masked, words);
+    assert_eq!(kept.held_by, Some(helper.id));
+    assert_eq!(
+        (kept.title.as_str(), kept.detail.as_str()),
+        (masked.lines().next().unwrap(), masked.as_str()),
+        "as the inbox keeps their words"
+    );
+}
+
 #[tokio::test]
 async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_ask() {
     let f = family().await;
@@ -425,6 +690,7 @@ async fn a_reply_after_its_helper_answered_starts_it_again_on_the_reply_s_own_as
     store
         .save_item(&WorkItem {
             state: ItemState::Done,
+            evidence: Some(asks::HELPER_ANSWERED.into()),
             ..first
         })
         .await
@@ -464,6 +730,164 @@ async fn a_reply_on_the_row_of_an_open_ask_starts_the_helper_for_that_ask() {
         Some(theirs.id)
     );
     assert_eq!(store.item(f.ask_of(&parent, "m2")).await.unwrap(), None);
+}
+
+/// What a helper is at the end of a reply main handed it the ask of.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    /// It answered the reply and ended.
+    Answered,
+    /// It ended before it acted on the reply.
+    Ended,
+}
+
+/// A reply under an ask main handed the helper on another thread reaches
+/// that helper; sent again once that helper answered it or ended without
+/// acting on it (`then`), it starts no helper of its own.
+async fn a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(then: Then) {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let first = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let second = store
+        .add_item(&ask(f.main.id, "dm:m2", "And the import?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &first,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tell(&f.bosses, &f.main, &helper, "Take this too.", Some(&second))
+            .await
+            .unwrap()
+    );
+
+    let parent = person::row_id(f.main.id, "m2");
+    let words = "Use the staging data.";
+    let (heard, given) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(
+        (heard.id, given),
+        (helper.id, true),
+        "the helper holding the ask under it is given it"
+    );
+    assert_eq!(f.helpers().await.len(), 1, "no helper is started for it");
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+    assert_eq!(
+        store.item(second.id).await.unwrap().unwrap().held_by,
+        Some(helper.id)
+    );
+
+    let dedupe = f.heard(&parent, "m3", words).dedupe;
+    let reply = store
+        .noticed(helper.id, &dedupe)
+        .await
+        .unwrap()
+        .unwrap()
+        .seq;
+    if let Then::Answered = then {
+        store.give(helper.id, &[reply], "turn-1").await.unwrap();
+        store.settle(helper.id, "turn-1").await.unwrap();
+        for done in [&first, &second] {
+            let now = store.item(done.id).await.unwrap().unwrap();
+            store
+                .save_item(&WorkItem {
+                    state: ItemState::Done,
+                    ..now
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+
+    let (again, _) = f.given(&parent, "m3", words).await.unwrap();
+    assert_eq!(again.id, helper.id, "sent again, it is where it was heard");
+    assert_eq!(
+        f.helpers().await.len(),
+        1,
+        "{then:?}: no helper is started for it"
+    );
+    assert_eq!(store.item(f.ask_of(&parent, "m3")).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_answered_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Answered).await;
+}
+
+#[tokio::test]
+async fn a_reply_a_helper_ended_on_starts_no_helper_sent_again() {
+    a_reply_under_an_ask_main_handed_another_helper_reaches_that_helper_once(Then::Ended).await;
+}
+
+#[tokio::test]
+async fn the_ask_a_reply_made_is_kept_only_by_its_own_thread_s_helper_at_work() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let theirs = store
+        .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+        .await
+        .unwrap();
+    let (helper, _) = start(
+        &f.bosses,
+        &f.sessions,
+        &f.main,
+        &theirs,
+        "",
+        None,
+        chrono_tz::UTC,
+    )
+    .await
+    .unwrap();
+    let made = |n: &str| {
+        ask(
+            f.main.id,
+            &format!("thread:row-9:{n}"),
+            "Use the staging data.",
+            "",
+        )
+    };
+    let elsewhere = (f.main.id, Uuid::new_v4());
+    let own = (f.main.id, helper.id);
+
+    let other = store.add_item(&made("m1")).await.unwrap();
+    heard_by(store, elsewhere, Some(other.id), &helper)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.item(other.id).await.unwrap(),
+        None,
+        "another thread's helper keeps an ask of its own of them"
+    );
+
+    let kept = store.add_item(&made("m2")).await.unwrap();
+    heard_by(store, own, Some(kept.id), &helper).await.unwrap();
+    assert_eq!(
+        store.item(kept.id).await.unwrap().unwrap().held_by,
+        Some(helper.id),
+        "its own thread's helper at work takes it"
+    );
+
+    let left = store.add_item(&made("m3")).await.unwrap();
+    assert!(ended(&f.bosses, &helper).await.unwrap());
+    let gone = store.conversation(helper.id).await.unwrap().unwrap();
+    heard_by(store, own, Some(left.id), &gone).await.unwrap();
+    assert_eq!(
+        store.item(left.id).await.unwrap().map(|a| a.held_by),
+        Some(None),
+        "an ended helper's may be main's again"
+    );
 }
 
 #[tokio::test]
@@ -534,5 +958,63 @@ async fn replicas_racing_first_replies_in_a_thread_make_one_helper() {
         f.helpers().await.len(),
         2,
         "two replies, one helper on their thread"
+    );
+}
+
+/// A word of the person's that came at `at`, `state` now.
+fn word(at: DateTime<Utc>, state: NoticeState) -> Notice {
+    Notice {
+        seq: 1,
+        notice: NewNotice {
+            conversation: Uuid::nil(),
+            kind: NoticeKind::Person,
+            source: "desk".into(),
+            about: None,
+            dedupe: "dm:m2".into(),
+            text: "Carry on with it.".into(),
+            at,
+            digest: None,
+        },
+        recorded_at: at,
+        state,
+        given_turn: None,
+        given_at: None,
+        gives: 0,
+        done_at: None,
+        note: None,
+        waited_at: None,
+        wait_claimed_at: None,
+        ended_well: None,
+        phone: None,
+    }
+}
+
+/// VEL-150: words of the person's put off telling them of an ask given up
+/// on, but for a day at most, whether none is ever heard or more keep
+/// coming.
+#[test]
+fn words_put_off_an_ask_given_up_on_for_a_day_at_most() {
+    use NoticeState::{Done, Given, Pending};
+    let now = Utc::now();
+    let ago = |hours: i64| now - chrono::Duration::hours(hours);
+    let waits = |words: &[Notice]| still_to_hear(words, false, ago(40), now);
+    assert!(!waits(&[]), "nobody wrote");
+    assert!(!waits(&[word(ago(1), Done)]), "heard");
+    assert!(waits(&[word(ago(23), Pending)]), "still to be heard");
+    assert!(waits(&[word(ago(1), Given)]), "being heard");
+    assert!(!waits(&[word(ago(25), Pending)]), "never heard");
+    assert!(!waits(&[word(ago(25), Given)]), "a turn on them never ends");
+    assert!(
+        waits(&[word(ago(23), Done), word(ago(0), Pending)]),
+        "more came"
+    );
+    assert!(
+        !waits(&[word(ago(25), Done), word(ago(0), Pending)]),
+        "more keep coming"
+    );
+    assert!(still_to_hear(&[], true, ago(23), now), "a helper left some");
+    assert!(
+        !still_to_hear(&[], true, ago(25), now),
+        "helpers keep leaving some"
     );
 }

@@ -181,6 +181,11 @@ async fn an_ask_is_one_item_posted_at_once_and_survives_a_rollover() {
             .expect("a block");
         assert!(block.contains("What you owe the person now"), "{block}");
         assert!(block.contains("merge #14 with CI red"), "{block}");
+        let within = super::super::context::crew_within(&overseer, DESK_CHANNEL, PERSON)
+            .await
+            .block
+            .expect("a block");
+        assert!(within.contains("merge #14 with CI red"), "read on its own task: {within}");
         let listed = call(&crew, super::super::items::OPEN, json!({})).await;
         assert!(listed.output.to_string().contains("Questions you asked"), "{}", listed.output);
     })
@@ -1304,6 +1309,50 @@ async fn at_act_fully_an_ask_is_checked_against_the_persons_orders_first() {
         let item = extras[&post.id].item.clone().expect("its card");
         assert_eq!(item.options, vec!["I'll run it".to_string(), "Leave it".to_string()]);
         assert_eq!(item.recommendation, None, "no essay beside the buttons");
+    })
+    .await;
+}
+
+/// A classic boss at Act fully asks a form only saying why it can't decide;
+/// then its card carries every question's options, though an ask there
+/// offers no buttons of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_classic_bosss_form_carries_its_questions_options() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
+        let mut form = json!({
+            "text": "Two details only you know before the export starts.",
+            "questions": [
+                { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                { "key": "owner", "question": "Who owns it?" },
+            ],
+        });
+        let r = call(&crew, super::super::items::ASK, form.clone()).await;
+        assert!(!r.success, "no reason it can't decide");
+        form["cant_decide"] = json!("Only the person knows where the data may live.");
+        let r = call(&crew, super::super::items::ASK, form.clone()).await;
+        assert!(!r.success, "checked against their orders first");
+        assert!(
+            r.error.unwrap_or_default().starts_with("Not asked yet"),
+            "told to check it against their orders"
+        );
+        let r = call(&crew, super::super::items::ASK, form).await;
+        assert!(r.success, "{:?}", r.error);
+        let post = eventually("the form's post", async || {
+            dm_posts(&overseer, "**Needs you.**").into_iter().next()
+        })
+        .await;
+        let extras = d
+            .store()
+            .extras(std::slice::from_ref(&post.id))
+            .await
+            .unwrap();
+        let item = extras[&post.id].item.clone().expect("its card");
+        assert!(item.options.is_empty(), "{:?}", item.options);
+        assert_eq!(item.questions.len(), 2);
+        assert_eq!(item.questions[0].options, ["EU", "US"]);
+        assert!(item.questions[1].options.is_empty());
     })
     .await;
 }

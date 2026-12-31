@@ -20,7 +20,7 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
-use workforce_desk::phone::speaker;
+use workforce_desk::phone::{speaker, PhoneRefused};
 
 use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
@@ -127,33 +127,25 @@ pub(crate) fn told_target(thread: Option<String>) -> DeskTarget {
 }
 
 /// Where the words of `c`'s boss go in Desk: `thread` of its main DM, by
-/// default the one `c` is when it is a child.
+/// default its own thread ([`own_thread`]).
 pub(crate) fn told_in(c: &Conversation, thread: Option<String>) -> DeskTarget {
-    told_target(thread.or_else(|| c.anchor().map(str::to_string)))
+    told_target(thread.or_else(|| own_thread(c).map(str::to_string)))
+}
+
+/// The thread of its main DM `c`'s words go to by default: the one a child
+/// is, but Watch's, which hangs on no row there, so its words reach the DM
+/// itself (DW-1302 §3.2).
+pub(crate) fn own_thread(c: &Conversation) -> Option<&str> {
+    c.anchor()
+        .filter(|_| c.child.as_ref().is_some_and(|k| !k.watch))
 }
 
 /// What a boss names its DM by where it may name one of its threads.
 pub(crate) const DM: &str = "dm";
 
-/// What a tell that went to the person's DM is answered with, and to a
-/// thread of it, before that thread's id.
-const TOLD: &str = "Told the person.";
-const TOLD_IN: &str = "Told the person, in their thread. That is thread ";
-
-/// What a boss's tell that reached the person in `thread` of their DM, or in
-/// the DM, is answered with first.
-pub(crate) fn told_there(thread: Option<&str>) -> String {
-    thread.map_or_else(|| TOLD.to_string(), |thread| format!("{TOLD_IN}{thread}."))
-}
-
-/// Where `said`, what a tell was answered with, says it went: a thread of the
-/// DM by its id, or [`DM`]; none when it says neither.
-pub(crate) fn place_told(said: &str) -> Option<&str> {
-    match said.strip_prefix(TOLD_IN) {
-        Some(rest) => rest.split_once('.').map(|(thread, _)| thread),
-        None => said.starts_with(TOLD).then_some(DM),
-    }
-}
+/// The field of what a boss is told of its words to the person that says
+/// where they reached them: a thread of their DM by its id, or [`DM`].
+pub(crate) const LANDED: &str = "landed";
 
 /// What a boss is told when `place`, where it would answer the person, is
 /// no thread their words this turn came from.
@@ -258,9 +250,11 @@ pub(crate) async fn given(
     }
     let hears = match words.via {
         Via::Thread(parent) => {
-            let helpers = here.is_some()
-                && !super::remote::is_remote(service, &main)
-                && lets_work(here).await;
+            let lets = match lets_work(here).await {
+                Ok(lets) => lets,
+                Err(refused) => return Some(Err(refused.said().into())),
+            };
+            let helpers = here.is_some() && !super::remote::is_remote(service, &main) && lets;
             let opened = beside(
                 &bosses,
                 service,
@@ -343,7 +337,7 @@ pub(crate) async fn given(
 /// Who hears the person in a thread of their DM.
 #[derive(Debug)]
 enum Hears {
-    /// This conversation: a helper at work, the Watch, or main.
+    /// This conversation: a helper at work, or main.
     Now(Box<Conversation>),
     /// The helper on the row the thread kept in this session is on, started
     /// or started again for them ([`super::helpers::on_row`]).
@@ -353,11 +347,11 @@ enum Hears {
 /// Who hears the person in the thread of `main`'s DM `dm` on its row
 /// `parent`, kept in the session `session`: the helper on that row, found
 /// or started ([`super::helpers::on_row`]), where `helpers` may be started
-/// beside main (DW-1231 §3.1); else its helper's or the Watch's when it is
-/// one's, and main's own for the rest, which answers there. A message
-/// that `started` its thread on itself is a new message of the DM, and
-/// main's. Else why not: it is another's, or on no row of the DM and not
-/// just `started`.
+/// beside main (DW-1231 §3.1); else its helper's when it is one's (Watch
+/// hangs on no row, DW-1302 §3.2), and main's own for the rest, which
+/// answers there. A message that `started` its thread on itself is a new
+/// message of the DM, and main's. Else why not: it is another's, or on no
+/// row of the DM and not just `started`.
 async fn beside(
     bosses: &Bosses,
     service: &AgentService,
@@ -463,7 +457,8 @@ pub(crate) struct Waited {
 /// Gives the person's `words`, which `waited`, to `c`, which its boss runs
 /// as one conversation ([`take_after`]), their go-on lifting what holds it
 /// back the first time they are kept when its boss is of this hub's Desk
-/// (`crew`): else what they are answered with.
+/// (`crew`): else what they are answered with. From a phone that may do
+/// nothing now, they aren't given.
 pub(crate) async fn spoke_after(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
@@ -472,11 +467,13 @@ pub(crate) async fn spoke_after(
     words: Words<'_>,
     waited: Waited,
 ) -> Result<(), String> {
+    let lets = lets_work(crew)
+        .await
+        .map_err(|refused| refused.said().to_string())?;
     if let Some(crew) = crew {
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let lets = lets_work(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -498,12 +495,13 @@ pub(crate) async fn spoke_after(
 
 /// Whether the person's words may let work go on, lifting what holds a
 /// boss back or starting a helper: a phone's do only while that phone may
-/// run things, when its boss is of this hub's Desk (`crew`).
-async fn lets_work(crew: Option<&CrewHub>) -> bool {
+/// run things, when its boss is of this hub's Desk (`crew`). An error says
+/// why that phone may do nothing at all.
+async fn lets_work(crew: Option<&CrewHub>) -> Result<bool, PhoneRefused> {
     match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
+        (None, _) => Ok(true),
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await,
+        (Some(_), None) => Ok(false),
     }
 }
 
@@ -546,8 +544,7 @@ async fn take_after(
         return Ok(shown || waited.again);
     }
     if unheard {
-        let event = super::channels::Event::Wrote;
-        super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
+        super::channels::wrote_to_main(bosses, c, &heard, text).await?;
         return Ok(shown || waited.again);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();

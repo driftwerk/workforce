@@ -14,6 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
+use workforce_common::channels::desk::DeskMark;
 use workforce_common::channels::{is_desk_boss_channel, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{
     MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
@@ -22,11 +23,15 @@ use workforce_desk::attachments::{Attachment, MAX_PER_MESSAGE};
 use workforce_desk::phone::Phone;
 use workforce_desk::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, Conversations, Copied,
-    CopyToChat, Cursor, Match, Matches, Page, PutRead, Said, Speaker, Thread, Threads,
+    CopyToChat, Cursor, FoundThreads, Match, Matches, Page, PutRead, Said, Speaker, Threads,
+    ThreadsPage, ThreadsSearch,
 };
 
+use crate::boss::inbox::{lane, Lane};
+use crate::boss::store::NoticeKind;
 use crate::desk_phones::caller_of;
 use crate::desk_surface::shown;
+use crate::desk_threads::summary;
 use crate::gateway::{AuthFailure, CallerContext, GatewayState};
 
 /// How many transcript entries one read of the store asks for: dialogue is
@@ -47,14 +52,18 @@ struct HeldFiles<'a> {
     sessions: HashMap<String, HashMap<String, Vec<SessionAttachment>>>,
     /// The ids of those taken from here: only their clients have named them.
     named: HashSet<String>,
+    /// The rows of a boss's DM a child of Desk's own hangs on, which the
+    /// person isn't shown ([`left_out`]).
+    inward: &'a HashSet<String>,
 }
 
 impl<'a> HeldFiles<'a> {
-    fn of(store: &'a dyn SessionStore) -> Self {
+    fn of(store: &'a dyn SessionStore, inward: &'a HashSet<String>) -> Self {
         Self {
             store,
             sessions: HashMap::new(),
             named: HashSet::new(),
+            inward,
         }
     }
 
@@ -108,6 +117,10 @@ fn said(
     if entry.tool_metadata.is_some() || crate::desk_surface::hub_note(trimmed) {
         return None;
     }
+    // A closing note its turn's reply told again keeps only what the reply
+    // doesn't carry: the turn's files and steps.
+    let retold = entry.desk.as_ref().is_some_and(|mark| mark.retold);
+    let trimmed = if retold { "" } else { trimmed };
     let mut mark = entry.desk.clone();
     let mut attachments: Vec<Attachment> = mark
         .as_mut()
@@ -134,7 +147,8 @@ fn said(
             .extend(others.iter().map(|file| file.artifact_id.clone()));
         attachments.extend(others);
     }
-    if trimmed.is_empty() && attachments.is_empty() {
+    let stepped = mark.as_ref().is_some_and(|mark| !mark.steps.is_empty());
+    if trimmed.is_empty() && attachments.is_empty() && !(retold && stepped) {
         return None;
     }
     let card = mark.as_mut().and_then(|mark| mark.card.take());
@@ -143,7 +157,11 @@ fn said(
         id: entry.id.clone(),
         from,
         author,
-        text: shown(&entry.content),
+        text: if retold {
+            String::new()
+        } else {
+            shown(&entry.content)
+        },
         at: entry.timestamp,
         desk,
         mark,
@@ -160,7 +178,42 @@ pub(crate) fn shown_as(
     entry: &TranscriptEntry,
     agent: &Speaker,
 ) -> Option<Said> {
-    said(entry, agent, Some(&mut HeldFiles::of(store)))
+    said(
+        entry,
+        agent,
+        Some(&mut HeldFiles::of(store, &HashSet::new())),
+    )
+}
+
+/// Whether a person's view of a boss's DM leaves out `entry`, a row of it
+/// pointing only at Desk's own work (DW-1302 §6.2): one of `inward`, the
+/// rows a child of Desk's own hangs on
+/// ([`inward_rows`](crate::boss::channels::inward_rows)), or the boss's copy
+/// of a notice of Desk's own lane ([`watch_copy`]). The person's words, the
+/// boss's answers, its cards, its roundups and its lines pointing to a
+/// channel stay.
+fn left_out(entry: &TranscriptEntry, inward: &HashSet<String>) -> bool {
+    entry.role == MessageRole::Assistant
+        && entry
+            .desk
+            .as_ref()
+            .is_some_and(|m| watch_copy(m) || (m.is_anchor() && inward.contains(&entry.id)))
+}
+
+/// Whether `mark`, a boss's row, is its copy of a notice of Desk's own lane
+/// it was given ([`Lane::Watch`]): never a roundup, which is for the person,
+/// nor a channel's, whose kind alone can't say whether it passes on the
+/// person's words.
+fn watch_copy(mark: &DeskMark) -> bool {
+    mark.noticed
+        && mark
+            .notice
+            .as_deref()
+            .and_then(|kind| NoticeKind::parse(kind).ok())
+            .is_some_and(|kind| {
+                !matches!(kind, NoticeKind::Channel | NoticeKind::Roundup)
+                    && lane(kind, None) == Lane::Watch
+            })
 }
 
 /// The time a page of a conversation covers, which the files that are
@@ -178,7 +231,9 @@ pub(crate) struct Span {
 /// is shown. Looks those up once per session of the chain, which [`read`]
 /// spares the reads that run on every listing. Also the ids of those files,
 /// which only their clients have named so far (see
-/// [`described`](crate::desk_attachments::described)).
+/// [`described`](crate::desk_attachments::described)). A boss's DM leaves out
+/// what points only at Desk's own work, `inward` its rows children hang on
+/// ([`left_out`]).
 pub(crate) fn read_shown(
     store: &dyn SessionStore,
     agent: &Speaker,
@@ -186,8 +241,9 @@ pub(crate) fn read_shown(
     channel: &str,
     cursor: Cursor<'_>,
     limit: usize,
+    inward: &HashSet<String>,
 ) -> Result<(Page, Span, HashSet<String>), ConversationError> {
-    let mut held = HeldFiles::of(store);
+    let mut held = HeldFiles::of(store, inward);
     let (page, span) = read_with(store, agent, owner, channel, cursor, limit, Some(&mut held))?;
     Ok((page, span, held.named))
 }
@@ -231,9 +287,12 @@ fn read_with(
     // A thread started by its parent holds the person's message as the
     // question its first turn answered; it is shown once, in the DM.
     let parent = workforce_core::desk::dm_thread_parent(channel);
+    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
     let shown_here = |e: &TranscriptEntry| {
-        !(e.role == MessageRole::User
-            && parent.is_some_and(|p| e.external_id.as_deref() == Some(p)))
+        let the_question = e.role == MessageRole::User
+            && parent.is_some_and(|p| e.external_id.as_deref() == Some(p));
+        let desks_own = inward.is_some_and(|rows| left_out(e, rows));
+        !(the_question || desks_own)
     };
     let (mut read_from, after, mut cursor_at) = match cursor {
         Cursor::Newest => (None, None, None),
@@ -373,10 +432,21 @@ fn around(
     {
         return Err(unknown());
     }
-    let mut middle = said(&entry, agent, held.as_deref_mut()).ok_or_else(unknown)?;
-    if middle.from == Author::Agent {
-        middle.text = crate::spoken_text::kept_text(head, &middle.text).into_owned();
-    }
+    // A row the person's view leaves out is no message of the page: it
+    // opens where that row was, between those shown around it.
+    let inward = held.as_ref().map(|h| h.inward).filter(|_| parent.is_none());
+    let middle = match inward.is_some_and(|rows| left_out(&entry, rows)) {
+        true => None,
+        false => {
+            let mut middle = said(&entry, agent, held.as_deref_mut()).ok_or_else(unknown)?;
+            if middle.from == Author::Agent {
+                middle.text = crate::spoken_text::kept_text(head, &middle.text).into_owned();
+            }
+            Some(middle)
+        }
+    };
+    let at = entry.timestamp;
+    let taken = usize::from(middle.is_some());
     let mut side = |cursor, limit| {
         read_with(
             store,
@@ -391,20 +461,18 @@ fn around(
     let (mut older, mut older_span) = side(Cursor::Before(id), limit / 2)?;
     let (newer, newer_span) = side(
         Cursor::After(id),
-        limit.saturating_sub(older.messages.len() + 1),
+        limit.saturating_sub(older.messages.len() + taken),
     )?;
-    let room = limit.saturating_sub(newer.messages.len() + 1);
+    let room = limit.saturating_sub(newer.messages.len() + taken);
     if !newer.more && older.more && older.messages.len() < room {
         (older, older_span) = side(Cursor::Before(id), room)?;
     }
     let span = Span {
-        after: older_span.after.or_else(|| older.more.then_some(middle.at)),
-        before: newer_span
-            .before
-            .or_else(|| newer.more.then_some(middle.at)),
+        after: older_span.after.or_else(|| older.more.then_some(at)),
+        before: newer_span.before.or_else(|| newer.more.then_some(at)),
     };
     let mut messages = older.messages;
-    messages.push(middle);
+    messages.extend(middle);
     messages.extend(newer.messages);
     let mut seen = HashSet::new();
     messages.retain(|said| seen.insert(said.id.clone()));
@@ -447,7 +515,8 @@ fn chain_of(store: &dyn SessionStore, head: &Session) -> eyre::Result<Vec<String
 /// `before` when it is named. Only what the conversation shows is a match,
 /// and its excerpt is cut from the text it shows. It reads on until the page
 /// is full or the chain is, so `more` always has the last match to go on
-/// from.
+/// from. What the DM leaves out ([`left_out`]), `inward` its rows children
+/// of Desk's own hang on, is never a match.
 pub(crate) fn search(
     store: &dyn SessionStore,
     agent: &Speaker,
@@ -455,6 +524,7 @@ pub(crate) fn search(
     query: &str,
     before: Option<&str>,
     limit: usize,
+    inward: &HashSet<String>,
 ) -> Result<Matches, ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
     let Some(head) = store.find(DESK_CHANNEL, owner).map_err(internal)? else {
@@ -481,7 +551,7 @@ pub(crate) fn search(
             .map_err(refused)?;
         let ended = found.len() < fetch;
         for entry in &found {
-            if seen.insert(entry.id.clone()) {
+            if seen.insert(entry.id.clone()) && !left_out(entry, inward) {
                 matches.extend(matched(entry, agent, &head, query));
             }
         }
@@ -506,6 +576,27 @@ pub(crate) fn search(
 /// secret redacted), the words must be in what it shows, so a search can't
 /// find what the page hides.
 fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str) -> Option<Match> {
+    let (said, text) = shown_text(entry, agent, head)?;
+    let shown = text.to_lowercase();
+    let hides = text != entry.content
+        && !query
+            .split_whitespace()
+            .all(|word| shown.contains(&word.to_lowercase()));
+    (!hides).then(|| Match {
+        id: said.id,
+        from: said.from,
+        at: said.at,
+        excerpt: excerpt(&text, query),
+    })
+}
+
+/// `entry` as the conversation whose head is `head` shows it, and its text
+/// as shown there, when a search may find it: never a boss's working note.
+pub(crate) fn shown_text(
+    entry: &TranscriptEntry,
+    agent: &Speaker,
+    head: &Session,
+) -> Option<(Said, String)> {
     if entry
         .desk
         .as_ref()
@@ -516,29 +607,15 @@ fn matched(entry: &TranscriptEntry, agent: &Speaker, head: &Session, query: &str
     let said = said(entry, agent, None)?;
     let text = match said.from {
         Author::Agent => crate::spoken_text::kept_text(head, &said.text).into_owned(),
-        Author::User => said.text,
+        Author::User => said.text.clone(),
     };
-    if text != entry.content {
-        let shown = text.to_lowercase();
-        if !query
-            .split_whitespace()
-            .all(|word| shown.contains(&word.to_lowercase()))
-        {
-            return None;
-        }
-    }
-    Some(Match {
-        id: said.id,
-        from: said.from,
-        at: said.at,
-        excerpt: excerpt(&text, query),
-    })
+    Some((said, text))
 }
 
 /// A few words of `text` on one line, around the first of `query`'s words it
 /// holds (their letters and digits, so `deploy,` finds `deploy`), or from
 /// its start; `…` marks what was cut.
-fn excerpt(text: &str, query: &str) -> String {
+pub(crate) fn excerpt(text: &str, query: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = line.to_lowercase();
     let hit = query
@@ -549,24 +626,28 @@ fn excerpt(text: &str, query: &str) -> String {
         .map(|at| lower[..at].chars().count())
         .unwrap_or(0);
     let chars: Vec<char> = line.chars().collect();
+    let (start, end) = excerpt_window(&chars, hit);
+    excerpt_cut(start, end, chars.len(), chars[start..end].iter().collect())
+}
+
+/// Where an excerpt of `chars`, a line, around the one at `hit` starts and
+/// ends: a little before it, not mid-word where a space is near.
+pub(crate) fn excerpt_window(chars: &[char], hit: usize) -> (usize, usize) {
     let hit = hit.min(chars.len());
-    let mut start = hit.saturating_sub(EXCERPT_LEAD);
-    // Not mid-word, where a space is near.
-    if start > 0 {
-        if let Some(space) = chars[start..hit].iter().position(|c| *c == ' ') {
-            start += space + 1;
-        }
-    }
-    let end = (start + EXCERPT_CHARS).min(chars.len());
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
-        out.push('…');
-    }
-    out
+    let lead = hit.saturating_sub(EXCERPT_LEAD);
+    let start = match chars[lead..hit].iter().position(|c| *c == ' ') {
+        Some(space) if lead > 0 => lead + space + 1,
+        _ => lead,
+    };
+    (start, (start + EXCERPT_CHARS).min(chars.len()))
+}
+
+/// `body`, what a line of `len` characters holds from `start` to `end`,
+/// with `…` where it was cut.
+pub(crate) fn excerpt_cut(start: usize, end: usize, len: usize, body: String) -> String {
+    let before = if start > 0 { "…" } else { "" };
+    let after = if end < len { "…" } else { "" };
+    format!("{before}{body}{after}")
 }
 
 /// [`read`]'s page alone.
@@ -628,11 +709,8 @@ pub fn router(state: Arc<GatewayState>) -> axum::Router {
 /// [`router`] for `phone`: its person's conversations, whatever a request
 /// carries.
 pub(crate) fn phone_router(state: Arc<GatewayState>, phone: Phone) -> axum::Router {
-    workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone))))
+    workforce_desk::conversations::router(Arc::new(HubConversations(state, Some(phone), None)))
 }
-
-/// The most threads one listing holds: the ones with the newest replies.
-const THREADS_MAX: usize = 200;
 
 /// Parents already found in a person's DM, by person, DM and message: a
 /// message stays in its conversation until it is deleted (which forgets it
@@ -674,89 +752,140 @@ pub(crate) fn parent_in_dm(
     Ok(found)
 }
 
-/// The threads on messages of `owner`'s DM with `service`'s agent: each
-/// thread's conversation is a session of its own on its channel.
-fn threads_of(
-    store: &dyn SessionStore,
-    speaker: &Speaker,
+/// The rows of `owner`'s DM with the boss `agent` whose threads are left
+/// out ([`crate::boss::channels::unlisted_rows`]): retired channels', and
+/// those a child of Desk's own hangs on; none when they can't be read.
+async fn retired_of(
+    state: &GatewayState,
+    sessions: &dyn SessionStore,
     owner: &str,
-    running: impl Fn(&str) -> bool,
-) -> Result<Threads, ConversationError> {
-    let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
-    let mut heads: Vec<Session> = crate::desk_surface::dm_threads(store, owner, 10_000)
-        .map_err(internal)?
-        .into_iter()
-        .filter(|s| !s.is_sealed())
-        .collect();
-    heads.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-    // A thread is on a message of the DM: one whose parent the DM doesn't
-    // hold is no thread of it.
-    let dm = store.find(DESK_CHANNEL, owner).map_err(internal)?;
-    let mut held = Vec::new();
-    for head in heads {
-        let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
-        let on_a_message = match &dm {
-            Some(dm) => parent_in_dm(store, &dm.id, owner, parent).map_err(internal)?,
-            None => false,
-        };
-        if on_a_message {
-            held.push(head);
-        }
-        if held.len() == THREADS_MAX {
-            break;
+    agent: &str,
+) -> HashMap<String, DateTime<Utc>> {
+    let Some(bosses) = state.boss.as_ref() else {
+        return HashMap::new();
+    };
+    crate::boss::channels::unlisted_rows(bosses.store.as_ref(), sessions, owner, agent)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's retired threads failed");
+            HashMap::new()
+        })
+}
+
+/// The rows of `owner`'s DM with the boss `agent` in `store` a child of
+/// Desk's own hangs on ([`crate::boss::channels::inward_rows`]) whose
+/// threads the person hasn't written in since ([`left_retired`]): those
+/// the DM shows no row of. None when they can't be read.
+async fn inward_of(
+    state: &GatewayState,
+    store: &dyn SessionStore,
+    owner: &str,
+    agent: &str,
+) -> HashSet<String> {
+    let Some(bosses) = state.boss.as_ref() else {
+        return HashSet::new();
+    };
+    let rows = crate::boss::channels::inward_rows(bosses.store.as_ref(), store, owner, agent)
+        .await
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|rows| {
+            crate::desk_threads::retired_left(store, owner, &rows).map_err(|e| e.to_string())
+        });
+    match rows {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(agent, %error, "reading the rows a boss's own children hang on failed");
+            HashSet::new()
         }
     }
-    let heads = held;
-    let mut threads = Vec::new();
-    for head in heads {
-        let Some(parent) = workforce_core::desk::dm_thread_parent(&head.channel) else {
+}
+
+/// The matches of `search` in `owner`'s threads with each of `agents`, who
+/// it is and its store, of the one `search` names alone when it names one:
+/// a boss's finished threads left out unless asked for, and those of the
+/// retired channels the listing leaves out never found.
+async fn threads_found(
+    state: &GatewayState,
+    owner: &str,
+    agents: Vec<(Speaker, Arc<dyn SessionStore>)>,
+    search: &ThreadsSearch,
+) -> Result<FoundThreads, ConversationError> {
+    let mut searched = Vec::with_capacity(agents.len());
+    for (speaker, store) in agents {
+        let agent = speaker.id.as_str();
+        if search.agent.as_deref().is_some_and(|only| only != agent) {
             continue;
-        };
-        let (page, _) = read(
-            store,
-            speaker,
-            owner,
-            &head.channel,
-            Cursor::Newest,
-            workforce_desk::conversations::PAGE_MAX,
-        )?;
-        let working = running(&head.id);
-        // A boss's reaction is on a reply, never one.
-        let replies: Vec<_> = page
-            .messages
-            .iter()
-            .filter(|m| m.mark.as_ref().is_none_or(|d| d.reacts_to.is_none()))
-            .collect();
-        let Some(last) = replies.last() else {
-            // A thread its parent started shows no replies until its first
-            // turn answers; it is listed while that turn runs.
-            if working {
-                threads.push(Thread {
-                    parent: parent.to_string(),
-                    replies: 0,
-                    last_at: head.updated_at,
-                    authors: Vec::new(),
-                    working,
-                });
-            }
-            continue;
-        };
-        let mut authors = Vec::new();
-        for said in &replies {
-            if !authors.contains(&said.from) {
-                authors.push(said.from);
-            }
         }
-        threads.push(Thread {
-            parent: parent.to_string(),
-            replies: replies.len(),
-            last_at: last.at,
-            authors,
-            working,
+        let family = crate::desk_threads::Family::of(state, owner, agent)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for a search of its threads failed");
+                None
+            });
+        let retired = crate::desk_threads::retired_left(
+            store.as_ref(),
+            owner,
+            &retired_of(state, store.as_ref(), owner, agent).await,
+        )?;
+        searched.push(crate::desk_threads::Searched {
+            speaker,
+            store,
+            family,
+            retired,
         });
     }
-    threads.sort_by_key(|t| std::cmp::Reverse(t.last_at));
-    Ok(Threads { threads })
+    crate::desk_threads::searched(owner, &searched, search)
+}
+
+/// How far the boss store's clock, which stamps a retirement, may be from
+/// the hub's, which stamps a message.
+const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
+
+/// Whether the thread on `channel`, its newest session `session` last
+/// changed `updated_at`, is on one of the `retired` rows and the person
+/// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
+/// kept, but no thread to list. Its chain is read back a page at a time
+/// until a row comes before the retirement.
+pub(crate) fn left_retired(
+    store: &dyn SessionStore,
+    retired: &HashMap<String, DateTime<Utc>>,
+    channel: &str,
+    session: &str,
+    updated_at: DateTime<Utc>,
+) -> Result<bool, ConversationError> {
+    let Some(since) = workforce_core::desk::dm_thread_parent(channel)
+        .and_then(|row| retired.get(row))
+        .map(|at| *at - CLOCKS_APART)
+    else {
+        return Ok(false);
+    };
+    if updated_at <= since {
+        return Ok(true);
+    }
+    let mut before: Option<(String, String)> = None;
+    loop {
+        let page = store
+            .read_thread_page(
+                session,
+                before.as_ref().map(|(older, _)| older.as_str()),
+                before.as_ref().map(|(_, id)| id.as_str()),
+                workforce_desk::conversations::PAGE_MAX,
+            )
+            .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
+        if page
+            .messages
+            .iter()
+            .any(|e| e.timestamp > since && crate::desk_surface::persons(e))
+        {
+            return Ok(false);
+        }
+        match page.messages.first() {
+            Some(oldest) if page.has_more && oldest.timestamp > since => {
+                before = Some((oldest.session_id.clone(), oldest.id.clone()));
+            }
+            _ => return Ok(true),
+        }
+    }
 }
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
@@ -948,11 +1077,20 @@ pub(crate) fn desk_person(
 /// admin token names no person, so it reads none.
 ///
 /// On the routes built for a phone, every request is that phone's person's.
-pub(crate) struct HubConversations(Arc<GatewayState>, Option<Phone>);
+pub(crate) struct HubConversations(
+    Arc<GatewayState>,
+    Option<Phone>,
+    Option<Arc<summary::Summarist>>,
+);
 
 impl HubConversations {
     pub(crate) fn new(state: Arc<GatewayState>) -> Self {
-        Self(state, None)
+        Self(state, None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn summarised_by(self, summarist: Arc<summary::Summarist>) -> Self {
+        Self(self.0, self.1, Some(summarist))
     }
 
     /// The person a request is from, when they may read their
@@ -966,6 +1104,63 @@ impl HubConversations {
             &self.0,
             &caller_of(&self.0, self.1.as_ref(), headers, token).await,
         )
+    }
+
+    /// The page `page` of the threads of `owner`'s DM with `agent`, but for
+    /// the retired ones ([`left_retired`]). A boss's say what each waits on,
+    /// read from its family as it stands in the store every replica shares;
+    /// what can't be read leaves them listed as any DM's are, none left out.
+    pub(crate) async fn listed(
+        &self,
+        owner: &str,
+        agent: &str,
+        page: ThreadsPage,
+    ) -> Result<Threads, ConversationError> {
+        let service = self.agent(agent)?;
+        let speaker = Speaker::agent(
+            agent,
+            &service.display_name().unwrap_or_else(|| agent.to_string()),
+        );
+        let family = crate::desk_threads::Family::of(&self.0, owner, agent)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading a boss's family for its threads failed");
+            });
+        let store = service.sessions.as_ref();
+        let retired = retired_of(&self.0, store, owner, agent).await;
+        let floor = store.desk_read_floor(owner).unwrap_or_else(|e| {
+            tracing::warn!(agent, error = %e, "reading where a person's reads begin failed");
+            None
+        });
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker: &speaker,
+            owner,
+            floor,
+            retired,
+        };
+        let (mut listed, due) = crate::desk_threads::listed(&reading, &page, |session| {
+            service.live_turns.running(session)
+        })?;
+        if let Some(summarist) = self.2.clone().or_else(summary::installed) {
+            let due = match &family {
+                Ok(Some(family)) => Some(summary::chosen(due, |d| family.named(&d.parent))),
+                Ok(None) => Some(summary::chosen(due, |_| false)),
+                Err(_) => None,
+            };
+            if let Some(due) = due {
+                summarist.begin(&service.sessions, agent, owner, due);
+            }
+        }
+        if let Ok(Some(family)) = &family {
+            if let Err(e) = family
+                .shown(&self.0, owner, agent, &mut listed.threads)
+                .await
+            {
+                tracing::warn!(agent, error = %format!("{e:#}"), "reading what a boss's threads wait on failed");
+            }
+        }
+        Ok(listed)
     }
 
     pub(crate) fn agent(
@@ -1008,6 +1203,10 @@ impl Conversations for HubConversations {
             channel,
             cursor,
             limit,
+            &match workforce_core::desk::dm_thread_parent(channel) {
+                Some(_) => HashSet::new(),
+                None => inward_of(&self.0, service.sessions.as_ref(), &owner, agent).await,
+            },
         )?;
         if let Some(crew) = crate::desk_crew::for_state(&self.0) {
             with_extras(crew.desk(), &mut page).await;
@@ -1101,24 +1300,57 @@ impl Conversations for HubConversations {
             query,
             before,
             limit,
+            &inward_of(&self.0, service.sessions.as_ref(), &owner, agent).await,
         )
     }
 
+    /// The caller's own threads ([`HubConversations::listed`]).
     async fn threads(
         &self,
         headers: &HeaderMap,
         token: Option<&str>,
         agent: &str,
+        page: ThreadsPage,
     ) -> Result<Threads, ConversationError> {
         let owner = self.person(headers, token).await?;
-        let service = self.agent(agent)?;
-        let speaker = Speaker::agent(
-            agent,
-            &service.display_name().unwrap_or_else(|| agent.to_string()),
-        );
-        threads_of(service.sessions.as_ref(), &speaker, &owner, |session| {
-            service.live_turns.running(session)
-        })
+        self.listed(&owner, agent, page).await
+    }
+
+    /// Every agent here, or the one `search` names, is searched for the
+    /// caller's own threads alone: the person comes from the request, never
+    /// from what it asks for.
+    async fn search_threads(
+        &self,
+        headers: &HeaderMap,
+        token: Option<&str>,
+        search: ThreadsSearch,
+    ) -> Result<FoundThreads, ConversationError> {
+        let owner = self.person(headers, token).await?;
+        let services = match search.agent.as_deref() {
+            Some(agent) => vec![self.agent(agent)?],
+            None => {
+                let registry = &self.0.registry;
+                registry
+                    .agent_ids()
+                    .into_iter()
+                    .filter_map(|id| registry.get(id.as_str()))
+                    .collect()
+            }
+        };
+        let agents = services
+            .iter()
+            .map(|service| {
+                let agent = service.agent_id.as_str();
+                (
+                    Speaker::agent(
+                        agent,
+                        &service.display_name().unwrap_or_else(|| agent.to_string()),
+                    ),
+                    Arc::clone(&service.sessions),
+                )
+            })
+            .collect();
+        threads_found(&self.0, &owner, agents, &search).await
     }
 
     async fn copy_to_chat(
@@ -1286,6 +1518,23 @@ mod tests {
 
     use workforce_common::session::{InMemorySessionStore, JsonlSessionStore, SessionMessage};
 
+    fn threads_of(
+        store: &dyn SessionStore,
+        speaker: &Speaker,
+        owner: &str,
+        retired: &HashMap<String, DateTime<Utc>>,
+        running: impl Fn(&str) -> bool,
+    ) -> Result<Threads, ConversationError> {
+        let reading = crate::desk_threads::Reading {
+            store,
+            speaker,
+            owner,
+            floor: None,
+            retired: retired.clone(),
+        };
+        crate::desk_threads::listed(&reading, &ThreadsPage::default(), running).map(|(t, _)| t)
+    }
+
     #[test]
     fn a_dms_threads_are_listed_with_their_replies_and_a_reply_is_copied_to_the_dm() {
         let store = InMemorySessionStore::new();
@@ -1327,7 +1576,7 @@ mod tests {
         store.get_or_create("desk:planning", ME, "scout").unwrap();
 
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, running).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
         assert_eq!(listed.threads.len(), 1);
         let one = &listed.threads[0];
         assert_eq!(
@@ -1336,7 +1585,12 @@ mod tests {
             "a reaction is no reply"
         );
         assert_eq!(one.authors, [Author::User, Author::Agent]);
-        assert!(!threads_of(&store, &scout(), ME, |_| false).unwrap().threads[0].working);
+        assert!(
+            !threads_of(&store, &scout(), ME, &HashMap::new(), |_| false)
+                .unwrap()
+                .threads[0]
+                .working
+        );
 
         let copied = copy_to_dm(
             &store,
@@ -1390,6 +1644,624 @@ mod tests {
             );
             assert!(refused.is_err(), "{thread_of}");
         }
+    }
+
+    /// `owner`'s DM with scout holding `n` messages, each with a thread of one
+    /// reply under it: the messages' ids.
+    fn threaded(store: &dyn SessionStore, owner: &str, n: usize) -> Vec<String> {
+        let mut dm = store.get_or_create(DESK_CHANNEL, owner, "scout").unwrap();
+        (0..n).for_each(|i| {
+            dm.add_user_message(&format!("row {i}"), None);
+        });
+        store.save(&dm).unwrap();
+        dm.messages
+            .iter()
+            .map(|row| {
+                store.append_to_archive(&dm.id, row).unwrap();
+                let channel = workforce_core::desk::dm_thread_channel(&row.id);
+                let mut thread = store.get_or_create(&channel, owner, "scout").unwrap();
+                thread.add_assistant_message("on it", 1);
+                store.save(&thread).unwrap();
+                store
+                    .append_to_archive(&thread.id, &thread.messages[0])
+                    .unwrap();
+                row.id.clone()
+            })
+            .collect()
+    }
+
+    fn parents(threads: &Threads) -> HashSet<String> {
+        threads.threads.iter().map(|t| t.parent.clone()).collect()
+    }
+
+    /// Writes `text` in the thread on `row` of `owner`'s DM, said by the
+    /// person or, when not, by scout.
+    fn written(store: &dyn SessionStore, owner: &str, row: &str, text: &str, person: bool) {
+        let channel = workforce_core::desk::dm_thread_channel(row);
+        let mut thread = store.find(&channel, owner).unwrap().unwrap();
+        match person {
+            true => thread.add_user_message(text, None),
+            false => thread.add_assistant_message(text, 1),
+        };
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+    }
+
+    /// A thread on a retired row is kept but left out of the listing until
+    /// the person writes in it again, whatever else changes it, and the rest
+    /// are listed as they were.
+    #[test]
+    fn threads_on_retired_rows_are_left_out_until_the_person_writes_in_them() {
+        let store = InMemorySessionStore::new();
+        let rows = threaded(&store, ME, 4);
+        let all = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
+        assert_eq!(parents(&all), rows.iter().cloned().collect());
+
+        let since = Utc::now();
+        let retired: HashMap<String, DateTime<Utc>> =
+            rows[1..].iter().map(|row| (row.clone(), since)).collect();
+        let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        assert_eq!(parents(&listed), HashSet::from([rows[0].clone()]));
+        assert_eq!(
+            listed.threads,
+            all.threads
+                .iter()
+                .filter(|t| t.parent == rows[0])
+                .cloned()
+                .collect::<Vec<_>>(),
+            "the rest unchanged"
+        );
+        for row in &rows[1..] {
+            let kept = workforce_core::desk::dm_thread_channel(row);
+            assert!(store.find(&kept, ME).unwrap().is_some(), "nothing deleted");
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        written(&store, ME, &rows[2], "a turn stopped", false);
+        let channel = workforce_core::desk::dm_thread_channel(&rows[2]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread.messages.push(SessionMessage {
+            desk: Some(workforce_core::desk::DeskMark {
+                speaker: Some(workforce_core::desk::DeskSpeaker::Agent {
+                    name: "Other".into(),
+                }),
+                ..Default::default()
+            }),
+            ..SessionMessage::user("handed over", None, None, None)
+        });
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+        let channel = workforce_core::desk::dm_thread_channel(&rows[3]);
+        let mut thread = store.find(&channel, ME).unwrap().unwrap();
+        thread
+            .messages
+            .push(SessionMessage::user("", None, None, None));
+        store.save(&thread).unwrap();
+        store
+            .append_to_archive(&thread.id, thread.messages.last().unwrap())
+            .unwrap();
+        written(&store, ME, &rows[1], "is the release out?", true);
+        written(&store, ME, &rows[1], "it is", false);
+        let listed = threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        assert_eq!(
+            parents(&listed),
+            HashSet::from([rows[0].clone(), rows[1].clone(), rows[3].clone()]),
+            "written in since by the person, a reply whose files were dropped too, never by another agent or a stopped turn"
+        );
+        assert_eq!(listed.threads.len(), 3, "counted once each");
+        let answered = listed.threads.iter().find(|t| t.parent == rows[1]).unwrap();
+        assert_eq!(answered.replies, 3);
+    }
+
+    /// The thread on the one row of `ME`'s DM, retired at `at`, is listed.
+    fn listed_retired_at(store: &dyn SessionStore, row: &str, at: DateTime<Utc>) -> bool {
+        let retired = HashMap::from([(row.to_string(), at)]);
+        threads_of(store, &scout(), ME, &retired, |_| false)
+            .unwrap()
+            .threads
+            .iter()
+            .any(|t| t.parent == row)
+    }
+
+    /// The person's reply in an older, sealed session of a retired thread,
+    /// beneath more of the agent's rows than a page holds, keeps it listed.
+    #[test]
+    fn a_reply_in_a_sealed_session_beneath_a_page_keeps_a_retired_thread_listed() {
+        let store = InMemorySessionStore::new();
+        let row = threaded(&store, ME, 1).remove(0);
+        let channel = workforce_core::desk::dm_thread_channel(&row);
+        let since = Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        written(&store, ME, &row, "is it out?", true);
+        let mut sealed = store.find(&channel, ME).unwrap().unwrap();
+        sealed.seal();
+        store.save(&sealed).unwrap();
+        let mut successor = store.get_or_create(&channel, ME, "scout").unwrap();
+        assert_ne!(successor.id, sealed.id);
+        successor.set_prev_session_id(&sealed.id);
+        (0..=workforce_desk::conversations::PAGE_MAX).for_each(|i| {
+            successor.add_assistant_message(&format!("step {i}"), 1);
+        });
+        store.save(&successor).unwrap();
+        successor
+            .messages
+            .iter()
+            .for_each(|m| store.append_to_archive(&successor.id, m).unwrap());
+
+        assert!(listed_retired_at(&store, &row, since));
+        let answered = sealed.messages.last().unwrap().timestamp;
+        assert!(
+            !listed_retired_at(&store, &row, answered + chrono::TimeDelta::seconds(3)),
+            "retired after it"
+        );
+    }
+
+    /// The person's reply a moment before the boss store stamped its
+    /// retirement is read as after it, the two clocks being apart.
+    #[test]
+    fn a_reply_within_the_clocks_drift_of_a_retirement_keeps_its_thread_listed() {
+        let store = InMemorySessionStore::new();
+        let row = threaded(&store, ME, 1).remove(0);
+        written(&store, ME, &row, "is it out?", true);
+        let channel = workforce_core::desk::dm_thread_channel(&row);
+        let said = store
+            .find(&channel, ME)
+            .unwrap()
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .timestamp;
+        assert!(listed_retired_at(
+            &store,
+            &row,
+            said + chrono::TimeDelta::seconds(1)
+        ));
+        assert!(!listed_retired_at(
+            &store,
+            &row,
+            said + CLOCKS_APART + chrono::TimeDelta::seconds(1)
+        ));
+    }
+
+    /// Every page Desk reads of a boss's threads, `limit` at a time from the
+    /// first.
+    async fn paged(
+        conversations: &HubConversations,
+        headers: &HeaderMap,
+        limit: usize,
+    ) -> Vec<Threads> {
+        let mut pages: Vec<Threads> = Vec::new();
+        loop {
+            let before = match pages.last() {
+                Some(last) => match &last.next {
+                    Some(next) => Some(next.parse().unwrap()),
+                    None => break,
+                },
+                None => None,
+            };
+            let got = conversations
+                .threads(headers, None, "scout", ThreadsPage { before, limit })
+                .await
+                .unwrap();
+            assert_eq!(got.more, got.next.is_some(), "a next page only when more");
+            pages.push(got);
+        }
+        pages
+    }
+
+    /// The listing Desk reads leaves out, on every page and with every page
+    /// full, the work channels the person's boss retired: the newest thread,
+    /// written in since by the boss alone, the oldest, one with nothing said
+    /// in it and one of a main set aside. It lists one a helper took up
+    /// beside its retired channel, on the person's words in its thread, as
+    /// the helper's, one the person wrote in
+    /// since, a retired plain thread and a thread with no child at all. What
+    /// it read with, the rows, and the folder the sessions are in, gone once
+    /// that is dropped.
+    async fn retired_channels_are_on_no_page(
+        store: Arc<dyn crate::boss::store::BossStore>,
+    ) -> (HubConversations, HeaderMap, Vec<String>, tempfile::TempDir) {
+        use crate::boss::store::WorkItem;
+        use crate::boss::BossKey;
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            "Seen.",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
+        let bosses = crate::boss::Bosses::local(store);
+        let state = Arc::new(GatewayState {
+            boss: Some(bosses.clone()),
+            ..Arc::try_unwrap(state)
+                .ok()
+                .expect("the gateway's only handle")
+        });
+        let sessions = scout.sessions.as_ref();
+        let rows = threaded(sessions, &alice, 8);
+        let empty = {
+            let mut dm = sessions.find(DESK_CHANNEL, &alice).unwrap().unwrap();
+            let row = dm.add_user_message("row empty", None);
+            sessions.save(&dm).unwrap();
+            sessions
+                .append_to_archive(&dm.id, dm.messages.last().unwrap())
+                .unwrap();
+            let thread = sessions
+                .get_or_create(
+                    &workforce_core::desk::dm_thread_channel(&row),
+                    &alice,
+                    "scout",
+                )
+                .unwrap();
+            sessions.save(&thread).unwrap();
+            row
+        };
+        let store = bosses.store.as_ref();
+        let ensured = async |scope: &str| {
+            store
+                .ensure(
+                    uuid::Uuid::new_v4(),
+                    &BossKey {
+                        scope: scope.to_string(),
+                        ..BossKey::main("scout", alice.as_str())
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        let main = ensured(BossKey::MAIN).await;
+        let aside = ensured(
+            format!(
+                "{}{}old",
+                BossKey::MAIN,
+                crate::boss::conversation::SET_ASIDE
+            )
+            .as_str(),
+        )
+        .await;
+        let now = Utc::now();
+        let work = async |on: &crate::boss::store::Conversation, title: String| {
+            store
+                .add_item(&WorkItem {
+                    title,
+                    ..crate::boss::work::blank(uuid::Uuid::new_v4(), on.id, now, now)
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let channel = async |on: &crate::boss::store::Conversation, row: &str| {
+            let item = work(on, format!("Work on {row}")).await;
+            store
+                .ensure_child(uuid::Uuid::new_v4(), on, Some(item), row)
+                .await
+                .unwrap()
+        };
+        for row in [&rows[0], &rows[2], &rows[5], &rows[6], &rows[7], &empty] {
+            channel(&main, row.as_str()).await;
+        }
+        channel(&aside, rows[4].as_str()).await;
+        store
+            .ensure_child(uuid::Uuid::new_v4(), &main, None, &rows[3])
+            .await
+            .unwrap();
+        for of in [main.id, aside.id] {
+            assert!(!crate::boss::channels::retire(&bosses, of)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let ask = store
+            .add_item(&WorkItem {
+                title: "Ship the importer".into(),
+                source: Some(format!("asked:thread:{}:importer", rows[6])),
+                ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap()
+            .id;
+        store
+            .name_item(ask, main.id, "Importer")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .ensure_helper(uuid::Uuid::new_v4(), &main, ask, &rows[6])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        written(sessions, &alice, &rows[2], "is it out?", true);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        written(sessions, &alice, &rows[7], "Still on it.", false);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let conversations = HubConversations::new(Arc::clone(&state));
+        let pages = paged(&conversations, &headers, 1).await;
+        let listed: Vec<&workforce_desk::Thread> = pages.iter().flat_map(|p| &p.threads).collect();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|t| t.parent.clone())
+                .collect::<HashSet<_>>(),
+            HashSet::from([1, 2, 3, 6].map(|i| rows[i].clone()))
+        );
+        assert!(
+            listed.windows(2).all(|w| w[0].key() > w[1].key()),
+            "each listed once, newest first"
+        );
+        assert_eq!(listed[0].parent, rows[2], "written in since");
+        assert_eq!(
+            pages.iter().map(|p| p.more).collect::<Vec<_>>(),
+            [true, true, true, false],
+            "a page of one for each, none past the last listed counted"
+        );
+        for (limit, sizes) in [(2, vec![2, 2]), (3, vec![3, 1])] {
+            let pages = paged(&conversations, &headers, limit).await;
+            assert_eq!(
+                pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+                sizes,
+                "{limit} a page"
+            );
+            assert_eq!(
+                pages.iter().flat_map(|p| &p.threads).collect::<Vec<_>>(),
+                listed,
+                "{limit} a page"
+            );
+        }
+        let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
+        assert_eq!(
+            helped.name.as_deref(),
+            Some("Importer"),
+            "the helper's ask's name, not its retired channel's"
+        );
+        let written_in = listed.iter().find(|t| t.parent == rows[2]).unwrap();
+        assert!(
+            written_in
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Work on ")),
+            "an unnamed item's title: {written_in:?}"
+        );
+        let whole = paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await;
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            whole[0].threads,
+            listed.into_iter().cloned().collect::<Vec<_>>()
+        );
+        (conversations, headers, rows, dir)
+    }
+
+    /// [`retired_channels_are_on_no_page`] on a memory store, and every
+    /// thread with something said in it listed, a page full at a time, once
+    /// the store can't be read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_left_out_of_its_listing() {
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (conversations, headers, rows, _dir) =
+            retired_channels_are_on_no_page(memory.clone()).await;
+        memory.fail_people_reads();
+        let pages = paged(&conversations, &headers, 3).await;
+        assert_eq!(
+            pages.iter().map(|p| p.threads.len()).collect::<Vec<_>>(),
+            [3, 3, 2]
+        );
+        assert_eq!(
+            pages
+                .iter()
+                .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+                .collect::<HashSet<_>>(),
+            rows.into_iter().collect(),
+            "none left out when the boss store can't be read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_retired_channels_are_left_out_of_its_listing_in_postgres() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::boss::store::postgres::PostgresBossStore;
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        workforce_postgres::test_support::with_test_pool(
+            PostgresBossStore::build_pool,
+            |pool| async move {
+                retired_channels_are_on_no_page(Arc::new(
+                    PostgresBossStore::with_pool(pool).await.expect("store"),
+                ))
+                .await;
+                reached.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
+    }
+
+    /// A search of the person's threads, as its route runs it, finds every
+    /// agent's or the one it names alone, never a retired channel's thread
+    /// the listing leaves out nor a boss's working note, asides and
+    /// finished threads asked for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_of_threads_finds_no_retired_channel_nor_working_note_and_one_agents_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use workforce_common::session_postgres::PostgresSessionStore;
+        let ran = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&ran);
+        workforce_postgres::test_support::with_test_pool(
+            PostgresSessionStore::build_pool,
+            |pool| async move {
+                let dir = tempfile::tempdir().unwrap();
+                let (scout, _llm) = crate::desk_attachments::tests::agent(
+                    dir.path(),
+                    "scout",
+                    "Seen.",
+                    std::time::Duration::ZERO,
+                )
+                .await;
+                let (state, [(alice, _), _]) = crate::desk_attachments::tests::gateway(&scout);
+                let memory: Arc<dyn crate::boss::store::BossStore> =
+                    Arc::new(crate::boss::store::MemoryBossStore::default());
+                let bosses = crate::boss::Bosses::local(memory);
+                let state = GatewayState {
+                    boss: Some(bosses.clone()),
+                    ..Arc::try_unwrap(state)
+                        .ok()
+                        .expect("the gateway's only handle")
+                };
+                let scouts: Arc<dyn SessionStore> =
+                    PostgresSessionStore::with_pool(pool.clone(), "scout")
+                        .await
+                        .expect("store");
+                let finchs: Arc<dyn SessionStore> =
+                    PostgresSessionStore::with_shared_pool(pool, "finch");
+                let threaded = |store: &dyn SessionStore,
+                                agent: &str,
+                                asked: &str,
+                                replies: &[SessionMessage]| {
+                    let dm = store.get_or_create(DESK_CHANNEL, &alice, agent).unwrap();
+                    let row = SessionMessage::user(asked, None, None, None);
+                    store.append_to_archive(&dm.id, &row).unwrap();
+                    let thread = store
+                        .get_or_create(
+                            &workforce_core::desk::dm_thread_channel(&row.id),
+                            &alice,
+                            agent,
+                        )
+                        .unwrap();
+                    for reply in replies {
+                        store.append_to_archive(&thread.id, reply).unwrap();
+                    }
+                    row.id
+                };
+                let said = |text: &str| SessionMessage {
+                    role: workforce_common::session::MessageRole::Assistant,
+                    ..SessionMessage::user(text, None, None, None)
+                };
+                let working = SessionMessage {
+                    desk: Some(workforce_core::desk::DeskMark {
+                        note: true,
+                        ..Default::default()
+                    }),
+                    ..said("quarry quarry quarry workings")
+                };
+                let (shipped, answer, finchs_answer) = (
+                    said("the quarry shipped"),
+                    said("the quarry is open"),
+                    said("a quarry from finch"),
+                );
+                let retired = threaded(scouts.as_ref(), "scout", "the release", &[shipped]);
+                let open = threaded(
+                    scouts.as_ref(),
+                    "scout",
+                    "the importer",
+                    &[working, answer.clone()],
+                );
+                let finch = threaded(
+                    finchs.as_ref(),
+                    "finch",
+                    "the deploy",
+                    std::slice::from_ref(&finchs_answer),
+                );
+                let store = bosses.store.as_ref();
+                let main = store
+                    .ensure(
+                        uuid::Uuid::new_v4(),
+                        &crate::boss::BossKey::main("scout", alice.as_str()),
+                    )
+                    .await
+                    .unwrap();
+                let now = Utc::now();
+                let item = store
+                    .add_item(&crate::boss::store::WorkItem {
+                        title: "Release".into(),
+                        ..crate::boss::work::blank(uuid::Uuid::new_v4(), main.id, now, now)
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .ensure_child(uuid::Uuid::new_v4(), &main, Some(item.id), &retired)
+                    .await
+                    .unwrap();
+                assert!(!crate::boss::channels::retire(&bosses, main.id)
+                    .await
+                    .unwrap()
+                    .is_empty());
+
+                let agents = || {
+                    vec![
+                        (Speaker::agent("scout", "Scout"), Arc::clone(&scouts)),
+                        (Speaker::agent("finch", "Finch"), Arc::clone(&finchs)),
+                    ]
+                };
+                let found = async |agent: Option<&str>| {
+                    let search = ThreadsSearch {
+                        query: "quarry".into(),
+                        agent: agent.map(str::to_string),
+                        by: None,
+                        thread: None,
+                        before: None,
+                        after: None,
+                        finished: true,
+                        notes: true,
+                        limit: 10,
+                        cursor: None,
+                    };
+                    let mut found: Vec<(String, String, Vec<String>)> =
+                        threads_found(&state, &alice, agents(), &search)
+                            .await
+                            .unwrap()
+                            .threads
+                            .into_iter()
+                            .map(|t| {
+                                let said = t.matches.into_iter().map(|m| m.id).collect();
+                                (t.agent, t.parent, said)
+                            })
+                            .collect();
+                    found.sort();
+                    found
+                };
+                let theirs = |agent: &str, parent: &str, said: &str| {
+                    (
+                        agent.to_string(),
+                        parent.to_string(),
+                        vec![said.to_string()],
+                    )
+                };
+                let (scouts_found, finchs_found) = (
+                    theirs("scout", &open, &answer.id),
+                    theirs("finch", &finch, &finchs_answer.id),
+                );
+                assert_eq!(
+                    found(None).await,
+                    [finchs_found.clone(), scouts_found.clone()],
+                    "every agent's, none retired, no working note"
+                );
+                assert_eq!(found(Some("scout")).await, [scouts_found]);
+                assert_eq!(found(Some("finch")).await, [finchs_found]);
+                reached.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            ran.load(Ordering::SeqCst) || std::env::var("WORKFORCE_SKIP_POSTGRES_TESTS").is_ok(),
+            "the Postgres test body ran"
+        );
     }
 
     /// A boss reads the person's reply in a thread from the thread, so the
@@ -1490,16 +2362,9 @@ mod tests {
             "in the DM's context"
         );
 
-        // Listed while its first turn runs, before any reply.
+        // Not listed while its first turn runs, before any reply.
         let running = |id: &str| id == thread.id;
-        let listed = threads_of(&store, &scout(), ME, running).unwrap();
-        assert_eq!(listed.threads.len(), 1);
-        assert_eq!(
-            (listed.threads[0].replies, listed.threads[0].working),
-            (0, true)
-        );
-        assert!(listed.threads[0].authors.is_empty());
-        assert!(threads_of(&store, &scout(), ME, |_| false)
+        assert!(threads_of(&store, &scout(), ME, &HashMap::new(), running)
             .unwrap()
             .threads
             .is_empty());
@@ -1513,13 +2378,15 @@ mod tests {
         // The thread reads as its replies, the question shown in the DM alone.
         let own = page(&store, &scout(), ME, &channel, Cursor::Newest, 10).unwrap();
         assert_eq!(texts(&own), [("the importer", Author::Agent)]);
-        let listed = threads_of(&store, &scout(), ME, |_| false).unwrap();
+        let listed = threads_of(&store, &scout(), ME, &HashMap::new(), |_| false).unwrap();
         assert_eq!(listed.threads.len(), 1);
         assert_eq!(
             (listed.threads[0].parent.as_str(), listed.threads[0].replies),
             (parent.as_str(), 1)
         );
         assert_eq!(listed.threads[0].authors, [Author::Agent]);
+        let working = threads_of(&store, &scout(), ME, &HashMap::new(), running).unwrap();
+        assert!(working.threads[0].working);
         // Nor is a page of the thread read around it.
         let question = thread
             .messages
@@ -1975,9 +2842,17 @@ mod tests {
 
     /// The page a person is shown, newest first.
     fn shown_page(store: &dyn SessionStore, limit: usize) -> Page {
-        read_shown(store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, limit)
-            .unwrap()
-            .0
+        read_shown(
+            store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            limit,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .0
     }
 
     /// The read a listing runs on every poll for every agent asks nothing of
@@ -2135,8 +3010,16 @@ mod tests {
         });
         store.save(&session).unwrap();
 
-        let (read, _, named) =
-            read_shown(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 50).unwrap();
+        let (read, _, named) = read_shown(
+            &store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            50,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(shape(&read)[0], ("words", vec!["art_a", "art_b"]));
         assert_eq!(read.messages[0].attachments[0].size, 9);
         assert_eq!(named, HashSet::from(["art_b".to_string()]));
@@ -2269,6 +3152,60 @@ mod tests {
             [("question 1", Author::User), ("answer 1", Author::Agent)]
         );
         assert!(next.more);
+    }
+
+    /// A closing note marked retold in the archive, its words told again
+    /// as the reply, is read back without them: kept only for the steps
+    /// its turn ran, and not at all when it ran none.
+    #[test]
+    fn a_retold_closing_note_is_read_back_once_keeping_only_its_turn_s_steps() {
+        use workforce_common::channels::desk::{DeskMark, DeskStep};
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path()).unwrap();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        dm.add_user_message("which tickets are open?", None);
+        let note = |dm: &mut Session, steps: Vec<DeskStep>| {
+            let id = dm.add_assistant_message("Billing and auth.", 1);
+            dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+                note: true,
+                steps,
+                ..DeskMark::default()
+            });
+            id
+        };
+        let stepped = note(&mut dm, vec![DeskStep::of("linear.issue_list", true, 5)]);
+        dm.add_assistant_message("Billing and auth.", 1);
+        dm.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
+            ..DeskMark::default()
+        });
+        let bare = note(&mut dm, Vec::new());
+        store.save(&dm).unwrap();
+        for m in &dm.messages {
+            store.append_to_archive(&dm.id, m).unwrap();
+        }
+        for row in [&stepped, &bare] {
+            store
+                .remark_archived(&dm.id, row, &|mark| mark.retold = true)
+                .unwrap();
+        }
+
+        let read = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 50).unwrap();
+        let shown: Vec<(&str, &str)> = read
+            .messages
+            .iter()
+            .map(|m| (m.id.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (dm.messages[0].id.as_str(), "which tickets are open?"),
+                (stepped.as_str(), ""),
+                (dm.messages[2].id.as_str(), "Billing and auth."),
+            ]
+        );
+        let kept = read.messages[1].mark.as_ref().unwrap();
+        assert_eq!(kept.steps, [DeskStep::of("linear.issue_list", true, 5)]);
     }
 
     #[test]
@@ -2467,7 +3404,7 @@ mod tests {
 
     fn a_search_finds_the_dm_alone_newest_first_a_page_at_a_time(store: &dyn SessionStore) {
         let look = |query: &str, before: Option<&str>, limit| {
-            search(store, &scout(), ME, query, before, limit).unwrap()
+            search(store, &scout(), ME, query, before, limit, &HashSet::new()).unwrap()
         };
         assert_eq!(
             look("question 9", None, 50),
@@ -2509,10 +3446,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(around.messages[1].text, "question 4");
-        let refused = search(store, &scout(), ME, "question", Some("not-a-message"), 2);
+        let refused = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some("not-a-message"),
+            2,
+            &HashSet::new(),
+        );
         assert!(matches!(refused, Err(ConversationError::Invalid(_))));
         assert_eq!(
-            search(store, &scout(), "identity-3", "question", None, 2).unwrap(),
+            search(
+                store,
+                &scout(),
+                "identity-3",
+                "question",
+                None,
+                2,
+                &HashSet::new()
+            )
+            .unwrap(),
             Matches::default(),
             "no DM, nothing found"
         );
@@ -2578,7 +3532,7 @@ mod tests {
         )
         .unwrap();
         exchange(&store, 1);
-        let found = search(&store, &scout(), ME, "question", None, 50).unwrap();
+        let found = search(&store, &scout(), ME, "question", None, 50, &HashSet::new()).unwrap();
         assert_eq!(
             found
                 .matches
@@ -2618,7 +3572,7 @@ mod tests {
         let mut session = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
         session.add_assistant_message("the key is AKIAIOSFODNN7EXAMPLE for the bucket", 5);
         store.save(&session).unwrap();
-        let found = search(&store, &scout(), ME, "bucket", None, 10).unwrap();
+        let found = search(&store, &scout(), ME, "bucket", None, 10, &HashSet::new()).unwrap();
         assert_eq!(found.matches.len(), 1);
         for probe in [
             "AKIAIOSFODNN7EXAMPLE",
@@ -2626,7 +3580,7 @@ mod tests {
             "key AKIAIOSFODNN7EXAMPLE",
         ] {
             assert_eq!(
-                search(&store, &scout(), ME, probe, None, 10).unwrap(),
+                search(&store, &scout(), ME, probe, None, 10, &HashSet::new()).unwrap(),
                 Matches::default(),
                 "a redacted secret is not found: {probe}"
             );
@@ -2803,7 +3757,16 @@ mod tests {
         let mut all: Vec<Match> = Vec::new();
         loop {
             let before = all.last().map(|m| m.id.clone());
-            let page = search(store, &scout(), ME, query, before.as_deref(), 1).unwrap();
+            let page = search(
+                store,
+                &scout(),
+                ME,
+                query,
+                before.as_deref(),
+                1,
+                &HashSet::new(),
+            )
+            .unwrap();
             assert!(
                 page.matches.len() == 1 || !page.more,
                 "more always has a match to go on from"
@@ -2840,7 +3803,16 @@ mod tests {
             all.iter().map(|m| m.excerpt.as_str()).collect::<Vec<_>>(),
             ["question 3", "question 2", "question 1", "question 0"]
         );
-        let older = search(store, &scout(), ME, "question", Some(&carried.id), 10).unwrap();
+        let older = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some(&carried.id),
+            10,
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             older
                 .matches
@@ -2884,7 +3856,15 @@ mod tests {
         let mut session = store.get(&head.id).unwrap().unwrap();
         let late = session.add_user_message("question late", None);
         store.save(&session).unwrap();
-        let refused = search(store, &scout(), ME, "question", Some(&late), 10);
+        let refused = search(
+            store,
+            &scout(),
+            ME,
+            "question",
+            Some(&late),
+            10,
+            &HashSet::new(),
+        );
         assert!(
             matches!(refused, Err(ConversationError::Invalid(_))),
             "{refused:?}"
@@ -2920,5 +3900,307 @@ mod tests {
         searched(&store, false);
         let all = searched_a_page_at_a_time(&store, "question");
         assert_eq!(all.len(), 5);
+    }
+
+    /// What the person is shown of the DM leaves out the rows pointing only
+    /// at Desk's own work (DW-1302 §6.2): the rows Watch and a helper on a
+    /// row of its own hang on, and the boss's copies of notices of Desk's
+    /// own lane, on its page and in a search of it; the person's words, the
+    /// boss's answers, its copies of the person's lane's notices and of a
+    /// channel's, and an old channel's row a helper took up stay. No copy of
+    /// a notice, nor any row a child hangs on, is news. The agent's own
+    /// read, and a thread's page, show every row.
+    #[test]
+    fn a_dm_leaves_out_the_rows_pointing_at_desk_s_own_work() {
+        use workforce_common::channels::desk::{DeliveryKind, DeskMark};
+        let store = InMemorySessionStore::new();
+        let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+        let asked = dm.add_user_message("quarry: is the export done?", None);
+        let at = Utc::now();
+        let row = |id: &str, text: &str, mark: DeskMark| SessionMessage {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            timestamp: at,
+            desk: Some(mark),
+            ..SessionMessage::user(text, None, None, None)
+        };
+        let anchor = |id: &str, text: &str| {
+            row(
+                id,
+                text,
+                DeskMark {
+                    noticed: true,
+                    channel: Some(uuid::Uuid::new_v4().to_string()),
+                    ..DeskMark::default()
+                },
+            )
+        };
+        let copy = |id: &str, kind: &str| {
+            row(
+                id,
+                &format!("quarry {kind} notice"),
+                DeskMark {
+                    noticed: true,
+                    notice: Some(kind.into()),
+                    delivery: Some(DeliveryKind::Notice),
+                    ..DeskMark::default()
+                },
+            )
+        };
+        dm.messages.extend([
+            anchor(
+                "watch-row",
+                "quarry: watching the sessions outside your helpers",
+            ),
+            anchor("helper-row", "quarry: the helper on the export"),
+            anchor("taken-up-row", "quarry #export"),
+            copy("due-copy", "due"),
+            copy("channel-copy", "channel"),
+            copy("preference-copy", "preference"),
+            row(
+                "answer",
+                "quarry: the export is done.",
+                DeskMark {
+                    told: true,
+                    ..DeskMark::default()
+                },
+            ),
+        ]);
+        store.save(&dm).unwrap();
+
+        let inward = HashSet::from(["watch-row".to_string(), "helper-row".to_string()]);
+        let ids = |page: Page| page.messages.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let kept = [
+            asked.as_str(),
+            "taken-up-row",
+            "channel-copy",
+            "preference-copy",
+            "answer",
+        ];
+        let (shown, _, _) = read_shown(
+            &store,
+            &scout(),
+            ME,
+            DESK_CHANNEL,
+            Cursor::Newest,
+            10,
+            &inward,
+        )
+        .unwrap();
+        assert_eq!(ids(shown), kept);
+        let around = |id: &str| {
+            read_shown(
+                &store,
+                &scout(),
+                ME,
+                DESK_CHANNEL,
+                Cursor::Around(id),
+                10,
+                &inward,
+            )
+        };
+        assert_eq!(
+            ids(around("helper-row").unwrap().0),
+            kept,
+            "opened where the row left out was"
+        );
+        assert_eq!(ids(around("answer").unwrap().0), kept);
+        assert_eq!(
+            page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10)
+                .unwrap()
+                .messages
+                .len(),
+            8,
+            "the agent reads every row"
+        );
+
+        let (_, unread) =
+            crate::desk_reads::dm_unread(&store, "scout", ME, at - chrono::Duration::seconds(1))
+                .unwrap();
+        assert_eq!((unread.count, unread.for_you), (1, 1), "the answer alone");
+
+        let found: HashSet<String> = search(&store, &scout(), ME, "quarry", None, 20, &inward)
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(found, kept.map(str::to_string).into_iter().collect());
+
+        let thread = workforce_core::desk::dm_thread_channel(&asked);
+        let mut there = store.get_or_create(&thread, ME, "scout").unwrap();
+        there.messages.push(copy("handed-copy", "handed"));
+        store.save(&there).unwrap();
+        assert_eq!(
+            page(&store, &scout(), ME, &thread, Cursor::Newest, 10)
+                .unwrap()
+                .messages
+                .len(),
+            1,
+            "a thread's own rows are its own"
+        );
+    }
+
+    /// A plain DM's two threads, with the gateway and the headers of their
+    /// person, on `scout`, whose model answers `reply`.
+    async fn summarised_dm(
+        reply: &str,
+    ) -> (
+        Arc<GatewayState>,
+        HeaderMap,
+        Vec<String>,
+        wiremock::MockServer,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            reply,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, [(alice, token), _]) = crate::desk_attachments::tests::gateway(&scout);
+        let rows = threaded(scout.sessions.as_ref(), &alice, 2);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        (state, headers, rows, llm, dir)
+    }
+
+    async fn summaries(
+        conversations: &HubConversations,
+        headers: &HeaderMap,
+    ) -> Vec<Option<String>> {
+        conversations
+            .threads(headers, None, "scout", ThreadsPage::default())
+            .await
+            .unwrap()
+            .threads
+            .into_iter()
+            .map(|t| t.summary)
+            .collect()
+    }
+
+    /// The threads `llm` was asked to summarise, by what each was asked
+    /// from: requests of anything else it answers are none of them.
+    async fn summarising(llm: &wiremock::MockServer) -> Vec<String> {
+        let system = summary::SYSTEM.split('.').next().unwrap();
+        llm.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .filter(|body| body.contains(system))
+            .map(|body| {
+                ["row 0", "row 1"]
+                    .into_iter()
+                    .find(|row| body.contains(row))
+                    .unwrap_or("a summary of no thread listed")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A listing never waits on its threads' summaries: they are written
+    /// after it, and shown on a read after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_never_waits_on_its_threads_summaries() {
+        use crate::desk_threads::tests::Writer;
+        let (state, headers, _rows, _llm, _dir) = summarised_dm("Seen.").await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let writer = Writer::gated(
+            summary::Written::Text("Shipping the importer".into()),
+            Some(Arc::clone(&gate)),
+        );
+        let summarist = writer.summarist();
+        let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            summaries(&conversations, &headers),
+        )
+        .await
+        .expect("listed while its summaries are written");
+        assert_eq!(first, [None, None]);
+        gate.add_permits(2);
+        summarist.settled().await;
+        assert_eq!(
+            summaries(&conversations, &headers).await,
+            [
+                Some("Shipping the importer".to_string()),
+                Some("Shipping the importer".to_string())
+            ]
+        );
+    }
+
+    /// A listing has its threads summarised on the agent's own model, once
+    /// each, whatever reads it after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_has_its_threads_summarised_once_on_the_agents_model() {
+        let (state, headers, _rows, llm, _dir) = summarised_dm("Release notes review.").await;
+        let summarist = Arc::new(summary::Summarist::new(
+            Arc::new(crate::floor::gists::HubModel {
+                state: Arc::clone(&state),
+                fallback: false,
+            }),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let conversations = HubConversations::new(state).summarised_by(Arc::clone(&summarist));
+        assert_eq!(summaries(&conversations, &headers).await, [None, None]);
+        summarist.settled().await;
+        let mut asked = summarising(&llm).await;
+        asked.sort();
+        assert_eq!(asked, ["row 0", "row 1"], "one call a thread");
+        for _ in 0..2 {
+            assert_eq!(
+                summaries(&conversations, &headers).await,
+                [
+                    Some("Release notes review".to_string()),
+                    Some("Release notes review".to_string())
+                ]
+            );
+            summarist.settled().await;
+        }
+        assert_eq!(summarising(&llm).await.len(), asked.len());
+    }
+
+    /// A boss's thread named by its work's own name is never summarised;
+    /// the rest of its threads are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bosss_thread_named_by_its_work_is_never_summarised() {
+        use crate::desk_threads::tests::Writer;
+        let memory = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let (listing, headers, rows, _dir) = retired_channels_are_on_no_page(memory).await;
+        let writer = Writer::new(summary::Written::Text("Some work".into()));
+        let summarist = writer.summarist();
+        let conversations =
+            HubConversations::new(Arc::clone(&listing.0)).summarised_by(Arc::clone(&summarist));
+        paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await;
+        summarist.settled().await;
+        let asked = writer.asked.lock().clone();
+        let asked_of = |row: usize| asked.iter().any(|a| a.ends_with(&format!("\nrow {row}")));
+        assert!([1, 2, 3].into_iter().all(asked_of), "{asked:?}");
+        assert!(!asked_of(6), "the helper's named by its ask");
+        let listed = paged(
+            &conversations,
+            &headers,
+            workforce_desk::conversations::THREADS_MAX,
+        )
+        .await
+        .remove(0)
+        .threads;
+        let helped = listed.iter().find(|t| t.parent == rows[6]).unwrap();
+        assert_eq!(
+            (helped.name.as_deref(), helped.summary.as_deref()),
+            (Some("Importer"), None)
+        );
+        assert!(listed
+            .iter()
+            .filter(|t| t.parent != rows[6])
+            .all(|t| t.summary.as_deref() == Some("Some work")));
     }
 }

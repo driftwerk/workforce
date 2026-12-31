@@ -71,6 +71,19 @@ const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
 /// What a check-in tried again is marked with: tried again once only.
 const RETRIED: &str = "(again, as the last check-in didn't run) ";
 
+/// Why a check-in has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// The person stopped its turn.
+    Stopped,
+    /// Its turn didn't run: another turn (the person's own) held the DM.
+    Held,
+    /// Its turn didn't run for another reason: it did nothing.
+    NotRun,
+    /// Its turn began and then failed: what it did before that stands.
+    Failed,
+}
+
 /// Why an unbound overseer sweeps its scope now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sweep {
@@ -548,7 +561,7 @@ impl CrewHub {
         }
     }
 
-    /// The tools the overseer `agent` acts with under `o`: the nineteen of
+    /// The tools the overseer `agent` acts with under `o`: the twenty of
     /// a boss that runs as one conversation, where its store is kept, or
     /// the crew's classic ones for its level.
     fn tools_of(&self, agent: &str, o: &Oversight) -> Vec<Arc<dyn Tool>> {
@@ -1181,6 +1194,15 @@ impl CrewHub {
         )
     }
 
+    /// What a turn of the overseer `agent` in its Desk DM is told of how
+    /// much it may do on its own under `o` ([`Self::dm_hint`]): its level
+    /// now, and whether it runs unbound.
+    pub(super) fn dm_oversight(&self, agent: &str, o: &Oversight) -> String {
+        let (level, _) = self.level_now(agent, o);
+        let unbound = o.level != Level::Watch && self.unbound_given(agent, o);
+        Self::dm_hint(level, o, unbound)
+    }
+
     /// The short line a turn the person asks the overseer in its Desk DM
     /// carries: its level now and, where it acts, the switches that are off,
     /// so it acts within them from the first request.
@@ -1259,9 +1281,19 @@ impl CrewHub {
         o: Oversight,
         triggers: Vec<Trigger>,
     ) -> bool {
+        self.woken(service, o, triggers).await.is_ok()
+    }
+
+    /// [`Self::wake`], and why its turn gave no answer.
+    pub(super) async fn woken(
+        &self,
+        service: Arc<AgentService>,
+        o: Oversight,
+        triggers: Vec<Trigger>,
+    ) -> Result<(), Unanswered> {
         let Some(owner) = self.person(Some(&service)) else {
             tracing::info!("the overseer has no Desk conversation to check in on yet");
-            return false;
+            return Err(Unanswered::NotRun);
         };
         // At Act fully what it found is a notice in its own running
         // conversation (`super::orchestrator`), acted on there at once.
@@ -1274,7 +1306,7 @@ impl CrewHub {
                         super::orchestrator::Notice::of(t),
                     );
                 }
-                return true;
+                return Ok(());
             }
         }
         let lines: Vec<String> = triggers.iter().map(|t| format!("- {}", t.line)).collect();
@@ -1327,16 +1359,95 @@ impl CrewHub {
                 quiet,
             )
             .await;
-        if let (Some(reply), Some((p, _, _))) = (&reply, &update) {
+        if let (Ok(reply), Some((p, _, _))) = (&reply, &update) {
             self.update_answered(&service, p, reply).await;
         }
         // What it suggested where no message carries it goes with its
         // next update.
-        if quiet && reply.is_some() {
+        if quiet && reply.is_ok() {
             self.keep_quiet_suggestions(service.agent_id.as_str(), started)
                 .await;
         }
-        reply.is_some()
+        reply.map(drop)
+    }
+
+    /// News of Desk's own for `boss` about `session`, raised as `about`: in
+    /// the session's group, else the boss's own (a machine's news, or a
+    /// session gone), so the boss it is handed back to still sees it.
+    pub(super) fn news_about(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+        about: String,
+        line: String,
+    ) -> Trigger {
+        let group = match self.desk.view(session) {
+            Ok(v) => v.group.map(|g| g.id),
+            Err(_) => self
+                .overseer_named(boss)
+                .and_then(|(service, o)| self.boss_group(&service, &o)),
+        };
+        Trigger {
+            line,
+            approvals: Vec::new(),
+            hop: 0,
+            about: Some(about),
+            group,
+            handed: None,
+            routine: false,
+        }
+    }
+
+    /// Wakes `boss` with `t`, news of Desk's own that no look finds again,
+    /// doing `what`: as any turn of the boss's begun by itself, after the
+    /// person's own turn and holding its mind; at Act fully a notice,
+    /// queued at once. Why its turn gave no answer decides what becomes of
+    /// `t`. Kept back by another turn holding the DM, it goes to the wake
+    /// loop once that turn is over ([`Self::after_the_dms_turn`]), never
+    /// past the person's Stop. Stopped, not run otherwise, or begun and
+    /// failed (what it did stands), it is let be.
+    pub(super) fn wake_on_its_own(&self, boss: &str, what: &'static str, t: Trigger) {
+        let Some((service, o)) = self.overseer_named(boss) else {
+            tracing::info!(%boss, what, line = %t.line, "no boss here to wake");
+            return;
+        };
+        let crew = self.me();
+        let boss = boss.to_string();
+        tokio::spawn(async move {
+            if crew.orchestrates(&boss) {
+                crew.wake(service, o, vec![t]).await;
+                return;
+            }
+            crew.yield_to_person(&boss).await;
+            let woken = crew
+                .with_mind(
+                    &boss,
+                    what,
+                    crew.woken(Arc::clone(&service), o, vec![t.clone()]),
+                )
+                .await;
+            if woken == Err(Unanswered::Held) {
+                let again = Trigger { routine: true, ..t };
+                crew.after_the_dms_turn(&service, vec![again]).await;
+            }
+        });
+    }
+
+    /// Hands `triggers`, whose check-in another turn holding `service`'s
+    /// DM kept from running, back to the wake loop once that turn is over:
+    /// as they were, so a try the DM refused never counts as their one try
+    /// again, however long the turn runs.
+    pub(super) async fn after_the_dms_turn(&self, service: &AgentService, triggers: Vec<Trigger>) {
+        let boss = service.agent_id.as_str();
+        let dm = self
+            .person(Some(service))
+            .and_then(|owner| service.sessions.find(DESK_CHANNEL, &owner).ok().flatten());
+        if let Some(dm) = dm {
+            service.live_turns.ended(&dm.id).await;
+        }
+        if self.wake_back.0.send((boss.to_string(), triggers)).is_err() {
+            tracing::warn!(%boss, "the wake loop is gone: what the DM's turn kept back was let go");
+        }
     }
 
     /// Puts what `service`'s own scheduled check-in (its heartbeat) found
@@ -1371,11 +1482,12 @@ impl CrewHub {
     ) -> Option<String> {
         self.check_in_on(service, owner, kind, prompt, hop, listed, false)
             .await
+            .ok()
     }
 
     /// [`Self::check_in`], `quiet`: on the boss's own check-in channel off
     /// its DM, so its reply isn't posted (what it asks with
-    /// crew.ask_person still is).
+    /// crew.ask_person still is). Its answer, or why it has none.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn check_in_on(
         &self,
@@ -1386,10 +1498,10 @@ impl CrewHub {
         hop: i16,
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
-    ) -> Option<String> {
+    ) -> Result<String, Unanswered> {
         // A boss that runs as one conversation is woken by its notices.
         if !self.runs_classic(service.agent_id.as_str()) {
-            return None;
+            return Err(Unanswered::NotRun);
         }
         let record = CheckIn {
             id: crew::new_id(),
@@ -1424,7 +1536,7 @@ impl CrewHub {
         listed: Option<Vec<MentionedApproval>>,
         quiet: bool,
         mut record: CheckIn,
-    ) -> Option<String> {
+    ) -> Result<String, Unanswered> {
         let id = service.agent_id.as_str().to_string();
         self.wake_hop.lock().insert(id.clone(), hop);
         let ran = match quiet {
@@ -1452,11 +1564,19 @@ impl CrewHub {
                 if let Err(e) = self.desk.store().put_check_in(&record).await {
                     tracing::warn!(error = %e, "recording a check-in's answer failed");
                 }
-                Some(reply)
+                Ok(reply)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the overseer's check-in did not run");
-                None
+                Err(if super::deliver::stopped(&e) {
+                    Unanswered::Stopped
+                } else if crate::session_turn_claim::held(&e) {
+                    Unanswered::Held
+                } else if super::deliver::failed(&e) {
+                    Unanswered::Failed
+                } else {
+                    Unanswered::NotRun
+                })
             }
         }
     }
@@ -1889,16 +2009,27 @@ pub(super) fn wake_loop(
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
                     let woke = crew
-                        .with_mind(&id, "a check-in", crew.wake(service, o, triggers))
+                        .with_mind(
+                            &id,
+                            "a check-in",
+                            crew.woken(Arc::clone(&service), o, triggers.clone()),
+                        )
                         .await;
-                    if woke {
+                    match woke {
                         // A refused next step handed to it was its to take
                         // (`super::idle`).
-                        for s in handed {
-                            crew.full_turn_over(&id, s);
+                        Ok(()) => {
+                            for s in handed {
+                                crew.full_turn_over(&id, s);
+                            }
                         }
-                    } else if !again.is_empty() {
-                        let _ = retry.send((id, again));
+                        // Never past the person's Stop.
+                        Err(Unanswered::Stopped) => {}
+                        Err(Unanswered::Held) => crew.after_the_dms_turn(&service, triggers).await,
+                        Err(_) if !again.is_empty() => {
+                            let _ = retry.send((id, again));
+                        }
+                        Err(_) => {}
                     }
                 }));
             }

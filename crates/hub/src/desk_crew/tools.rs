@@ -26,10 +26,13 @@ use super::actions::{Action, Gate, Target};
 use super::watcher::reported;
 use super::{apart, CrewHub};
 
+/// The live picture of a boss's sessions.
+pub const OVERVIEW: &str = "crew.overview";
+
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
 pub const READ: [&str; 32] = [
-    "crew.overview",
+    OVERVIEW,
     LOGINS,
     "crew.activity",
     "crew.account",
@@ -1222,27 +1225,13 @@ impl CrewTool {
         // Taken over: its new holder checks it hasn't been started.
         let sent =
             super::assignments::relayed_input(&sent, assigned.as_ref().and_then(|a| a.guard));
-        // The machine compares a request with the jobs kept here (R5); left
-        // out when there are too many to send with it.
-        let (sent, unheld) = match name {
-            "crew.approve" => match crew.held_irreversible(agent).await {
-                Ok(held) => match super::assignments::with_held(
-                    sent,
-                    super::assignments::HELD_JOBS,
-                    &held,
-                    machine,
-                    |v| super::relay::carries(machine, &g, name, v, agent, &ceiling),
-                ) {
-                    Ok(sent) => (sent, false),
-                    Err(sent) => (sent, true),
-                },
-                Err(why) => {
-                    return Some(Err(format!(
-                        "Not allowed: {why}, so this can't be checked against them. It's the person's to answer."
-                    )))
-                }
-            },
-            _ => (sent, false),
+        // The machine compares a request with the jobs kept here (R5).
+        let (sent, unheld) = match crew
+            .with_jobs_held(agent, machine, &g, name, sent, &ceiling)
+            .await
+        {
+            Ok(sent) => sent,
+            Err(why) => return Some(Err(why)),
         };
         // Its account is its history there and what Desk sees inside it,
         // asked at once.
@@ -1290,9 +1279,7 @@ impl CrewTool {
                     super::served::ServedStatus::Refused => {
                         let why = super::relay::older(machine, name, &a).unwrap_or(said);
                         Err(match unheld {
-                            true => format!(
-                                "{why} Your sessions hold too many jobs that can't be undone to send with it, so {machine} couldn't check it against them. It's the person's to answer."
-                            ),
+                            true => super::assignments::unheld(machine, &why),
                             false => why,
                         })
                     }
@@ -1509,7 +1496,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::assignments::CLOSE => act(
             props(json!({
                 "id": { "type": "string", "description": "The assignment, as a:… from crew.assignments" },
-                "state": { "type": "string", "enum": ["done", "cancelled", "release"] },
+                "state": { "type": "string", "enum": ["done", "release"], "description": "done: its work is finished, which Desk checks before it closes it. release: a held one goes to its new holder" },
                 "note": { "type": "string", "description": "Why, in a sentence the person reads" }
             })),
             &["id", "state", "note"],
@@ -1631,7 +1618,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
                     "view": { "type": "string", "enum": ["terminal"], "description": "Where it runs (default terminal)" },
                     "worktree": { "type": "string", "description": "A new branch to work on, in a worktree of its own" },
                     "new": { "type": "boolean", "description": "true only when the person asked for a new session: none already there gets the work" },
-                    "review_of": { "type": "object", "description": "To start a review session of a pull request: Desk asks it for its verdict at the PR's head now, which crew.record_review records",
+                    "review_of": { "type": "object", "description": "To start a review session of a pull request: Desk asks it for its verdict at the PR's head now",
                         "properties": {
                             "repo": { "type": "string", "description": "owner/name" },
                             "number": { "type": "integer" }

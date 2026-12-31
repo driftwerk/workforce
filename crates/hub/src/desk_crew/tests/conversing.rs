@@ -1,4 +1,4 @@
-//! A boss that runs as one conversation acts with its nineteen tools
+//! A boss that runs as one conversation acts with its twenty tools
 //! (DW-868 §5): what it may do is said in each result, by its level and
 //! the person's switches, nothing it sends is dropped unseen, and the
 //! person's newer word holds what it would do on an old picture.
@@ -173,8 +173,30 @@ impl Boss {
     }
 
     pub(super) async fn notices(&self) -> Vec<NewNotice> {
+        self.pending_in(self.conversation).await
+    }
+
+    /// [`Self::notices`], and those pending for its Watch: what of Watch's
+    /// lane the family heard, wherever it waits. One handed to Watch between
+    /// the two reads is in both, by the one `seq` it keeps: it counts once.
+    /// Main is read before its Watch is looked for, so one handed to a Watch
+    /// made meanwhile isn't missed.
+    pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let mut heard = self.store.pending(self.conversation, 100).await.unwrap();
+        let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
+            .await
+            .unwrap();
+        if let Some(watch) = watch {
+            let handed = self.store.pending(watch.id, 100).await.unwrap();
+            heard.retain(|n| handed.iter().all(|h| h.seq != n.seq));
+            heard.extend(handed);
+        }
+        heard.into_iter().map(|n| n.notice).collect()
+    }
+
+    pub(super) async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
         self.store
-            .pending(self.conversation, 100)
+            .pending(conversation, 100)
             .await
             .unwrap()
             .into_iter()
@@ -222,7 +244,7 @@ impl Boss {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones() {
+async fn a_conversation_boss_has_its_twenty_tools_and_none_of_the_classic_ones() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
@@ -238,6 +260,33 @@ async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones
         ] {
             assert!(b.overseer.tools.get(gone).is_none(), "{gone}");
         }
+    })
+    .await;
+}
+
+/// What a tool says to use is there to use: told of one it doesn't have, a
+/// boss can't do what it is told to (VEL-135).
+#[tokio::test(flavor = "multi_thread")]
+async fn no_text_of_a_conversation_bosss_tools_names_one_it_doesnt_have() {
+    use crate::boss::tools::tests::{unknown_options, unknown_tools};
+    use crate::boss::tools::NAMES;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let input = |name| b.overseer.tools.get(name).unwrap().input_schema();
+        let tools = NAMES.map(|name| (name, input(name)));
+        let wrong: Vec<(&str, Vec<String>)> = tools
+            .iter()
+            .map(|(name, input)| {
+                let t = b.overseer.tools.get(name).unwrap();
+                let text = format!("{} {input}", t.description());
+                let mut unknown = unknown_tools(&text, &NAMES);
+                unknown.extend(unknown_options(&text, &tools));
+                (*name, unknown)
+            })
+            .filter(|(_, unknown)| !unknown.is_empty())
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     })
     .await;
 }
@@ -975,6 +1024,72 @@ async fn a_boss_answers_to_be_heard_only_the_words_that_were_spoken() {
     .await;
 }
 
+/// A session a boss starts for a ticket it is then refused is still its
+/// conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_refused_its_ticket_is_charged_to_the_conversation_that_started_it() {
+    use workforce_desk::board::TicketState;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(
+            dir.path(),
+            pool.clone(),
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        let (d, conversation) = (b.d.clone(), b.conversation);
+        let board = d
+            .create_board(workforce_desk::NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let t = d
+            .create_ticket(
+                workforce_desk::NewTicket {
+                    board: board.id,
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        let input = json!({
+            "ticket": t.key.unwrap(), "folder": dir.path(), "reason": "It is next."
+        });
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE tickets SET state = 'done', version = version + 1 WHERE id = $1",
+            &[&t.ticket.id],
+        )
+        .await
+        .unwrap();
+        let handed = workforce_postgres::test_support::once_waited_on(tx, async move {
+            b.call("crew.start", input).await
+        })
+        .await;
+
+        let started: Vec<_> = d.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(started.len(), 1, "{handed:?}");
+        let why = handed.unwrap_err();
+        assert!(
+            why.contains(&format!("({}) did start for", started[0])),
+            "{why}"
+        );
+        let charge = store.charged_to(&started[0].to_string()).await.unwrap();
+        assert_eq!(charge.map(|c| c.conversation), Some(conversation));
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -1004,11 +1119,19 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             .await
             .unwrap()
             .expect("made when readied");
+        let now = Utc::now();
+        let promised = crate::boss::store::WorkItem {
+            kind: crate::boss::store::ItemKind::Promise,
+            title: "The build".into(),
+            state: crate::boss::store::ItemState::Done,
+            ..crate::boss::work::blank(Uuid::new_v4(), c.id, now, now)
+        };
+        store.add_item(&promised).await.unwrap();
         calls_tool_once(
             &llm,
             "Tell them it's done.",
             "crew_tell_person",
-            json!({ "text": "The build is green." }),
+            json!({ "text": "The build is green.", "about": promised.id }),
         )
         .await;
 
@@ -1037,9 +1160,9 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
         let told = messages
             .iter()
-            .find(|m| m.content == "The build is green.")
+            .find(|m| m.content == "The build: The build is green.")
             .and_then(|m| m.desk.clone())
-            .expect("told in its DM");
+            .expect("told in its DM, under what it promised");
         assert!(told.told, "marked as the boss's own words to the person");
         assert_eq!(told.turn, Some(c.latest_turn()), "of the turn that told it");
         let note = messages
@@ -1109,7 +1232,8 @@ pub(super) async fn heard(
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on, saying more than the tell did, reaches them too.
+/// on, saying more than the tell did, reaches them too, once: its closing
+/// note is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1140,7 +1264,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
-        const MORE: &str = "Working note: PR #12 merged; its ticket is Done.";
+        const MORE: &str = "PR #12 is merged too, and its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1198,18 +1322,20 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             [DIAGRAM, MORE],
             "closing words the tell didn't say are its reply too"
         );
-        let note = messages
+        assert_eq!(
+            messages.iter().filter(|m| m.content == MORE).count(),
+            1,
+            "its closing note is taken out once its words are told"
+        );
+        let reply = messages
             .iter()
-            .rev()
-            .find(|m| m.content == MORE && m.desk.as_ref().is_some_and(|mark| !mark.told))
-            .expect("its closing words kept as its note");
-        let mark = note.desk.clone().unwrap();
-        assert!(mark.note && !mark.told, "{mark:?}");
+            .find(|m| m.content == MORE)
+            .expect("its reply");
         assert!(
-            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            reply.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
             "told the moment it was called, while its turn went on: {} then {}",
             told.timestamp,
-            note.timestamp
+            reply.timestamp
         );
     })
     .await;
@@ -1821,6 +1947,181 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
     .await;
 }
 
+/// A retired channel's thread is left out of the DM's threads, on every
+/// page of one, while a Needs you card on its row waits on the person too,
+/// until they write in it again, main taking their words with no helper to
+/// start.
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+    pool: PostgresPool,
+    store: Arc<dyn BossStore>,
+) {
+    use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
+    use workforce_desk::needs_you::NeedsKind;
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (overseer, crew, d, _llm) =
+        overseeing_conversing_unswept(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+            .await;
+    let mut dm = overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, PERSON, "desk")
+        .unwrap();
+    let other = dm.add_user_message("Anything else for today?", None);
+    overseer.sessions.save(&dm).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&dm.id, dm.messages.last().unwrap())
+        .unwrap();
+    let mut beside = overseer
+        .sessions
+        .get_or_create(&dm_thread_channel(&other), PERSON, "desk")
+        .unwrap();
+    beside.add_assistant_message("Nothing else.", 1);
+    overseer.sessions.save(&beside).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&beside.id, beside.messages.last().unwrap())
+        .unwrap();
+    let bosses = crew.bosses().unwrap().clone();
+    let main = store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&crate::boss::store::WorkItem {
+            title: "Release 4.2".into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let parent = Uuid::new_v4().to_string();
+    let channel = crate::boss::channels::legacy(
+        &bosses,
+        overseer.sessions.as_ref(),
+        &main,
+        Some(&goal),
+        &parent,
+    )
+    .await;
+    let thread = dm_thread_channel(&parent);
+    let mut head = overseer.sessions.find(&thread, PERSON).unwrap().unwrap();
+    head.add_assistant_message("Shipping it now.", 1);
+    overseer.sessions.save(&head).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&head.id, head.messages.last().unwrap())
+        .unwrap();
+    crate::boss::channels::retire(&bosses, main.id)
+        .await
+        .unwrap();
+    let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+    let listed = async || {
+        let mut before = None;
+        let mut parents = Vec::new();
+        loop {
+            let page = conversations
+                .listed(
+                    PERSON,
+                    "desk",
+                    workforce_desk::ThreadsPage { before, limit: 1 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.threads.len(), 1, "every page full");
+            assert_eq!(page.more, page.next.is_some());
+            parents.extend(page.threads.into_iter().map(|t| t.parent));
+            match page.next {
+                Some(next) => before = Some(next.parse().unwrap()),
+                None => break,
+            }
+        }
+        assert!(parents.contains(&other));
+        parents.contains(&parent)
+    };
+    assert!(!listed().await, "retired");
+
+    let card = d
+        .store()
+        .item_open(&NewItem {
+            needs: Some(NeedsKind::Decision),
+            ..NewItem::ask("desk", OpenKind::Ask, None, "Ship the release?")
+        })
+        .await
+        .unwrap()
+        .item()
+        .clone();
+    d.store().item_anchor(card.id, &parent).await.unwrap();
+    assert!(
+        !listed().await,
+        "its card waits on the person, its answer reaching main"
+    );
+    for _ in 0..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(
+                Uuid::new_v4(),
+                &main,
+                Uuid::new_v4(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        !crate::boss::channels::room(store.as_ref(), &main)
+            .await
+            .unwrap(),
+        "no helper can start"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let message = Uuid::new_v4();
+    let turn = DeskTurn {
+        message: Some(message),
+        ..DeskTurn::legacy(&thread).unwrap()
+    };
+    let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+    let asked = "Is the release out?";
+    let words = crate::boss::person::Words {
+        id: message.to_string(),
+        text: asked,
+        shown: asked,
+        mark: context.turn.mark(),
+        trust: None,
+        via: crate::boss::person::Via::desk(&context.turn.place),
+        files: &[],
+        unseen: None,
+        spoken: false,
+    };
+    let given = crate::boss::person::given(
+        &crew.state,
+        &overseer,
+        &channel.id.to_string(),
+        PERSON,
+        &context,
+        words,
+    )
+    .await;
+    assert_eq!(given, Some(Ok(())), "main's to take");
+    assert!(listed().await, "the person wrote in it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_postgres() {
+    with_stores(a_retired_channels_thread_is_listed_once_the_person_writes_in_it).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_memory() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| {
+        a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+            pool,
+            Arc::new(crate::boss::store::MemoryBossStore::default()),
+        )
+    })
+    .await;
+}
+
 /// The item id in what `crew.ask_person` said.
 pub(super) fn item_of(said: &Value) -> Uuid {
     let said = said["said"].as_str().unwrap();
@@ -1941,6 +2242,152 @@ async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notic
     .await;
 }
 
+/// A form of five questions is one card, with every question's options at
+/// Act fully, and one item of Needs you; the person's answers to it come
+/// back as one notice naming every question (DW-1302 §5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_of_five_questions_is_one_card_and_its_answers_come_back_as_one_notice() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let keys = ["region", "name", "owner", "extras", "start"];
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({
+                    "text": "A few details before I set up the export.",
+                    "question": "Five details for the new export.",
+                    "questions": [
+                        { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                        { "key": "name", "question": "What is it called?" },
+                        { "key": "owner", "question": "Who owns it?" },
+                        { "key": "extras", "question": "Which extras?", "options": ["Backups", "Alerts"], "multi": true },
+                        { "key": "start", "question": "When does it start?", "options": ["Now", "Monday"] },
+                    ],
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let listed = b.crew.needs_listed().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].id, asked);
+        let listed_keys: Vec<&str> = listed[0].questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(listed_keys, keys);
+        assert_eq!(listed[0].questions[0].options, ["EU", "US"]);
+        let card = eventually("the form's card", async || {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            let extras = b.d.store().extras(&ids).await.unwrap();
+            let cards: Vec<_> = extras
+                .into_values()
+                .filter_map(|e| e.item)
+                .filter(|i| i.item_id == asked.to_string())
+                .collect();
+            (!cards.is_empty()).then_some(cards)
+        })
+        .await;
+        assert_eq!(card.len(), 1, "one card: {card:?}");
+        assert_eq!(card[0].questions, listed[0].questions);
+        assert!(card[0].questions[3].multi);
+
+        // Long answers, together past what a notice's key could hold.
+        let given: Vec<workforce_desk::questions::Given> = serde_json::from_value(json!([
+            { "key": "region", "answer": "EU" },
+            { "key": "name", "answer": "Nightly export of every ledger. ".repeat(30) },
+            { "key": "owner", "answer": "The data team, with finance. ".repeat(30) },
+            { "key": "extras", "answer": ["Backups", "Alerts"] },
+            { "key": "start", "answer": "Monday" },
+        ]))
+        .unwrap();
+        let item = b.d.store().open_item(asked).await.unwrap().unwrap();
+        let said = workforce_desk::questions::answered(&item.layout.questions, &given).unwrap();
+        assert_eq!(b.crew.answer_item(asked, &said).await.unwrap(), "Answered.");
+
+        let notices = b.notices().await;
+        let answered: Vec<_> = notices
+            .iter()
+            .filter(|n| n.dedupe.starts_with(&format!("item:{asked}:answered")))
+            .collect();
+        assert_eq!(answered.len(), 1, "{notices:?}");
+        for line in [
+            "region: EU",
+            "name: Nightly export of every ledger.",
+            "owner: The data team, with finance.",
+            "extras: Backups, Alerts",
+            "start: Monday",
+        ] {
+            assert!(answered[0].text.contains(line), "{line}: {}", answered[0].text);
+        }
+        let read = b.d.store().open_item(asked).await.unwrap().unwrap().form();
+        assert_eq!(read[0].answer.as_deref(), Some("EU"));
+        assert_eq!(read[4].answer.as_deref(), Some("Monday"));
+    })
+    .await;
+}
+
+/// A plain ask asked again as a form is the same item, and its card in the
+/// DM, posted plain, is the form now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_ask_asked_again_as_a_form_shows_the_form_on_its_card() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let text = "Where should the new export run?";
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": text, "options": ["EU", "US"] }),
+            )
+            .await
+            .unwrap(),
+        );
+        let card = || async {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            b.d.store()
+                .extras(&ids)
+                .await
+                .unwrap()
+                .into_values()
+                .filter_map(|e| e.item)
+                .find(|i| i.item_id == asked.to_string())
+        };
+        let plain = eventually("the plain card", async || card().await).await;
+        assert!(plain.questions.is_empty());
+
+        let again = b
+            .call(
+                "crew.ask_person",
+                json!({ "text": text, "questions": [
+                    { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                    { "key": "when", "question": "From when?" },
+                ] }),
+            )
+            .await
+            .unwrap();
+        assert!(again.to_string().contains("already asked"), "{again}");
+        let formed = card().await.expect("its card");
+        let keys: Vec<&str> = formed.questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(keys, ["region", "when"]);
+        assert_eq!(b.crew.needs_listed().await.unwrap()[0].questions.len(), 2);
+    })
+    .await;
+}
+
 /// With two people's conversations with the boss on this hub, Desk can't
 /// tell whose an answer on its buttons is: it is told to neither, and the
 /// item stays open to say it in the DM.
@@ -2006,6 +2453,112 @@ async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
                 .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
             "{notices:?}"
         );
+    })
+    .await;
+}
+
+/// DW-1302: an answer, a drop or a Done on Desk's buttons goes to Watch
+/// only when Watch asked it; main's ask about a session Watch drives is
+/// main's to hear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_watch_only_when_watch_asked_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let ask = |text: &'static str, kind: &'static str| {
+            b.call(
+                "crew.ask_person",
+                json!({ "text": text, "kind": kind, "session_id": s.id }),
+            )
+        };
+        let mains = item_of(&ask("Ship the billing fix today?", "ask").await.unwrap());
+        let watchs = item_of(&ask("Restart the docs session?", "ask").await.unwrap());
+        let todo = item_of(&ask("Plug in the YubiKey.", "todo").await.unwrap());
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        b.store
+            .charge(&s.id.to_string(), watch.id, main.id)
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, watchs)
+            .await
+            .unwrap();
+
+        b.crew.answer_item(mains, "Yes, ship it").await.unwrap();
+        b.crew.answer_item(watchs, "Yes, restart it").await.unwrap();
+        b.crew.done_item(todo).await.unwrap();
+
+        let of = |notices: &[NewNotice], id: Uuid| {
+            notices
+                .iter()
+                .any(|n| n.dedupe.starts_with(&format!("item:{id}:")))
+        };
+        let in_main = b.notices().await;
+        let in_watch = b.pending_in(watch.id).await;
+        assert!(of(&in_main, mains) && of(&in_main, todo), "{in_main:?}");
+        assert!(of(&in_watch, watchs), "{in_watch:?}");
+        assert!(
+            !of(&in_watch, mains) && !of(&in_watch, todo),
+            "{in_watch:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1302: Watch's words in the turn given the person's answer on its own
+/// card answer them, as their words in the DM are: they go at once, never
+/// held for the roundup.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_s_reply_to_an_answer_on_its_own_card_goes_at_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        b.open_dm();
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Restart the docs session?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, asked)
+            .await
+            .unwrap();
+        b.crew.answer_item(asked, "Yes, restart it").await.unwrap();
+        b.store.begin_turn(watch.id).await.unwrap();
+        let watch = b.store.conversation(watch.id).await.unwrap().unwrap();
+        let answer = b.store.pending(watch.id, 10).await.unwrap();
+        let seqs: Vec<i64> = answer.iter().map(|n| n.seq).collect();
+        assert_eq!(seqs.len(), 1, "{answer:?}");
+        b.store
+            .give(watch.id, &seqs, &watch.latest_turn())
+            .await
+            .unwrap();
+
+        let tell = b.overseer.tools.get("crew.tell_person").unwrap();
+        let told = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                watch.id.to_string(),
+                tell.execute(json!({ "text": "Restarting it now.", "kind": "progress" })),
+            )
+            .await
+            .unwrap();
+        assert!(told.success, "{:?}", told.error);
+        let said = told.output["told"].as_str().unwrap_or_default().to_string();
+        assert!(said.starts_with("Told the person"), "{said}");
+        assert!(b.store.held(watch.id).await.unwrap().is_empty());
     })
     .await;
 }

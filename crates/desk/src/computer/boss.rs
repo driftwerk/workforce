@@ -50,7 +50,10 @@ use std::path::{Component, Path, PathBuf};
 
 mod class;
 pub(crate) use class::shipping;
-pub use class::{api_merges, class_of, merges_a_pull, pull_merges, Class, PrMerge, Repo};
+pub use class::{
+    api_merges, class_of, looks_like_merges, merges_a_pull, merges_to_check, pull_merges,
+    sole_pull_merge, Class, PrMerge, Repo,
+};
 
 /// Where a command is judged.
 pub struct Here<'a> {
@@ -4890,6 +4893,14 @@ pub(crate) mod tests {
             ),
             (
                 "git -C ../acme-api push origin feat/date-picker",
+                "Desk can't tell which repository this git command works on",
+            ),
+            (
+                "git -C ../acme-api grep -c -E \"Database::new|mod database\" -- crates",
+                "Desk can't tell which repository this git command works on",
+            ),
+            (
+                "git -C ../acme-api grep -n -E \"Database::new|mod database\" -- crates",
                 "Desk can't tell which repository this git command works on",
             ),
             (

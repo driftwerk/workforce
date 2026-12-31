@@ -5,22 +5,26 @@
 //! request beside main and the rest, durable as every child is: its inbox
 //! and transcript are kept, any replica runs its turns, one at a time, in
 //! a pool of slots of its own. It answers the person under their message,
-//! and main hears it did without being woken.
+//! and Watch hears it did without being woken.
 
 mod tool;
 
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use eyre::{eyre, Result};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DeskTarget};
-use workforce_common::session::{SessionMessage, SessionStore};
+use workforce_common::session::{MessageRole, SessionMessage, SessionStore};
 use workforce_nats::chat::TurnControl;
 
 use super::channels::{self, Event};
 use super::notices::quoted_own;
 use super::person::{self, Via};
 use super::store::{
-    BossStore, ChannelState, Conversation, ItemState, NewNotice, NoticeKind, PauseWhy, WorkItem,
+    BossStore, ChannelState, Conversation, ItemState, NewNotice, Notice, NoticeKind, NoticeState,
+    PauseWhy, WorkItem,
 };
 use super::work::{self, asks};
 use super::{Bosses, HELPERS};
@@ -57,6 +61,64 @@ fn anchor_of(main: Uuid, ask: &WorkItem) -> (String, bool) {
     }
 }
 
+/// How long at most an ask the boss is given up on waits for words of the
+/// person's to be heard before they are told of it all the same: long
+/// enough for a hub that was off overnight to hear them first.
+const HEARD_WITHIN: chrono::Duration = chrono::Duration::days(1);
+
+/// Whether words of the person's wait where `ask`, given up on, may be what
+/// they are of, so they aren't to be told yet that the boss stopped: in the
+/// conversation that acts on it, those a helper left main as it ended too,
+/// or with a helper at work on the row it hangs on, one hearing them since
+/// before the boss was given up on too. Never for longer than
+/// [`HEARD_WITHIN`] ([`still_to_hear`]).
+pub(crate) async fn words_wait(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let Some(since) = ask.carry_at else {
+        return Ok(false);
+    };
+    let (acting, row) = (ask.acting(), anchor_of(ask.conversation, ask).0);
+    let mut words = store.person_words(acting, since).await?;
+    let beside: Vec<Uuid> = store
+        .children(ask.conversation, false)
+        .await?
+        .iter()
+        .filter(|c| c.id != acting && is_helper(c) && c.anchor() == Some(row.as_str()))
+        .map(|c| c.id)
+        .collect();
+    for helper in beside {
+        // Its turns are its own: it may have begun on them before `since`.
+        let theirs = store.person_words(helper, DateTime::UNIX_EPOCH).await?;
+        words.extend(
+            theirs.into_iter().filter(|n| {
+                n.state != NoticeState::Done || n.given_at.is_some_and(|at| at > since)
+            }),
+        );
+    }
+    let left = store
+        .pending_of(acting, Some(&[NoticeKind::Channel]), LEFT_READ)
+        .await?
+        .iter()
+        .any(|n| matches!(channels::event_of(&n.notice.dedupe), Some(Event::Wrote)));
+    Ok(still_to_hear(&words, left, since, store.now().await?))
+}
+
+/// How many of main's pending notices of its children are read for the
+/// person's words.
+const LEFT_READ: usize = 1000;
+
+/// Whether, at `now`, the boss is still to hear the person before they are
+/// told of an ask given up on at `since`: one of `words`, theirs not done or
+/// given since then, isn't done, and the first of them came within
+/// [`HEARD_WITHIN`], so neither words that keep coming nor words never heard
+/// put it off for ever; or an ended helper `left` main some, within as long
+/// of `since`, as those say nothing of the ones before them.
+fn still_to_hear(words: &[Notice], left: bool, since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let within = |at: DateTime<Utc>| now - at < HEARD_WITHIN;
+    let waits = words.iter().any(|n| n.state != NoticeState::Done);
+    let first = words.iter().map(|n| n.recorded_at).min();
+    (waits && first.is_some_and(within)) || (left && within(since))
+}
+
 /// Whether `c` is a helper.
 pub(crate) fn is_helper(c: &Conversation) -> bool {
     c.child.as_ref().is_some_and(|k| k.helper)
@@ -66,8 +128,10 @@ pub(crate) fn is_helper(c: &Conversation) -> bool {
 /// started when it has none and started again when it was closed: the
 /// thread under the person's message, the ask handed to it, briefed with
 /// the ask's words, `brief` (main's own words of what to do), main's
-/// recent conversation, its work list and the person's words of the last
-/// day, their times read in `tz`, and woken, with `heard`, the person's
+/// recent conversation but the person's words of its other open requests
+/// ([`others_words`]), and the family's other work and main's watches but
+/// none of the person's other words ([`super::runner::owed_again_for`]),
+/// their times read in `tz`, and woken, with `heard`, the person's
 /// words that start it, when it is started for them. Each step is
 /// idempotent, so a replica that stops half way, or another racing it,
 /// makes one helper; one already at work on `ask`, or started by another
@@ -114,8 +178,18 @@ pub(crate) async fn start(
         )),
         (!brief.trim().is_empty())
             .then(|| format!("What main asks of you:\n{}", quoted_own(brief, "main"))),
-        channels::said(sessions, main.id, None, SeedScope::Main)?,
-        Some(super::runner::owed_again(store, main, None, tz).await?.text),
+        channels::said(
+            sessions,
+            main.id,
+            None,
+            SeedScope::Main,
+            others_words(store, main, ask).await?,
+        )?,
+        Some(
+            super::runner::owed_again_for(store, main, ask, tz)
+                .await?
+                .text,
+        ),
     ];
     let brief = channels::briefing(
         &there,
@@ -145,6 +219,31 @@ pub(crate) async fn start(
     })
 }
 
+/// Whether a row of `main`'s DM holds the person's words of one of its
+/// open requests but `ask`, wherever they said them, kept as their row or
+/// under their own id: a helper on `ask` is briefed with none of them as
+/// its own.
+async fn others_words(
+    store: &dyn BossStore,
+    main: &Conversation,
+    ask: &WorkItem,
+) -> Result<impl Fn(&SessionMessage) -> bool> {
+    let words: HashSet<String> = store
+        .items(main.root(), true)
+        .await?
+        .iter()
+        .filter(|other| other.id != ask.id)
+        .filter_map(|other| asks::words_key(other).and_then(Via::of_dedupe))
+        .map(|(_, id)| id.to_string())
+        .collect();
+    let root = main.root();
+    Ok(move |m: &SessionMessage| {
+        m.role == MessageRole::User
+            && (m.external_id.as_ref().is_some_and(|id| words.contains(id))
+                || words.iter().any(|id| person::row_id(root, id) == m.id))
+    })
+}
+
 /// How many times a reply in a thread is tried on its row when another
 /// replica changed the helper there meanwhile.
 const ROW_TRIES: usize = 3;
@@ -152,10 +251,11 @@ const ROW_TRIES: usize = 3;
 /// What a thread of main's DM is to the person's reply in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
-    /// Its helper at work, or the Watch: it hears the reply.
+    /// Its helper at work: it hears the reply.
     Heard,
-    /// A channel an earlier build opened that no sweep retired yet, or no
-    /// child of main's: main hears the reply.
+    /// The Watch's, a channel an earlier build opened that no sweep retired
+    /// yet, or no child of main's: main hears the reply, as Watch hears
+    /// only notices.
     Main,
     /// No helper yet, one that ended, or a retired thread: the reply starts
     /// one there.
@@ -174,7 +274,7 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
             .filter(|k| k.parent == main)
             .map_or((false, false), |k| {
                 (
-                    k.watch || (k.helper && k.state == ChannelState::Open),
+                    k.helper && k.state == ChannelState::Open,
                     k.helper || k.is_retired(),
                 )
             });
@@ -185,18 +285,22 @@ fn row_of(there: Option<&Conversation>, main: Uuid) -> Row {
     }
 }
 
-/// Who hears `heard`, the person's words in the thread `thread` of
-/// `main`'s DM on its row `parent` (DW-1231 §3.1): its helper at work, or
-/// the Watch; else a helper started there, or started again, for the row's
-/// open ask or, with none, the ask of their words, given them as it starts,
-/// their message `shown` kept in the thread first so the files it carries
-/// can be opened by the turn it wakes. The conversation, and whether this
-/// call gave it their words; `None` when main hears them: it heard them
-/// already, a channel no sweep retired yet holds the thread, there is no
-/// room for another helper beside main, or none could be started, the ask
-/// made of them for one forgotten again. However many replicas take words
-/// in that thread at once, it has one helper, and words heard already are
-/// given where they were heard again, never started on.
+/// Who hears `heard`, the person's words in the thread `thread` of `main`'s
+/// DM on its row `parent` (DW-1231 §3.1): its helper at work; else the
+/// helper at work beside it that main handed the row's open ask
+/// ([`row_holder`]); else a helper started there, or started again, for the
+/// row's open ask or, with none, the ask of their words, given them as it
+/// starts, their message `shown` kept in the thread first so the files it
+/// carries can be opened by the turn it wakes. The conversation, and
+/// whether this call gave it their words; `None` when main hears them: it
+/// heard them already, Watch's thread or a channel no sweep retired yet
+/// holds the thread,
+/// there is no room for another helper beside main, or none could be
+/// started, the ask made of them for one forgotten again. However many
+/// replicas take words in that thread at once, it has one helper, and words
+/// heard already, in that thread or by the helper they were given to, are
+/// given where they were heard again, never started on. The ask made of
+/// them is forgotten again, while nothing holds it, when it fails.
 pub(crate) async fn on_row(
     bosses: &Bosses,
     sessions: &dyn SessionStore,
@@ -205,26 +309,63 @@ pub(crate) async fn on_row(
     (heard, shown): (&NewNotice, &SessionMessage),
     tz: Tz,
 ) -> Result<Option<(Conversation, bool)>> {
+    let (at, words, mut made) = ((thread, parent), (heard, shown), None);
+    let found = routed(bosses, sessions, main, at, words, tz, &mut made).await;
+    if let (Err(_), Some(ask)) = (&found, made) {
+        if let Err(e) = bosses.store.forget_unheld(ask).await {
+            tracing::warn!(target: HELPERS, main = %main.id, %ask, error = %format!("{e:#}"), "the ask of a reply in a thread no helper was found for wasn't forgotten");
+        }
+    }
+    found
+}
+
+/// [`on_row`], the ask it made of the person's words kept in `made`.
+async fn routed(
+    bosses: &Bosses,
+    sessions: &dyn SessionStore,
+    main: &Conversation,
+    (thread, parent): (Uuid, &str),
+    (heard, shown): (&NewNotice, &SessionMessage),
+    tz: Tz,
+    made: &mut Option<Uuid>,
+) -> Result<Option<(Conversation, bool)>> {
     let store = bosses.store.as_ref();
-    let (mut made, mut tried, mut mains) = (None, false, false);
+    let (mut tried, mut mains) = (false, false);
     for _ in 0..ROW_TRIES {
         mains = store.noticed(main.id, &heard.dedupe).await?.is_some();
         if mains {
             break;
         }
-        if let Some(c) = heard_in(store, thread, &heard.dedupe).await? {
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), *made, &c).await?;
             return Ok(Some((c, tried)));
         }
         let there = store.conversation(thread).await?;
         match (row_of(there.as_ref(), main.id), there) {
             (Row::Heard, Some(c)) => {
-                if let Some(ask) = made {
+                if let Some(ask) = *made {
                     store.hand(ask, c.id).await?;
                 }
                 return Ok(Some((c, false)));
             }
             (Row::Main, _) => break,
             _ => {}
+        }
+        if let Some(c) = row_holder(store, main.id, thread, parent).await? {
+            super::dm::keep_once_where(sessions, main, Via::Thread(parent), shown)?;
+            let given = NewNotice {
+                conversation: c.id,
+                ..heard.clone()
+            };
+            if let Some(new) = store.record_open(&given).await? {
+                heard_by(store, (main.id, thread), *made, &c).await?;
+                return Ok(Some((c, new || tried)));
+            }
+            continue;
+        }
+        if let Some(c) = heard_in(store, (main.id, thread), &heard.dedupe).await? {
+            heard_by(store, (main.id, thread), *made, &c).await?;
+            return Ok(Some((c, tried)));
         }
         if !channels::room(store, main).await? {
             break;
@@ -233,7 +374,7 @@ pub(crate) async fn on_row(
             Some(ask) => ask,
             None => {
                 let ask = reply_ask(store, thread, main.id, heard).await?;
-                made = Some(ask.id);
+                *made = Some(ask.id);
                 ask
             }
         };
@@ -247,7 +388,7 @@ pub(crate) async fn on_row(
             }
         }
     }
-    if let Some(ask) = made {
+    if let Some(ask) = *made {
         if !store.forget_unheld(ask).await? && !mains {
             let there = store.conversation(thread).await?;
             if let Some(c) = there.filter(|c| row_of(Some(c), main.id) == Row::Heard) {
@@ -259,21 +400,48 @@ pub(crate) async fn on_row(
     if mains {
         return Ok(None);
     }
-    Ok(heard_in(store, thread, &heard.dedupe)
+    Ok(heard_in(store, (main.id, thread), &heard.dedupe)
         .await?
         .map(|c| (c, tried)))
 }
 
-/// The conversation `thread` is, when it heard the person's words keyed
-/// `dedupe` already.
+/// The conversation that heard the person's words keyed `dedupe` already,
+/// whatever became of it since: `thread`, the thread of `main`'s DM they
+/// were written in, or else the helper beside `main` on another thread
+/// that they were given to.
 async fn heard_in(
     store: &dyn BossStore,
-    thread: Uuid,
+    (main, thread): (Uuid, Uuid),
     dedupe: &str,
 ) -> Result<Option<Conversation>> {
-    match store.noticed(thread, dedupe).await? {
-        Some(_) => store.conversation(thread).await,
+    let heard = match store.noticed(thread, dedupe).await? {
+        Some(_) => Some(thread),
+        None => store.noticed_beside(main, dedupe).await?,
+    };
+    match heard {
+        Some(heard) => store.conversation(heard).await,
         None => Ok(None),
+    }
+}
+
+/// `made`, the ask this call put on `main`'s list of the person's words in
+/// `thread`, once `c` heard them: handed to `c` when it is that thread's
+/// helper at work, left be when that helper ended, as it may be main's
+/// again, and forgotten while nothing holds it when `c` is another
+/// thread's, which keeps an ask of its own of them.
+async fn heard_by(
+    store: &dyn BossStore,
+    (main, thread): (Uuid, Uuid),
+    made: Option<Uuid>,
+    c: &Conversation,
+) -> Result<()> {
+    let Some(ask) = made else {
+        return Ok(());
+    };
+    match (c.id == thread, row_of(Some(c), main)) {
+        (true, Row::Heard) => store.hand(ask, c.id).await.map(drop),
+        (true, _) => Ok(()),
+        (false, _) => store.forget_unheld(ask).await.map(drop),
     }
 }
 
@@ -290,17 +458,50 @@ async fn row_ask(
     }))
 }
 
+/// The helper of `main`'s at work beside `thread` that holds an open ask of
+/// the person's whose helper hangs on the row `parent`, the thread on it:
+/// main handed it that ask, so it hears what they say under it.
+async fn row_holder(
+    store: &dyn BossStore,
+    main: Uuid,
+    thread: Uuid,
+    parent: &str,
+) -> Result<Option<Conversation>> {
+    let holders: Vec<Uuid> = store
+        .items(main, true)
+        .await?
+        .into_iter()
+        .filter(|a| asks::is_ask(a) && anchor_of(main, a).0 == parent)
+        .filter_map(|a| a.held_by.filter(|by| *by != thread))
+        .collect();
+    for by in holders {
+        let at_work = store
+            .conversation(by)
+            .await?
+            .filter(|c| is_helper(c) && row_of(Some(c), main) == Row::Heard);
+        if at_work.is_some() {
+            return Ok(at_work);
+        }
+    }
+    Ok(None)
+}
+
 /// The ask of `heard`, the person's words in the thread `thread` of
 /// `main`'s DM, on main's list: the one a turn of the helper there would
-/// make of them. Made for a helper that then wasn't started, it is
-/// forgotten again, so main, hearing them, makes its own.
+/// make of them, from their words as the inbox keeps them. Made for a
+/// helper that then wasn't started, it is forgotten again, so main, hearing
+/// them, makes its own.
 async fn reply_ask(
     store: &dyn BossStore,
     thread: Uuid,
     main: Uuid,
     heard: &NewNotice,
 ) -> Result<WorkItem> {
-    let ask = asks::asked(thread, main, heard, store.now().await?)
+    let kept = NewNotice {
+        text: workforce_common::financial::masked_text(&heard.text),
+        ..heard.clone()
+    };
+    let ask = asks::asked(thread, main, &kept, store.now().await?)
         .ok_or_else(|| eyre!("the words in thread {thread} are no person's"))?;
     store.add_item(&ask).await
 }
@@ -337,14 +538,15 @@ fn logged(main: Uuid, helper: &Conversation, ask: &WorkItem, what: &str) {
     );
 }
 
-/// Gives `helper` the words `text` of `main`'s running turn, and the ask
-/// `ask` when it names one, to act on now: given to its running turn as a
-/// follow-up, or to its next; once however often the same turn says them
-/// to it as started. Whether it was told: not once it has ended, one that
-/// ended meanwhile ended again unless it was started again since.
+/// Gives `helper` the words `text` of `by`'s running turn, main's or its
+/// Watch's, said as theirs, and the ask `ask` when it names one, to act on
+/// now: given to its running turn as a follow-up, or to its next; once
+/// however often the same turn says them to it as started. Whether it was
+/// told: not once it has ended, one that ended meanwhile ended again unless
+/// it was started again since.
 pub(crate) async fn tell(
     bosses: &Bosses,
-    main: &Conversation,
+    by: &Conversation,
     helper: &Conversation,
     text: &str,
     ask: Option<&WorkItem>,
@@ -363,21 +565,25 @@ pub(crate) async fn tell(
             return Ok(false);
         }
     }
+    let from = match by.is_watch() {
+        true => channels::WATCH_NAME,
+        false => "Main",
+    };
     let words = match ask {
         Some(ask) => format!(
-            "Main: {text}\nIt hands you ask {} too, which the person wrote:\n{}",
+            "{from}: {text}\nIt hands you ask {} too, which the person wrote:\n{}",
             work::handle(ask.id),
             quoted_own(words_of(ask), "the person")
         ),
-        None => format!("Main: {text}"),
+        None => format!("{from}: {text}"),
     };
     let said = Uuid::new_v5(&helper.id, words.as_bytes());
     let notice = NewNotice {
         conversation: helper.id,
         kind: NoticeKind::Handed,
         source: "boss".into(),
-        about: Some(channels::about(main.id)),
-        dedupe: format!("{FROM_MAIN}{}:{starts}:{said}", main.latest_turn()),
+        about: Some(channels::about(by.id)),
+        dedupe: format!("{FROM_MAIN}{}:{starts}:{said}", by.latest_turn()),
         text: words,
         at: store.now().await?,
         digest: None,
@@ -440,8 +646,9 @@ const ENDED: &str = "the helper ended";
 /// Ends `helper` as it stood when read, in one step, so it takes no turn
 /// again until [`start`] opens it and what comes for it meanwhile goes to
 /// main: archived, what it left undone that is news to main told to it
-/// ([`channels::left_for_main`]), what it held handed back to main, open,
-/// and its inbox left done. One woken after it ended is ended again, so
+/// ([`channels::left_for_main`]), what it was asked and left unanswered
+/// asked of main ([`channels::settled`]), what it held handed back to main,
+/// open, and its inbox left done. One woken after it ended is ended again, so
 /// nothing is left waiting on it. Whether it ended: not when it was started
 /// again since it was read, which that start goes on with.
 pub(crate) async fn ended(bosses: &Bosses, helper: &Conversation) -> Result<bool> {
@@ -456,7 +663,12 @@ async fn end(bosses: &Bosses, helper: &Conversation, by_main: bool) -> Result<bo
         return Ok(false);
     };
     let told = channels::left_for_main(store, helper, by_main).await?;
-    let Some((_, said)) = store.end_helper(helper.id, starts, ENDED, &told).await? else {
+    let settled = channels::settled(bosses, std::slice::from_ref(helper)).await;
+    let lapsed = channels::claims_lapsed(bosses, store.now().await?);
+    let Some((_, said)) = store
+        .end_helper(helper.id, starts, ENDED, &settled, lapsed, &told)
+        .await?
+    else {
         return Ok(false);
     };
     if said {
@@ -525,12 +737,20 @@ async fn finished(bosses: &Bosses, helper: &Conversation, ask: &WorkItem) -> Res
 }
 
 /// `helper`, whose turn failed with `error`: ended as answered when its ask
-/// is closed, else ended, its request main's again, and main woken to tell
-/// the person and start it again if it should. Left be when it was started
-/// again meanwhile.
+/// is closed, main told only of the person's words when ending it opens the
+/// ask again, as it was never answered; else ended, its request main's
+/// again, and its family woken to tell the person and start it again if it
+/// should. Left be when it was started again meanwhile.
 pub(crate) async fn failed(bosses: &Bosses, helper: &Conversation, error: &str) -> Result<()> {
-    let own = ask_of(bosses.store.as_ref(), helper).await?;
+    let store = bosses.store.as_ref();
+    let own = ask_of(store, helper).await?;
     if let Some(answered) = own.as_ref().filter(|a| !a.state.is_open()) {
+        if asks::opens_again(store, answered, helper.id).await? {
+            if ended(bosses, helper).await? {
+                logged(helper.root(), helper, answered, "helper failed");
+            }
+            return Ok(());
+        }
         return finished(bosses, helper, answered).await;
     }
     if !ended(bosses, helper).await? {
@@ -554,11 +774,14 @@ pub(crate) fn told_at(helper: &Conversation) -> (DeskTarget, Option<Uuid>) {
 }
 
 /// The asks of the person's that `helper` holds and its tell answers:
-/// those `named`, each its own; else its own, and said `done`, the one it
-/// holds open. Those it closed already are among them, so a tell told
-/// again by a turn its hub lost is known as the same answer. Why not, said
-/// to the helper, when one named is no ask it holds, or it holds several
-/// open and said done naming none, so one answer never closes another.
+/// those `named`, each its own; else its own, said `done` the one it holds
+/// open, and said where it stands the open ones of the words given to its
+/// running turn, waiting or put with someone else too
+/// ([`asks::given_asks`]). Those it closed already are among them, so a
+/// tell told again by a turn its hub lost is known as the same answer. Why
+/// not, said to the helper, when one named is no ask it holds, or it holds
+/// several open and said done naming none, so one answer never closes
+/// another.
 pub(crate) async fn answering(
     store: &dyn BossStore,
     helper: &Conversation,
@@ -591,10 +814,21 @@ pub(crate) async fn answering(
         ));
     }
     let own = helper.child.as_ref().and_then(|c| c.helps());
+    let given: Vec<Uuid> = match (named, done) {
+        ([], false) => asks::given_asks(store, helper, None).await.map_err(|_| {
+            "Not told: the person's words you were given couldn't be read just now; try again."
+                .to_string()
+        })?,
+        _ => Vec::new(),
+    };
     Ok(held
         .into_iter()
         .filter(|a| match named {
-            [] => Some(a.id) == own || (done && a.state.is_open()),
+            [] => {
+                Some(a.id) == own
+                    || (done && a.state.is_open())
+                    || (given.contains(&a.id) && a.state.is_open())
+            }
             named => named.contains(&a.id),
         })
         .collect())
@@ -646,7 +880,7 @@ pub(crate) async fn answered(
         .iter()
         .filter(|a| a.state.is_open() && asks::the_boss_holds(a))
     {
-        if asks::close(store, ask.clone(), ANSWERED, now).await? {
+        if asks::close(store, ask.clone(), asks::HELPER_ANSWERED, now).await? {
             channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
             closed.push(work::handle(ask.id));
         }
@@ -743,9 +977,6 @@ pub(crate) async fn one_answer(
         )),
     }
 }
-
-/// What shows an ask done that a helper answered.
-const ANSWERED: &str = "Your helper told the person it was done.";
 
 #[cfg(test)]
 mod tests;

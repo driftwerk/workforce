@@ -153,7 +153,7 @@ fn session(dir: &Path, account: Option<Option<Uuid>>) -> NewSession {
 /// environment and its arguments, which are there whole before its
 /// environment is.
 async fn started(dir: &Path, id: Uuid, after: usize) -> (BTreeMap<String, String>, String) {
-    let hook = format!("/hook/{id}/");
+    let hook = format!("/{}.claude-hook", id.simple());
     for _ in 0..400 {
         let mut found: Vec<(PathBuf, String)> = std::fs::read_dir(dir)
             .unwrap()
@@ -1260,10 +1260,7 @@ async fn a_working_session_switches_after_its_turn_and_one_on_its_limit_carries_
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        d.change(s.id, |r, _| {
-            r.state = SessionState::Done;
-            r.last_reply = Some("You've hit your usage limit · resets 3pm".into());
-        });
+        stops_on_its_limit(&d, s.id).await;
         d.switch_account(s.id, Some(work), None).await.unwrap();
         let (env, args) = started(dir.path(), s.id, 2).await;
         assert_eq!(env["TOKEN_ON_FD"], GOOD);
@@ -1424,13 +1421,17 @@ async fn two_on(d: &Desk, dir: &Path, token: &str) -> (Uuid, Uuid, Uuid, Uuid) {
     (work, personal, a.id, b.id)
 }
 
-/// Session `id`'s turn ends on its plan's limit.
-fn stops_on_its_limit(d: &Desk, id: Uuid) {
+/// Session `id`'s turn ends on its plan's limit, as Claude Code reports it.
+async fn stops_on_its_limit(d: &Desk, id: Uuid) {
     d.change(id, |r, _| r.state = SessionState::Working);
-    d.change(id, |r, _| {
-        r.state = SessionState::Done;
-        r.last_reply = Some("You've hit your usage limit · resets Fri 9am".into());
-    });
+    let said = "You've hit your usage limit · resets Fri 9am";
+    let stop = crate::claude::Hook::StopFailure {
+        transcript: None,
+        reply: Some(said.into()),
+        failure: crate::limit::of_stop_failure("rate_limit", Some(said)),
+        background: None,
+    };
+    d.apply_hook(id, stop, None).await;
 }
 
 async fn until<T>(mut f: impl FnMut() -> Option<T>) -> T {
@@ -1457,7 +1458,7 @@ async fn an_account_at_its_limit_asks_to_switch_all_and_asks_back_once_it_resets
         d.set_auto_switch(false).await.unwrap();
         let (work, personal, a, b) = two_on_work(&d, dir.path()).await;
         assert!(d.account_needs().is_empty());
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         let AccountNeed::Limit {
             id,
@@ -1569,7 +1570,7 @@ async fn with_switch_automatically_on_desk_moves_them_itself_and_never_when_all_
             .or_default()
             .hit_at = Some(chrono::Utc::now());
         d.set_auto_switch(true).await.unwrap();
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         assert!(matches!(need, AccountNeed::AllFull { .. }), "{need:?}");
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1695,6 +1696,81 @@ fn error_line(plan: bool) -> String {
     } else {
         r#"{"type":"assistant","isApiErrorMessage":true,"apiError":null,"apiErrorParams":null,"quotaLimits":null,"error":"rate_limit","apiErrorStatus":429,"message":{"content":[{"type":"text","text":"API Error: Request rejected (429) · This request would exceed your account's rate limit."}]}}"#.to_string() + "\n"
     }
+}
+
+/// Claude Code's transcript line for an answer, written now.
+fn answer_line(said: &str) -> String {
+    let line = serde_json::json!({
+        "type": "assistant",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "message": { "content": [{ "type": "text", "text": said }] },
+    });
+    format!("{line}\n")
+}
+
+#[tokio::test]
+async fn an_answer_that_quotes_a_limit_marks_nothing_and_moves_nothing() {
+    use crate::floor::Outcome;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(
+            pool,
+            key_options(dir.path(), Arc::new(MemoryKeys::default())),
+        )
+        .await;
+        let (work, personal, a, b) = two_on_work(&d, dir.path()).await;
+        assert!(d.auto_switch());
+        let transcript = dir.path().join("a.jsonl");
+        for said in [
+            // Another service's refusal.
+            "The ticket isn't filed: Linear refused it with \"usage limit exceeded\".",
+            // Claude Code's own notice, in the middle, on a line of its own,
+            // and as the whole answer.
+            "The log says \"You've hit your weekly limit · resets Fri 9am\", from Monday.",
+            "It printed:\n\nYou've hit your 5-hour limit · resets 9am\n\nThat is handled now.",
+            "You've hit your weekly limit · resets Fri 9am",
+            "Claude AI usage limit reached",
+            "You're out of extra usage · resets Dec 1, 12am (UTC)",
+        ] {
+            std::fs::write(&transcript, "").unwrap();
+            d.apply_hook(a, crate::claude::Hook::Prompt("go".into()), None)
+                .await;
+            let stop = crate::claude::Hook::Stop {
+                transcript: Some(transcript.display().to_string()),
+                reply: Some(said.into()),
+                background: None,
+            };
+            d.apply_hook(a, stop, None).await;
+            std::fs::write(&transcript, answer_line(said)).unwrap();
+            let v = d.view(a).unwrap();
+            assert_eq!((v.state, &v.failure), (SessionState::Done, &None), "{said}");
+            assert_eq!(
+                super::transition::finished(said, &v).0,
+                Outcome::Finished,
+                "{said}"
+            );
+        }
+        // Its call served: once that is filed, all it did to Work is heard.
+        until(|| {
+            let st = d.0.state.lock();
+            st.standing.get(&Some(work)).and_then(|s| s.ok_at)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(d.0.state.lock().standing[&Some(work)].hit_at, None);
+        assert!(d.account_needs().is_empty());
+        for id in [a, b] {
+            let v = d.view(id).unwrap();
+            assert_eq!(v.account.map(|x| x.id), Some(work));
+            assert_eq!(v.switching_to, None);
+        }
+        // Moved by the person, it isn't told to carry on.
+        d.switch_account(a, Some(personal), None).await.unwrap();
+        let (env, args) = started(dir.path(), a, 1).await;
+        assert_eq!(env["TOKEN_ON_FD"], OTHER);
+        assert!(!args.contains("Continue"), "{args}");
+    })
+    .await;
 }
 
 /// Two days from now, to the hour, as Claude Code's resets are.
@@ -1872,6 +1948,75 @@ async fn a_session_elsewhere_whose_transcript_ends_on_a_429_that_isnt_the_plans_
             .standing
             .get(&Some(work))
             .is_none_or(|s| s.hit_at.is_none()));
+    })
+    .await;
+}
+
+/// A session in another terminal, as Desk's scan reads it from the listing
+/// and its transcript file: its login is marked full by the error Claude Code
+/// marked there, and not by the same words in an answer.
+#[tokio::test]
+async fn a_session_elsewhere_fills_its_login_only_by_the_error_its_transcript_marks() {
+    use std::io::Write;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("home/.claude/projects/-w");
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = project.join("ext-limit.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let mut o = signed_out_options(dir.path(), Arc::new(MemoryKeys::default()));
+        std::fs::write(dir.path().join("signed-out"), "gmail").unwrap();
+        let home = dir.path().join("home");
+        o.env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        let d = desk(pool, o).await;
+        d.read_engine_now(Engine::Claude).await;
+        let listed = |status: &str| {
+            let one = serde_json::json!([{
+                "pid": std::process::id(), "cwd": "/w", "kind": "interactive",
+                "sessionId": "ext-limit", "name": "elsewhere", "status": status,
+            }]);
+            crate::adopt::parse(one.to_string().as_bytes()).unwrap()
+        };
+        let writes = |line: String| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            file.write_all(line.as_bytes()).unwrap();
+        };
+        let standing = |d: &Desk| Desk::standing_of(&d.0.state.lock(), None);
+        d.reconcile_external(listed("busy")).await;
+        let id = d
+            .list()
+            .into_iter()
+            .find(|v| v.name == "elsewhere")
+            .unwrap()
+            .id;
+
+        // Its turn ends on an answer that quotes the notice.
+        let quoted = "You've hit your weekly limit · resets Fri 9am";
+        writes(answer_line(quoted));
+        d.reconcile_external(listed("idle")).await;
+        let v = d.view(id).unwrap();
+        assert_eq!((v.state, v.failure), (SessionState::Idle, None));
+        assert_eq!(v.last_reply.as_deref(), Some(quoted), "it was read");
+        assert_eq!(standing(&d).hit_at, None);
+
+        // Its next one ends on the error itself.
+        d.reconcile_external(listed("busy")).await;
+        // Written at another time than the last, as the scan tells it changed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        writes(error_line(true));
+        d.reconcile_external(listed("idle")).await;
+        assert!(d
+            .view(id)
+            .unwrap()
+            .failure
+            .is_some_and(|f| f.limit().is_some()));
+        let full = standing(&d);
+        assert_eq!(full.hit_until, Some(resets_in_two_days()));
+        assert!(full.full(chrono::Utc::now()).is_some());
     })
     .await;
 }
@@ -2075,7 +2220,7 @@ async fn switches_of_one_session_are_carried_out_one_at_a_time_the_latest_winnin
                     .ok()
                     .filter(|_| e.file_name().to_string_lossy().starts_with("env-"))
             })
-            .filter(|env| env.contains(&format!("/hook/{}/", s.id)))
+            .filter(|env| env.contains(&format!("/{}.claude-hook", s.id.simple())))
             .count();
         assert_eq!(starts, 2, "started, then restarted once");
         assert_ne!(d.view(s.id).unwrap().account.map(|a| a.id), Some(work));
@@ -2144,7 +2289,7 @@ async fn switch_all_and_auto_switch_never_pick_an_account_whose_sign_in_cant_be_
         }
         // The Floor says why, and the limit need offers nothing to move to.
         d.set_auto_switch(true).await.unwrap();
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         let needs = until(|| {
             let n = d.account_needs();
             n.iter()
@@ -2450,7 +2595,7 @@ async fn with_no_sign_in_of_its_own_the_first_account_switches_to_the_next_at_it
             d.change(id, |r, _| r.state = SessionState::Idle);
         }
         // This computer's own sign-in is never a side to switch to.
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         let (env, args) = started(dir.path(), a, 1).await;
         assert_eq!(env["TOKEN_ON_FD"], OTHER);
         assert!(told_desk_moved_it(&args), "{args}");
@@ -2721,7 +2866,7 @@ async fn a_login_inside_a_session_files_what_it_reports_as_the_sign_in_it_runs_o
         assert_eq!(plans.0.lock().last().unwrap().ids, vec![gmail().plan_id()]);
         // And its limit is the sign-in's: the record still says Work for
         // its next start.
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         {
             let st = d.0.state.lock();
             assert!(st
@@ -2770,7 +2915,7 @@ async fn this_computers_sign_in_and_the_account_it_is_are_one_plan() {
 
         // The sign-in's session at its limit is Work's: one standing, one
         // need, no fourth plan to move to.
-        stops_on_its_limit(&d, own.id);
+        stops_on_its_limit(&d, own.id).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         let AccountNeed::Limit {
             from, to, sessions, ..
@@ -2916,7 +3061,7 @@ async fn a_reading_of_another_account_never_ends_one_being_full_and_a_move_off_i
         let (work, personal, a, b) = two_on_work(&d, dir.path()).await;
         // Work stops on its weekly limit, resetting in two days.
         let resets = chrono::Utc::now() + chrono::Duration::days(2);
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         {
             let mut st = d.0.state.lock();
             let s = st.standing.get_mut(&Some(work)).unwrap();
@@ -2996,7 +3141,7 @@ async fn standing_and_moves_off_outlive_a_restart() {
         let o = || account_options(dir.path(), Arc::new(MemoryKeys::default()));
         let d = desk(pool.clone(), o()).await;
         let (work, personal, a, _) = two_on_work(&d, dir.path()).await;
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         until(|| d.account_needs().into_iter().next()).await;
         d.switch_all(
             Engine::Claude,
@@ -3132,7 +3277,7 @@ async fn which_account_this_computer_is_signed_in_to_is_asked_before_any_switch_
         d.change(own.id, |r, _| r.state = SessionState::Idle);
         // The sign-in's session at its limit, the sign-in unlinked: asked,
         // and nothing moves on a guess.
-        stops_on_its_limit(&d, own.id);
+        stops_on_its_limit(&d, own.id).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         assert!(
             matches!(&need, AccountNeed::WhichSignIn { email: Some(e), .. } if e == "kim@example.com"),
@@ -3205,7 +3350,7 @@ async fn a_machine_told_an_account_is_full_starts_new_sessions_on_the_next_and_s
             let personal = paste(&machine, "Personal", OTHER, false).await;
 
             // Work is full on the Mac; the machine is told.
-            stops_on_its_limit(&mac, a);
+            stops_on_its_limit(&mac, a).await;
             until(|| {
                 mac.0
                     .state
@@ -3265,7 +3410,7 @@ async fn a_machine_told_an_account_is_full_starts_new_sessions_on_the_next_and_s
 
 /// How many times session `id` was started.
 fn starts(dir: &Path, id: Uuid) -> usize {
-    let hook = format!("/hook/{id}/");
+    let hook = format!("/{}.claude-hook", id.simple());
     std::fs::read_dir(dir)
         .unwrap()
         .flatten()
@@ -3336,7 +3481,7 @@ async fn a_refusal_read_as_not_the_plans_undoes_only_its_own_sessions_stop() {
                 .is_some_and(|s| s.full(chrono::Utc::now()).is_some())
         };
         // B truly stops on Work's limit.
-        stops_on_its_limit(&d, b);
+        stops_on_its_limit(&d, b).await;
         until(|| full(&d).then_some(())).await;
         let genuine = d.0.state.lock().standing[&Some(work)].hit_at;
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3391,7 +3536,7 @@ async fn another_sign_ins_reading_never_stands_for_this_ones_and_linking_loses_n
                 .is_some()
         };
         // Gmail, the CLI's sign-in, stops on its limit.
-        stops_on_its_limit(&d, own.id);
+        stops_on_its_limit(&d, own.id).await;
         assert!(full(&d, None));
         // The CLI signs in to another account: Gmail's stop isn't its.
         cli_signs_in_as(&d, dir.path(), "star").await;
@@ -3626,7 +3771,7 @@ async fn none_of_these_is_never_asked_again_and_the_sign_in_is_a_plan_of_its_own
         started(dir.path(), own.id, 0).await;
         d.change(own.id, |r, _| r.state = SessionState::Idle);
         d.link_own_sign_in(None).await.unwrap();
-        stops_on_its_limit(&d, own.id);
+        stops_on_its_limit(&d, own.id).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         assert!(
             matches!(&need, AccountNeed::Limit { from, to, .. } if from.id.is_none() && to.id == Some(work)),
@@ -4161,7 +4306,7 @@ async fn what_a_session_reports_while_its_transcript_is_read_waits_and_is_filed_
         d.0.state.lock().scan_pending.insert(a);
         let reported = plans.0.lock().len();
         d.report_usage(weekly(26.0, in_secs(6 * 86_400)), Some(a));
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         assert_eq!(plans.0.lock().len(), reported, "waits");
         assert!(
             work_standing(&d, work).hit_at.is_none(),
@@ -4279,7 +4424,7 @@ async fn which_account_this_computers_sign_in_is_is_asked_while_unknown_with_no_
             d.account_needs().is_empty(),
             "no account to be: nothing to ask"
         );
-        let gmail_account = paste(&d, "Kingsley Gmail", GOOD, true).await;
+        let gmail_account = paste(&d, "Alex Gmail", GOOD, true).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         assert!(
             matches!(&need, AccountNeed::WhichSignIn { email: Some(e), .. } if e == "kim@example.com"),
@@ -4308,7 +4453,7 @@ async fn not_now_for_which_account_the_sign_in_is_outlives_a_restart_and_holds_f
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = signed_in_as_gmail(pool.clone(), dir.path(), Arc::new(Plans::default())).await;
-        paste(&d, "Kingsley Gmail", GOOD, true).await;
+        paste(&d, "Alex Gmail", GOOD, true).await;
         let need = until(|| d.account_needs().into_iter().next()).await;
         d.put_off(need.id());
         assert!(d.account_needs().is_empty());
@@ -5014,23 +5159,23 @@ async fn a_login_is_named_by_its_id_or_its_name_case_aside_and_never_guessed_bet
             account_options(dir.path(), Arc::new(MemoryKeys::default())),
         )
         .await;
-        let apple = paste(&d, "Kingsley Apple", GOOD, true).await;
-        let gmail = paste(&d, "Kingsley Gmail", OTHER, false).await;
+        let apple = paste(&d, "Alex Apple", GOOD, true).await;
+        let gmail = paste(&d, "Alex Gmail", OTHER, false).await;
         let work = paste(&d, "Gmail Work", REFUSED, false).await;
-        assert_eq!(d.login_named(None, "kingsley gmail").unwrap(), gmail);
-        assert_eq!(d.login_named(None, "  Kingsley Apple ").unwrap(), apple);
+        assert_eq!(d.login_named(None, "alex gmail").unwrap(), gmail);
+        assert_eq!(d.login_named(None, "  Alex Apple ").unwrap(), apple);
         assert_eq!(d.login_named(None, &work.to_string()).unwrap(), work);
         // Part of a name: offered, never taken, and two are both said.
         let DeskError::Invalid(why) = d.login_named(Some(Engine::Claude), "apple").unwrap_err()
         else {
             panic!("a part of a name was taken");
         };
-        assert!(why.contains("did you mean Kingsley Apple"), "{why}");
+        assert!(why.contains("did you mean Alex Apple"), "{why}");
         let DeskError::Invalid(why) = d.login_named(None, "gmail").unwrap_err() else {
             panic!("guessed between two");
         };
         assert!(
-            why.contains("Kingsley Gmail") && why.contains("Gmail Work"),
+            why.contains("Alex Gmail") && why.contains("Gmail Work"),
             "{why}"
         );
         // None of them: the ones there are, said.
@@ -5038,11 +5183,9 @@ async fn a_login_is_named_by_its_id_or_its_name_case_aside_and_never_guessed_bet
             panic!("not refused");
         };
         assert!(why.contains("there is no login called Personal"), "{why}");
-        assert!(why.contains("Kingsley Apple"), "{why}");
+        assert!(why.contains("Alex Apple"), "{why}");
         assert!(d.login_named(None, &Uuid::new_v4().to_string()).is_err());
-        assert!(d
-            .login_named(Some(Engine::Codex), "Kingsley Gmail")
-            .is_err());
+        assert!(d.login_named(Some(Engine::Codex), "Alex Gmail").is_err());
     })
     .await;
 }
@@ -5056,8 +5199,8 @@ async fn switching_a_session_to_another_login_resumes_its_own_conversation_there
             account_options(dir.path(), Arc::new(MemoryKeys::default())),
         )
         .await;
-        paste(&d, "Kingsley Apple", GOOD, true).await;
-        let gmail = paste(&d, "Kingsley Gmail", OTHER, false).await;
+        paste(&d, "Alex Apple", GOOD, true).await;
+        let gmail = paste(&d, "Alex Gmail", OTHER, false).await;
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         let cli = d
@@ -5077,7 +5220,7 @@ async fn switching_a_session_to_another_login_resumes_its_own_conversation_there
         assert_eq!(d.record(s.id).unwrap().cli_session_id, Some(cli));
         assert_eq!(
             d.view(s.id).unwrap().account.map(|a| a.name),
-            Some("Kingsley Gmail".into())
+            Some("Alex Gmail".into())
         );
         // It was probed before anything stopped.
         let probes = std::fs::read_to_string(dir.path().join("probes")).unwrap_or_default();
@@ -5095,19 +5238,19 @@ async fn a_switch_never_goes_to_a_login_the_provider_turns_away() {
             account_options(dir.path(), Arc::new(MemoryKeys::default())),
         )
         .await;
-        let apple = paste(&d, "Kingsley Apple", GOOD, true).await;
-        let star = paste(&d, "Kingsley Starmoire", REFUSED, false).await;
+        let apple = paste(&d, "Alex Apple", GOOD, true).await;
+        let spare = paste(&d, "Alex Spare", REFUSED, false).await;
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| r.state = SessionState::Idle);
-        let DeskError::Conflict(why) = d.switch_account(s.id, Some(star), None).await.unwrap_err()
+        let DeskError::Conflict(why) = d.switch_account(s.id, Some(spare), None).await.unwrap_err()
         else {
             panic!("moved onto a login that refuses");
         };
         assert!(why.contains("turned away"), "{why}");
         assert_eq!(d.view(s.id).unwrap().account.map(|a| a.id), Some(apple));
         assert!(
-            d.0.state.lock().refused.contains_key(&star),
+            d.0.state.lock().refused.contains_key(&spare),
             "marked turned away"
         );
     })
@@ -5124,22 +5267,22 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         )
         .await;
         assert!(d.auto_switch(), "on unless the person turns it off");
-        let apple = paste(&d, "Kingsley Apple", GOOD, true).await;
-        let star = paste(&d, "Kingsley Starmoire", REFUSED, false).await;
-        let gmail = paste(&d, "Kingsley Gmail", OTHER, false).await;
+        let apple = paste(&d, "Alex Apple", GOOD, true).await;
+        let spare = paste(&d, "Alex Spare", REFUSED, false).await;
+        let gmail = paste(&d, "Alex Gmail", OTHER, false).await;
         let (_, mut rx) = d.subscribe();
         let a = d.create(session(dir.path(), None), None).await.unwrap().id;
         let b = d.create(session(dir.path(), None), None).await.unwrap().id;
         started(dir.path(), a, 0).await;
         started(dir.path(), b, 0).await;
         d.change(b, |r, _| r.state = SessionState::Idle);
-        // Apple's plan stops a's turn: Starmoire comes next, but a probe
+        // Apple's plan stops a's turn: Spare comes next, but a probe
         // finds it turned away, so both move to Gmail.
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         let (env, args) = started(dir.path(), a, 1).await;
         assert_eq!(env["TOKEN_ON_FD"], OTHER);
         assert!(
-            args.contains("Desk moved this session from Kingsley Apple to Kingsley Gmail"),
+            args.contains("Desk moved this session from Alex Apple to Alex Gmail"),
             "{args}"
         );
         assert!(
@@ -5151,7 +5294,7 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         for s in [a, b] {
             assert_eq!(d.view(s).unwrap().account.map(|x| x.id), Some(gmail));
         }
-        assert!(d.0.state.lock().refused.contains_key(&star));
+        assert!(d.0.state.lock().refused.contains_key(&spare));
         // Desk's move, said once, naming both logins and the sessions.
         let mut said = Vec::new();
         until(|| {
@@ -5166,17 +5309,17 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         };
         assert_eq!(moved.kind, crate::crew::Kind::LoginMoved);
         assert!(
-            moved.text.starts_with("Kingsley Apple hit its "),
+            moved.text.starts_with("Alex Apple hit its "),
             "{}",
             moved.text
         );
         assert!(
             moved.text.ends_with(&format!(
-                "I moved auth-fix [{}] and auth-fix [{}] to Kingsley Gmail.",
+                "I moved auth-fix [{}] and auth-fix [{}] to Alex Gmail.",
                 &a.to_string()[..8],
                 &b.to_string()[..8]
             )) || moved.text.ends_with(&format!(
-                "I moved auth-fix [{}] and auth-fix [{}] to Kingsley Gmail.",
+                "I moved auth-fix [{}] and auth-fix [{}] to Alex Gmail.",
                 &b.to_string()[..8],
                 &a.to_string()[..8]
             )),
@@ -5202,7 +5345,7 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
         assert_ne!(r.actor.kind, crate::crew::PartyKind::You, "{r:?}");
         let _ = apple;
 
-        // Gmail turns a away too: with Apple full and Starmoire turned
+        // Gmail turns a away too: with Apple full and Spare turned
         // away, nothing has room, and that is said once.
         let transcript = dir.path().join("a.jsonl");
         std::fs::write(&transcript, "").unwrap();
@@ -5224,9 +5367,9 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
             panic!("{said:?}")
         };
         assert_eq!(full.kind, crate::crew::Kind::LoginsFull);
-        assert!(full.text.contains("Kingsley Apple"), "{}", full.text);
+        assert!(full.text.contains("Alex Apple"), "{}", full.text);
         assert!(
-            full.text.contains("Kingsley Gmail is turned away"),
+            full.text.contains("Alex Gmail is turned away"),
             "{}",
             full.text
         );
@@ -5245,12 +5388,14 @@ async fn a_login_at_its_limit_fails_over_past_one_turned_away_and_the_person_is_
             .unwrap();
         assert!(
             failed.iter().any(|e| e.kind == crate::crew::Kind::Failed
-                && e.text.starts_with("was turned away on Kingsley Gmail")),
+                && e.text.starts_with("was turned away on Alex Gmail")),
             "{failed:?}"
         );
         assert!(
-            failed.iter().any(|e| e.kind == crate::crew::Kind::Limit
-                && e.text.starts_with("hit Kingsley Apple's")),
+            failed
+                .iter()
+                .any(|e| e.kind == crate::crew::Kind::Limit
+                    && e.text.starts_with("hit Alex Apple's")),
             "{failed:?}"
         );
     })
@@ -5268,7 +5413,7 @@ async fn with_moves_turned_off_a_login_at_its_limit_moves_nothing() {
         .await;
         d.set_auto_switch(false).await.unwrap();
         let (apple, _, a, _) = two_on_work(&d, dir.path()).await;
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(d.view(a).unwrap().account.map(|x| x.id), Some(apple));
     })
@@ -5292,14 +5437,17 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
         });
         o.env.insert("IGNORE_HUP".into(), "1".into());
         let d = desk(pool, o).await;
-        paste(&d, "Kingsley Gmail", GOOD, true).await;
-        let star = paste(&d, "Kingsley Starmoire", OTHER, false).await;
+        paste(&d, "Alex Gmail", GOOD, true).await;
+        let spare = paste(&d, "Alex Spare", OTHER, false).await;
         let limit = "You’ve hit your weekly limit · resets 4pm (Europe/London)";
-        for (state, reply, named_there) in [
-            (SessionState::Stopped, Some(limit), false),
-            (SessionState::Stopped, Some(limit), true),
-            (SessionState::Interrupted, None, false),
-            (SessionState::Working, None, false),
+        // The last says whether Claude Code marked the reply as its error:
+        // the same words as an answer stopped nothing.
+        for (state, reply, named_there, marked) in [
+            (SessionState::Stopped, Some(limit), false, true),
+            (SessionState::Stopped, Some(limit), true, true),
+            (SessionState::Stopped, Some(limit), false, false),
+            (SessionState::Interrupted, None, false, false),
+            (SessionState::Working, None, false, false),
         ] {
             let s = d.create(session(dir.path(), None), None).await.unwrap();
             started(dir.path(), s.id, 0).await;
@@ -5309,11 +5457,18 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
                 .unwrap()
                 .cli_session_id
                 .expect("its conversation");
+            let transcript = dir.path().join(format!("{}.jsonl", s.id));
+            let line = match marked {
+                true => error_line(true),
+                false => answer_line(reply.unwrap_or("On it.")),
+            };
+            std::fs::write(&transcript, line).unwrap();
             d.change(s.id, |r, _| {
                 r.state = state;
                 r.last_reply = reply.map(Into::into);
+                r.transcript = Some(transcript.display().to_string());
                 if named_there {
-                    r.account = Some(star);
+                    r.account = Some(spare);
                 }
             });
             drop(d.0.state.lock().live.remove(&s.id));
@@ -5321,7 +5476,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
 
             d.switch_account(
                 s.id,
-                Some(star),
+                Some(spare),
                 Some(crate::crew::By::desk("the boss moved it")),
             )
             .await
@@ -5332,7 +5487,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
             assert_eq!(
                 d.record(s.id).unwrap().last_prompt.as_deref()
                     == Some(crate::engine_accounts::CONTINUE),
-                reply.is_some(),
+                marked,
                 "{state:?}"
             );
             // SAFETY: kill with no signal only asks.
@@ -5343,7 +5498,7 @@ async fn a_switch_ends_the_process_the_holder_kept_and_goes_on_there() {
             );
             assert!(!d.held_untaken(s.id).await);
             let v = d.view(s.id).unwrap();
-            assert_eq!((v.account.map(|a| a.id), v.live), (Some(star), true));
+            assert_eq!((v.account.map(|a| a.id), v.live), (Some(spare), true));
         }
         holder_cancel.cancel();
     })
@@ -5361,15 +5516,15 @@ async fn a_switch_that_cant_start_it_again_keeps_it_on_its_own_login() {
             account_options(dir.path(), Arc::new(MemoryKeys::default())),
         )
         .await;
-        let gmail = paste(&d, "Kingsley Gmail", GOOD, true).await;
-        let star = paste(&d, "Kingsley Starmoire", OTHER, false).await;
+        let gmail = paste(&d, "Alex Gmail", GOOD, true).await;
+        let spare = paste(&d, "Alex Spare", OTHER, false).await;
         let s = d.create(session(dir.path(), None), None).await.unwrap();
         started(dir.path(), s.id, 0).await;
         d.change(s.id, |r, _| {
             r.state = SessionState::Idle;
             r.cli_session_id = None;
         });
-        assert!(d.switch_account(s.id, Some(star), None).await.is_err());
+        assert!(d.switch_account(s.id, Some(spare), None).await.is_err());
         let v = d.view(s.id).unwrap();
         assert_eq!(
             (v.account.map(|a| a.id), v.switching_to),
@@ -5557,7 +5712,7 @@ async fn a_read_that_fails_is_said_plainly_and_waits_longer_each_time() {
 }
 
 #[tokio::test]
-async fn desk_reads_a_login_once_signed_in_and_leaves_it_alone_while_it_has_room() {
+async fn desk_reads_a_login_once_signed_in_and_not_again_until_its_cadence() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut o = key_options(dir.path(), Arc::new(MemoryKeys::default()));
@@ -5577,7 +5732,7 @@ async fn desk_reads_a_login_once_signed_in_and_leaves_it_alone_while_it_has_room
         assert_eq!(
             probes.lines().filter(|t| *t == USAGE).count(),
             1,
-            "read once, then left alone: {probes}"
+            "read once, then not again until its cadence: {probes}"
         );
     })
     .await;
@@ -5597,7 +5752,7 @@ async fn a_read_with_room_asks_to_switch_back(stopped_for: chrono::Duration) {
         .await;
         d.set_auto_switch(false).await.unwrap();
         let (work, personal, a, b) = two_on(&d, dir.path(), USAGE).await;
-        stops_on_its_limit(&d, a);
+        stops_on_its_limit(&d, a).await;
         {
             let mut st = d.0.state.lock();
             let s = st.standing.get_mut(&Some(work)).unwrap();

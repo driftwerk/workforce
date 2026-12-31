@@ -3636,6 +3636,19 @@ fn spawn_vector_backend_health_logger(
     });
 }
 
+/// Raises this process's open files limit, before anything of its own opens
+/// files: a Mac app starts with room for 256.
+#[cfg(unix)]
+fn raise_open_files(whose: &str) {
+    match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
+        Ok(limit) => tracing::info!(from = limit.from, to = limit.to, "{whose} open files limit"),
+        Err(error) => tracing::warn!(
+            %error,
+            "{whose} open files limit could not be raised; it may run out of open files"
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     // First, while this is the only thread: the secrets a supervisor hands
     // over on a descriptor are read, the descriptor closed and its variable
@@ -3891,6 +3904,9 @@ rules:
         Commands::Serve { config } => {
             use tokio::sync::broadcast;
             use workforce_common::settings::WorkforceConfig;
+
+            #[cfg(unix)]
+            raise_open_files("the hub's");
 
             let config_path = config.clone();
             let mut wf_config = if config.exists() {
@@ -4501,6 +4517,10 @@ rules:
                     workforce_hub::background::supervise_scheduler(registry, cancel).await;
                 });
             }
+            workforce_hub::media_follow::start(
+                Arc::downgrade(&registry),
+                background_cancel.clone(),
+            );
 
             // Inject agent registry into all workflow runtimes for per-step agent routing.
             // MCP tools are only served when the `[mcp]` section has `enabled = true`;
@@ -5688,11 +5708,10 @@ rules:
                     // missing (the harbor failure mode), instead of the
                     // opaque os-error-2 every spawn would produce.
                     cc_service.spawn_cli_health_probe().await;
-                    // Hourly refresh of every project's base clones so the
-                    // first /cc of the day doesn't pay the wallclock cost
-                    // of fetching weeks of drift. Belt-and-braces with the
-                    // on-/cc auto-refresh from PR1.
-                    cc_service.spawn_periodic_project_refresh(std::time::Duration::from_secs(3600));
+                    cc_service.spawn_periodic_project_refresh(
+                        std::time::Duration::from_secs(3600),
+                        Arc::clone(&default_service.leader_gate),
+                    );
                     // Sweep idle per-session turn locks every 5 minutes so the
                     // `turn_locks` map doesn't grow unbounded with distinct
                     // session keys over the process lifetime.
@@ -6597,6 +6616,8 @@ rules:
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                 )
                 .try_init();
+            #[cfg(unix)]
+            raise_open_files("the PTY holder's");
             // On a pipe from Desk Helper (`--secrets-fd`), else the env.
             let token = workforce_common::inherited_secrets::var(workforce_desk::holder::TOKEN_ENV)
                 .ok_or_else(|| eyre::eyre!("{} is not set", workforce_desk::holder::TOKEN_ENV))?;

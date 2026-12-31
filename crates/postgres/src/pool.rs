@@ -1,8 +1,11 @@
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
+use deadpool::managed::{QueueMode, TimeoutType, Timeouts};
+use deadpool::Runtime;
 use deadpool_postgres::{
-    ClientWrapper, Hook, HookError, Manager, ManagerConfig, Pool, RecyclingMethod, WeakPool,
+    ClientWrapper, Hook, HookError, Manager, ManagerConfig, Pool, PoolError, RecyclingMethod,
+    WeakPool,
 };
 use tokio_postgres::NoTls;
 
@@ -86,6 +89,10 @@ fn require_tls() -> tokio_postgres_rustls::MakeRustlsConnect {
 #[derive(Clone)]
 pub struct PostgresPool {
     inner: Pool,
+    /// The schema its connections are pinned to, as its log names it.
+    schema: Arc<str>,
+    /// Its spell of giving borrowers no connection in time, if one is on.
+    spell: Arc<Spell>,
 }
 
 impl PostgresPool {
@@ -118,20 +125,33 @@ impl PostgresPool {
             SslMode::Disable => Manager::from_config(pg_config, NoTls, mgr_config),
             SslMode::Require => Manager::from_config(pg_config, require_tls(), mgr_config),
         };
-        let mut builder = Pool::builder(manager).max_size(config.pool_size);
+        let mut builder = Pool::builder(manager)
+            .max_size(config.pool_size)
+            // The connection last given back is the next one borrowed, so
+            // those a pool no longer needs go unused and [`close_idle`]
+            // closes them. In turn, light steady use kept every one of them
+            // fresh.
+            .queue_mode(QueueMode::Lifo)
+            .runtime(Runtime::Tokio1)
+            .wait_timeout(Some(config.waits.borrow))
+            .create_timeout(Some(config.waits.connect));
         if !session_init.is_empty() {
             // Concatenate all init statements into a single
             // `simple_query` call so the hook only does one round-trip
             // per new connection. `simple_query` accepts multiple `;`
             // separated statements.
+            // Bounded on its own: the pool's create timeout ends once the
+            // connection is signed in, before this runs, and the hook isn't
+            // told when that began.
             let combined = session_init.join("; ");
+            let within = config.waits.connect;
             builder = builder.post_create(Hook::async_fn(move |client: &mut ClientWrapper, _| {
                 let combined = combined.clone();
                 Box::pin(async move {
-                    client
-                        .simple_query(&combined)
+                    tokio::time::timeout(within, client.simple_query(&combined))
                         .await
-                        .map_err(|e| HookError::message(format!("session init failed: {e}")))?;
+                        .map_err(|_| HookError::message(UNSET_UP))?
+                        .map_err(HookError::Backend)?;
                     Ok(())
                 })
             }));
@@ -139,16 +159,92 @@ impl PostgresPool {
         let inner = builder
             .build()
             .map_err(|e| PostgresError::Pool(e.to_string()))?;
-        register(schema_of(session_init), &inner);
+        let schema = schema_of(session_init);
+        register(schema.clone(), &inner);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(close_idle(inner.weak(), IDLE_SWEEP, IDLE_TIMEOUT));
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            schema: schema.into(),
+            spell: Arc::default(),
+        })
     }
 
-    /// Borrow a connection from the pool.
+    /// Borrow a connection from the pool, within its [`PoolWaits`]: given up
+    /// once none is given back or opened in time.
+    ///
+    /// [`PoolWaits`]: crate::PoolWaits
     pub async fn get(&self) -> Result<deadpool_postgres::Object, PostgresError> {
-        Ok(self.inner.get().await?)
+        Ok(self.borrow(&self.inner.timeouts()).await?)
+    }
+
+    /// Borrow a connection as [`Self::get`] does, trying again while the pool
+    /// gives none in time, until `within` is spent, or the pool's own borrow
+    /// wait when that is longer: for a write that must land, which a pool
+    /// busy for a while only delays. Each try waits for a connection to be
+    /// given back, and to be opened, no longer than what is left as it
+    /// begins; one given back late and then opened, or a new one's session
+    /// setup, may run past the deadline by up to the connect wait.
+    pub async fn get_within(
+        &self,
+        within: Duration,
+    ) -> Result<deadpool_postgres::Object, PostgresError> {
+        let waits = self.inner.timeouts();
+        let until = Instant::now() + waits.wait.map_or(within, |borrow| within.max(borrow));
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let held = |wait: Option<Duration>| wait.map(|wait| wait.min(left));
+            let timeouts = Timeouts {
+                wait: held(waits.wait),
+                create: held(waits.create),
+                ..waits
+            };
+            match self.borrow(&timeouts).await {
+                Err(error) if starved_by(&error).is_some() && Instant::now() < until => {}
+                borrowed => return Ok(borrowed?),
+            }
+        }
+    }
+
+    /// One try at a connection within `timeouts`, a borrower given none in
+    /// time told.
+    async fn borrow(&self, timeouts: &Timeouts) -> Result<deadpool_postgres::Object, PoolError> {
+        let borrowed = self.inner.timeout_get(timeouts).await;
+        match &borrowed {
+            Ok(_) => self.fed(),
+            Err(error) => {
+                if let Some(why) = starved_by(error) {
+                    self.starving(why);
+                }
+            }
+        }
+        borrowed
+    }
+
+    /// Says, as a spell of them begins, that a borrower got no connection in
+    /// time and `why`, with what the pool held then.
+    fn starving(&self, why: &'static str) {
+        if !self.spell.starved(Instant::now()) {
+            return;
+        }
+        let status = self.inner.status();
+        tracing::warn!(
+            schema = %self.schema,
+            why,
+            max = status.max_size,
+            open = status.size,
+            free = status.available,
+            waiting = status.waiting,
+            "a Postgres pool gave a borrower no connection in time: those after it may fail too until it recovers"
+        );
+    }
+
+    /// Says once a pool's spell of giving no connection in time is over.
+    fn fed(&self) {
+        if self.spell.fed(Instant::now()) {
+            tracing::info!(schema = %self.schema, "a Postgres pool gives connections in time again");
+        }
     }
 
     /// Closes a connection whose server didn't answer in time, and the idle
@@ -167,6 +263,58 @@ impl PostgresPool {
         let conn = self.get().await?;
         conn.simple_query("SELECT 1").await?;
         Ok(())
+    }
+}
+
+/// What a new connection's session setup that didn't answer in time is told
+/// as.
+pub(crate) const UNSET_UP: &str = "session init didn't answer in time";
+
+/// How long a pool must give every borrower a connection in time before its
+/// spell of giving none is over.
+const SPELL_ENDS: Duration = Duration::from_secs(60);
+
+/// What kept a borrower from a connection, when time did: waiting for one
+/// to be given back, or opening or setting up one. A pool checks what is
+/// given back without a wait of its own, so that never times out.
+pub(crate) fn starved_by(error: &PoolError) -> Option<&'static str> {
+    match error {
+        PoolError::Timeout(TimeoutType::Wait) => {
+            Some("none of its connections was given back in time")
+        }
+        PoolError::Timeout(TimeoutType::Create) => {
+            Some("a new connection wasn't opened and signed in in time")
+        }
+        PoolError::PostCreateHook(HookError::Message(said)) if *said == UNSET_UP => {
+            Some("a new connection's session wasn't set up in time")
+        }
+        _ => None,
+    }
+}
+
+/// A pool's spell of giving borrowers no connection in time: begun by the
+/// first borrower given none, over once none has been for [`SPELL_ENDS`].
+#[derive(Default)]
+struct Spell(Mutex<Option<Instant>>);
+
+impl Spell {
+    /// Notes a borrower given none at `now`: whether a spell begins.
+    fn starved(&self, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(now)
+            .is_none()
+    }
+
+    /// Notes a borrower given one at `now`: whether a spell is over.
+    fn fed(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let over = last.is_some_and(|at| now.saturating_duration_since(at) >= SPELL_ENDS);
+        if over {
+            *last = None;
+        }
+        over
     }
 }
 
@@ -477,6 +625,244 @@ mod budget_pg_tests {
                 .await
                 .expect("the sweep ends once its pool is dropped")
                 .unwrap();
+        })
+        .await;
+    }
+
+    /// One query at a time, however steady, keeps one connection: the rest
+    /// of what a busy moment opened goes unused and is closed.
+    #[tokio::test]
+    async fn steady_use_of_one_connection_does_not_keep_the_others_open() {
+        let config = std::sync::Arc::new(Mutex::new(None::<PostgresConfig>));
+        let kept = std::sync::Arc::clone(&config);
+        let build = move |cfg: &PostgresConfig| {
+            *kept.lock().unwrap() = Some(cfg.clone());
+            PostgresPool::from_config(cfg)
+        };
+        with_test_pool(build, |_pool| async move {
+            let cfg = config.lock().unwrap().clone().unwrap();
+            let pool = PostgresPool::from_config(&PostgresConfig {
+                pool_size: 4,
+                ..cfg
+            })
+            .unwrap();
+            let mut busy = Vec::new();
+            for _ in 0..4 {
+                busy.push(pool.get().await.unwrap());
+            }
+            drop(busy);
+            assert_eq!(pool.inner.status().size, 4);
+            let closing = tokio::spawn(close_idle(
+                pool.inner.weak(),
+                Duration::from_millis(50),
+                Duration::from_millis(500),
+            ));
+            for _ in 0..100 {
+                pool.ping().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // A slow machine may have let even the last one be closed.
+            pool.ping().await.unwrap();
+            assert_eq!(pool.inner.status().size, 1);
+            closing.abort();
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::{PoolWaits, PostgresConfig};
+
+    /// Settings for a server at `port` on this machine, given up on within
+    /// `connect`.
+    fn at(port: u16, connect: Duration) -> PostgresConfig {
+        PostgresConfig {
+            enabled: true,
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            database: Some("silent".into()),
+            user: Some("silent".into()),
+            waits: PoolWaits {
+                connect,
+                ..PoolWaits::default()
+            },
+            ..PostgresConfig::default()
+        }
+    }
+
+    /// A server that takes the connection and never says a word, as one
+    /// that is stuck does: the borrower is told so in time, not left
+    /// waiting for ever.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up_within_the_connect_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taking = tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                taken.push(socket);
+            }
+        });
+        let pool = PostgresPool::from_config(&at(port, Duration::from_millis(200))).unwrap();
+        let borrowed = tokio::time::timeout(Duration::from_secs(5), pool.get())
+            .await
+            .expect("given up within the connect wait");
+        let error = borrowed.expect_err("no connection from a silent server");
+        assert!(
+            error.to_string().contains("Timeout"),
+            "told it timed out: {error}"
+        );
+        taking.abort();
+    }
+}
+
+#[cfg(test)]
+mod spell_tests {
+    use super::*;
+
+    #[test]
+    fn a_spell_begins_once_and_is_over_only_after_a_quiet_minute() {
+        let spell = Spell::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!(!spell.fed(t0), "no spell to end");
+        assert!(spell.starved(t0), "the first begins one");
+        assert!(!spell.starved(at(1)), "the next is the same spell");
+        assert!(!spell.fed(at(30)), "too soon after the last");
+        assert!(!spell.fed(at(60)), "still a minute from the last");
+        assert!(spell.fed(at(61)), "a quiet minute ends it");
+        assert!(!spell.fed(at(62)), "ended once");
+        assert!(spell.starved(at(63)), "a new one begins");
+    }
+
+    #[test]
+    fn only_running_out_of_time_starves_a_borrower() {
+        let starved = |error: PoolError| starved_by(&error).is_some();
+        assert!(starved(PoolError::Timeout(TimeoutType::Wait)));
+        assert!(starved(PoolError::Timeout(TimeoutType::Create)));
+        assert!(starved(PoolError::PostCreateHook(HookError::message(
+            UNSET_UP
+        ))));
+        assert!(!starved(PoolError::PostCreateHook(HookError::message(
+            "session init failed: denied"
+        ))));
+        assert!(!starved(PoolError::Closed));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod wait_pg_tests {
+    use super::*;
+    use crate::test_support::with_test_database;
+    use crate::{PoolWaits, PostgresConfig};
+
+    const SHORT: Duration = Duration::from_millis(200);
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// One connection, held: the next borrower is told there was none in
+    /// time, and once it is given back, the one after has it.
+    #[tokio::test]
+    async fn a_borrower_is_given_up_once_none_is_given_back_in_time() {
+        with_test_database(|config| async move {
+            let pool = PostgresPool::from_config(&PostgresConfig {
+                pool_size: 1,
+                waits: PoolWaits {
+                    borrow: SHORT,
+                    ..PoolWaits::default()
+                },
+                ..config
+            })
+            .unwrap();
+            let held = pool.get().await.unwrap();
+            let waited = tokio::time::timeout(BOUND, pool.get())
+                .await
+                .expect("given up within the borrow wait");
+            assert!(waited.is_err(), "no connection while the one is held");
+            assert!(waited
+                .err()
+                .and_then(|e| match e {
+                    PostgresError::Starved(said) => Some(said),
+                    _ => None,
+                })
+                .is_some_and(|said| said.contains("waiting for a slot")));
+            assert!(pool.spell.0.lock().unwrap().is_some());
+            drop(held);
+            tokio::time::timeout(BOUND, pool.ping())
+                .await
+                .expect("the connection given back is lent")
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// A write that must land waits out a pool busy longer than its borrow
+    /// wait, and is given up as its own wait is spent, not a try later.
+    #[tokio::test]
+    async fn a_borrower_that_must_land_waits_out_a_busy_pool() {
+        with_test_database(|config| async move {
+            let pool = PostgresPool::from_config(&PostgresConfig {
+                pool_size: 1,
+                waits: PoolWaits {
+                    borrow: Duration::from_secs(1),
+                    ..PoolWaits::default()
+                },
+                ..config
+            })
+            .unwrap();
+            let held = pool.get().await.unwrap();
+            let began = Instant::now();
+            let given_up =
+                tokio::time::timeout(BOUND, pool.get_within(Duration::from_millis(1200)))
+                    .await
+                    .expect("given up once its own wait is spent");
+            assert!(given_up.is_err(), "no connection while the one is held");
+            let waited = began.elapsed();
+            assert!(
+                waited > Duration::from_secs(1) && waited < Duration::from_millis(1800),
+                "given up as its wait was spent: {waited:?}"
+            );
+
+            let waiting = tokio::spawn({
+                let pool = pool.clone();
+                async move { pool.get_within(BOUND).await.map(drop) }
+            });
+            tokio::time::sleep(SHORT * 3).await;
+            drop(held);
+            tokio::time::timeout(BOUND, waiting)
+                .await
+                .expect("lent the connection once it is given back")
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+    }
+
+    /// A new connection's setup that never ends is given up within the
+    /// connect wait: the pool's own create timeout ends before it runs.
+    #[tokio::test]
+    async fn a_session_init_that_never_answers_is_given_up_within_the_connect_wait() {
+        with_test_database(|config| async move {
+            let pool = PostgresPool::from_config_with_session_init(
+                &PostgresConfig {
+                    waits: PoolWaits {
+                        connect: SHORT,
+                        ..PoolWaits::default()
+                    },
+                    ..config
+                },
+                &["SELECT pg_sleep(10)"],
+            )
+            .unwrap();
+            let borrowed = tokio::time::timeout(BOUND, pool.get())
+                .await
+                .expect("given up within the connect wait");
+            let error = borrowed.expect_err("no connection whose setup never ends");
+            assert!(
+                error.to_string().contains("didn't answer"),
+                "told its setup didn't answer: {error}"
+            );
         })
         .await;
     }

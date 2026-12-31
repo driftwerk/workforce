@@ -659,7 +659,6 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
         let s = sessions[0].id;
         looks_inside_when_told(&llm, s).await;
         at_work_as(&d, &base, s, shape).await;
-        let told = "DES-1's session ";
         let plan_line = format!("{}. Look inside (crew.inside)", shape.stall());
         looked_until_woken(&d, &llm, &plan_line).await;
         let stalls = || {
@@ -680,16 +679,10 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
             (!s.is_empty()).then_some(s)
         })
         .await;
-        assert!(said[0].contains(told), "{said:?}");
+        assert!(said[0].contains(PLANS_LINE), "{said:?}");
         assert!(said[0].contains(shape.stall()), "{said:?}");
-        let woken = async || -> (Vec<String>, Vec<String>) {
-            woken_by(&llm, &plan_line)
-                .await
-                .into_iter()
-                .partition(|l| l.contains(told))
-        };
         eventually("its turn told and the watcher's line", async || {
-            let (plan, watcher) = woken().await;
+            let (plan, watcher) = plan_and_watcher(&llm, &plan_line).await;
             (!plan.is_empty() && !watcher.is_empty()).then_some(())
         })
         .await;
@@ -698,13 +691,25 @@ async fn a_ticket_stuck_on_its_build_is_said_once_and_its_turn_told_once(shape: 
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(stalls().len(), 1, "said once");
-        let (plan, watcher) = woken().await;
+        let (plan, watcher) = plan_and_watcher(&llm, &plan_line).await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         looked_inside_never_asked(&llm, &d, s).await;
         builds_stop(&base);
     })
     .await;
+}
+
+/// What the line its plan's turn is told begins with.
+const PLANS_LINE: &str = "DES-1's session ";
+
+/// The boss's turns woken by `line` ([`woken_by`]): its plan's turn's, then
+/// the watcher's own.
+async fn plan_and_watcher(llm: &wiremock::MockServer, line: &str) -> (Vec<String>, Vec<String>) {
+    woken_by(llm, line)
+        .await
+        .into_iter()
+        .partition(|l| l.contains(PLANS_LINE))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -740,18 +745,11 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             Shape::Silent.stall()
         );
         looked_until_woken(&d, &llm, &look).await;
-        let plans_line = "DES-1's session ";
-        let woken = async || -> (Vec<String>, Vec<String>) {
-            woken_by(&llm, &look)
-                .await
-                .into_iter()
-                .partition(|l| l.contains(plans_line))
-        };
         // The first wake may be its plan's turn alone: the watcher's own
         // line is waited for too before anything is counted.
         eventually("its turn told and the watcher's line", async || {
             d.sight_pass().await;
-            let (plan, watcher) = woken().await;
+            let (plan, watcher) = plan_and_watcher(&llm, &look).await;
             (!plan.is_empty() && !watcher.is_empty()).then_some(())
         })
         .await;
@@ -770,7 +768,7 @@ async fn a_ticket_whose_silent_ssh_build_moves_nothing_is_only_looked_at() {
             .map(|m| m.content)
             .collect();
         assert!(told.is_empty(), "never the person's: {told:?}");
-        let (plan, watcher) = woken().await;
+        let (plan, watcher) = plan_and_watcher(&llm, &look).await;
         assert_eq!(plan.len(), 1, "its turn told once: {plan:?}");
         assert_eq!(watcher.len(), 1, "the watcher's line once: {watcher:?}");
         let moved = woken_by(&llm, "free what it waits on").await;
@@ -833,16 +831,21 @@ async fn what_closing_a_session_leaves_is_read_for_the_person_as_its_boss_reads_
 /// per job at most 5 minutes and one judged. Its session works on another
 /// branch all night, the boss's checkpoint from those commits is refused as
 /// off the goal, CI stays at 22 minutes, and the boss arms no watch. The
-/// hub reads it alone and wakes the boss at the stall window, at twice and
-/// at four times it, once a spell with both parts; the person's roundup
-/// says one note at four times, and nothing else is said to them.
+/// hub reads it alone and wakes the boss at the stall window, at twice, at
+/// four and at eight times it, once a spell with both parts; the person's
+/// roundup says the goal once, however many spells it was noted in, and
+/// nothing else is said to them.
+///
+/// The night is a hundred seconds, and the window is what moves. The clock
+/// still runs: all four spells have to be seen within about eighty seconds
+/// of the goal being aged, before the next one comes due.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_night_of_22_november() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
-        let (overseer, crew, d, llm) = boss_on(&base, pool, &checking(10), &gh).await;
+        let (overseer, crew, d, llm) = boss_on(&base, pool.clone(), &checking(1440), &gh).await;
         let (id, s) = goal_running(&d, &base, fast_ci(true)).await;
         turn_ends(&d, &base, &s, "Pushed the cache work to spike-cache.").await;
 
@@ -879,25 +882,39 @@ async fn the_night_of_22_november() {
             "{refused}"
         );
 
-        // Woken once at the window, at twice it and at four times it, each
-        // time with both parts; the roundup is given one note at four times.
+        // It has stood still since a hundred seconds ago.
+        let client = pool.get().await.unwrap();
+        for sql in [
+            "UPDATE plan_readings SET at = at - interval '100 seconds' WHERE plan = $1",
+            "UPDATE plans SET agreed_at = agreed_at - interval '100 seconds' WHERE id = $1",
+        ] {
+            assert!(client.execute(sql, &[&id]).await.unwrap() > 0);
+        }
+        drop(client);
+
+        // Woken once at the window, at twice, at four and at eight times
+        // it, each time with both parts.
         let turns = async || asked_with(&llm, &[STALLED]).await;
-        eventually("the third spell's turn", async || {
-            (turns().await >= 3).then_some(())
-        })
-        .await;
-        let noted_by = chrono::Utc::now();
-        assert_eq!(turns().await, 3, "once a spell");
-        assert!(asked_with(&llm, &[STALLED, CI, "22 minutes", "only the services"]).await >= 2);
-        let notes = crew.goal_notes("desk", noted_by);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("No progress on “Mantis CI"), "{notes:?}");
-        // Nothing more within the spell: the next is at eight times.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(turns().await, 3, "nothing more within the spell");
+        let notes = || crew.goal_notes("desk", chrono::Utc::now());
+        for (spell, window) in [(1, 900), (2, 450), (3, 225), (4, 112)] {
+            write_config(&overseer, &checking(window));
+            eventually("the spell's turn", async || {
+                (turns().await >= spell).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(turns().await, spell, "nothing more within the spell");
+            match spell {
+                1 | 2 => assert_eq!(notes(), Vec::<String>::new()),
+                3 => assert_eq!(notes().len(), 1, "{:?}", notes()),
+                _ => assert!(!notes().is_empty()),
+            }
+        }
+        let both = [STALLED, CI, "22 minutes", "only the services"];
+        assert_eq!(asked_with(&llm, &both).await, 4);
 
         // No checkpoint moved the judged part, and the person was told
-        // nothing until their roundup, which says the note once.
+        // nothing until their roundup, which says the goal once.
         let p = d.plan(id).await.unwrap();
         assert!(p.facts.iter().all(|f| !f.checked));
         let said = |words: &str| super::decides_at_once::said(&overseer, &[words]);
@@ -908,12 +925,21 @@ async fn the_night_of_22_november() {
             crew.roundup_now("desk").await,
             Some(workforce_desk::crew::RoundupNow::Asked)
         );
-        eventually("the roundup says it", async || {
-            (said("No progress on “Mantis CI") > 0).then_some(())
+        let roundup = eventually("the roundup says it", async || {
+            let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).ok()??;
+            dm.messages
+                .into_iter()
+                .map(|m| m.content)
+                .find(|c| c.contains("No progress on “Mantis CI"))
         })
         .await;
-        eventually("the note let go", async || {
-            crew.goal_notes("desk", noted_by).is_empty().then_some(())
+        assert_eq!(
+            roundup.matches("No progress on “Mantis CI").count(),
+            1,
+            "{roundup}"
+        );
+        eventually("the notes let go", async || {
+            notes().is_empty().then_some(())
         })
         .await;
     })

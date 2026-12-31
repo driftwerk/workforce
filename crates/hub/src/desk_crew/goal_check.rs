@@ -21,7 +21,8 @@
 //!   and what Desk already sees inside the plan's sessions. A boss with
 //!   several goals stalling at once is woken in one turn. A part read
 //!   failing [`FAILING_WAKE`] times in a row says why, once a run of
-//!   failures. From the third spell the person's next roundup says it too.
+//!   failures. From the third spell the person's next roundup says it too,
+//!   once, as it stood at the last spell noted.
 //! - **A message that hasn't gone in.** The boss's message to one of its
 //!   sessions still waiting after `stall_minutes` wakes it once: the session
 //!   may not have its instructions.
@@ -146,6 +147,20 @@ struct GoalNote {
     plan: Uuid,
     at: DateTime<Utc>,
     text: String,
+}
+
+/// What `notes`, oldest first, say by `cutoff`: each goal once, as its
+/// newest note then says it.
+fn said_once(notes: &[GoalNote], cutoff: DateTime<Utc>) -> Vec<String> {
+    let mut goals = HashSet::new();
+    let mut said: Vec<String> = notes
+        .iter()
+        .rev()
+        .filter(|n| n.at <= cutoff && goals.insert(n.plan))
+        .map(|n| n.text.clone())
+        .collect();
+    said.reverse();
+    said
 }
 
 /// One goal looked at: whose, its words, its sessions, and what its boss
@@ -870,18 +885,13 @@ impl CrewHub {
     }
 
     /// The notes on `boss`'s stalled goals its next roundup says, noted by
-    /// `cutoff`.
+    /// `cutoff`: one a goal.
     pub(crate) fn goal_notes(&self, boss: &str, cutoff: DateTime<Utc>) -> Vec<String> {
         self.goal_checks
             .lock()
             .notes
             .get(boss)
-            .map(|n| {
-                n.iter()
-                    .filter(|note| note.at <= cutoff)
-                    .map(|note| note.text.clone())
-                    .collect()
-            })
+            .map(|n| said_once(n, cutoff))
             .unwrap_or_default()
     }
 
@@ -1057,6 +1067,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_roundup_says_each_stalled_goal_once_as_last_noted_by_then() {
+        let (ci, docs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let note = |plan, minute, text: &str| GoalNote {
+            plan,
+            at: at(minute),
+            text: text.into(),
+        };
+        let notes = [
+            note(ci, 120, "CI for 2 h"),
+            note(docs, 130, "Docs for 2 h"),
+            note(ci, 240, "CI for 4 h"),
+        ];
+        assert_eq!(said_once(&notes, at(300)), ["Docs for 2 h", "CI for 4 h"]);
+        // One noted after the roundup began waits for the next.
+        assert_eq!(said_once(&notes, at(200)), ["CI for 2 h", "Docs for 2 h"]);
+        assert_eq!(said_once(&notes, at(60)), Vec::<String>::new());
     }
 
     #[test]

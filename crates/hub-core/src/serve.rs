@@ -71,14 +71,19 @@ pub enum IsolatedRoute {
 /// Metadata a turn computes for itself and nothing else writes: the observed
 /// prompt size and the calibration ratio derived from it (which drive the
 /// context estimate compaction keys on), the round-cap record, the CLI
-/// transcript its turns continue, and its guard while it is unfinished.
-const TURN_OWNED_METADATA: [&str; 6] = [
+/// transcript its turns continue, its guard while it is unfinished, and the
+/// marks on the rows its rounds were given the person's words and its
+/// situation board in.
+const TURN_OWNED_METADATA: [&str; 9] = [
     "observed_input_tokens",
     workforce_common::session::TURN_CONTENT_SCOPE,
     "estimate_calibration",
     "round_cap_continuation",
     crate::hub_core::subscriptions::CliKind::ClaudeCode.slot_key(),
     crate::hub_core::subscriptions::CliKind::Codex.slot_key(),
+    workforce_common::session::PERSON_WORDS_KEY,
+    workforce_common::session::WORDS_AT_KEY,
+    workforce_common::session::BOARDS_KEY,
 ];
 
 /// Saves the turn's `session`, its own metadata keys as it has them in the
@@ -91,8 +96,50 @@ pub fn save_turn(
     archive: impl std::ops::RangeBounds<usize>,
 ) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
     saved_with(session, archive, |session| {
-        sessions.save_refreshing_owning(session, &TURN_OWNED_METADATA)
+        sessions.save_turn_end(session, &TURN_OWNED_METADATA)
     })
+}
+
+/// Archives `answered`, in order, once its turn is saved: given up once the
+/// pool gives no connection in time, so a busy store holds the turn's end
+/// for one wait rather than one for each message. Whether the store was
+/// there throughout, for what the turn would write after.
+pub fn archive_answered(
+    sessions: &dyn workforce_common::session::SessionStore,
+    session_id: &str,
+    answered: &[workforce_common::session::SessionMessage],
+) -> bool {
+    let appended =
+        appended_until_failing(answered, |msg| sessions.append_to_archive(session_id, msg));
+    appended
+        .map_err(|(left, e)| {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                unarchived = left,
+                "Archiving the turn's messages was given up while the store fails"
+            );
+        })
+        .is_ok()
+}
+
+/// Appends each of `messages` with `append`, saying any that fails, until
+/// one finds the pool giving no connection in time: how many were left
+/// then, that one included, and why.
+fn appended_until_failing<M>(
+    messages: &[M],
+    mut append: impl FnMut(&M) -> eyre::Result<()>,
+) -> Result<(), (usize, eyre::Report)> {
+    messages
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, msg)| match append(msg) {
+            Err(e) if workforce_postgres::starved(&e) => Err((messages.len() - at, e)),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to append to session archive");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        })
 }
 
 /// [`save_turn`] of what isn't a turn's end: no metadata of its own.
@@ -103,6 +150,18 @@ pub fn save_refreshing_archiving(
 ) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
     saved_with(session, archive, |session| {
         sessions.save_refreshing(session)
+    })
+}
+
+/// [`save_refreshing_archiving`] of what a turn that kept nothing leaves,
+/// which no one gives again: a busy pool is waited out as at a turn's end.
+pub fn save_left_archiving(
+    sessions: &Arc<dyn workforce_common::session::SessionStore>,
+    session: &mut workforce_common::session::Session,
+    archive: impl std::ops::RangeBounds<usize>,
+) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
+    saved_with(session, archive, |session| {
+        sessions.save_turn_end(session, &[])
     })
 }
 
@@ -2571,6 +2630,22 @@ impl AgentService {
             .await
     }
 
+    /// [`Self::begin_live_turn`] for a message a person sent as a chat, which
+    /// waits for a turn that is just ending to let the session go.
+    pub async fn begin_chat_turn(
+        &self,
+        session_id: &str,
+        self_serve: workforce_agent::tools::approval::SelfServe,
+        desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    ) -> Result<
+        (crate::hub_core::live_turns::LiveTurn, TurnInbox),
+        crate::hub_core::live_turns::TurnBusy,
+    > {
+        self.live_turns
+            .begin_next(session_id, self_serve, desk, self.nats())
+            .await
+    }
+
     /// [`Self::begin_live_turn`] on the message that has the id `opening`:
     /// one sent again under it while the turn runs is the message it is on.
     pub async fn begin_live_turn_on(
@@ -3267,9 +3342,22 @@ pub fn reply_only(response: String) -> RunResult {
         model_switches: Vec::new(),
         budget_capped: false,
         hit_round_cap: false,
+        refused: false,
+        footer: String::new(),
         injected_user_messages: Vec::new(),
         gate_notice: None,
         guard: None,
+    }
+}
+
+/// A turn's result that is only the hub's notice `notice`, as when the turn
+/// wasn't admitted or no route could serve it: its whole response, and none
+/// of it the agent's words ([`RunResult::agent_response`]).
+pub fn notice_only(notice: String) -> RunResult {
+    RunResult {
+        gate_notice: Some(notice.clone()),
+        refused: true,
+        ..reply_only(notice)
     }
 }
 
@@ -3835,6 +3923,8 @@ pub mod tests {
             model_switches: Vec::new(),
             budget_capped,
             hit_round_cap: budget_capped,
+            refused: false,
+            footer: String::new(),
             injected_user_messages: Vec::new(),
             gate_notice: None,
             guard: None,
@@ -5199,5 +5289,27 @@ pub mod tests {
         assert_eq!(prompt_visibility(&internal, Some("D999")), Private);
         assert_eq!(prompt_visibility(&dm, Some("D999")), Private);
         assert_eq!(prompt_visibility(&dm, None), Private);
+    }
+
+    /// DW-1302: a turn's archiving gives up once the pool gives no
+    /// connection in time, and goes on past any other failure.
+    #[test]
+    fn a_turn_s_archiving_stops_at_a_store_that_is_away() {
+        use workforce_postgres::PostgresError;
+        let mut tried = Vec::new();
+        let appended = appended_until_failing(&[1, 2, 3, 4, 5], |n| {
+            tried.push(*n);
+            match n {
+                1 => Err(PostgresError::Connection("reset".into()).into()),
+                2 => Err(PostgresError::Query("too long".into()).into()),
+                3 => Err(PostgresError::Starved("no slot".into()).into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(tried, [1, 2, 3]);
+        assert!(matches!(appended, Err((3, _))));
+
+        let all = appended_until_failing(&[1, 2], |_| Ok(()));
+        assert!(all.is_ok());
     }
 }

@@ -1862,6 +1862,17 @@ impl PrRef {
     }
 }
 
+/// A session's merge of a pull request, every check GitHub has at the head
+/// it is pinned to read and passed
+/// ([`crate::Desk::merge_checked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedMerge {
+    pub pr: PrRef,
+    /// Whether the session's own folder has a branch checked out at that
+    /// head.
+    pub checked_out: bool,
+}
+
 /// What a review session is started to review: a pull request, at its
 /// head as it starts, which its verdict names ([`REVIEW_VERDICT`]), and
 /// the session whose work it is, when its boss runs one.
@@ -1920,6 +1931,28 @@ this push to the default branch by them.";
 /// fully has it.
 pub const MERGE_INSTEAD: &str = "Wait for every check to pass at your pull request's head, \
 fixing any that fail, then merge it.";
+
+/// Why a boss's word doesn't let a request run that seems to merge a pull
+/// request, when Desk can't tell which.
+pub const MERGE_UNCLEAR: &str =
+    "Desk can't tell which pull request it merges, or at which head, so it can't read its checks.";
+
+/// What a session does instead of one refused as [`MERGE_UNCLEAR`].
+pub const MERGE_PLAINLY: &str = "Run the merge as a command of its own once its checks have \
+passed, with each value written out in it (no variable, substitution or pattern) and without \
+--auto or --admin: gh pr merge <number> -R <owner>/<repo>. Best add --match-head-commit <full \
+commit>, which a merge after a git push in the same command needs. A body goes in single quotes, \
+or in a file (--body-file <path>). If it merges nothing: put text that only mentions a merge in \
+a file, and write a GraphQL query out in the command itself.";
+
+/// What the boss does with one refused as [`MERGE_UNCLEAR`] while no call
+/// of its waits on the request.
+pub const MERGE_BACK: &str = "Deny the request with that as your reason, so its session runs it \
+again that way: it isn't one for the person.";
+
+/// What to do about a merge refused because Desk couldn't read its checks:
+/// for the boss who allowed it, and for its session.
+pub const MERGE_AGAIN: &str = "It isn't allowed until they can be read: try again in a minute.";
 
 /// Why a session's merge is refused (`why`), as a refused call says it,
 /// with [`MERGE_INSTEAD`].
@@ -1994,7 +2027,7 @@ pub fn merge_target(
 
 /// `owner/name` of `said` (`owner/name`, `github.com/owner/name`, or a
 /// GitHub address) on GitHub.
-fn repo_on_github(said: &str) -> Option<String> {
+pub(crate) fn repo_on_github(said: &str) -> Option<String> {
     crate::charge::repo_name(said)
         .filter(|r| r.host.as_deref().is_none_or(|h| h == "github.com"))
         .map(|r| r.path)

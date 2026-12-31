@@ -1,4 +1,4 @@
-//! The tools of a boss that runs as one conversation (DW-868 §5.1): nineteen,
+//! The tools of a boss that runs as one conversation (DW-868 §5.1): twenty,
 //! registered for the boss alone and bound to its scope. Each is written
 //! once over the crew; what it may do is weighed at each call by the level
 //! table ([`allowed`]), and every answer is said in its result, so nothing
@@ -21,7 +21,7 @@ use workforce_desk::crew::Turn;
 use super::store::{BossStore, Conversation};
 use super::work::WorkTool;
 use super::BossKey;
-use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, PLANNED};
+use crate::desk_crew::conversing::{all_in_its_words, in_its_words, route, schema, Call, REWORDED};
 use crate::desk_crew::CrewHub;
 
 /// The key a suggestion card keeps its boss's conversation under, so its
@@ -29,11 +29,17 @@ use crate::desk_crew::CrewHub;
 pub(crate) const CONVERSATION: &str = "conversation";
 
 /// The tool that starts a session.
-const START: &str = "crew.start";
+pub(crate) const START: &str = "crew.start";
 
-/// The nineteen tools' names.
-pub const NAMES: [&str; 19] = [
-    "crew.sessions",
+/// The conversing boss's read of its sessions.
+pub const SESSIONS: &str = "crew.sessions";
+
+/// The conversing boss's asks of the person, and what of them is open.
+pub const ASK_PERSON: &str = "crew.ask_person";
+
+/// The twenty tools' names.
+pub const NAMES: [&str; 20] = [
+    SESSIONS,
     "crew.read",
     START,
     "crew.send",
@@ -43,15 +49,16 @@ pub const NAMES: [&str; 19] = [
     "crew.ticket_edit",
     "crew.plan",
     "crew.watch",
+    "crew.assignments",
     super::work::NAME,
     super::channels::NAME,
     super::helpers::NAME,
-    "crew.ask_person",
+    ASK_PERSON,
     "crew.tell_person",
     "crew.react",
     "crew.github",
     "crew.machines",
-    "crew.preferences",
+    crate::desk_crew::preferences::PREFERENCES,
 ];
 
 /// The tools of the boss `agent` overseeing `scope` as one conversation
@@ -130,6 +137,7 @@ impl BossTool {
                 kind,
                 done,
                 asks,
+                about,
             } => {
                 let c = self.conversation().await?;
                 let told = crate::desk_crew::conversing::Telling {
@@ -139,6 +147,7 @@ impl BossTool {
                     done,
                     asks: &asks,
                     answer: None,
+                    about: about.as_deref(),
                 };
                 crew.tell_person(&b, &c, told).await
             }
@@ -222,27 +231,32 @@ impl Tool for BossTool {
     }
 
     fn input_schema(&self) -> Value {
-        schema(self.name, || {
+        let mut s = schema(self.name, || {
             self.crew
                 .upgrade()
                 .map(|c| c.engines_to_start())
                 .filter(|e| !e.is_empty())
                 .unwrap_or_else(workforce_desk::engine::startable)
-        })
+        });
+        // Its orders record no job, so there is none for one to take over:
+        // it isn't offered what would be ignored.
+        if let Some(fields) = s["properties"].as_object_mut() {
+            fields.remove("replaces");
+        }
+        s
     }
 
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let started = Instant::now();
         let ran = self.run(&input).await;
-        let ran = match PLANNED.contains(&self.name) {
-            true => ran
-                .map(|mut said| {
+        let ran = ran
+            .map(|mut said| {
+                if REWORDED.contains(&self.name) {
                     all_in_its_words(&mut said);
-                    said
-                })
-                .map_err(|e| in_its_words(&e).into_owned()),
-            false => ran,
-        };
+                }
+                said
+            })
+            .map_err(|e| in_its_words(&e).into_owned());
         let ms = started.elapsed().as_millis() as u64;
         Ok(match ran {
             Ok(v) => ToolResult::success(v, ms),
@@ -278,8 +292,9 @@ fn describe(name: &str) -> &'static str {
         "crew.ticket_edit" => "Change the person's boards: create, edit, move, assign (to a session, an agent or a new session), comment, link or delete a ticket, or create_board. Each with reason. A ticket of an open Desk plan changes through its plan.",
         "crew.plan" => "Desk plans: a goal the person gave you, as tickets on a board, each a piece of work a real session does in a project folder, with what it needs done first (needs: places, from 0, of earlier tickets). propose makes one (goal, result: how done is measured, tickets; adopt: a key from crew.tickets runs a ticket already on a board, a synced Linear or Jira issue too, as it is). It is a draft: the person reviews it on the board and approves it, and nothing runs before. Then Desk starts its ready tickets for you, up to your limit at once, holding each session for you, and tells you here as the plan moves on. Asked for a plan, make it and say it is ready for review; start it now (start_now, their words quoted) only when their own words ask you to run it. update keeps one current (plan_id, revision, why); a change of scope waits for their approval. read lists your plans, or one's tickets with briefs. finish ends one whose tickets are all settled while its goal isn't read met, or one from before your conversation began with nothing left to do, with your closing summary.",
         "crew.watch" => "Your background waits: start one on a pull request, a run, a branch or a time (with note: why, and what you'll do), list them, or end one (watch_id). Its end comes back to you as a notice.",
-        "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide. Once they answered it any other way (here, in Slack, in a session) or it no longer applies, settle it (action settle, item_id, with answer or why): action open lists what you asked that is still open.",
-        "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it. Your other words reach no one, except those you end a turn that carries their words with, which reach them as your reply: so tell them now what can't wait for that, and what a turn without their words has for them. Words they wrote in a thread of it are answered there. done: true when it finishes what they asked in this turn where it is told, which closes their asks given in it there as answered; leave it out for progress, and the asks stay open.",
+        "crew.assignments" => "The jobs Desk has on record as held by your sessions, until each is closed. An order you send in this conversation records no job, so these are from before it; you can close one or let a held one go, not move it to another session. action list gives the live ones, each with its id (a:…), who holds it, its job and key, its state, when it was sent and whether it can't be undone; all: true the last day's closed ones too. One that can't be undone can leave another session's merge, release or deploy in the same repository to the person for as long as it is open, so close it once its work is finished: action close with id, state done and note (why, in a sentence the person reads). Desk checks first and never closes one on your word alone: a merge needs its pull request, named by number, merged on GitHub, and an order that asked for that merge alone; a ticket's job, or other work whose order handed out a ticket, needs that ticket moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. When it isn't finished or that can't be checked, it stays open and the result says why; the person can close it, as they can one nobody should do any more. Closing one tells its session nothing. state release lets a held one go to its new holder once you know its old holder didn't start it.",
+        "crew.ask_person" => "Ask the person something as a card in Desk, with options: their answer comes back to you as a notice. For what only they can decide. A form, or several questions at once, is one call with questions (up to 12, each with its key and options): one card, and every answer comes back together. Once they answered it any other way (here, in Slack, in a session) or it no longer applies, settle it (action settle, item_id, with answer or why): action open lists what you asked that is still open.",
+        "crew.tell_person" => "Tell the person something in your Desk conversation with them, in your own words (text): your answer to what they wrote, what finished, what you decided, what waits on them. It reaches them the moment you call it. Your other words reach no one, except those you end a turn that carries their words alone with, which reach them as your reply: so tell them now what can't wait for that, what a turn without their words has for them, and your answer in a turn that carries other notices beside their words. Words they wrote in a thread of it are answered there. done: true when it finishes what they asked in this turn where it is told, which closes their asks given in it there as answered; leave it out for progress, and the asks stay open.",
         "crew.react" => "React with one emoji (like 👍) on what the person wrote in this turn: the whole answer to words that need none (thanks, ok, got it), with nothing else said.",
         "crew.github" => "Read GitHub as the person: kind pr (a pull request: state, checks, reviews), run (a workflow run) or branch. It only reads.",
         "crew.machines" => "The person's machines: list them, folders (what is on one, or a repository's checkouts), make_folder, or run a short read-only check (command). Making and running are weighed as acting.",
@@ -289,4 +304,4 @@ fn describe(name: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

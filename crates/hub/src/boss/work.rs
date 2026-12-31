@@ -54,7 +54,7 @@ const INDEX_FRAME: usize = 1_000;
 const INDEX_TITLE: usize = 80;
 const INDEX_WHO: usize = 40;
 /// How many of an id's first characters are its handle.
-const HANDLE: usize = 8;
+pub(super) const HANDLE: usize = 8;
 /// How many of the items a handle shared by several names are said.
 const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
@@ -301,7 +301,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-pub(super) fn handle(id: Uuid) -> String {
+pub(crate) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
@@ -706,6 +706,11 @@ fn fenced(text: &str) -> String {
 /// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
 /// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
+    regiven_as(INDEX, items)
+}
+
+/// [`regiven`]'s index of `items` headed `head`.
+pub(crate) fn regiven_as(head: &str, items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
     let closed_under = items
@@ -759,7 +764,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .chain(space(own_open(items)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+    format!("{head}\n{INDEX_READS}\n{}", fenced(&body))
 }
 
 /// How soon `item` is to be seen again, the least first: the person's
@@ -816,11 +821,14 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
 }
 
 /// What a sweep of due items did: the conversations it recorded a `due`
-/// notice for, with its `seq`, to wake; and the items it couldn't.
+/// notice for, with its `seq`, to wake; the items it couldn't; and the asks
+/// given up on whose person is still to be told, each with the conversation
+/// to wake for it.
 #[derive(Debug, Default)]
 pub struct Told {
     pub told: Vec<(Uuid, i64)>,
     pub failed: Vec<Uuid>,
+    pub given_up: Vec<(Uuid, Uuid)>,
 }
 
 /// Records the `due` notice of up to `limit` items whose time has come,

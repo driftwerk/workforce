@@ -40,15 +40,20 @@ pub(super) enum Asking {
     Line(Uuid),
     /// A session's turn ended on it: the session.
     Turn(Uuid),
+    /// Something this hub's Desk can't show: a session on another machine,
+    /// an engine behind a link, or a key of a form unknown here.
+    Elsewhere,
 }
 
 impl Asking {
-    pub(super) fn of(dedupe: &str) -> Option<Self> {
-        let asked = dedupe.strip_prefix("asked:")?;
-        match asked.split_once(':') {
-            None => asked.parse().ok().map(Self::Line),
-            Some((session, _)) => session.parse().ok().map(Self::Turn),
-        }
+    pub(super) fn of(dedupe: &str) -> Self {
+        dedupe
+            .strip_prefix("asked:")
+            .and_then(|asked| match asked.split_once(':') {
+                None => asked.parse().ok().map(Self::Line),
+                Some((session, _)) => session.parse().ok().map(Self::Turn),
+            })
+            .unwrap_or(Self::Elsewhere)
     }
 }
 
@@ -113,16 +118,60 @@ async fn passed_on(crew: &CrewHub, store: &dyn BossStore, l: &Listener) {
 }
 
 /// The seqs of the turn questions in `asks` a later one of the same
-/// session's stands in for: it asked again since.
+/// session's stands in for: it asked again since. Later by when it was
+/// asked, as one moved from a retired child is recorded after those since.
 fn superseded(asks: &[Notice]) -> HashSet<i64> {
+    let mut asked: Vec<&Notice> = asks.iter().collect();
+    asked.sort_by_key(|n| (n.notice.at, n.seq));
     let mut later = HashSet::new();
-    asks.iter()
+    asked
+        .into_iter()
         .rev()
         .filter_map(|n| match Asking::of(&n.notice.dedupe) {
-            Some(Asking::Turn(s)) => (!later.insert(s)).then_some(n.seq),
+            Asking::Turn(s) => (!later.insert(s)).then_some(n.seq),
             _ => None,
         })
         .collect()
+}
+
+/// Before when, at `now`, a replica's claim on a question to give the
+/// person lapsed: as `crew` times its sweep, or by the clock with none.
+pub(crate) fn claims_lapsed(crew: Option<&CrewHub>, now: DateTime<Utc>) -> DateTime<Utc> {
+    now - crew.map_or_else(
+        || chrono::Duration::minutes(CLAIM_MINUTES.into()),
+        |c| c.minutes(CLAIM_MINUTES),
+    )
+}
+
+/// The seqs of the questions sessions asked the boss `agent` in
+/// `conversation`, of all a close may ask of its main
+/// ([`BossStore::unfinished_asks`]), that are known to be answered, or
+/// superseded: one no Desk here shows is never settled for its age. One
+/// that can't be looked up isn't: whoever is asked it again looks past it
+/// once it is.
+pub(crate) async fn settled_in(
+    crew: &CrewHub,
+    store: &dyn BossStore,
+    agent: &str,
+    conversation: Uuid,
+) -> Result<Vec<i64>> {
+    let asks = store.unfinished_asks(conversation).await?;
+    let mut settled = superseded(&asks);
+    for n in &asks {
+        match waiting(crew, agent, n).await {
+            Ok(Unanswered::Settled) => {
+                settled.insert(n.seq);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                %conversation,
+                notice = n.seq,
+                error = format!("{e:#}"),
+                "whether a question in a conversation being closed is answered couldn't be read: main is asked it"
+            ),
+        }
+    }
+    Ok(settled.into_iter().collect())
 }
 
 /// Looks past question `n` once it is settled or no longer `open`, or
@@ -152,7 +201,7 @@ async fn look_at(
             return Ok(());
         }
     };
-    let lapsed = now - crew.minutes(CLAIM_MINUTES);
+    let lapsed = claims_lapsed(Some(crew), now);
     if waited < bound
         || n.state == NoticeState::Given
         || !store.claim_ask(l.conversation, n.seq, lapsed).await?
@@ -178,23 +227,16 @@ async fn look_at(
 /// Where what `n` asked the boss `agent` stands.
 async fn waiting(crew: &CrewHub, agent: &str, n: &Notice) -> Result<Unanswered<Question>> {
     Ok(match Asking::of(&n.notice.dedupe) {
-        Some(Asking::Line(ask)) => {
-            let open = crew
-                .desk()
-                .store()
-                .line_message(ask)
-                .await?
-                .is_some_and(|m| m.asked == Some(Asked::Open));
-            match open {
-                true => Unanswered::Waiting(Question::Line(ask)),
-                false => Unanswered::Settled,
-            }
-        }
-        Some(Asking::Turn(s)) => crew
+        Asking::Line(ask) => match crew.desk().store().line_message(ask).await? {
+            Some(m) if m.asked == Some(Asked::Open) => Unanswered::Waiting(Question::Line(ask)),
+            Some(_) => Unanswered::Settled,
+            None => Unanswered::Unseen,
+        },
+        Asking::Turn(s) => crew
             .still_asks(agent, s, n.notice.at)
             .await?
             .map(|(view, q)| Question::Turn(view, q)),
-        None => Unanswered::Settled,
+        Asking::Elsewhere => Unanswered::Unseen,
     })
 }
 

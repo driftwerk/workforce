@@ -225,10 +225,6 @@ pub struct WsQuery {
     /// that falls behind is sent `resync` and its running turn's snapshot,
     /// and kept open rather than closed.
     pub resync: Option<u8>,
-    /// `1`, with `desk`, on a person's DM, declares a Desk that shows a
-    /// boss's work channels: from then on its boss opens them for the
-    /// person's work, as their `channels` setting says.
-    pub channels: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1130,6 +1126,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(crate::api_handlers::relationship::my_relationship),
         )
         .route("/api/me/integrations", get(crate::api_handlers::my_settings::get_integrations))
+        .route("/api/me/media", get(crate::api_handlers::my_media::list))
+        .route("/api/me/media/{connector}", post(crate::api_handlers::my_media::add))
+        .route("/api/me/media/{connector}/{account}", axum::routing::delete(crate::api_handlers::my_media::remove))
+        .route("/api/me/media/{connector}/{account}/models", get(crate::api_handlers::my_media::models).put(crate::api_handlers::my_media::choose))
         .route("/api/me/vault", get(crate::api_handlers::my_settings::list_user_vault))
         .route("/api/me/secret", post(crate::api_handlers::my_settings::set_user_secret).delete(crate::api_handlers::my_settings::delete_user_secret))
         .route("/api/me/vault/move", post(crate::api_handlers::my_settings::move_user_vault))
@@ -1642,9 +1642,6 @@ async fn ws_handler(
     let shown = DeskShows {
         card: declared && query.card == Some(1),
         resync: declared && query.resync == Some(1),
-        channels: declared
-            && query.channels == Some(1)
-            && anchor_channel == workforce_common::channels::DESK_CHANNEL,
     };
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
@@ -1762,6 +1759,15 @@ const DESK_SEARCH: &str = "desk.search";
 /// a reply in one also sent to the DM by
 /// `POST /api/desk/conversations/{agent}/messages`.
 const DESK_DM_THREADS: &str = "desk.dm_threads";
+/// The DM's threads are listed for the Threads view: a page at a time
+/// (`before=`, `limit=`), each with its name, latest reply, unread and, on
+/// a boss's, what it waits on; the hub link says `threads_changed` when a
+/// thread's replies, mark or unread move.
+const DESK_THREADS: &str = "desk.threads";
+/// Every thread of the person's, with every agent here, is searched at once
+/// by `GET /api/desk/threads/search`, through the archive's full-text
+/// index: offered only where sessions are in Postgres.
+const DESK_THREADS_SEARCH: &str = "desk.threads_search";
 /// A message in a DM may start the thread on itself
 /// ([`workforce_common::channels::desk::DeskTurn::starts_thread`]): sent on
 /// the thread's channel under the id the thread names, it is kept in the DM
@@ -1882,6 +1888,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         // Searching is too.
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
+        .chain(deliveries.then_some(DESK_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
         // A boss's threads are conversations of their own, each resumed
         // alone: what Desks before helpers read these two as.
@@ -1948,6 +1955,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
+        .chain(in_postgres.then_some(DESK_THREADS_SEARCH))
         .map(str::to_string)
         .collect()
 }
@@ -1958,6 +1966,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
 const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
+    DESK_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     crate::boss::helpers::FEATURE,
@@ -2798,13 +2807,11 @@ mod resync_tests {
 }
 
 /// What a declared Desk connection says it shows, each with `desk`: a live
-/// turn's card, a catch-up in place (`resync`) and, on a person's DM, a
-/// boss's work channels.
+/// turn's card, and a catch-up in place (`resync`).
 #[derive(Clone, Copy)]
 struct DeskShows {
     card: bool,
     resync: bool,
-    channels: bool,
 }
 
 /// Handle an authenticated WebSocket connection.
@@ -2819,11 +2826,7 @@ async fn handle_ws(
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
-    let DeskShows {
-        card,
-        resync,
-        channels: shows_channels,
-    } = shown;
+    let DeskShows { card, resync } = shown;
     let WsCaller {
         device_id,
         scopes: device_scopes,
@@ -2869,16 +2872,6 @@ async fn handle_ws(
     });
     if let Some(ref sid) = initial_session_id {
         *conn_session.lock().await = Some(sid.clone());
-    }
-    if let (true, Some(sid), Some(service), Some(_)) = (
-        shows_channels,
-        initial_session_id.as_deref(),
-        state.registry.get(resolved_id),
-        identity_id.as_deref(),
-    ) {
-        if let Err(e) = crate::boss::channels::shows(service.sessions.as_ref(), sid) {
-            tracing::warn!(session = sid, error = %format!("{e:#}"), "that the person's Desk shows work channels wasn't kept: their boss opens none yet");
-        }
     }
     let anchored_session_id = initial_session_id.clone();
 
@@ -3713,7 +3706,7 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
@@ -3866,6 +3859,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {
@@ -4942,9 +4936,10 @@ pub(crate) fn chat_progress_to_broadcast(
         }
         ChatProgress::Route { line } => Some(BroadcastMessage::route(session_id, line)),
         ChatProgress::Done { .. } => None,
-        ChatProgress::Error { message } => {
-            Some(BroadcastMessage::new(session_id, "error", message))
-        }
+        ChatProgress::Error { message, about } => Some(BroadcastMessage {
+            id: about,
+            ..BroadcastMessage::new(session_id, "error", message)
+        }),
         ChatProgress::RateLimited { wait_secs, attempt } => Some(BroadcastMessage::new(
             session_id,
             "rate_limited",
@@ -17087,7 +17082,6 @@ mod session_visibility_tests {
             desk: None,
             card: None,
             resync: None,
-            channels: None,
             accept: None,
         });
         chat_handler(

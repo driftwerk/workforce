@@ -15,7 +15,7 @@ use workforce_desk::open_item::OpenItem;
 use workforce_desk::update::{closed_line, decision_lines, ClosedLine, MentionedUpdate, NeedsYou};
 use workforce_desk::update_cadence::{self as cadence, gate, Gate, Roundup, Saying, SectionKey};
 use workforce_desk::update_routine as routine;
-use workforce_desk::update_write::{EventKind, Said, SessionLink};
+use workforce_desk::update_write::{EventKind, Said, SessionLink, HEADLINE_WORDS};
 
 use super::deliver::Carded;
 use super::runner::Hands;
@@ -290,9 +290,10 @@ pub(crate) fn brief(
     )
     .chain([format!(
         "Write the roundup with crew.tell_person kind: \"roundup\", roundup: \"{}\": text is its \
-         headline line, and sessions one line a session saying what happened in plain words, each \
-         naming the items it covers. Every session listed gets a line. The hub adds anything you \
-         leave out.",
+         headline alone: one short sentence, at most {HEADLINE_WORDS} words, with no markdown, \
+         links or lists. Everything else goes in sessions: one line a session saying what \
+         happened in plain words, each naming the items it covers. Every session \
+         listed gets a line. The hub adds anything you leave out.",
         due.slot
     )])
     .collect::<Vec<_>>()
