@@ -540,7 +540,8 @@ impl Dm {
     }
 
     /// The message of the DM kept under `id`, as the conversation shows it;
-    /// none for one it doesn't show there, or that is in a thread.
+    /// none for one it doesn't show there, that is in a thread, or that has
+    /// neither words nor files.
     async fn kept(&self, id: String) -> Option<Frame> {
         let (service, sid) = (Arc::clone(&self.service), self.on.sid.clone());
         let read = tokio::task::spawn_blocking(move || {
@@ -560,7 +561,8 @@ impl Dm {
             })
             .ok()??;
         let mark = said.mark.unwrap_or_default();
-        if mark.thread_of.is_some() || mark.reacts_to.is_some() {
+        let says_nothing = said.text.is_empty() && said.attachments.is_empty();
+        if mark.thread_of.is_some() || mark.reacts_to.is_some() || says_nothing {
             return None;
         }
         let theirs = said.from == Author::User;

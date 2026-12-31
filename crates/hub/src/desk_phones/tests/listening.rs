@@ -8,7 +8,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_util::task::AbortOnDropHandle;
 use workforce_agent::runner::ProgressEvent;
 use workforce_common::channels::desk::{
-    DeliveryKind, DeskCard, DeskMark, DeskPlace, DeskPointer, DeskTurn, DeskTurnContext, TurnEnd,
+    DeliveryKind, DeskCard, DeskMark, DeskPlace, DeskPointer, DeskStep, DeskTurn, DeskTurnContext,
+    TurnEnd,
 };
 use workforce_desk::crew::{Suggestion, SuggestionState};
 use workforce_desk::phone_message_store::{Begun, MessageState};
@@ -1832,6 +1833,15 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             said: Stamp::MUTED.said.map(str::to_string),
             ..of_kind(kind, Some(Stamp::MUTED.notify))
         };
+        // Its words told again as the reply, a note is left with its steps
+        // alone, and nothing is heard of it.
+        let retold = DeskMark {
+            note: true,
+            retold: true,
+            steps: vec![DeskStep::of("linear.issue_list", true, 5)],
+            ..Default::default()
+        };
+        posts("retold", retold).await;
         for (id, mark, is_spoken) in [
             ("m9", of_kind(DeliveryKind::Reminder, None), true),
             // As the directives' card, an answer that didn't reach its boss
