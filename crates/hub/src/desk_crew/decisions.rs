@@ -37,6 +37,9 @@ pub fn schema() -> Value {
 pub(crate) struct Done {
     /// The line message it sent a session, and how it went.
     pub line: Option<(Uuid, Delivery)>,
+    /// That message was taken into the session's running turn: beside its
+    /// next tool call's result, or said into it.
+    pub steered: bool,
     /// The session it started.
     pub started: Option<Uuid>,
     /// The session it closed has a conversation to resume.
@@ -165,7 +168,7 @@ pub(crate) fn undo_of(action: &Action, done: &Done, before: &Before) -> (Undo, O
 }
 
 /// The session a decision about `action` is about.
-fn session_of(action: &Action, done: &Done) -> Option<Uuid> {
+pub(super) fn session_of(action: &Action, done: &Done) -> Option<Uuid> {
     match action {
         Action::TakeOn { session } | Action::Release { session, .. } => Some(*session),
         Action::StartSession { .. } => done.started,
