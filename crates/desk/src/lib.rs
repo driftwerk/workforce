@@ -104,6 +104,7 @@ pub mod monitor_held_store;
 mod move_api;
 pub mod move_store;
 pub mod moves;
+pub mod mutes;
 pub mod needs_you;
 pub mod needs_you_store;
 pub mod never;
@@ -119,6 +120,8 @@ pub mod plan;
 mod plan_api;
 pub mod plan_group;
 pub mod plan_store;
+#[cfg(test)]
+mod pool_tests;
 pub mod pr_review_store;
 pub mod preference;
 pub mod preference_store;

@@ -2,19 +2,20 @@
 //! as an ask the hub keeps, not the model, tied to their words by their
 //! notice's key wherever they wrote them. An ask the boss leaves open with
 //! nothing it waits on when its turn ends comes back to it to carry on, at
-//! most [`CARRIES_MAX`] times and further apart each time; past that the
-//! person is told the boss stalled on it, and only once they were does it
-//! wait on them ([`given_up`]); words of theirs still to be heard come first,
-//! for a day at most (`helpers::words_wait`). An ask is closed only once
-//! the boss replied to them where they asked it ([`replied`]): with
-//! `crew.work`, by saying `done` as it tells the person, by a reaction that
-//! is the whole answer, or by ending a turn with its reply to them while it
-//! waits on nothing for it ([`closed_by_reply`]); and, answered stays
-//! answered, by a turn that heard it, replied to it and left nothing of it
-//! going on, however many of their words that reply answered
-//! ([`REPLIED`]).
+//! most [`CARRIES_MAX`] times and further apart each time, but one whose
+//! work goes on only once that work ends unanswered ([`super::waits`]);
+//! past that the person is told the boss stalled on it, and only once they
+//! were does it wait on them ([`given_up`]); words of theirs still to be
+//! heard come first, for a day at most (`helpers::words_wait`). An ask is
+//! closed only once the boss replied to them where they asked it
+//! ([`replied`]): with `crew.work`, by saying `done` as it tells the
+//! person, by a reaction that is the whole answer, or by ending a turn with
+//! its reply to them while it waits on nothing for it ([`closed_by_reply`]);
+//! and, answered stays answered, by a turn that heard it, replied to it and
+//! left nothing of it going on, however many of their words that reply
+//! answered ([`REPLIED`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -26,7 +27,7 @@ use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, T
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
-    NoticeState, WorkItem,
+    NoticeState, Waited, WorkItem,
 };
 use crate::desk_crew::deliver::phone_of;
 
@@ -178,9 +179,38 @@ pub(crate) fn replied_since(ask: &WorkItem) -> bool {
     ask.replied_at.is_some_and(|at| at >= ask.created_at)
 }
 
+/// Whether nothing more is owed the person on `ask`, of their words to the
+/// child `id`, as it ends: it was dropped, on purpose, closed by what
+/// answered them ([`answered_whole`]), or closed by another that had it
+/// then. One `id` marked done with `crew.work` may wait on its answer yet.
+pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
+    match ask.state {
+        ItemState::Dropped => true,
+        ItemState::Done => answered_whole(ask) || ask.held_by != Some(id),
+        _ => false,
+    }
+}
+
+/// Whether the end of the child `id` opens `ask`, closed, again
+/// ([`BossStore::end_helper`]): it is of the person's words to `id`, not
+/// done with yet, and still owed them ([`no_longer_owed`]).
+pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    let Some(key) = words_key(ask).filter(|key| ask.id == ask_id(id, key)) else {
+        return Ok(false);
+    };
+    Ok(!ask.state.is_open()
+        && !no_longer_owed(ask, id)
+        && store
+            .noticed(id, key)
+            .await?
+            .is_some_and(|n| n.state != NoticeState::Done))
+}
+
 /// What the boss is told when it closes an ask it never replied to.
 pub const UNREPLIED: &str = "Not closed: you haven't replied to the person since they asked \
-     this. Tell them your answer with crew.tell_person (done: true closes it as you tell them). \
+     this. Tell them your answer with crew.tell_person (done: true closes it as you tell them), \
+     naming it with ask when they wrote it to a helper or a channel, or one has it. If you told \
+     them the whole answer with crew.tell_person already, drop it instead, saying so in why. \
      Only in a turn given their words alone does ending it with your answer reach them, closing \
      it unless it waits on something.";
 
@@ -192,17 +222,51 @@ pub fn unreplied(ask: &WorkItem) -> bool {
 
 /// Has the boss replied to the person on each open ask of their words to
 /// `c` said where it named `place` ([`Via::said_in`]), or anywhere when it
-/// named none: a word of its reached them there now.
+/// named none: a word of its reached them there now. Not on one a child of
+/// `c` has, which that child answers: `c`'s word there is one on it only
+/// when it names it ([`told_naming`]).
 pub async fn replied(store: &dyn BossStore, c: &Conversation, place: Option<&str>) -> Result<()> {
     let now = store.now().await?;
     let asks: Vec<Uuid> = store
         .items(c.root(), true)
         .await?
         .iter()
-        .filter(|i| asked_of(c, i).is_some_and(|via| place.is_none_or(|p| via.said_in(p))))
+        .filter(|i| counts(c, place, i))
         .map(|i| i.id)
         .collect();
     store.replied(&asks, now).await
+}
+
+/// Whether a word of `c`'s where it named `place`, naming no ask, replies
+/// to `item` ([`replied`]): one of the person's words to `c` said there,
+/// or anywhere for no `place`, that no child of `c` has.
+pub(super) fn counts(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
+    unheld(c, item) && asked_of(c, item).is_some_and(|via| place.is_none_or(|p| via.said_in(p)))
+}
+
+/// Whether a word of `c`'s where it landed, `place`, naming nothing, is
+/// one on `item`: an ask it [`counts`], or other work no child of `c` has.
+pub(super) fn counts_unnamed(c: &Conversation, place: Option<&str>, item: &WorkItem) -> bool {
+    unheld(c, item) && (!is_ask(item) || counts(c, place, item))
+}
+
+/// Whether `item` is `c`'s to answer: no child of it has it, or `c` is a
+/// child itself.
+fn unheld(c: &Conversation, item: &WorkItem) -> bool {
+    c.child.is_some() || item.held_by.is_none()
+}
+
+/// Has the boss replied to the person now on those of the asks `named` that
+/// [`replied`] never counts, wherever they were said: one a child of `c`
+/// has, or of words never said to `c`. One of its own is replied to only
+/// where they said it, though a turn's reply names all it answers.
+async fn replied_on(store: &dyn BossStore, c: &Conversation, named: &[Uuid]) -> Result<()> {
+    let mut asks = Vec::new();
+    for id in named {
+        let its = |i: &WorkItem| i.held_by == c.holds() && asked_of(c, i).is_some();
+        asks.extend(store.item(*id).await?.filter(|i| !its(i)).map(|i| i.id));
+    }
+    store.replied(&asks, store.now().await?).await
 }
 
 /// Forgets what the boss told the person on the asks of their words to `c`
@@ -223,23 +287,16 @@ fn asked_of<'a>(c: &Conversation, item: &'a WorkItem) -> Option<Via<'a>> {
     }
 }
 
-/// Saves `ask` done at `now`, shown by `evidence`: whether it was, not when
-/// it is gone or another conversation took it meanwhile.
+/// Closes `ask` done at `now`, shown by `evidence`: whether it was, not
+/// when it is gone, another conversation took it, or its wait changed since
+/// it was read ([`BossStore::close_item`]).
 pub(crate) async fn close(
     store: &dyn BossStore,
     ask: WorkItem,
     evidence: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    Ok(store
-        .save_item(&WorkItem {
-            state: ItemState::Done,
-            evidence: Some(evidence.into()),
-            done_at: Some(now),
-            ..ask
-        })
-        .await?
-        .is_some())
+    store.close_item(&ask, evidence, now).await
 }
 
 /// How far back the person's words a running turn was given are looked for.
@@ -338,7 +395,10 @@ pub const UNNAMED: &str = "Not started: name this piece of work in a few words (
 /// The person's request a session `c` starts is for: the ask `c` answers,
 /// when it is a helper, else the one open ask of theirs given its running
 /// turn, if just one is.
-async fn started_for(store: &dyn BossStore, c: &Conversation) -> Result<Option<WorkItem>> {
+pub(super) async fn started_for(
+    store: &dyn BossStore,
+    c: &Conversation,
+) -> Result<Option<WorkItem>> {
     let ask = match c.child.as_ref().and_then(|k| k.helps()) {
         Some(own) => store.item(own).await?,
         None => match given_open(store, c, None).await?.as_slice() {
@@ -430,7 +490,9 @@ pub async fn told_with(
 }
 
 /// [`told_with`], closing those of the asks it answers `named` alone when
-/// it names any.
+/// it names any, and kept as its reply on each it names that a helper has
+/// or gave back ([`replied_on`]): nothing else says a word of main's
+/// answers what they wrote there.
 pub async fn told_naming(
     store: &dyn BossStore,
     c: &Conversation,
@@ -439,9 +501,28 @@ pub async fn told_naming(
     place: Option<&str>,
     named: &[Uuid],
 ) -> String {
-    if let Err(e) = replied(store, c, place).await {
+    let kept = match replied(store, c, place).await {
+        Ok(()) if !named.is_empty() => replied_on(store, c, named).await,
+        kept => kept,
+    };
+    if let Err(e) = kept {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's reply to the person wasn't kept on their asks");
     }
+    done_naming(store, c, said, done, place, named).await
+}
+
+/// `said`, what a post of the boss's to the person of `c`, which reached
+/// them where it named `place` or is kept to, is answered with, and the
+/// asks it closed as answered ([`told`]) when it said it is `done` with
+/// them: those of `named` alone when it names any.
+pub async fn done_naming(
+    store: &dyn BossStore,
+    c: &Conversation,
+    said: String,
+    done: bool,
+    place: Option<&str>,
+    named: &[Uuid],
+) -> String {
     if !done {
         return said;
     }
@@ -465,7 +546,7 @@ pub(crate) fn closed_by_reply(c: &Conversation, ask: &WorkItem) -> bool {
 
 /// Whether `item` is an ask the boss holds open with nothing it waits on:
 /// no session or person holds it, and no watch, due time or wait is said.
-fn stalled(item: &WorkItem) -> bool {
+pub(super) fn stalled(item: &WorkItem) -> bool {
     the_boss_holds(item) && item.watch.is_none() && item.due_at.is_none() && item.waits_on.is_none()
 }
 
@@ -476,13 +557,97 @@ fn is_given_up(item: &WorkItem) -> bool {
 }
 
 /// How long an ask that came back `carries` times waits to come back again.
-fn carry_wait(carries: i32) -> chrono::Duration {
+pub(super) fn carry_wait(carries: i32) -> chrono::Duration {
     CARRY_FIRST * CARRY_GROWS.pow(u32::try_from(carries.clamp(0, CARRIES_MAX)).unwrap_or(0))
 }
 
-/// The `carry_on` notice of `item`, owed at `at`: one per time it comes back.
-fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
+/// The runs of `session`'s ended `work` whose outcome the person is still
+/// owed, as a carry notice names them: by the session alone when they were
+/// told of none of its runs, else by which runs they weren't told of.
+fn owed_runs(session: &str, work: &[Waited]) -> String {
+    let runs: Vec<&Waited> = work
+        .iter()
+        .filter(|w| w.session == session && w.ended.is_some())
+        .collect();
+    let owed = runs.iter().filter(|w| super::waits::owed(w)).count();
+    let told = runs.iter().filter(|w| w.told.is_some()).count();
+    let earlier = |runs: usize| match runs {
+        1 => "an earlier run".to_string(),
+        runs => format!("{runs} earlier runs"),
+    };
+    let earlier_told = match told {
+        1 => "an earlier run was told",
+        _ => "the earlier runs were told",
+    };
+    match (
+        told > 0,
+        runs.last().is_some_and(|w| super::waits::owed(w)),
+        owed,
+    ) {
+        (false, ..) => session.to_string(),
+        (true, true, 1) => format!("the latest run of {session} ({earlier_told})"),
+        (true, true, owed) => format!(
+            "the latest run and {} of {session} (the rest were told)",
+            earlier(owed - 1)
+        ),
+        (true, false, owed) => format!("{} of {session} (its latest run was told)", earlier(owed)),
+    }
+}
+
+/// The `carry_on` notice of `item`, owed at `at`: one per time it comes
+/// back, saying what became of the work it waited on, when it did.
+pub(super) fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
     let time = item.carries + 1;
+    // Done is refused while no tell is kept as a reply to it ([`UNREPLIED`]),
+    // so an answer that never named it would have to be told them again.
+    let told_already = match unreplied(item) {
+        true => {
+            "drop it with crew.work, saying so in why (it can't be marked done, as no tell of \
+             yours is kept as its reply), and tell them nothing more"
+        }
+        false => "mark it done with crew.work and tell them nothing more",
+    };
+    let going: Vec<_> = item.work.iter().filter(|w| w.ended.is_none()).collect();
+    let runs_long = going
+        .iter()
+        .any(|w| at - w.since >= super::waits::WORK_RUNS_MAX);
+    let told: Vec<String> = item
+        .work
+        .iter()
+        .filter_map(|w| Some((w.session.as_str(), w.told.as_deref()?)))
+        .fold(Vec::new(), |mut told, said| {
+            if !told.contains(&said) {
+                told.push(said);
+            }
+            told
+        })
+        .into_iter()
+        .map(|(session, told)| format!("{session}: {told}"))
+        .collect();
+    let owed: Vec<String> = item
+        .work
+        .iter()
+        .filter(|w| super::waits::owed(w))
+        .map(|w| w.session.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|session| owed_runs(session, &item.work))
+        .collect();
+    let told_all = !item.work.is_empty() && going.is_empty() && owed.is_empty();
+    let why = match (item.work.is_empty(), going.is_empty(), runs_long) {
+        (true, ..) => "Not finished: the person asked this, and it is still open on your work list with nothing it waits on.".to_string(),
+        (false, true, _) if told_all => "Back from its work: the person asked this, and the work you set going for it ended. They were told what it came to, as below, though not as the answer to this alone.".to_string(),
+        (false, true, _) if !told.is_empty() => format!(
+            "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what the work of {} came to; what they were told of the rest is below.",
+            owed.join(", ")
+        ),
+        (false, true, _) => "Back from its work: the person asked this, and the work you set going for it ended, but they weren't told what it came to.".to_string(),
+        (false, false, true) => format!(
+            "Back from its work: the person asked this, and the work you set going for it has run for over {} hours without being heard to end: see where it stands, and tell them if it is still running.",
+            super::waits::WORK_RUNS_MAX.num_hours()
+        ),
+        (false, false, false) => "Back from its work: the person asked this, and the work you set going for it wasn't heard to end by when it was due: see where it stands.".to_string(),
+    };
     NewNotice {
         conversation: item.acting(),
         kind: NoticeKind::CarryOn,
@@ -490,21 +655,43 @@ fn carry_notice(item: &WorkItem, at: DateTime<Utc>) -> NewNotice {
         about: Some(format!("item:{}", item.id)),
         dedupe: format!("carry_on:{}:{}", item.id, at.timestamp_micros()),
         text: format!(
-            "Not finished: the person asked this, and it is still open on your work list with \
-             nothing it waits on. Carry it on to its end now: do it, or hand it to a session, and \
-             mark it done with crew.work once it is; if it waits on something, update it to \
-             waiting with what it waits on, and a watch or a due time. If you told the person the \
-             whole answer with crew.tell_person already, mark it done with crew.work and tell them \
-             nothing more. The words you end this turn with reach no one: tell them what you \
-             found with crew.tell_person (done: true closes it). \
-             Time {time} of \
-             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}",
+            "{why} {} Time {time} of \
+             {CARRIES_MAX} it comes back: after that the person is told you stalled on it.\n{}{}{}",
+            match told_all {
+                true => format!(
+                    "If that answers it, {told_already}. If it doesn't, find what is still owed \
+                     them and tell them only that with crew.tell_person (done: true closes it): \
+                     the words you end this turn with reach no one."
+                ),
+                false => format!(
+                    "Carry it on to its end now: do it, or hand it to a session, and mark it done \
+                     with crew.work once it is; if it waits on something, update it to waiting \
+                     with what it waits on, and a watch or a due time. If you told the person the \
+                     whole answer with crew.tell_person already, {told_already}. The words you \
+                     end this turn with reach no one: tell them what you found with \
+                     crew.tell_person (done: true closes it)."
+                ),
+            },
             fenced(
                 &std::iter::once(line(item))
                     .chain((!item.detail.is_empty()).then(|| item.detail.clone()))
                     .collect::<Vec<_>>()
                     .join("\n")
-            )
+            ),
+            match told.is_empty() {
+                true => String::new(),
+                false => format!(
+                    "\nWhat the person was told of its work, by session:\n{}",
+                    fenced(&told.join("\n"))
+                ),
+            },
+            match (owed.is_empty(), going.is_empty()) {
+                (false, false) => format!(
+                    "\nThey are still owed what the ended work of {} came to.",
+                    owed.join(", ")
+                ),
+                _ => String::new(),
+            }
         ),
         at,
         digest: None,
@@ -557,13 +744,18 @@ pub async fn after_turn(store: &dyn BossStore, c: &Conversation) -> Result<Vec<W
         store.save_item(&item).await?;
     }
     for ask in items.iter().filter(|i| stalled(i) && i.carry_at.is_none()) {
-        let at = match ask.carries >= CARRIES_MAX {
-            true => now,
-            false => now + carry_wait(ask.carries),
-        };
-        store.carry(ask.id, at).await?;
+        store.carry(ask.id, None, owed_at(ask, now)).await?;
     }
     given_up(store, c).await
+}
+
+/// When `ask`, stalled at `now`, comes back to the boss: in its time,
+/// further apart each time, and at once past its most.
+pub(super) fn owed_at(ask: &WorkItem, now: DateTime<Utc>) -> DateTime<Utc> {
+    match ask.carries >= CARRIES_MAX {
+        true => now,
+        false => now + carry_wait(ask.carries),
+    }
 }
 
 /// The asks of `c` the boss is given up on, whose person is still to be

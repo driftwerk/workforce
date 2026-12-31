@@ -3,7 +3,7 @@
 //! there are: [`HubHands`] for one on this hub's Desk, in its DM, and the
 //! [`Turns`] every conversation's turns share, wherever it is had.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -563,6 +563,20 @@ impl Hands for HubHands {
         Some((o.updates.cadence, crew.desk().timezone()))
     }
 
+    fn hushed(&self, c: &Conversation, id: &str, at: DateTime<Utc>) -> bool {
+        let Some((crew, _, _)) = self.boss(c) else {
+            return false;
+        };
+        id.parse().is_ok_and(|id| crew.desk().hushed(id, at))
+    }
+
+    async fn muted(&self, c: &Conversation, about: &str) -> bool {
+        match self.boss(c) {
+            Some((crew, _, _)) => crew.of_muted(about).await,
+            None => false,
+        }
+    }
+
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink> {
         let (crew, _, _) = self.boss(c)?;
         let v = crew.desk().view(id.parse().ok()?).ok()?;
@@ -646,17 +660,25 @@ impl Hands for HubHands {
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         let boss = c.key.agent.as_str();
         let store = crew.desk().store();
-        let waiting = store
+        // What a muted session asks has a card of its own, put to them
+        // silently once the mute is over: in a roundup it would ring.
+        let (quiet, waiting): (Vec<_>, Vec<_>) = store
             .items_not_closed(Some(boss))
             .await?
             .into_iter()
             .filter(OpenItem::waits_on_answer)
             .filter(|i| i.said() && i.state == OpenState::Open)
-            .collect();
+            .partition(|i| crew.item_quiet(i));
+        let (silent, decided): (Vec<_>, Vec<_>) = store
+            .decisions_since(boss, since, DECIDED_MOST)
+            .await?
+            .into_iter()
+            .partition(|d| d.session.is_some_and(|s| crew.desk().hushed(s, d.at)));
         Ok(Beside {
             waiting,
-            decided: store.decisions_since(boss, since, DECIDED_MOST).await?,
+            decided,
             full: crew.acts_fully(boss),
+            muted: !(quiet.is_empty() && silent.is_empty()),
         })
     }
 
@@ -671,6 +693,17 @@ impl Hands for HubHands {
         match self.crew.upgrade() {
             Some(crew) => crew.still_needs(about).await,
             None => true,
+        }
+    }
+
+    async fn at_work(&self, sessions: Vec<String>) -> Option<bool> {
+        self.crew.upgrade()?.at_work(&sessions)
+    }
+
+    async fn went_in(&self, lines: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        match self.crew.upgrade() {
+            Some(crew) => crew.went_in(&lines).await,
+            None => BTreeMap::new(),
         }
     }
 
@@ -980,6 +1013,7 @@ async fn attempt(
         .begin_live_turn(sid, SelfServe::answerable_if(false), None)
         .await?;
     turn.reached("live");
+    turn.work(|w| w.runs_with(live.untaken()));
     if turns
         .bosses
         .store
@@ -1156,7 +1190,16 @@ async fn attempt(
                 }
                 super::closing::Closing::Answered => &[],
             };
-            super::reply::close_replied(&turns.bosses, c, turn, result, told.as_ref(), still).await;
+            Box::pin(super::reply::close_replied(
+                &turns.bosses,
+                c,
+                turn,
+                result,
+                told.as_ref(),
+                still,
+            ))
+            .await;
+            super::reply::reply_told(store, c, turn, told.as_ref()).await;
             (
                 Ended::Kept {
                     took: result

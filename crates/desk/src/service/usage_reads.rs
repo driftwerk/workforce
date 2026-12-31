@@ -668,6 +668,25 @@ mod tests {
             Desk::read_due(&st, of, now),
             "stopped on its limit: read whoever is there"
         );
+        st.standing.insert(
+            Some(id),
+            Standing {
+                started_at: Some(now - mins(10)),
+                ..read_as(
+                    vec![window(100.0, 300, Some(now + mins(60)))],
+                    now - mins(20),
+                )
+            },
+        );
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "full as read before a session started since: its probe may serve, nobody at Desk"
+        );
+        st.attended_at = Some(now);
+        assert!(
+            Desk::read_due(&st, of, now),
+            "full as read before a session started since: Desk in front of the person"
+        );
         st.codex = read_as(
             vec![window(40.0, 300, Some(now + mins(120)))],
             now - mins(40),
@@ -676,6 +695,39 @@ mod tests {
             Desk::read_due(&st, ReadOf::Codex, now),
             "Codex costs nothing to read: on its cadence whoever is there"
         );
+    }
+
+    #[tokio::test]
+    async fn coming_back_to_desk_reads_the_logins_due_at_once() {
+        use workforce_postgres::test_support::with_test_pool;
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = crate::testing::desk_on(pool, dir.path()).await;
+            let wait = std::time::Duration::from_millis(100);
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_ok(),
+                "back in front of the person"
+            );
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_err(),
+                "still there: no new round"
+            );
+            d.attended(false);
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_ok(),
+                "back again"
+            );
+        })
+        .await;
     }
 
     #[test]

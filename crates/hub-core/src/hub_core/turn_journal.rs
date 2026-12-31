@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::Utc;
 use tracing::warn;
+use workforce_agent::artifacts::ArtifactId;
 use workforce_agent::runner::ToolInvocation;
 use workforce_agent::turn_journal::{PendingCall, TurnJournal, OUTCOME_UNKNOWN};
 use workforce_common::session::{JournalEntry, JournalStep, Session, SessionMessage, SessionStore};
@@ -20,6 +21,29 @@ pub const COLLECT_WITHIN: chrono::Duration = chrono::Duration::hours(20);
 /// taken up again, a user stop for one.
 const ENDED_UNFINISHED: &str = "This call's turn ended before the call finished, so its \
      result was never collected. Check what it did before repeating it.";
+
+/// [`ENDED_UNFINISHED`], and the files a call that makes several had kept by
+/// its last `mark`, `{"made": ["art_…"]}`: nobody has heard of them yet.
+fn ended_unfinished(mark: Option<&str>) -> String {
+    let mark: serde_json::Value = mark
+        .and_then(|mark| serde_json::from_str(mark).ok())
+        .unwrap_or_default();
+    let kept: Vec<&str> = mark["made"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str())
+        .filter(|id| ArtifactId::parse(id).is_ok())
+        .collect();
+    if kept.is_empty() {
+        return ENDED_UNFINISHED.to_string();
+    }
+    format!(
+        "{ENDED_UNFINISHED} It had made and kept {}, for a day, which the person hasn't been \
+         shown: messaging.send_file sends it.",
+        kept.join(", ")
+    )
+}
 
 /// One turn's journal on its session. It keeps the rows it wrote, which are
 /// the turn's tool rows: the end-of-turn save adds them under the same ids, so
@@ -331,7 +355,7 @@ pub fn settle_ended(sessions: &dyn SessionStore, session_id: &str) {
             call: call.call.to_string(),
             at: Utc::now(),
             step: JournalStep::Finished {
-                message: Box::new(call.row(ENDED_UNFINISHED)),
+                message: Box::new(call.row(&ended_unfinished(call.checkpoint.as_deref()))),
             },
         };
         if let Err(e) = sessions.journal_append(session_id, &entry) {
@@ -523,6 +547,40 @@ mod tests {
             row.tool_data.as_ref().unwrap()["error"],
             serde_json::json!(ENDED_UNFINISHED)
         );
+    }
+
+    /// Images of a set were kept, and paid for, before the person stopped it.
+    #[tokio::test]
+    async fn a_stopped_call_names_the_files_it_had_kept() {
+        let (sessions, mut session) = store_with_session();
+        let (journal, _) = SessionJournal::open(Arc::clone(&sessions), &mut session, None);
+        let nothing = serde_json::json!({});
+        let kept = ArtifactId::fresh();
+        for (call, mark) in [
+            (
+                "set",
+                serde_json::json!({ "made": [kept, "../x"], "more": true }).to_string(),
+            ),
+            ("round", "r.0.1".to_string()),
+        ] {
+            let plan = nothing.clone();
+            journal
+                .pending(call, "seedream.image", &nothing, plan)
+                .await
+                .unwrap();
+            journal.checkpoint(call, &mark).await.unwrap();
+        }
+        settle_ended(sessions.as_ref(), &session.id);
+        SessionJournal::open(Arc::clone(&sessions), &mut session, None);
+        let said = |id: &str| {
+            let row = session.messages.iter().find(|m| m.id == id).unwrap();
+            let error = &row.tool_data.as_ref().unwrap()["error"];
+            error.as_str().unwrap().to_string()
+        };
+        let set = said("set");
+        assert!(set.starts_with(ENDED_UNFINISHED), "{set}");
+        assert!(set.contains(kept.as_str()) && !set.contains(".."), "{set}");
+        assert_eq!(said("round"), ENDED_UNFINISHED);
     }
 
     #[tokio::test]

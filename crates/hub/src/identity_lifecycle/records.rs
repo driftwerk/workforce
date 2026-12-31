@@ -1226,6 +1226,56 @@ impl Holding for MailJobs {
     }
 }
 
+/// The videos being made for the person at a provider, and those told of in
+/// the last two weeks: a merge hands them to the one merged into, who hears
+/// how they end, and a delete erases them.
+pub struct VideoJobs;
+
+#[async_trait]
+impl Holding for VideoJobs {
+    async fn owners(&self, _cx: &Context<'_>) -> Result<Owners> {
+        let Some(store) = crate::media_store::installed() else {
+            return Ok(Owners::default());
+        };
+        Ok(Owners::counted(store.job_owners().await?))
+    }
+
+    async fn held(&self, _cx: &Context<'_>, who: &Person) -> Result<Tally> {
+        let Some(store) = crate::media_store::installed() else {
+            return Ok(Tally::default());
+        };
+        Ok(Tally::counted(store.jobs_held(&who.names).await?))
+    }
+
+    async fn merge(
+        &self,
+        cx: &Context<'_>,
+        from: &Person,
+        into: &Person,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, from).await?;
+        if let Some(store) = crate::media_store::installed().filter(|_| apply) {
+            store.reassign_jobs(&from.names, &into.key()).await?;
+        }
+        Ok(tally)
+    }
+
+    async fn delete(
+        &self,
+        cx: &Context<'_>,
+        who: &Person,
+        _: Option<&Person>,
+        apply: bool,
+    ) -> Result<Tally> {
+        let tally = self.held(cx, who).await?;
+        if let Some(store) = crate::media_store::installed().filter(|_| apply) {
+            store.erase_jobs(&who.names).await?;
+        }
+        Ok(tally)
+    }
+}
+
 /// The person's pictures: the one they chose and their Slack picture. A
 /// merge keeps the target's chosen picture when both chose one; the Slack
 /// picture is fetched again for whoever is linked to Slack.

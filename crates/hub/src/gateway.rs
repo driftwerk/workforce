@@ -1126,6 +1126,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(crate::api_handlers::relationship::my_relationship),
         )
         .route("/api/me/integrations", get(crate::api_handlers::my_settings::get_integrations))
+        .route("/api/me/media", get(crate::api_handlers::my_media::list))
+        .route("/api/me/media/{connector}", post(crate::api_handlers::my_media::add))
+        .route("/api/me/media/{connector}/{account}", axum::routing::delete(crate::api_handlers::my_media::remove))
+        .route("/api/me/media/{connector}/{account}/models", get(crate::api_handlers::my_media::models).put(crate::api_handlers::my_media::choose))
         .route("/api/me/vault", get(crate::api_handlers::my_settings::list_user_vault))
         .route("/api/me/secret", post(crate::api_handlers::my_settings::set_user_secret).delete(crate::api_handlers::my_settings::delete_user_secret))
         .route("/api/me/vault/move", post(crate::api_handlers::my_settings::move_user_vault))
@@ -1906,6 +1910,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::mutes::FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                     workforce_common::channels::desk::DeskSignal::Voices.feature(),
@@ -3736,7 +3741,7 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
@@ -3889,6 +3894,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {

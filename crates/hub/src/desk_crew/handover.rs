@@ -221,6 +221,7 @@ impl CrewHub {
                 // here, where they read what the boss does.
                 crew.tell_dm(
                     &boss,
+                    None,
                     &format!("The handover note sent to me couldn't be delivered: {e}"),
                     Saying::Report(EventKind::Problem),
                 )

@@ -3019,6 +3019,7 @@ macro_rules! person {
 }
 
 // After `person!`, which its routes use.
+mod models;
 pub mod picks;
 pub mod setup;
 
@@ -3040,6 +3041,10 @@ pub fn router(state: Arc<GatewayState>, connections: Arc<Connections>) -> Router
         .route(
             "/api/desk/connections/{connector}/{connection}/test",
             post(test),
+        )
+        .route(
+            "/api/desk/connections/{connector}/{connection}/models",
+            get(models::list).put(models::choose),
         )
         .route(
             "/api/desk/connections/{connector}/{connection}/approve",
