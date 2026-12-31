@@ -661,21 +661,17 @@ mod tests {
             sessions: &store,
         };
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-        assert!(
-            !posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap(),
-            "no conversation yet"
-        );
+        let is_posted =
+            |owner, id| posted(outbox, owner, &dm, Once::of(id)).unwrap().as_deref() == Some(id);
+        assert!(!is_posted("p1", "reply-1"), "no conversation yet");
         let id = post_id(Some("reply-1"));
         assert_eq!(id, "reply-1");
         deliver_as(outbox, "p1", &dm, Delivery::told("Merged.", None), id)
             .await
             .unwrap();
-        assert!(posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap());
-        assert!(!posted(outbox, "p1", &dm, Once::of("reply-2")).unwrap());
-        assert!(
-            !posted(outbox, "p2", &dm, Once::of("reply-1")).unwrap(),
-            "another's"
-        );
+        assert!(is_posted("p1", "reply-1"));
+        assert!(!is_posted("p1", "reply-2"));
+        assert!(!is_posted("p2", "reply-1"), "another's");
         assert_ne!(post_id(None), post_id(None));
     }
 
@@ -708,8 +704,9 @@ mod tests {
             .await
             .unwrap();
         for finishes in [false, true] {
-            assert!(
-                !posted(reply("reply-2", "heard-1", true, finishes)),
+            assert_eq!(
+                posted(reply("reply-2", "heard-1", true, finishes)),
+                None,
                 "a reply that finished nothing stands for none"
             );
         }
@@ -719,17 +716,20 @@ mod tests {
             .await
             .unwrap();
         for finishes in [false, true] {
-            assert!(posted(reply("reply-4", "heard-2", true, finishes)));
+            let found = posted(reply("reply-4", "heard-2", true, finishes));
+            assert_eq!(found.as_deref(), Some("reply-3"), "the one there is");
         }
-        assert!(
-            !posted(reply("reply-4", "heard-2", false, true)),
+        assert_eq!(
+            posted(reply("reply-4", "heard-2", false, true)),
+            None,
             "an answer to words given for the first time"
         );
-        assert!(
-            !posted(reply("reply-4", "heard-3", true, true)),
+        assert_eq!(
+            posted(reply("reply-4", "heard-3", true, true)),
+            None,
             "the reply of what another turn heard"
         );
-        assert!(!posted(Once::of("reply-4")));
+        assert_eq!(posted(Once::of("reply-4")), None);
     }
 
     /// A delivery saved to a session a rollover sealed as it saved lands in

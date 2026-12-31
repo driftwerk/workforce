@@ -1938,8 +1938,9 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
         let app = hub.app(phone).await;
         let scout = hub.scout();
         let begins = async |mark: String| {
-            let kept = store.noticed(conversation, &format!("dm:{mark}"));
-            let kept = kept.await.unwrap().unwrap();
+            let mark = format!("dm:{mark}");
+            let kept = store.noticed(conversation, &mark).await;
+            let kept = kept.unwrap().unwrap();
             store.begin_turn(conversation).await.unwrap();
             let main = store.conversation(conversation).await.unwrap().unwrap();
             let turn = main.latest_turn();
