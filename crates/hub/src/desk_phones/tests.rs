@@ -587,6 +587,7 @@ impl Hub {
         let id = dm.id.parse().unwrap();
         let store = Arc::clone(&state.boss.as_ref().unwrap().store);
         let key = BossKey::main("scout", &self.person);
+        crate::boss::conversation::mark(scout.sessions.as_ref(), &dm.id, &key).unwrap();
         store.ensure(id, &key).await.unwrap();
         (id, store)
     }

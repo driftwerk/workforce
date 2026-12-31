@@ -1086,10 +1086,12 @@ async fn what_a_boss_tells_naming_an_earlier_message_is_kept_as_its_answer() {
     .await;
 }
 
-/// The rows of the person's DM that say `text`.
+/// The rows of the person's DM that say `text`: none before they have one.
 fn rows_of(b: &Boss, text: &str) -> Vec<String> {
     let sessions = b.overseer.sessions.as_ref();
-    let dm = sessions.find(DESK_CHANNEL, PERSON).unwrap().unwrap();
+    let Some(dm) = sessions.find(DESK_CHANNEL, PERSON).unwrap() else {
+        return Vec::new();
+    };
     let dm = sessions.get(&dm.id).unwrap().unwrap();
     let rows = dm.messages.into_iter().filter(|m| m.content == text);
     rows.map(|m| m.id).collect()

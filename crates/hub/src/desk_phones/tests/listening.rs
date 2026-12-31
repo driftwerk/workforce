@@ -1796,11 +1796,11 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             ..Default::default()
         };
         // The next turn runs, though nothing of it was heard yet.
-        posts("m8", of_kind(DeliveryKind::Reminder, None)).await;
+        posts("reminds", of_kind(DeliveryKind::Reminder, None)).await;
         let beside = until(&mut ws, "message").await.pop().unwrap();
         assert_eq!(
             (&beside["id"], &beside["speakable"], &beside["answers"]),
-            (&json!("m8"), &json!(true), &json!([site]))
+            (&json!("reminds"), &json!(true), &json!([site]))
         );
 
         // It is over, though its end was lost.
@@ -1898,7 +1898,7 @@ async fn a_slack_draft_that_wasnt_sent_or_may_not_have_been_is_said_aloud() {
         let hub = hub(pool, dir.path()).await;
         let shows = hub.phones.state.broadcast_tx.clone();
         session_push::install(SessionPush::new(None, shows));
-        let phone = hub.paired(false).await;
+        let phone = hub.paired(true).await;
         let mut ws = hub.listening(phone).await;
         for (state, is_spoken) in [
             (DraftState::Held, true),
