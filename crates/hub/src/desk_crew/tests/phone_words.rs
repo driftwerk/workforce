@@ -1205,7 +1205,7 @@ async fn a_turns_reply_is_kept_as_the_answer_to_each_message_posted_already_or_n
         b.crew.tell_person(&bound, &c, reply).await.unwrap();
         let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
         let replies = |id| &read.iter().find(|m| m.id == id).unwrap().replies;
-        assert_eq!(*replies(ids[0]), [first.clone()]);
+        assert_eq!(*replies(ids[0]), std::slice::from_ref(&first));
         assert!(replies(ids[1]).is_empty(), "though its turn is on that one");
         phones.phone_reply_unsaid("desk", &first).await.unwrap();
 
@@ -1224,11 +1224,11 @@ async fn a_turns_reply_is_kept_as_the_answer_to_each_message_posted_already_or_n
                 about: None,
             };
             b.crew.tell_person(&bound, &c, reply).await.unwrap();
-            assert_eq!(rows_of(&b, text), [row.clone()], "{case}");
+            assert_eq!(rows_of(&b, text), std::slice::from_ref(&row), "{case}");
             let read = phones.phone_messages(phone, "desk", &ids).await.unwrap();
             assert_eq!(read.len(), 2);
             for message in read {
-                assert_eq!(message.replies, [row.clone()], "{case}");
+                assert_eq!(message.replies, std::slice::from_ref(&row), "{case}");
             }
             phones.phone_reply_unsaid("desk", &row).await.unwrap();
         }
