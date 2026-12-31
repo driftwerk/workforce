@@ -374,6 +374,9 @@ mod tests {
         "fish_audio.workspaces",
         "fish_audio.models",
         "fish_audio.voices",
+        "seedance.workspaces",
+        "seedance.models",
+        "seedance.status",
         "seedream.workspaces",
         "seedream.models",
     ];

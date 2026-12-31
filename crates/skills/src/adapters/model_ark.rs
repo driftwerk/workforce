@@ -80,6 +80,16 @@ pub async fn check(access: &Access) -> Result<String, Trouble> {
     Ok("ByteDance ModelArk".to_string())
 }
 
+/// The artifact ids `images`, a tool's input, lists.
+pub fn ids(images: &Value) -> Result<Vec<String>> {
+    match images {
+        Value::Null => Some(Vec::new()),
+        Value::Array(all) => all.iter().map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => None,
+    }
+    .ok_or_else(|| eyre::eyre!("images is a list of artifact ids"))
+}
+
 /// The images `ids` name, as the `data:` addresses a request carries them
 /// in: each one the caller's to read, and an image by its own bytes.
 pub fn images(ids: &[String]) -> Result<Vec<String>> {

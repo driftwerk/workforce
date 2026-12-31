@@ -51,6 +51,7 @@ pub const CONNECTORS: &[&str] = &[
     "bank",
     "elevenlabs",
     "fish_audio",
+    "seedance",
     "seedream",
 ];
 
@@ -75,6 +76,7 @@ pub const INSTANCE_PREFIXES: &[(&str, &str)] = &[
     ("freeagent", "skills/freeagent/workspaces/"),
     ("elevenlabs", "skills/elevenlabs/workspaces/"),
     ("fish_audio", "skills/fish_audio/workspaces/"),
+    ("seedance", "skills/seedance/workspaces/"),
     ("seedream", "skills/seedream/workspaces/"),
 ];
 
@@ -95,6 +97,7 @@ pub const READ_ONLY_EACH: &[&str] = &[
     "bank",
     "elevenlabs",
     "fish_audio",
+    "seedance",
     "seedream",
 ];
 

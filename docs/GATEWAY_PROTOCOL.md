@@ -55,9 +55,11 @@ Token is configured via:
 A `chat` sent while the session's turn is still running is absorbed into it
 (the server answers `injected`); once that turn's answer is out, it starts the
 next turn instead. A `chat` with attachments during a live turn is refused with
-an `error`. Set `"answers_approvals": true` on a `chat` when the person can
-answer a `permission_prompt` for it; otherwise tool calls needing approval are
-refused at once.
+an `error`; one sent once that turn's answer is out, or as it ends, waits up to
+8 seconds for it to finish and starts the next turn. Set
+`"answers_approvals": true` on a `chat` when the person can answer a
+`permission_prompt` for it; otherwise tool calls needing approval are refused
+at once.
 
 `cancel` is fully handled before the next frame is read: the turn is stopped,
 settled and released, so a `chat` sent right after it starts a fresh turn.

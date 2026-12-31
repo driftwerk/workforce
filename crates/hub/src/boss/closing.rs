@@ -26,7 +26,7 @@ use workforce_common::session::{
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind, WorkItem};
-use super::work::asks;
+use super::work::{asks, waits};
 use crate::desk_crew::conversing::{route, Call};
 use crate::hub_core::live_turns::Heard as LiveHeard;
 use crate::live_turns::{Beat, Handover};
@@ -104,6 +104,8 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
+    /// What it heard and did of the work for the person's requests.
+    work: Arc<Mutex<waits::TurnWork>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -236,6 +238,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
+            work: Arc::default(),
         }
     }
 
@@ -251,6 +254,7 @@ impl BossTurn {
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
+            work: Arc::clone(&unanswered.work),
             ..Self::bare(id)
         })
     }
@@ -626,6 +630,19 @@ impl BossTurn {
         if given.iter().any(super::inbox::beside) {
             self.beside.lock().push(follow_up.map(str::to_string));
         }
+        self.work.lock().carried(
+            given
+                .iter()
+                .filter(|n| n.notice.kind == NoticeKind::CarryOn)
+                .filter_map(|n| {
+                    n.notice
+                        .about
+                        .as_deref()?
+                        .strip_prefix("item:")?
+                        .parse::<Uuid>()
+                        .ok()
+                }),
+        );
     }
 
     /// Notes what the turn says between its calls from `event`, one of its
@@ -812,6 +829,11 @@ impl BossTurn {
     /// the person's asks, as their replies are.
     pub(crate) fn began_at(&self, at: DateTime<Utc>) {
         *self.begun.lock() = at;
+    }
+
+    /// `f` of what it heard and did of the work for the person's requests.
+    pub(crate) fn work<T>(&self, f: impl FnOnce(&mut waits::TurnWork) -> T) -> T {
+        f(&mut self.work.lock())
     }
 
     /// Whether it replied to `ask`, or closed it: either since it began.

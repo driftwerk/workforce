@@ -57,6 +57,7 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) mod mutes;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
@@ -320,7 +321,8 @@ pub struct CrewHub {
     /// turn's reply then isn't also kept as a question of its own.
     asked_person: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The asks at Act fully already checked against the person's own
-    /// instructions, by boss and matter, and when.
+    /// instructions, by boss and matter, and when, while the bosses' store
+    /// can't keep them for every replica.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The boss turns, by key, that gave a session an instruction having
     /// read outside content, and what they had read: their instructions in
@@ -474,7 +476,12 @@ pub struct CrewHub {
     /// whether that was said.
     unread_since: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     machine_read: Mutex<HashMap<String, std::time::Instant>>,
-    /// When each machine last answered a call, of any kind.
+    /// What the store holds of each relayed boss's home having said Act
+    /// fully is off ([`relayed_decide`]), once read or written; held while
+    /// either is done.
+    relayed_off_kept: tokio::sync::Mutex<HashMap<(String, String), relayed_decide::KeptOff>>,
+    /// When each machine last answered a call, of any kind, that wasn't
+    /// refused: Desk's native side refuses those it couldn't send.
     machine_reached: Mutex<HashMap<String, std::time::Instant>>,
     /// Each machine's plan reads that failed in a row.
     machine_down: Mutex<HashMap<String, u32>>,
@@ -599,6 +606,11 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// Every crew running in this process.
+fn crews() -> Vec<Arc<CrewHub>> {
+    CREWS.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
 /// The crew whose bosses keep their conversations in `store`, if the desk
@@ -957,6 +969,13 @@ impl workforce_desk::charge::FullJudge for FullJudge {
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
     }
+    fn held_back(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+    ) -> Option<workforce_desk::charge::HeldBack> {
+        self.0.upgrade()?.held_back(boss, session)
+    }
     // No crew (gone at shutdown, or between two): no opinion, so what the
     // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
@@ -1208,6 +1227,7 @@ impl CrewHub {
             machine_known: Mutex::default(),
             unread_since: Mutex::default(),
             machine_read: Mutex::default(),
+            relayed_off_kept: tokio::sync::Mutex::default(),
             machine_reached: Mutex::default(),
             machine_down: Mutex::default(),
             reuse_claims: Mutex::default(),
@@ -1261,6 +1281,7 @@ impl CrewHub {
         tokio::spawn(watcher::wake_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(decide::decide_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_decide::pump_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(relayed_decide::word_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_work::work_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(answer::answer_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(idle::idle_loop(Arc::clone(&crew), cancel.clone()));

@@ -66,6 +66,7 @@ const ALLOWED_PREFIXES: &[&str] = &[
     "skills/metabase/",
     "skills/notion/",
     "skills/postmark/",
+    "skills/seedance/",
     "skills/seedream/",
     "skills/sendgrid/",
     "skills/slack/",

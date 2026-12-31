@@ -26,6 +26,7 @@ const MAKES: Record<string, string> = {
   sound_effects: "Sound effects",
   music: "Music",
   images: "Images",
+  video: "Video",
 };
 
 /** `us` is US, `china` is China. */

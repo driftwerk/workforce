@@ -284,6 +284,7 @@ const ADDRESS_FIELDS: &[(&str, &[&str])] = &[
     ("metabase", &["site_url"]),
     ("grafana", &["site_url"]),
     ("elevenlabs", &["region"]),
+    ("seedance", &["region"]),
     ("seedream", &["region"]),
     (
         "email",
@@ -307,6 +308,7 @@ const CONNECTION_CONNECTORS: &[&str] = &[
     "bank",
     "elevenlabs",
     "fish_audio",
+    "seedance",
     "seedream",
 ];
 
@@ -811,6 +813,7 @@ mod tests {
             "users/sam/skills/email/accounts/work/smtp_host",
             "skills/elevenlabs/region",
             "users/sam/skills/elevenlabs/workspaces/acme/region",
+            "users/sam/skills/seedance/workspaces/acme/region",
             "users/sam/skills/seedream/workspaces/acme/region",
         ] {
             assert!(is_connection_address(path), "{path}");
@@ -885,6 +888,7 @@ mod tests {
             ("email", "smtp_port"),
             ("email", "tls"),
             ("elevenlabs", "region"),
+            ("seedance", "region"),
             ("seedream", "region"),
         ];
         for (connector, field) in read {
