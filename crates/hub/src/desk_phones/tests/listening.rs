@@ -27,6 +27,7 @@ use crate::boss::work::asks::{self, TAKEN_BACK};
 use crate::desk_crew::conversing::cards::put_card;
 use crate::desk_crew::phone_said::turn_over;
 use crate::desk_crew::tests::{agent_configured, eventually};
+use crate::desk_surface::Stamp;
 use crate::hub_core::live_turns::{relay, Applied, Control, Ending, LiveTurn};
 use crate::serve::TurnInbox;
 use crate::session_push::{self, SessionPush};
@@ -1827,6 +1828,10 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             said: Some("problem".into()),
             ..quiet()
         };
+        let muted = |kind: DeliveryKind| DeskMark {
+            said: Stamp::MUTED.said.map(str::to_string),
+            ..of_kind(kind, Some(Stamp::MUTED.notify))
+        };
         for (id, mark, is_spoken) in [
             ("m9", of_kind(DeliveryKind::Reminder, None), true),
             // As the directives' card, an answer that didn't reach its boss
@@ -1838,6 +1843,8 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             ("talks", talks, true),
             ("drafts", drafts, true),
             ("reports", reports, true),
+            ("muted", muted(DeliveryKind::Notice), false),
+            ("muted-card", muted(DeliveryKind::Question), false),
             ("m13", of_kind(DeliveryKind::Approval, Some(false)), true),
             ("m14", of_kind(DeliveryKind::Plan, Some(false)), true),
             ("m15", of_kind(DeliveryKind::Question, Some(false)), true),
@@ -1989,7 +1996,7 @@ async fn what_a_helper_says_is_of_what_it_was_asked_whatever_its_boss_is_on() {
                 id: card.id,
                 text: card.text,
             };
-            put_card(&scout, &helper, &dm, shown).await.unwrap();
+            put_card(&scout, &helper, &dm, shown, None).await.unwrap();
 
             let answer = "It reads every row.";
             let tell = scout.tools.get("crew.tell_person").unwrap();

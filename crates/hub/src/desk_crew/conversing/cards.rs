@@ -24,6 +24,7 @@ use workforce_desk::update_store::HeldCard;
 use super::super::CrewHub;
 use crate::boss::deliver::{card_said, Carded, Delivered, CARD_SHOWN};
 use crate::boss::store::Conversation;
+use crate::desk_surface::Stamp;
 use crate::serve::AgentService;
 
 /// How far back a look finds cards left out of the DM: past the longest
@@ -99,12 +100,13 @@ pub(crate) fn said(id: &str, text: &str, why: &str, told: Option<&str>) -> Value
 }
 
 /// Puts `card` before `c`'s person in `target`, in a row of its own, once
-/// however often it is put.
+/// however often it is put; weighed as `stamp` when that says how.
 pub(crate) async fn put_card(
     service: &AgentService,
     c: &Conversation,
     target: &DeskTarget,
     card: DeskCard,
+    stamp: Option<Stamp>,
 ) -> eyre::Result<()> {
     let row = card_row(c.id, &card.id);
     if has_row(
@@ -115,7 +117,10 @@ pub(crate) async fn put_card(
     )? {
         return Ok(());
     }
-    let delivery = crate::desk_surface::Delivery::card(card);
+    let delivery = crate::desk_surface::Delivery {
+        stamp,
+        ..crate::desk_surface::Delivery::card(card)
+    };
     crate::desk_surface::deliver_as(service, &c.key.person, target, delivery, row.to_string())
         .await?;
     Ok(())
@@ -218,8 +223,10 @@ impl CrewHub {
 
     /// Puts `s` in the DM of `c`'s person with `service` as their update
     /// settings let it: what needs them, never a notice. One held is
-    /// posted by its roundup; one not posted is left to the next look.
-    /// What became of it, unless it went nowhere.
+    /// posted by its roundup; one not posted is left to the next look. One
+    /// proposing something of a session they muted is there now, to read
+    /// and answer, and no more: no roundup brings it. What became of it,
+    /// unless it went nowhere.
     pub(crate) async fn post_card(
         &self,
         service: &AgentService,
@@ -243,13 +250,22 @@ impl CrewHub {
         let store = self.bosses()?.store.clone();
         let carded = Carded::Card { card: card.clone() };
         let target = dm_target();
+        if self.suggestion_muted(s) {
+            return put_card(service, c, &target, card, Some(Stamp::MUTED))
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(card = %s.id, error = %format!("{e:#}"), "a card about a muted session wasn't put in the DM: the next look posts it");
+                })
+                .ok()
+                .map(|()| Delivered::Now);
+        }
         let posted = crate::boss::deliver::deliver_card(
             store.as_ref(),
             c,
             &o.updates.cadence,
             self.desk.timezone(),
             &carded,
-            || put_card(service, c, &target, card),
+            || put_card(service, c, &target, card, None),
         )
         .await;
         posted
@@ -289,7 +305,7 @@ impl CrewHub {
                     .map(drop)
                     .ok_or_else(|| eyre::eyre!("a held card couldn't be put in the DM"))
             }
-            Carded::Card { card } => put_card(service, c, &dm_target(), card.clone()).await,
+            Carded::Card { card } => put_card(service, c, &dm_target(), card.clone(), None).await,
         }
     }
 

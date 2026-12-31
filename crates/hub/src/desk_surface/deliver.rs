@@ -100,6 +100,13 @@ impl Stamp {
         notify: false,
         said: None,
     };
+
+    /// What a session the person had muted asked meanwhile, now that the
+    /// mute is over: there to read, never notified of nor read aloud.
+    pub(crate) const MUTED: Self = Self {
+        notify: false,
+        said: Some("muted"),
+    };
 }
 
 impl Delivery {

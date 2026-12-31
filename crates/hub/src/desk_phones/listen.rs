@@ -56,6 +56,7 @@ use crate::broadcast::{BroadcastMessage, RESYNC, TURN_END, USER_MESSAGE};
 use crate::desk_crew::conversing::cards::{made_in, MadeIn};
 use crate::desk_crew::deliver::sent_from;
 use crate::desk_crew::{name_of, CrewHub};
+use crate::desk_surface::Stamp;
 use crate::gateway::{room_to_resync, steer, GatewayState, WatchGuard};
 use crate::serve::AgentService;
 use crate::socket_limits::bounded;
@@ -803,17 +804,19 @@ impl Dm {
     }
 }
 
-/// Whether the message `mark` is of is a notice its sender posted quietly.
+/// Whether the message `mark` is of is there only to read: one of a session
+/// the person muted, or a notice its sender posted quietly.
 /// One of a talk or a draft isn't, whose stamp only leaves the pop-up to the
 /// person's Needs you list; nor one that points to a channel, all the DM has
 /// of what was said there; nor a report a boss weighed, whose stamp is the
 /// person's setting for pop-ups.
 fn is_quiet(mark: &DeskMark) -> bool {
     let tells_of_something = mark.talk.is_some() || mark.draft.is_some() || mark.pointer.is_some();
-    mark.delivery == Some(DeliveryKind::Notice)
+    let quietly = mark.delivery == Some(DeliveryKind::Notice)
         && mark.notify == Some(false)
         && mark.said.is_none()
-        && !tells_of_something
+        && !tells_of_something;
+    quietly || mark.said.as_deref() == Stamp::MUTED.said
 }
 
 /// Whether `text`, from the phone, asks if the hub is still there.

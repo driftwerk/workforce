@@ -2690,6 +2690,7 @@ mod urgent;
 
 mod away;
 mod monitors;
+mod mutes;
 
 mod boss_waits;
 mod orchestrator;

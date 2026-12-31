@@ -1097,6 +1097,9 @@ impl CrewHub {
             crate::boss::helpers::one_answer(store, c, &answered).await?;
         }
         let answers = heard || !named.is_empty() || answer.is_some();
+        if !answers {
+            self.not_of_muted(store, c, about).await?;
+        }
         let target = person::told_in(c, thread.clone());
         let posted = match answer {
             Some(once) => crate::desk_surface::posted(&b.service, &c.key.person, &target, once)
@@ -1192,7 +1195,7 @@ impl CrewHub {
                 saying: Saying::Report(kind),
                 card: None,
             };
-            self.told_main(c, &said).await;
+            self.told_main(c, &said, false).await;
         }
         let said = match posted {
             Some(_) => "Told the person already.".to_string(),
@@ -1232,6 +1235,9 @@ impl CrewHub {
             "Not told: you have ended, and what you held is main's again; end your turn.";
         let bosses = self.bosses().ok_or("Not told: Desk is not running.")?;
         let store = bosses.store.as_ref();
+        if answer.is_none() && !done && kind.is_some() {
+            self.not_of_muted(store, c, told.about).await?;
+        }
         let read = |id| async move { store.conversation(id).await.ok().flatten() };
         let c = read(c.id).await.ok_or(UNTOLD)?;
         if helpers::is_ended(&c) || c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop) {
@@ -1583,8 +1589,14 @@ impl CrewHub {
 
     /// Keeps that the conversation whose turn this is asked the person
     /// `question`, the Desk item `item`, so their answer goes back to it;
-    /// a channel's main is told. That conversation, when one asked.
-    pub(crate) async fn asked_in_turn(&self, item: Uuid, question: &str) -> Option<Conversation> {
+    /// a channel's main is told, with no line for the person when it is of
+    /// a session they `muted`. That conversation, when one asked.
+    pub(crate) async fn asked_in_turn(
+        &self,
+        item: Uuid,
+        question: &str,
+        muted: bool,
+    ) -> Option<Conversation> {
         let bosses = self.state.boss.as_ref()?;
         let store = bosses.store.as_ref();
         let asking = match crate::boss::this_turns(store).await {
@@ -1605,14 +1617,16 @@ impl CrewHub {
             saying: Saying::NeedsYou,
             card: Some(item),
         };
-        self.told_main(&asking, &said).await;
+        self.told_main(&asking, &said, muted).await;
         Some(asking)
     }
 
     /// Tells the main of `c`, when it is a channel or a helper, what it just
     /// `said` to the person, and points main's DM to it as the person's
     /// settings let it (DW-927 §6). Watch's words are in the DM itself.
-    async fn told_main(&self, c: &Conversation, said: &Said<'_>) {
+    /// What it said of a session they `muted` gets no line there, nor in
+    /// main's Slack.
+    async fn told_main(&self, c: &Conversation, said: &Said<'_>, muted: bool) {
         let Some(bosses) = self.state.boss.as_ref() else {
             return;
         };
@@ -1622,6 +1636,9 @@ impl CrewHub {
         let store = bosses.store.as_ref();
         let told = async {
             crate::boss::channels::tell_main(bosses, c, said.event, said.key, said.text).await?;
+            if muted {
+                return Ok(());
+            }
             let Some((service, o)) = self.overseer_named(&c.key.agent) else {
                 return Ok(());
             };
@@ -1640,6 +1657,26 @@ impl CrewHub {
         };
         if let Err(e) = told.await {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main wasn't told what its channel said to the person");
+        }
+    }
+
+    /// Refuses a report `about` a session the person muted: news of it is
+    /// theirs only when they ask.
+    async fn not_of_muted(
+        &self,
+        store: &dyn BossStore,
+        c: &Conversation,
+        about: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(about) = about else {
+            return Ok(());
+        };
+        let muted = deliver::session_about(store, c, about)
+            .await?
+            .and_then(|s| self.muted_words(s));
+        match muted {
+            Some(why) => Err(format!("Not told: {why}")),
+            None => Ok(()),
         }
     }
 
