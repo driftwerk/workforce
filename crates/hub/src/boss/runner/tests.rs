@@ -395,6 +395,14 @@ impl Hands for Fake {
         None
     }
 
+    fn hushed(&self, _: &Conversation, _: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn muted(&self, _: &Conversation, _: &str) -> bool {
+        false
+    }
+
     fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
         None
     }

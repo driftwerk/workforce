@@ -195,6 +195,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
             directives::NAME,
             super::super::cadence_tool::NAME,
             super::super::asks_in_tool::NAME,
+            super::super::mutes::NAME,
         ],
         _ => Vec::new(),
     }
@@ -409,7 +410,7 @@ fn report_kind(kind: &str) -> Result<EventKind, String> {
 /// `crew.preferences`: what the person keeps for the boss (`of`), listed
 /// at every level, or changed only by the person. Where an agent's asks
 /// open is the boss's own call either way: it reads at every level, and
-/// changes only on the person's own word this turn.
+/// changes only on the person's own word this turn; so do their mutes.
 fn preference_call(input: &Value) -> Result<Call, String> {
     let action = text(input, "action").unwrap_or("list");
     let call = match (text(input, "of").unwrap_or("preferences"), action) {
@@ -418,11 +419,14 @@ fn preference_call(input: &Value) -> Result<Call, String> {
         ("directives", _) => directives::NAME,
         ("updates", _) => super::super::cadence_tool::NAME,
         ("approvals", _) => super::super::asks_in_tool::NAME,
-        _ => return Err("Say of: preferences, directives, updates or approvals.".into()),
+        ("mutes", _) => super::super::mutes::NAME,
+        _ => {
+            return Err("Say of: preferences, directives, updates, approvals or mutes.".into());
+        }
     };
     let lists = match call {
         super::super::cadence_tool::NAME => super::super::cadence_tool::looks_only(input),
-        super::super::asks_in_tool::NAME => true,
+        super::super::asks_in_tool::NAME | super::super::mutes::NAME => true,
         _ => action == "list",
     };
     Ok(match lists {
@@ -768,7 +772,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
         ],
         preferences::PREFERENCES => vec![(
             "of",
-            json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals"], "description": "preferences (default), directives, how and when you update them, or where an agent's approval requests from its jobs and monitors open" }),
+            json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals", "mutes"], "description": "preferences (default), directives, how and when you update them, where an agent's approval requests from its jobs and monitors open, or the sessions and projects they muted" }),
         )],
         _ => routes(tool)
             .map(|r| vec![picked(r, "what to do")])

@@ -994,6 +994,21 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Item `id`'s first card, held since it opened, was put to the person
+    /// at `at`: it is said again only once as long after that as after any
+    /// card, and this is no saying again.
+    pub async fn item_shown(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET last_said_at = $2 \
+                 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The watcher put `key` to `boss` at `at`: kept on the item of that
     /// key, opened as the watcher's mark (never said to the person) when
     /// there is none.

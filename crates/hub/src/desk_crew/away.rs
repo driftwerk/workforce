@@ -222,6 +222,9 @@ impl CrewHub {
         extras: Extras,
     ) -> Option<Delivered> {
         let (_, o) = self.overseer_named(boss)?;
+        if self.card_muted(item_id).await {
+            return self.hold_muted(boss, item_id, text, extras).await;
+        }
         if !self.runs_classic(boss) {
             let carded = Carded::Posted {
                 kind: DeliveryKind::Question,
@@ -309,6 +312,9 @@ impl CrewHub {
         text: String,
         extras: Extras,
     ) -> Option<Delivered> {
+        if self.card_muted(item_id).await {
+            return self.hold_muted(boss, item_id, text, extras).await;
+        }
         let (quiet, cap) = (self.quiet(), self.cap());
         let typing = self
             .dm_typing
@@ -382,9 +388,14 @@ impl CrewHub {
             }
             Some(posted)
         };
+        let mut hushed = false;
         if let Some(id) = card.item_id {
             match store.open_item(id).await {
-                Ok(Some(i)) if i.state == OpenState::Open => {}
+                // Its session muted since: it waits until that is over.
+                Ok(Some(i)) if i.state == OpenState::Open && self.item_muted(&i) => {
+                    return self.keep_muted(&card).await.then_some(false);
+                }
+                Ok(Some(i)) if i.state == OpenState::Open => hushed = self.item_hushed(&i),
                 Ok(_) => return done(false).await,
                 Err(e) => {
                     tracing::info!(error = %format!("{e:#}"), "a held needs-you's item couldn't be read: it goes");
@@ -403,6 +414,8 @@ impl CrewHub {
             // Posted before a restart cut it short.
             return done(true).await;
         }
+        // Held by a mute, now over, it goes at once and silently: held on
+        // for a roundup by their update settings, that would pop up.
         if self
             .deliver_card(
                 &card.boss,
@@ -414,6 +427,12 @@ impl CrewHub {
             )
             .await
         {
+            // Said now for the first time: said again only from here.
+            if let Some(id) = card.item_id.filter(|_| hushed) {
+                if let Err(e) = store.item_shown(id, Utc::now()).await {
+                    tracing::warn!(item = %id, error = %format!("{e:#}"), "when a muted session's card was put to the person wasn't kept");
+                }
+            }
             return done(true).await;
         }
         // Left taken: tried again once its minute is past.
@@ -449,6 +468,11 @@ impl CrewHub {
         };
         let typing_ends = Utc::now() + self.cap();
         for card in cards.into_iter().filter(|card| card.post_by > typing_ends) {
+            // Held by a mute: it goes silently when that is over, never in
+            // a roundup.
+            if self.card_hushed(card.item_id).await {
+                continue;
+            }
             let carded = Carded::Posted {
                 kind: DeliveryKind::Question,
                 item: card.item_id,
@@ -512,6 +536,12 @@ impl CrewHub {
         let delivery = crate::desk_surface::Delivery {
             request_id: request,
             notification: ride.as_ref().map(|r| r.shown.clone()),
+            // A mute held it back: it is there to read, and Desk doesn't
+            // notify them of each now that the mute is over.
+            stamp: self
+                .card_hushed(item)
+                .await
+                .then_some(crate::desk_surface::Stamp::MUTED),
             ..crate::desk_surface::Delivery::text(kind, text.to_string())
         };
         // Its buttons kept first: the person's Desk reads the card whole
@@ -667,33 +697,41 @@ impl CrewHub {
         let open = store.items_not_closed(Some(boss)).await.unwrap_or_default();
         let asks = |i: &&OpenItem| i.waits_on_answer();
         let gap = self.answer_gap(o);
+        // What a mute still holds comes with its own card.
+        let held = self.held_by_mute(&open).await;
         let waiting: Vec<&OpenItem> = open
             .iter()
             .filter(asks)
-            .filter(|i| i.state == OpenState::Open)
+            .filter(|i| i.state == OpenState::Open && !self.item_muted(i))
+            .filter(|i| !held.contains(&i.id))
             .filter(|i| {
                 i.session
                     .is_none_or(|s| !self.person_in_for(s, i.opened_at, gap))
             })
             .collect();
+        // What came of sessions while they were muted brings no catch-up of
+        // its own: listed when something else does.
+        let loud = |i: &OpenItem| !self.item_quiet(i);
+        let waits = waiting.iter().copied().any(loud)
+            || open
+                .iter()
+                .filter(asks)
+                .any(|i| i.state == OpenState::Parked && loud(i));
         let parked: Vec<ParkedItem> = open
             .iter()
             .filter(asks)
-            .filter(|i| i.state == OpenState::Parked)
+            .filter(|i| i.state == OpenState::Parked && !self.item_muted(i))
             .map(|i| ParkedItem {
                 item_id: i.id.to_string(),
                 text: i.text.clone(),
             })
             .collect();
-        if b.sessions.is_empty()
-            && b.decisions.is_empty()
-            && b.kept.is_empty()
-            && waiting.is_empty()
-            && parked.is_empty()
-        {
+        if b.sessions.is_empty() && b.decisions.is_empty() && b.kept.is_empty() && !waits {
             store.update_back(boss, since).await?;
             if b.change == Change::None && state.gather_since.is_some() {
                 store.update_regather(boss, &b.told).await?;
+            } else {
+                self.keep_quieted(boss, state, &b).await?;
             }
             return Ok(());
         }

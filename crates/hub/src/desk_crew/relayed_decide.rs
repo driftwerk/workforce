@@ -385,6 +385,10 @@ pub(crate) struct Note {
     pub id: Uuid,
     #[serde(flatten)]
     pub left: Left,
+    /// It is of a session the person muted there: in their DM here only to
+    /// read. A home older than this reads past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// It with each word capped, its secrets hidden.
@@ -456,7 +460,7 @@ impl Outbox {
     /// handed and waits to be said taken), and is counted, never lost
     /// unsaid. A request has one notice waiting to be handed: a newer one
     /// joins it ([`Left::over`]).
-    fn leave(&mut self, party: &str, left: Left) {
+    fn leave(&mut self, party: &str, left: Left, quiet: bool) {
         self.wake.notify_waiters();
         let same = left.of().map(|of| of.approval);
         if let Some((older, _)) =
@@ -469,11 +473,13 @@ impl Outbox {
                 })
         {
             older.left = left.over(older.left.clone());
+            older.quiet &= quiet;
             return;
         }
         let note = Note {
             id: Uuid::new_v4(),
             left,
+            quiet,
         };
         let notes = self.notes.entry(party.to_string()).or_default();
         if notes.len() < MOST_NOTES {
@@ -497,6 +503,7 @@ impl Outbox {
                 Note {
                     id: Uuid::new_v4(),
                     left: Left::Crowded { more: 1 },
+                    quiet: false,
                 },
                 false,
             )),
@@ -866,9 +873,10 @@ impl CrewHub {
 
     /// Keeps what the boss `party`, relayed from the home, leaves to the
     /// person, for its home's takes to say in the boss's DM there; the
-    /// oldest goes first once [`MOST_NOTES`] wait.
-    pub(crate) fn relayed_note(&self, party: &str, left: Left) {
-        self.relayed.lock().leave(party, tidied(left));
+    /// oldest goes first once [`MOST_NOTES`] wait. `quiet`, it is of a
+    /// session they muted: there to read only.
+    pub(crate) fn relayed_note(&self, party: &str, left: Left, quiet: bool) {
+        self.relayed.lock().leave(party, tidied(left), quiet);
     }
 
     /// One decision call by `boss` (`home/<agent>`), relayed from the home,
@@ -2084,8 +2092,13 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
         for ((agent, machine), n) in lost.lock().due(Instant::now()) {
             let crew = Arc::clone(&crew);
             tokio::spawn(async move {
-                crew.tell_dm(&agent, &unanswered_more(&machine, n), Saying::NeedsYou)
-                    .await
+                crew.tell_dm(
+                    &agent,
+                    None,
+                    &unanswered_more(&machine, n),
+                    Saying::NeedsYou,
+                )
+                .await
             });
         }
         let turned: Vec<_> = {
@@ -2103,7 +2116,7 @@ pub(crate) async fn pump_loop(crew: Arc<CrewHub>, cancel: CancellationToken) {
             tracing::warn!(%agent, %machine, ?turn, "how a machine answers its boss's takes changed");
             let crew = Arc::clone(&crew);
             tokio::spawn(async move {
-                crew.tell_dm(&agent, &turn.words(&machine), Saying::Stopped)
+                crew.tell_dm(&agent, None, &turn.words(&machine), Saying::Stopped)
                     .await
             });
         }
@@ -2430,8 +2443,11 @@ async fn take(
         };
         if say {
             let words = tidied(note.left.clone()).words();
-            crew.tell_dm(&agent, &format!("On {machine}: {words}"), Saying::NeedsYou)
-                .await;
+            let words = format!("On {machine}: {words}");
+            match note.quiet {
+                true => crew.say_quietly(&agent, &words).await,
+                false => crew.tell_dm(&agent, None, &words, Saying::NeedsYou).await,
+            }
         }
         if said && kept {
             taken();
@@ -2588,7 +2604,7 @@ async fn decide_one(
                 .parse()
                 .is_ok_and(|id| lost.lock().says(&agent, machine, id, Instant::now()));
             if say {
-                crew.tell_dm(&agent, &unanswered(machine, &why), Saying::NeedsYou)
+                crew.tell_dm(&agent, None, &unanswered(machine, &why), Saying::NeedsYou)
                     .await;
             }
         }
@@ -3202,7 +3218,7 @@ mod tests {
             ask: "Ship it?".into(),
         };
         for i in 0..MOST_NOTES + 3 {
-            out.leave(SARAH, asks(i));
+            out.leave(SARAH, asks(i), false);
         }
         let notes = out.notes_of(SARAH, &HashSet::new());
         assert_eq!(notes.len(), MOST_NOTES + 1);
@@ -3210,8 +3226,8 @@ mod tests {
         assert_eq!(notes[MOST_NOTES].left, Left::Crowded { more: 3 });
         // Each handed and not yet said taken: none makes room, and the
         // count handed doesn't grow; the newer are counted on their own.
-        out.leave(SARAH, asks(90));
-        out.leave(SARAH, asks(91));
+        out.leave(SARAH, asks(90), false);
+        out.leave(SARAH, asks(91), false);
         let again = out.notes_of(SARAH, &HashSet::new());
         assert_eq!(&again[..MOST_NOTES + 1], &notes[..], "as handed");
         assert_eq!(again[MOST_NOTES + 1].left, Left::Crowded { more: 2 });
@@ -3222,6 +3238,44 @@ mod tests {
         let said: HashSet<Uuid> = left.iter().map(|n| n.id).collect();
         assert!(out.notes_of(SARAH, &said).is_empty());
         assert!(out.notes.is_empty() && out.crowded.is_empty());
+    }
+
+    /// A note of a muted session says so to its home, and joined with one
+    /// said while it wasn't muted it is said as that one.
+    #[test]
+    fn a_muted_sessions_note_reaches_its_home_as_quiet() {
+        let mut out = Outbox::default();
+        let left = || Left::Asks {
+            session: "VEL-9".into(),
+            ask: "Ship it?".into(),
+        };
+        out.leave(SARAH, left(), true);
+        out.leave(SARAH, left(), false);
+        let notes = out.notes_of(SARAH, &HashSet::new());
+        assert_eq!([notes[0].quiet, notes[1].quiet], [true, false]);
+        let wire = serde_json::to_value(&notes).unwrap();
+        assert_eq!(wire[0]["quiet"], true);
+        assert!(wire[1].get("quiet").is_none(), "as an older one reads it");
+        assert_eq!(serde_json::from_value::<Vec<Note>>(wire).unwrap(), notes);
+
+        let of = || super::super::left::Of {
+            session: Uuid::nil(),
+            approval: Uuid::nil(),
+            failed: None,
+            told: false,
+            terminal: false,
+        };
+        let waits = |why: &str| Left::Waits {
+            session: "VEL-9".into(),
+            ask: "`ls`".into(),
+            why: why.into(),
+            of: Some(of()),
+        };
+        let mut out = Outbox::default();
+        out.leave(SARAH, waits("first"), true);
+        out.leave(SARAH, waits("second"), false);
+        let notes = out.notes_of(SARAH, &HashSet::new());
+        assert_eq!((notes.len(), notes[0].quiet), (1, false));
     }
 
     #[test]
@@ -3253,7 +3307,7 @@ mod tests {
         let one = |lefts: Vec<Left>| {
             let mut out = Outbox::default();
             for l in lefts {
-                out.leave(SARAH, l);
+                out.leave(SARAH, l, false);
             }
             let notes = out.notes_of(SARAH, &HashSet::new());
             let [note] = &notes[..] else {
@@ -3281,9 +3335,9 @@ mod tests {
         assert_eq!(one(vec![gone(), slow()]), failed);
         // One handed is left as it was handed.
         let mut out = Outbox::default();
-        out.leave(SARAH, real());
+        out.leave(SARAH, real(), false);
         let handed = out.notes_of(SARAH, &HashSet::new());
-        out.leave(SARAH, gone());
+        out.leave(SARAH, gone(), false);
         let notes = out.notes_of(SARAH, &HashSet::new());
         assert_eq!((notes.len(), &notes[0]), (2, &handed[0]));
     }

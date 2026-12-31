@@ -59,6 +59,8 @@ pub(super) struct Entry {
     pub account: Option<Account>,
     /// Why its account can't be relied on as it stands, if so.
     pub stale: Option<Staleness>,
+    /// Until when the person muted it, if they did.
+    pub muted: Option<String>,
 }
 
 /// Session `v`'s entry, with its `account` and why that is `stale`: failed
@@ -68,6 +70,7 @@ fn entry_of(
     v: &workforce_desk::model::SessionView,
     account: Option<Account>,
     stale: Option<Staleness>,
+    tz: chrono_tz::Tz,
 ) -> Entry {
     Entry {
         id: v.id,
@@ -88,6 +91,7 @@ fn entry_of(
         }),
         account,
         stale,
+        muted: v.muted.as_ref().map(|m| m.until_words(Utc::now(), &tz)),
     }
 }
 
@@ -150,6 +154,12 @@ fn line(e: &Entry, short: bool, tz: chrono_tz::Tz) -> String {
     };
     let state = match &e.login {
         Some(l) => format!("{state}, on login {l}"),
+        None => state,
+    };
+    let state = match &e.muted {
+        Some(until) => format!(
+            "{state}, MUTED by the person {until}: don't tell them of it; what you ask them of it is held until then"
+        ),
         None => state,
     };
     let head = match &e.account {
@@ -529,7 +539,7 @@ impl Reader {
             .iter()
             .map(|v| {
                 let account = accounts.iter().find(|a| a.session == v.id).cloned();
-                entry_of(v, account, stale.get(&v.id).copied())
+                entry_of(v, account, stale.get(&v.id).copied(), crew.desk.timezone())
             })
             .collect();
         parts.read("staleness");
@@ -798,6 +808,7 @@ mod tests {
             on_login: None,
             account: Some(a),
             stale: None,
+            muted: None,
         }
     }
 
@@ -868,9 +879,12 @@ mod tests {
         };
         let mut v = SessionView::new(&r, true, None, None);
         v.failure = Some(TurnFailure::Failed("rate_limit".into()));
-        assert!(!entry_of(&v, None, None).failed, "its verdict still read");
+        assert!(
+            !entry_of(&v, None, None, chrono_tz::UTC).failed,
+            "its verdict still read"
+        );
         v.failed = Some(v.failure.as_ref().unwrap().said());
-        assert!(entry_of(&v, None, None).failed);
+        assert!(entry_of(&v, None, None, chrono_tz::UTC).failed);
     }
 
     #[test]

@@ -57,6 +57,7 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) mod mutes;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
@@ -604,6 +605,11 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// Every crew running in this process.
+fn crews() -> Vec<Arc<CrewHub>> {
+    CREWS.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
 /// The crew whose bosses keep their conversations in `store`, if the desk

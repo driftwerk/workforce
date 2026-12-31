@@ -144,6 +144,12 @@ pub(crate) trait Hands: Send + Sync {
     /// person's timezone, while it runs `c` as one conversation here: the
     /// person's own, laid over them, are [`super::updates::settings`].
     fn updates(&self, c: &Conversation) -> Option<(Cadence, Tz)>;
+    /// Whether the person has the session `id` of `c`'s boss muted now, or
+    /// had it at `at`: a roundup says nothing that came of it then.
+    fn hushed(&self, c: &Conversation, id: &str, at: DateTime<Utc>) -> bool;
+    /// Whether what `about` names, an item or a card, is of a session `c`'s
+    /// person has muted now.
+    async fn muted(&self, c: &Conversation, about: &str) -> bool;
     /// The session `id` of `c`'s boss, as a roundup links it.
     fn session_link(&self, c: &Conversation, id: &str) -> Option<SessionLink>;
     /// Posts `c`'s roundup as the DM row `row`, once however often asked:

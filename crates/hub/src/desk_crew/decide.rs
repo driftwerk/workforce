@@ -426,6 +426,7 @@ pub(super) fn decide_loop(
                         crew.left_by_served(&by.party.id, view.id, *approval);
                         crew.leave(
                             &by.party.id,
+                            Some(view.id),
                             Left::YoursAgain {
                                 session: view.label().to_string(),
                                 of: view.pending.as_ref().map(|p| of_request(view, p, None)),
@@ -957,18 +958,22 @@ impl CrewHub {
         if !refused && s.answerable && !s.retry {
             self.served_waits(&s.boss, s.approval);
         }
+        // One said of a muted session's request reached nobody: it never
+        // stands for another session's.
+        let quiet = self.muted_requests();
         let said = told
-            .values()
-            .any(|(b, w)| *b == s.boss && w.last() == Some(&s.why));
+            .iter()
+            .any(|(id, (b, w))| *b == s.boss && w.last() == Some(&s.why) && !quiet.contains(id));
         let reasons = before.into_iter().chain([s.why.clone()]).collect();
         told.insert(s.approval, (s.boss.clone(), reasons));
         if !s.retry {
             tracing::warn!(session = %s.session, request = %s.approval, boss = %s.boss, why = %s.why, "a request waits, and no decision call is deciding it");
         }
         match s.left {
-            Some(left) if !said => self.leave(&s.boss, left).await,
+            Some(left) if !said => self.leave(&s.boss, Some(s.session), left).await,
             Some(left) if left.of().is_some() && super::relayed_decide::relayed_party(&s.boss) => {
-                self.leave(&s.boss, left.told_already()).await;
+                self.leave(&s.boss, Some(s.session), left.told_already())
+                    .await;
             }
             _ => {}
         }
@@ -1738,7 +1743,8 @@ impl CrewHub {
     /// without it: here as one needs-you item a boss, kept current and
     /// closed once a decision goes through ([`Self::decides_again`]); at
     /// home for a boss relayed from there. One no call could decide
-    /// ([`Undecided::Never`]) is an item of its own.
+    /// ([`Undecided::Never`]) is an item of its own. Of a session the person
+    /// muted it is one line in the DM, never the item, which would pop up.
     async fn say_undecided(
         &self,
         boss: &str,
@@ -1754,10 +1760,11 @@ impl CrewHub {
         }
         let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
         let fix = undecided_fix(name, &session, undecided);
-        if super::relayed_decide::relayed_party(boss) {
+        if super::relayed_decide::relayed_party(boss) || self.desk.muted(view.id).is_some() {
             let why = format!("{failed}. To fix it: {fix}");
             self.leave(
                 boss,
+                Some(view.id),
                 Left::Slow {
                     session,
                     ask,
@@ -1814,11 +1821,16 @@ impl CrewHub {
 
     /// Says what `boss` leaves to the person in its DM: here, or at home
     /// for the home's own boss of a machine's sessions, whose home's next
-    /// take says it in its DM there ([`super::relayed_decide`]).
-    pub(super) async fn leave(&self, boss: &str, left: Left) {
+    /// take says it in its DM there ([`super::relayed_decide`]). It is of
+    /// the session `about`: while the person has that muted, it is there to
+    /// read and no more ([`Self::say_quietly`]).
+    pub(super) async fn leave(&self, boss: &str, about: Option<Uuid>, left: Left) {
         match super::relayed_decide::relayed_party(boss) {
-            true => self.relayed_note(boss, left),
-            false => self.tell_dm(boss, &left.words(), Saying::NeedsYou).await,
+            true => self.relayed_note(boss, left, self.about_muted(about)),
+            false => {
+                self.tell_dm(boss, about, &left.words(), Saying::NeedsYou)
+                    .await
+            }
         }
     }
 
@@ -1827,8 +1839,16 @@ impl CrewHub {
     /// ([`Self::said_in_conversation`]); else in the person's conversation
     /// with `boss` off Desk, when a turn of theirs there is what says it
     /// ([`crate::desk_surface::notice`]). A boss relayed from its home hears
-    /// only what it leaves ([`Self::leave`]).
-    pub(super) async fn tell_dm(&self, boss: &str, text: &str, saying: Saying) {
+    /// only what it leaves ([`Self::leave`]). Of the session `about`, when
+    /// it is about one: while the person has that muted, it is only there to
+    /// read ([`Self::say_quietly`]).
+    pub(crate) async fn tell_dm(
+        &self,
+        boss: &str,
+        about: Option<Uuid>,
+        text: &str,
+        saying: Saying,
+    ) {
         if super::relayed_decide::relayed_party(boss) {
             tracing::info!(%boss, "only what a boss relayed from its home leaves to the person is said there");
             return;
@@ -1837,6 +1857,10 @@ impl CrewHub {
         // leaves to the person goes up as an ask ([`Self::left_by_served`]).
         if workforce_desk::grant::is_served(boss) {
             tracing::info!(%boss, text, "a remote boss's request waits on the person");
+            return;
+        }
+        if self.about_muted(about) {
+            self.say_quietly(boss, text).await;
             return;
         }
         if self.said_in_conversation(boss, text, saying).await {
