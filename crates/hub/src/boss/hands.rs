@@ -32,6 +32,7 @@ use workforce_nats::chat::ChatProgress;
 
 use super::closing::BossTurn;
 use super::deliver::{Carded, Word};
+use super::inbox::given_as;
 use super::limit::Round;
 use super::roundup::Beside;
 use super::runner::{Ended, Hands};
@@ -43,6 +44,7 @@ use crate::cli_session::{ran_in, resumable};
 use crate::coding_session_tool::InFlightGuard;
 use crate::desk_crew::conversing::cards::has_row;
 use crate::desk_crew::CrewHub;
+use crate::desk_surface::Once;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
@@ -957,22 +959,24 @@ async fn injected(
         == Applied::Injected
 }
 
-/// Tells main's turn `c`, live here, once it has run `after` on the
+/// Tells main's `turn` of `c`, live here, once it has run `after` on the
 /// person's words, as its front's clock counts it, to hand what is left to
 /// a helper: told once, never cut. Nothing for a child.
 fn running_long(
     live: &Arc<Mutex<HashSet<Uuid>>>,
     service: &Arc<AgentService>,
     c: &Conversation,
+    turn: &str,
     after: Option<std::time::Duration>,
 ) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
     let after = after.filter(|_| c.child.is_none())?;
     let (live, service, c) = (Arc::clone(live), Arc::clone(service), c.clone());
+    let told_as = super::front::long_as(turn);
     Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
             super::front::ran_past(c.id, after).await;
-            let id = format!("front-soft:{}", c.latest_turn());
-            if injected(&live, &service, &c, super::front::RUNNING_LONG.into(), id).await {
+            let note = super::front::RUNNING_LONG.to_string();
+            if injected(&live, &service, &c, note, told_as).await {
                 tracing::info!(target: super::HELPERS, main = %c.id, "main told it runs long");
             }
         },
@@ -1010,7 +1014,12 @@ async fn attempt(
     turn: &Arc<BossTurn>,
 ) -> Result<Ended> {
     let (mut live, inbox) = service
-        .begin_live_turn(sid, SelfServe::answerable_if(false), None)
+        .begin_live_turn_on(
+            sid,
+            SelfServe::answerable_if(false),
+            None,
+            Some(&given_as(turn.id())),
+        )
         .await?;
     turn.reached("live");
     turn.work(|w| w.runs_with(live.untaken()));
@@ -1029,7 +1038,8 @@ async fn attempt(
     let ours = Own::mark(&turns.live, c.id);
     let _front = (c.child.is_none() && seat.front_soft.is_some())
         .then(|| super::front::Front::mark(&turns.bosses.store, c, turn));
-    let _long = running_long(&turns.live, service, c, seat.front_soft);
+    let _long = running_long(&turns.live, service, c, turn.id(), seat.front_soft);
+    turn.hears_in(live.heard_log());
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;
@@ -1152,7 +1162,7 @@ async fn attempt(
         let turn = Arc::clone(turn);
         move || turn.beat(Utc::now())
     });
-    let forward = shown.forward(&session_id);
+    let forward = shown.forward(&session_id, None);
     let conducted = crate::live_turns::conduct_handing_over(
         &mut live,
         service,
@@ -1214,7 +1224,7 @@ async fn attempt(
                     service.sessions.as_ref(),
                     &session_id,
                     turn,
-                    told.as_ref().map(|reply| reply.id.as_str()),
+                    told.as_ref().map(super::reply::Reply::once),
                 ),
             )
         }
@@ -1226,23 +1236,23 @@ async fn attempt(
     };
     drop(ours);
     shown
-        .close(&session_id, &conducted, service, reply_id)
+        .close(&session_id, &conducted, service, None, reply_id)
         .await;
     drop(live);
     Ok(ended)
 }
 
 /// The row of session `session_id` that answers `turn`: once its reply was
-/// `told` in that session, the reply, its closing note taken out when the
-/// reply says the same, else kept for the model and weighed routine; once
-/// told elsewhere, none, its closing note kept and weighed routine; else
+/// `told` in that session, the row it was posted as, by this turn or one
+/// lost before it, its closing note taken out when that says the same, else
+/// kept for the model and weighed routine; once told elsewhere, none, its closing note kept and weighed routine; else
 /// none, as its closing words reached no one (held by the gate, or no
 /// reply at all) and its closing note is the model's alone.
 fn answered_by(
     sessions: &dyn SessionStore,
     session_id: &str,
     turn: &BossTurn,
-    told: Option<&str>,
+    told: Option<Once<'_>>,
 ) -> Option<String> {
     let session = sessions.get(session_id).ok().flatten()?;
     let row = super::closing::closing_row(&session, turn);
@@ -1253,17 +1263,18 @@ fn answered_by(
             .find(|m| m.id == id)
             .map(|m| m.content.trim())
     };
-    match (told, row) {
-        (Some(id), row) if said(id).is_some() => {
+    let reply = told.map(|once| session.messages.iter().find(|m| once.is(m)));
+    match (reply, row) {
+        (Some(Some(reply)), row) => {
             if let Some(row) = row {
-                match said(&row) == said(id) {
+                match said(&row) == Some(reply.content.trim()) {
                     true => super::closing::unshown(sessions, session_id, &row),
                     false => super::closing::quieted(sessions, session_id, &row),
                 }
             }
-            Some(id.to_string())
+            Some(reply.id.clone())
         }
-        (Some(_), row) => {
+        (Some(None), row) => {
             if let Some(row) = row {
                 super::closing::quieted(sessions, session_id, &row);
             }
@@ -1441,7 +1452,7 @@ mod tests {
             sessions.save(&session).unwrap();
             let turn = BossTurn::new("c:1".into(), &[said_in("dm:m1")]);
 
-            let answered = answered_by(&sessions, &session.id, &turn, Some(told.as_str()));
+            let answered = answered_by(&sessions, &session.id, &turn, Some(Once::of(&told)));
             assert_eq!(answered.as_deref(), Some(told.as_str()), "{reply}");
             let left = sessions.get(&session.id).unwrap().unwrap();
             let note = left.messages.iter().find(|m| m.id == note);
@@ -1449,6 +1460,36 @@ mod tests {
             if let Some(note) = note {
                 assert_eq!(note.desk.as_ref().unwrap().weight, Some(Weight::Routine));
             }
+        }
+    }
+
+    /// A reply a turn lost before it ended posted, and this one worded
+    /// another way, answers it: the row the person has, not the id this one
+    /// would have been posted as.
+    #[test]
+    fn a_reply_a_lost_turn_posted_is_the_row_that_answers_the_turn_after_it() {
+        use workforce_common::channels::desk::DeskMark;
+
+        let sessions = workforce_common::session::InMemorySessionStore::new();
+        let mut session = sessions.get_or_create("desk", "person", "desk").unwrap();
+        let posted = session.add_assistant_message("PR 12 is merged.", 4);
+        session.messages.last_mut().unwrap().desk = Some(DeskMark {
+            told: true,
+            heard: Some("m1".into()),
+            finishes: true,
+            ..DeskMark::default()
+        });
+        sessions.save(&session).unwrap();
+        let turn = BossTurn::new("c:2".into(), &[said_in("dm:m1")]);
+        for (regiven, answered) in [(true, Some(posted)), (false, None)] {
+            let reworded = Once {
+                heard: Some("m1"),
+                regiven,
+                finishes: true,
+                ..Once::of("another")
+            };
+            let row = answered_by(&sessions, &session.id, &turn, Some(reworded));
+            assert_eq!(row, answered);
         }
     }
 
@@ -1710,7 +1751,7 @@ mod tests {
     async fn an_empty_closing_row_is_no_answer_from_a_cut_run() {
         let (store, c, turn, ended, mut session) = cut_on_words().await;
         let session = within_boss_turn(Some(Arc::clone(&turn)), async move {
-            crate::turn_loop::records::add_redacted_assistant_message(&mut session, "", None);
+            crate::turn_loop::records::add_redacted_assistant_message(&mut session, "", None, None);
             session
         })
         .await;

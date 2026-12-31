@@ -2,7 +2,7 @@
 //! one at a time fleet-wide, woken by a kick or the sweep, given its
 //! pending notices oldest first, and given what arrives while it runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
 
-use super::inbox::{given_as, laid_out, next_batch, Heard, ROUND_NOTICES};
+use super::inbox::{given_as, heard_as, laid_out, next_batch, Heard, ROUND_NOTICES};
 use workforce_common::work_use::Work;
 
 use super::channels::Event;
@@ -981,10 +981,7 @@ impl Runner {
             return Ok(true);
         }
         Ok(match ended {
-            Ended::Stopped => {
-                self.stopped(c).await?;
-                super::helpers::is_helper(c)
-            }
+            Ended::Stopped => !c.is_watch(),
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => false,
             Ended::Stalled => self.stalled(c, turn).await?,
             // A turn refused for a spent plan pauses until its reset, said as
@@ -1062,6 +1059,13 @@ impl Runner {
         {
             self.goes_on(c, turn, until).await?;
         }
+        let given = match ended {
+            Ended::Stopped => {
+                self.landed(until, "given", move || store.given(c.id, turn.id()))
+                    .await?
+            }
+            _ => Vec::new(),
+        };
         for id in std::iter::once(turn.id()).chain(gives.follow_ups.iter().map(String::as_str)) {
             match &ended {
                 Ended::Kept { took, .. } if id == turn.id() || took.contains(&given_as(id)) => {
@@ -1083,6 +1087,20 @@ impl Runner {
                         .await?
                 }
             };
+        }
+        if ended == Ended::Stopped {
+            if turn.cut_knowing().is_some() {
+                let answering = super::newer_word::answering(turn.id());
+                let answering = answering.as_str();
+                self.landed(until, "release", move || {
+                    store.release(c.id, Some(answering))
+                })
+                .await?;
+            }
+            // One retired is stopped for that, by nobody who would resume it.
+            if !self.retired_now(c).await? {
+                self.stopped(c, turn, &given).await?;
+            }
         }
         Ok((ended, until))
     }
@@ -1115,6 +1133,69 @@ impl Runner {
                 () = tokio::time::sleep(wait) => {}
             }
             wait = (wait * 2).min(LANDING_MOST);
+        }
+    }
+
+    /// Pauses `c`, the person having stopped `turn`, which was `given` those.
+    /// Stopped for one message, it goes on at once to what they have said
+    /// since, without that message: a pause would hold their newer words.
+    /// One a helper is on by then is the helper's: nothing pauses for it. A
+    /// helper that has ended, or was started again since, is left as it is,
+    /// and so is Watch, whose pause is main's ([`Self::held`]).
+    async fn stopped(&self, c: &Conversation, turn: &BossTurn, given: &[Notice]) -> Result<()> {
+        if c.is_watch() {
+            return Ok(());
+        }
+        let store = self.bosses.store.as_ref();
+        // Words given to it as it was cut are newer ones too.
+        let on = turn.cut_knowing().and_then(|known| {
+            given
+                .iter()
+                .filter(|n| n.notice.kind == NoticeKind::Person)
+                .filter(|n| known.contains(&heard_as(n.seq)))
+                .max_by_key(|n| n.seq)
+        });
+        let Some(on) = on else {
+            match c.child.as_ref().filter(|k| k.helper) {
+                Some(helper) => {
+                    store.stop_helper(c.id, helper.starts).await?;
+                }
+                None => {
+                    store.pause(c.id, PauseWhy::Stop, None).await?;
+                    self.stops_watch(c).await;
+                }
+            }
+            return Ok(());
+        };
+        let dedupe = &on.notice.dedupe;
+        let helped = super::helpers::on_words(store, c.id, dedupe).await?;
+        if helped.is_some() {
+            return Ok(());
+        }
+        if store.stop_unless_said_since(c.id, on.seq).await? {
+            self.stops_watch(c).await;
+            return Ok(());
+        }
+        if store
+            .take_back(c.id, dedupe, work::asks::TAKEN_BACK)
+            .await?
+        {
+            work::asks::taken_back(store, c, dedupe).await?;
+        }
+        Ok(())
+    }
+
+    /// Stops the turn of the Watch of `c`, when `c` is a main conversation:
+    /// it was just paused by the person's Stop, which holds both.
+    async fn stops_watch(&self, c: &Conversation) {
+        if c.child.is_some() {
+            return;
+        }
+        match super::channels::watching(self.bosses.store.as_ref(), c.id).await {
+            Ok(watch) => self.hands.stop_turns(watch.as_slice()).await,
+            Err(e) => {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be read as main stopped: its turn ends on its own, held while main is");
+            }
         }
     }
 
@@ -1189,17 +1270,14 @@ impl Runner {
             .await?;
         match ran?.0 {
             Ended::Kept {
-                closing: Closing::Unanswered(_),
+                closing: Closing::Unanswered(left),
                 ..
-            } => self.unfinished(c, &again).await,
+            } => self.unfinished(c, &again, &left).await,
             Ended::Kept { .. } | Ended::Cut | Ended::Unrun => {}
-            Ended::Stalled => self.unfinished(c, &again).await,
-            Ended::Stopped => {
-                self.stopped(c).await?;
-                return Ok(true);
-            }
+            Ended::Stalled => self.unfinished(c, &again, owed).await,
+            Ended::Stopped => return Ok(true),
             Ended::Failed(error) => {
-                self.unfinished(c, &again).await;
+                self.unfinished(c, &again, owed).await;
                 if !matches!(self.hands.before_round(c).await, Ok(Round::Held)) {
                     self.failed(c, &error).await?;
                 }
@@ -1208,21 +1286,33 @@ impl Runner {
         Ok(false)
     }
 
-    /// Tells `c`'s person plainly, where `turn` answers them, that it left
-    /// their words unanswered.
-    async fn unfinished(&self, c: &Conversation, turn: &BossTurn) {
+    /// Tells `c`'s person plainly, in each place of their DM they wrote the
+    /// words keyed `owed`, that `turn` left those unanswered; for a child,
+    /// where it answers them.
+    async fn unfinished(&self, c: &Conversation, turn: &BossTurn, owed: &[String]) {
         tracing::warn!(conversation = %c.id, "a boss turn left the person's words unanswered");
-        self.hands
-            .say(
-                c,
-                Word {
-                    text: super::closing::UNFINISHED.into(),
-                    thread: turn.thread(),
-                    saying: deliver::answering(turn.heard_at(), Utc::now()),
-                    event: format!("unfinished:{}", turn.id()),
-                },
-            )
-            .await;
+        let threads: BTreeSet<Option<String>> = match c.child {
+            Some(_) => BTreeSet::from([turn.thread()]),
+            None => owed
+                .iter()
+                .map(|key| super::person::thread_of(key))
+                .collect(),
+        };
+        for thread in threads {
+            let place = thread.as_deref().unwrap_or(super::person::DM);
+            let event = format!("unfinished:{}:{place}", turn.id());
+            self.hands
+                .say(
+                    c,
+                    Word {
+                        text: super::closing::UNFINISHED.into(),
+                        thread,
+                        saying: deliver::answering(turn.heard_at(), Utc::now()),
+                        event,
+                    },
+                )
+                .await;
+        }
     }
 
     /// Hears, for `turn` of `c`, the end of the work `given` as `give`
@@ -1325,38 +1415,6 @@ impl Runner {
         }
         let compacting = Compacting(Arc::clone(self), c.id);
         tokio::spawn(async move { compacting.0.hands.compact(&c).await });
-    }
-
-    /// `c`'s turn stopped: paused until it is resumed, unless it is a
-    /// helper main stopped, which has ended, or one started again since,
-    /// or Watch, whose pause is main's ([`Self::held`]); a main's Watch's
-    /// turn is stopped with it. Paused first, as a
-    /// start lifts the pause in its own step, so a start between the two is
-    /// never left paused.
-    async fn stopped(&self, c: &Conversation) -> Result<()> {
-        if c.is_watch() {
-            return Ok(());
-        }
-        let store = self.bosses.store.as_ref();
-        store.pause(c.id, PauseWhy::Stop, None).await?;
-        if c.child.is_none() {
-            match super::channels::watching(store, c.id).await {
-                Ok(watch) => self.hands.stop_turns(watch.as_slice()).await,
-                Err(e) => {
-                    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "main's Watch couldn't be read as main stopped: its turn ends on its own, held while main is");
-                }
-            }
-        }
-        let starts = |c: &Conversation| c.child.as_ref().map(|k| k.starts);
-        let gone_on = super::helpers::is_helper(c)
-            && store
-                .conversation(c.id)
-                .await?
-                .is_some_and(|now| super::helpers::is_ended(&now) || starts(&now) != starts(c));
-        if gone_on {
-            store.resume(c.id, &[PauseWhy::Stop]).await?;
-        }
-        Ok(())
     }
 
     /// `c`'s turn failed with `error`: it waits longer each time, and the

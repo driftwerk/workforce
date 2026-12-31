@@ -288,6 +288,40 @@ pub(super) async fn phones_in(store: &dyn BossStore) {
     assert!(store.phones_in(c).await.unwrap().is_empty());
 }
 
+pub(super) async fn taken_back(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    let record = async |dedupe: &str| {
+        let n = notice(c, NoticeKind::Person, dedupe);
+        store.record(&n).await.unwrap().unwrap()
+    };
+    let (first, joined, waits) = (
+        record("dm:1").await,
+        record("dm:2").await,
+        record("dm:3").await,
+    );
+    store.give(c, &[first], "c:1").await.unwrap();
+    store.give(c, &[joined], "c:1:1").await.unwrap();
+    let given = async |turn: &str| -> Vec<i64> {
+        let given = store.given(c, turn).await.unwrap();
+        given.iter().map(|n| n.seq).collect()
+    };
+    let take = async |dedupe: &str| store.take_back(c, dedupe, "Stopped.").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined]);
+    assert!(given("c:11").await.is_empty());
+    assert!(!take("dm:1").await, "a turn has it");
+    assert!(take("dm:3").await);
+    assert!(!take("dm:3").await, "once");
+    assert!(!take("dm:4").await, "never said");
+    let kept = store.noticed(c, "dm:3").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.seq, kept.state, kept.note.as_deref()),
+        (waits, NoticeState::Done, Some("Stopped."))
+    );
+    assert!(store.pending(c, 10).await.unwrap().is_empty());
+    store.settle(c, "c:1").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined], "settled since too");
+}
+
 pub(super) async fn heard(store: &dyn BossStore) {
     let person = unique("the-person");
     let c = conversation(store, &person, "main").await.id;
@@ -1280,6 +1314,39 @@ pub(super) async fn people(store: &dyn BossStore) {
     );
     assert_eq!(store.of_person(&sam).await.unwrap(), [sams]);
     assert_eq!(store.people().await.unwrap(), [(sam, 1)]);
+}
+
+/// Stopped for a message, a conversation is paused unless the person said
+/// more since; one they stopped already stays so.
+async fn stops_unless_said_since(store: &dyn BossStore) {
+    let c = conversation(store, &Uuid::new_v4().to_string(), "")
+        .await
+        .id;
+    let records = async |kind, dedupe: &str| {
+        let recorded = store.record(&notice(c, kind, dedupe)).await;
+        recorded.unwrap().unwrap()
+    };
+    let stops = async |seq| store.stop_unless_said_since(c, seq).await.unwrap();
+    let paused = async || {
+        let now = store.conversation(c).await.unwrap().unwrap();
+        now.pause.map(|p| p.why)
+    };
+    let on = records(NoticeKind::Person, "m1").await;
+    records(NoticeKind::TurnEnd, "e1").await;
+    assert!(stops(on).await, "nothing of theirs since");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    let since = records(NoticeKind::Person, "m2").await;
+    assert!(!stops(on).await);
+    assert_eq!(paused().await, None);
+    assert!(stops(since).await, "they said no more than that");
+    assert!(stops(on).await, "it is stopped already");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    store.give(c, &[since], "t1").await.unwrap();
+    assert!(stops(on).await, "a turn has what they said");
 }
 
 pub(super) async fn stops(store: &dyn BossStore) {
@@ -4829,6 +4896,54 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
 }
 
+/// The turn of a helper that was stopped pauses it as it stood then: one
+/// ended or started again since is left as it is, the person's own Stop of
+/// it too.
+async fn stops_a_helper_as_started(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let id = helper.id;
+    let starts = async |seen: i64| {
+        let brief = notice(id, NoticeKind::Handed, &format!("brief:{seen}"));
+        let started = store
+            .start_helper(id, seen, ask.id, std::slice::from_ref(&brief))
+            .await;
+        assert!(started.unwrap().is_some());
+    };
+    let paused = async || {
+        let now = store.conversation(id).await.unwrap().unwrap();
+        now.pause.map(|p| p.why)
+    };
+    starts(0).await;
+    assert!(store.stop_helper(id, 1).await.unwrap());
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+
+    let told = told_main(main.id);
+    let ended = store
+        .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
+        .await
+        .unwrap();
+    assert!(ended.is_some());
+    store.resume(id, &[PauseWhy::Stop]).await.unwrap();
+    assert!(!store.stop_helper(id, 1).await.unwrap(), "it has ended");
+    assert_eq!(paused().await, None);
+
+    starts(1).await;
+    assert!(!store.stop_helper(id, 1).await.unwrap(), "started again");
+    assert_eq!(paused().await, None);
+    store.pause(id, PauseWhy::Stop, None).await.unwrap();
+    assert!(!store.stop_helper(id, 1).await.unwrap());
+    assert_eq!(paused().await, Some(PauseWhy::Stop), "the person's own");
+    assert!(!store.stop_helper(main.id, 0).await.unwrap(), "no helper");
+}
+
 /// The person's words recorded for one helper are given no other of its
 /// family, nor start one that never started, which is put by for no ask.
 async fn words_heard_beside_reach_no_other_helper(store: &dyn BossStore) {
@@ -4958,11 +5073,13 @@ mod memory {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,
@@ -4984,6 +5101,7 @@ mod memory {
         helper_threads,
         unheld_items_forgotten,
         helper_starts_and_ends,
+        stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
         work_names,
@@ -5314,11 +5432,13 @@ mod postgres {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,
@@ -5340,6 +5460,7 @@ mod postgres {
         helper_threads,
         unheld_items_forgotten,
         helper_starts_and_ends,
+        stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
         work_names,

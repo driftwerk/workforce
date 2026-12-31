@@ -17,6 +17,7 @@ use super::{
 };
 use crate::boss::channels::MAX_OPEN;
 use crate::boss::helpers::is_ended;
+use crate::boss::newer_word::given_to_turn;
 use crate::boss::work::asks;
 use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
@@ -597,6 +598,35 @@ fn after(lease: Duration) -> Result<DateTime<Utc>> {
     Ok(Utc::now() + chrono::Duration::from_std(lease)?)
 }
 
+/// Pauses `c` for `why` until then ([`BossStore::pause`]).
+fn pause(c: &mut Conversation, why: PauseWhy, until: Option<DateTime<Utc>>) -> Pausing {
+    let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
+    let held = match under {
+        true => &mut c.beneath,
+        false => &mut c.pause,
+    };
+    let pausing = why.over(held.as_ref().map(|p| p.why));
+    match pausing {
+        Pausing::Paused => {
+            *held = Some(Pause {
+                why,
+                at: Utc::now(),
+                until,
+            })
+        }
+        Pausing::Renewed => {
+            if let Some(pause) = held.as_mut() {
+                pause.until = until;
+            }
+        }
+        Pausing::Outranked => {}
+    }
+    match under {
+        true => Pausing::Outranked,
+        false => pausing,
+    }
+}
+
 #[async_trait]
 impl BossStore for MemoryBossStore {
     async fn now(&self) -> Result<DateTime<Utc>> {
@@ -1134,33 +1164,37 @@ impl BossStore for MemoryBossStore {
         why: PauseWhy,
         until: Option<DateTime<Utc>>,
     ) -> Result<Pausing> {
+        Ok(pause(self.rows.lock().conversation(id)?, why, until))
+    }
+
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let said = rows.inbox.values().any(|n| {
+            n.notice.conversation == id
+                && n.notice.kind == NoticeKind::Person
+                && n.state == NoticeState::Pending
+                && n.seq > seq
+        });
+        let c = rows.conversation(id)?;
+        let stopped = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop);
+        if said && !stopped {
+            return Ok(false);
+        }
+        pause(c, PauseWhy::Stop, None);
+        Ok(true)
+    }
+
+    async fn stop_helper(&self, id: Uuid, starts: i64) -> Result<bool> {
         let mut rows = self.rows.lock();
         let c = rows.conversation(id)?;
-        let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
-        let held = match under {
-            true => &mut c.beneath,
-            false => &mut c.pause,
-        };
-        let pausing = why.over(held.as_ref().map(|p| p.why));
-        match pausing {
-            Pausing::Paused => {
-                *held = Some(Pause {
-                    why,
-                    at: Utc::now(),
-                    until,
-                })
-            }
-            Pausing::Renewed => {
-                if let Some(pause) = held.as_mut() {
-                    pause.until = until;
-                }
-            }
-            Pausing::Outranked => {}
+        let at_work = c
+            .child
+            .as_ref()
+            .is_some_and(|k| k.helper && k.starts == starts && k.state == ChannelState::Open);
+        if at_work {
+            pause(c, PauseWhy::Stop, None);
         }
-        Ok(match under {
-            true => Pausing::Outranked,
-            false => pausing,
-        })
+        Ok(at_work)
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
@@ -1458,6 +1492,36 @@ impl BossStore for MemoryBossStore {
                 n.seq
             })
             .collect())
+    }
+
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| {
+                n.notice.conversation == conversation
+                    && n.given_turn
+                        .as_deref()
+                        .is_some_and(|given| given_to_turn(given, turn))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let pending = rows
+            .notices(conversation)
+            .find(|n| n.notice.dedupe == dedupe && n.state == NoticeState::Pending);
+        Ok(pending
+            .map(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(Utc::now());
+                n.note = Some(note.into());
+            })
+            .is_some())
     }
 
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {

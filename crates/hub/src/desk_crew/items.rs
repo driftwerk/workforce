@@ -1957,7 +1957,7 @@ impl CrewHub {
                     match phone {
                         Some(_) => {
                             let id = answer_id(closed).to_string();
-                            me.run_dm_turn_as(service, owner, message, id).await
+                            me.run_dm_turn_as(service, owner, message, id, false).await
                         }
                         None => {
                             let you = Some(Speaker::you());
