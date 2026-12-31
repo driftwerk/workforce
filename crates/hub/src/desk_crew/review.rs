@@ -291,7 +291,8 @@ impl CrewHub {
     /// A start of a review session, `review_of` as the boss said it
     /// (`{repo, number}`), at the pull request's head now, for the session
     /// whose branch it is: both GitHub's, never the boss's, in the action
-    /// and in `kept`, the input a suggestion of it keeps.
+    /// and in `kept`, the input a suggestion of it keeps. The person waits
+    /// on it, so GitHub is given only so long ([`github::in_time`]).
     pub(super) async fn review_head(
         &self,
         b: &Bound,
@@ -304,7 +305,7 @@ impl CrewHub {
         else {
             return Ok(());
         };
-        let pull = self.pull_now(&b.service, &r.pr).await?;
+        let pull = github::in_time(self.pull_now(&b.service, &r.pr)).await?;
         r.head_sha = Self::head_of(&pull)?;
         r.for_session = self
             .reviewed_work(b.service.agent_id.as_str(), &r.pr, &pull)

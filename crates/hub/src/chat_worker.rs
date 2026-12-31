@@ -169,6 +169,10 @@ async fn process_chat_request(
     let desk = request.desk.clone();
     let asked = request.content.clone();
     let (session_id, tail, live) = run_chat_turn(&nats, &progress_subject, &service, request).await;
+    // One that failed before it ran is over too.
+    if let Some(live) = &live {
+        live.over();
+    }
     // A turn refused as busy ran nothing, so it was no command.
     let ran = live.as_ref().map(|_| asked.as_str());
     let end = desk.as_ref().map(|desk| {
@@ -206,7 +210,7 @@ async fn run_chat_turn(
 ) -> (String, Vec<ChatProgress>, Option<LiveTurn>) {
     let requested = request.session_id.clone();
     let (mut live, inbox) = match service
-        .begin_live_turn(
+        .begin_chat_turn(
             &requested,
             SelfServe::answerable_if(request.answers_approvals),
             request.desk.as_ref(),
@@ -217,6 +221,7 @@ async fn run_chat_turn(
         Err(busy) => {
             let refused = ChatProgress::Error {
                 message: busy.to_string(),
+                about: None,
             };
             return (requested, vec![refused], None);
         }
@@ -274,12 +279,14 @@ async fn run_chat_turn(
         {
             let refused = ChatProgress::Error {
                 message: crate::desk_surface::edit::ONLY_THE_LATEST.to_string(),
+                about: None,
             };
             return (requested, vec![refused], Some(live));
         }
         Err(e) => {
             let failed = ChatProgress::Error {
                 message: format!("Failed to process message: {e}"),
+                about: None,
             };
             return (requested, vec![failed], Some(live));
         }
@@ -678,6 +685,7 @@ mod after_answer_tests {
     fn every_turn_closes_with_done() {
         let refused = vec![ChatProgress::Error {
             message: crate::hub_core::live_turns::TURN_STILL_RUNNING.into(),
+            about: None,
         }];
         assert_eq!(
             kinds(closing(refused, None, "s-1".into())),
@@ -947,7 +955,7 @@ mod live_control_tests {
         loop {
             match next_progress(&mut progress).await {
                 ChatProgress::StreamDelta { text } => answer.push_str(&text),
-                ChatProgress::Error { message } => {
+                ChatProgress::Error { message, .. } => {
                     panic!("the next message was refused: {message}")
                 }
                 ChatProgress::Done { .. } => break,

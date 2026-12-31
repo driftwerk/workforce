@@ -173,6 +173,9 @@ pub struct Heard {
 #[derive(Debug, Clone, Default)]
 pub struct HeardLog {
     heard: Arc<Mutex<Vec<Heard>>>,
+    untaken: Untaken,
+    /// Whether the turn may have a message, by its id, of those looked at.
+    lets: Arc<Mutex<HashMap<String, bool>>>,
     kept: Arc<Kept>,
 }
 
@@ -223,6 +226,13 @@ impl Untaken {
         waiting.drain(..taken);
     }
 
+    fn without(&self, id: &str) {
+        let is = |heard: &Heard| heard.external_id.as_deref() == Some(id);
+        self.0
+            .lock()
+            .retain(|heard| !heard.as_ref().is_some_and(is));
+    }
+
     /// The person's words waiting on the turn now, oldest first.
     pub fn waiting(&self) -> Vec<Heard> {
         self.0.lock().iter().flatten().cloned().collect()
@@ -250,6 +260,28 @@ impl HeardLog {
     fn ids(&self) -> Vec<String> {
         let heard = self.heard.lock();
         heard.iter().filter_map(|h| h.external_id.clone()).collect()
+    }
+
+    /// What has arrived so far.
+    pub fn so_far(&self) -> Vec<Heard> {
+        self.heard.lock().clone()
+    }
+
+    /// Notes whether the turn may have the message `id`. One it may not is
+    /// no longer among what arrived, nor among what waits on the turn.
+    pub fn judged(&self, id: &str, lets: bool) {
+        let mut heard = self.heard.lock();
+        self.lets.lock().insert(id.to_string(), lets);
+        if !lets {
+            heard.retain(|h| h.external_id.as_deref() != Some(id));
+            self.untaken.without(id);
+        }
+    }
+
+    /// Whether the turn may have the message `id`, as last noted
+    /// ([`Self::judged`]).
+    pub fn lets(&self, id: &str) -> Option<bool> {
+        self.lets.lock().get(id).copied()
     }
 
     /// What has arrived so far, taken out of the log.
@@ -297,6 +329,8 @@ struct Entry {
     cancel: CancellationToken,
     settled: CancellationToken,
     answered: Arc<AtomicBool>,
+    /// Its run is over: what is left is to settle, and let the session go.
+    over: Arc<AtomicBool>,
     inject: mpsc::Sender<InjectedMessage>,
     /// The id of the message the turn began on, when it has one.
     opening: Option<Arc<str>>,
@@ -497,6 +531,34 @@ impl LiveTurns {
             .await
     }
 
+    /// [`Self::begin`] for a message a person sent as a chat. To a client a
+    /// turn has ended once its answer is out, or it is told so, and the turn
+    /// lets the session go only after that: such a turn is waited for,
+    /// [`SETTLE_WAIT`] at most. One still working on its answer refuses the
+    /// message at once, and so does whichever of several messages waiting
+    /// begins first.
+    pub async fn begin_next(
+        self: &Arc<Self>,
+        session_id: &str,
+        self_serve: SelfServe,
+        desk: Option<&DeskTurnContext>,
+        nats: Option<async_nats::Client>,
+    ) -> Result<(LiveTurn, TurnInbox), TurnBusy> {
+        let ending = {
+            let turns = self.turns.lock();
+            turns
+                .get(session_id)
+                .filter(|entry| {
+                    entry.over.load(Ordering::Acquire) || entry.answered.load(Ordering::Acquire)
+                })
+                .map(|entry| entry.settled.clone())
+        };
+        if let Some(settled) = ending {
+            let _ = tokio::time::timeout(SETTLE_WAIT, settled.cancelled()).await;
+        }
+        self.begin(session_id, self_serve, desk, nats).await
+    }
+
     /// [`Self::begin`] on the message that has the id `opening`: one sent
     /// again under it is taken for that message, never a follow-up.
     pub async fn begin_on(
@@ -514,10 +576,11 @@ impl LiveTurns {
             cancel: CancellationToken::new(),
             settled: CancellationToken::new(),
             answered: Arc::new(AtomicBool::new(false)),
+            over: Arc::new(AtomicBool::new(false)),
             inject,
             opening: opening.map(Arc::from),
             heard: heard.clone(),
-            untaken: Untaken::default(),
+            untaken: heard.untaken.clone(),
             desk: desk.map(|desk| {
                 Arc::new(DeskLive {
                     place: desk.turn.place.clone(),
@@ -574,6 +637,12 @@ impl LiveTurns {
             .get(session_id)
             .map(|entry| entry.heard.ids())
             .unwrap_or_default()
+    }
+
+    /// What the turn live for `session_id` on this instance has heard.
+    pub fn heard(&self, session_id: &str) -> Option<HeardLog> {
+        let turns = self.turns.lock();
+        turns.get(session_id).map(|entry| entry.heard.clone())
     }
 
     /// Once the turn live now for `session_id` on this instance ends: at
@@ -700,6 +769,13 @@ impl LiveTurn {
         self.entry.cancel.clone()
     }
 
+    /// The turn runs no more, or never will: the session's next message waits
+    /// for it to let go ([`LiveTurns::begin_next`]). Said before its client is
+    /// told it ended.
+    pub fn over(&self) {
+        self.entry.over.store(true, Ordering::Release);
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.entry.cancel.is_cancelled()
     }
@@ -756,6 +832,7 @@ impl LiveTurn {
                 (handle.await, unanswered)
             }
         };
+        self.over();
         ending(joined, unanswered && self.is_cancelled())
     }
 
@@ -939,6 +1016,99 @@ mod tests {
             .is_ok());
     }
 
+    /// A turn for `s1` whose run is over, still holding the session.
+    async fn over(turns: &Arc<LiveTurns>) -> LiveTurn {
+        let (turn, _inbox) = begin(turns, "s1").await;
+        let run = tokio::spawn(async { Ok(crate::serve::reply_only("done".into())) });
+        assert!(matches!(turn.drive(run).await, Ending::Finished(Ok(_))));
+        turn
+    }
+
+    /// A message sent to `s1`: whether it begins a turn, which it holds.
+    fn sent(turns: &Arc<LiveTurns>) -> JoinHandle<Result<(LiveTurn, TurnInbox), TurnBusy>> {
+        let turns = Arc::clone(turns);
+        tokio::spawn(async move {
+            turns
+                .begin_next("s1", SelfServe::Unanswerable, None, None)
+                .await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_as_a_turn_ends_begins_the_next_once_it_lets_go() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let next = sent(&turns);
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        drop(first);
+        assert!(next.await.unwrap().is_ok());
+    }
+
+    /// Web chat takes the answer's end for the turn's, which goes on to check
+    /// and save it.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_once_the_answer_is_out_begins_the_next_turn() {
+        let turns = LiveTurns::new("allan");
+        let (first, _inbox) = begin(&turns, "s1").await;
+        first.watch().note(&ProgressEvent::AnswerSettled);
+        let next = sent(&turns);
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        assert!(!first.is_cancelled(), "which is left to finish");
+        drop(first);
+        assert!(next.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_still_working_refuses_a_message_at_once() {
+        let turns = LiveTurns::new("allan");
+        let (_first, _inbox) = begin(&turns, "s1").await;
+        let asked = tokio::time::Instant::now();
+        assert!(sent(&turns).await.unwrap().is_err());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_never_lets_go_refuses_a_message_after_the_wait() {
+        let turns = LiveTurns::new("allan");
+        let _first = over(&turns).await;
+        let asked = tokio::time::Instant::now();
+        assert!(sent(&turns).await.unwrap().is_err());
+        assert!(asked.elapsed() >= SETTLE_WAIT);
+    }
+
+    /// One begins, and the other is told the session is busy.
+    #[tokio::test(start_paused = true)]
+    async fn of_two_messages_waiting_one_begins_and_the_other_is_refused() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let (one, other) = (sent(&turns), sent(&turns));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!one.is_finished() && !other.is_finished());
+        drop(first);
+        let (one, other) = (one.await.unwrap(), other.await.unwrap());
+        assert_ne!(one.is_ok(), other.is_ok());
+    }
+
+    /// A stop waits for the turn it stops, and not for a message waiting too.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_waiting_holds_up_no_stop() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let next = sent(&turns);
+        let stop = tokio::spawn({
+            let turns = Arc::clone(&turns);
+            async move { turns.apply("s1", Control::Cancel).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let let_go = tokio::time::Instant::now();
+        drop(first);
+        assert_eq!(stop.await.unwrap(), Applied::Settled);
+        assert_eq!(let_go.elapsed(), Duration::ZERO);
+        assert!(next.await.unwrap().is_ok());
+    }
+
     #[tokio::test]
     async fn ended_waits_for_the_live_turn_to_let_go() {
         let turns = LiveTurns::new("allan");
@@ -971,6 +1141,54 @@ mod tests {
             Applied::Injected,
             "a stale unregister does not evict the live turn"
         );
+    }
+
+    /// Once a live turn's inbox is closed, a follow-up isn't taken: what the
+    /// turn heard is what came before.
+    #[tokio::test]
+    async fn a_closed_inbox_takes_no_more_follow_ups() {
+        let turns = LiveTurns::new("allan");
+        let (_turn, inbox) = begin(&turns, "s1").await;
+        let first = turns.apply("s1", follow_up("and main")).await;
+        assert_eq!(first, Applied::Injected);
+        let heard = inbox.heard.clone().unwrap();
+        drop(inbox);
+        let late = turns.apply("s1", follow_up("and docs")).await;
+        assert_eq!(late, Applied::NotLive);
+        let heard: Vec<_> = heard.take().into_iter().map(|h| h.text).collect();
+        assert_eq!(heard, ["and main"]);
+    }
+
+    /// A message the turn may not have is neither heard nor waiting, and
+    /// what waits is still counted off in order.
+    #[tokio::test]
+    async fn a_message_the_turn_may_not_have_leaves_what_it_heard_and_what_waits() {
+        let turns = LiveTurns::new("allan");
+        let (turn, inbox) = begin(&turns, "s1").await;
+        for id in ["c-1", "c-2", "c-3"] {
+            let said = InjectedMessage::UserMessage {
+                text: format!("said as {id}"),
+                user: "u1".into(),
+                external_id: Some(id.into()),
+            };
+            let taken = turns.apply("s1", Control::Inject(said)).await;
+            assert_eq!(taken, Applied::Injected);
+        }
+        let log = turns.heard("s1").expect("live");
+        assert_eq!(log.lets("c-2"), None);
+        log.judged("c-1", true);
+        log.judged("c-2", false);
+        assert_eq!(
+            (log.lets("c-1"), log.lets("c-2")),
+            (Some(true), Some(false))
+        );
+        turn.watch()
+            .note(&ProgressEvent::InjectedMessage { count: 1 });
+        let ids = |heard: Vec<Heard>| -> Vec<_> {
+            heard.into_iter().filter_map(|h| h.external_id).collect()
+        };
+        assert_eq!(ids(turn.untaken().waiting()), ["c-3"]);
+        assert_eq!(ids(inbox.heard.unwrap().take()), ["c-1", "c-3"]);
     }
 
     #[tokio::test]

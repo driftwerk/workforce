@@ -369,6 +369,10 @@ fn the_boss_is_given_each_item_by_its_handle_and_how_to_write_it() {
         text.contains(&format!("roundup: \"{}\"", at(13, 0).to_rfc3339())),
         "{text}"
     );
+    assert!(
+        text.contains("one short sentence, at most 24 words, with no markdown, links or lists"),
+        "{text}"
+    );
 }
 
 #[test]

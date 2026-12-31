@@ -41,7 +41,7 @@ use parking_lot::Mutex;
 use workforce_common::settings::PlanGuardConfig;
 use workforce_common::subscription::SubscriptionKind;
 use workforce_common::telemetry::TelemetryStore;
-use workforce_common::usage::{account_key, PlanKind, PlanReading, Window, SEVEN_DAY};
+use workforce_common::usage::{self, account_key, PlanKind, PlanReading, Window, SEVEN_DAY};
 #[cfg(test)]
 use workforce_common::work_use::Allowed;
 use workforce_common::work_use::{self, Work, WorkUseRow};
@@ -461,17 +461,19 @@ impl PlanGuard {
     }
 
     /// Whether the freshest reading of `login`'s plan, from any instance,
-    /// was taken after `noted` with room in every plan window: what ends a
-    /// cooldown whose refusal was heard at `noted`. A ChatGPT workspace's
-    /// members each have limits of their own, so only the login's own
-    /// readings say.
-    pub fn room_since(&self, login: &Login, noted: DateTime<Utc>) -> bool {
+    /// was taken after `noted` with room at `now` in every plan window, one
+    /// whose reset passed [`usage::RESET_GRACE`] ago begun again, as reads
+    /// wait for the provider: what ends a cooldown whose refusal was heard
+    /// at `noted`. A ChatGPT workspace's members each have limits of their
+    /// own, so only the login's own readings say.
+    pub fn room_since(&self, login: &Login, noted: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         let keys = match login.credential {
             Credential::ChatGpt(_) => vec![login_key(login)],
             Credential::Token(_) | Credential::Pooled(_) => Self::keys_of(login),
         };
+        let settled = now - usage::RESET_GRACE;
         self.freshest(&keys)
-            .is_some_and(|book| book.at > noted && has_room(&book.windows))
+            .is_some_and(|book| book.at > noted && has_room(&usage::as_of(&book.windows, settled)))
     }
 
     /// Where `login`'s plan stands at `now`: its fullest live window, if it
@@ -1534,13 +1536,16 @@ mod tests {
         let l = login(&format!("room-since-{}", uuid::Uuid::new_v4()));
         let noted = Utc::now();
         let minutes = chrono::Duration::minutes;
-        assert!(!b.room_since(&l, noted), "nothing read");
+        assert!(!b.room_since(&l, noted, Utc::now()), "nothing read");
         a.observe(
             &l,
             &[week(40.0, "2099-11-23T09:00:00Z")],
             noted - minutes(1),
         );
-        assert!(!a.room_since(&l, noted), "read before the refusal");
+        assert!(
+            !a.room_since(&l, noted, Utc::now()),
+            "read before the refusal"
+        );
         a.observe(
             &l,
             &[week(100.0, "2099-11-23T09:00:00Z")],
@@ -1548,7 +1553,10 @@ mod tests {
         );
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
-        assert!(!fresh.room_since(&l, noted), "read since, still full");
+        assert!(
+            !fresh.room_since(&l, noted, Utc::now()),
+            "read since, still full"
+        );
         a.observe(
             &l,
             &[
@@ -1564,14 +1572,37 @@ mod tests {
         let fresh = PlanGuard::new();
         fresh.keep_in(Arc::clone(&store));
         assert!(
-            fresh.room_since(&l, noted),
+            fresh.room_since(&l, noted, Utc::now()),
             "room in every plan window since"
         );
         assert!(
-            !fresh.room_since(&l, noted + minutes(2)),
+            !fresh.room_since(&l, noted + minutes(2), Utc::now()),
             "not taken after it"
         );
         assert!(!has_room(&[]), "a reading of no window says nothing");
+        let resets = noted + minutes(4);
+        a.observe(
+            &l,
+            &[Window {
+                used_percent: 100.0,
+                resets_at: Some(resets),
+                minutes: 300,
+            }],
+            noted + minutes(3),
+        );
+        assert!(!a.room_since(&l, noted, resets), "full on its reset");
+        assert!(
+            !a.room_since(
+                &l,
+                noted,
+                resets + usage::RESET_GRACE - chrono::Duration::seconds(1)
+            ),
+            "a moment for the provider first"
+        );
+        assert!(
+            a.room_since(&l, noted, resets + usage::RESET_GRACE),
+            "its window began again since"
+        );
     }
 
     #[test]

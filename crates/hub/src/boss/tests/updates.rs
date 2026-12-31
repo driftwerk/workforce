@@ -571,6 +571,31 @@ async fn the_boss_writes_each_roundup_once_across_replicas_and_it_folds_what_was
     .await;
 }
 
+/// What a roundup of `c` was told from, for a failure to show: the rows of
+/// the boss's DM, and each notice of `c` and its children, with whose it is
+/// and when it was recorded.
+async fn told_from(hub: &Hub, kept: &Kept, c: &Conversation) -> String {
+    let said: Vec<String> = rows(hub, "").into_iter().map(|m| m.content).collect();
+    let client = kept.rows.get().await.unwrap();
+    let notices: Vec<String> = client
+        .query(
+            "SELECT i.conversation, i.kind, i.dedupe, i.recorded_at FROM inbox i \
+             JOIN conversations f ON f.id = i.conversation \
+             WHERE f.id = $1 OR f.parent = $1 ORDER BY i.seq",
+            &[&c.id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let (of, kind, dedupe): (Uuid, String, String) = (r.get(0), r.get(1), r.get(2));
+            let at: chrono::DateTime<Utc> = r.get(3);
+            format!("{kind} {dedupe} of {of} at {at}")
+        })
+        .collect();
+    format!("main {}, DM rows {said:#?}, notices {notices:#?}", c.id)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_session_that_did_something(
 ) {
@@ -613,8 +638,14 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
             })
             .await
             .unwrap();
-        kept.earlier(c.id, std::time::Duration::from_secs(30 * 60))
-            .await;
+        // The hub hands main's Watch such a notice whenever it readies them,
+        // and it is then no longer main's to move: main first, so one handed
+        // over between the two is moved all the same.
+        let watch = hub.watch().await;
+        for id in [c.id, watch.id] {
+            kept.earlier(id, std::time::Duration::from_secs(30 * 60))
+                .await;
+        }
         let late = left_late(&kept, &c).await;
 
         swept_twice(&hub).await;
@@ -629,7 +660,13 @@ async fn a_roundup_left_late_is_posted_plainly_once_even_paused_with_every_sessi
         assert!(!told.by_boss, "plainly, by the hub");
         let shards = "A session finished a turn: Rebuilt the shard map.";
         let posted = rows(&hub, shards);
-        assert_eq!(posted.len(), 1, "once, with the quiet session's line");
+        assert_eq!(
+            posted.len(),
+            1,
+            "once, with the quiet session's line; due {}, {}",
+            told.due_at,
+            told_from(&hub, &kept, &c).await
+        );
         assert!(posted[0].content.contains(merged), "and what was held");
         assert!(
             store

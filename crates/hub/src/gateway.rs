@@ -1126,6 +1126,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(crate::api_handlers::relationship::my_relationship),
         )
         .route("/api/me/integrations", get(crate::api_handlers::my_settings::get_integrations))
+        .route("/api/me/media", get(crate::api_handlers::my_media::list))
+        .route("/api/me/media/{connector}", post(crate::api_handlers::my_media::add))
+        .route("/api/me/media/{connector}/{account}", axum::routing::delete(crate::api_handlers::my_media::remove))
+        .route("/api/me/media/{connector}/{account}/models", get(crate::api_handlers::my_media::models).put(crate::api_handlers::my_media::choose))
         .route("/api/me/vault", get(crate::api_handlers::my_settings::list_user_vault))
         .route("/api/me/secret", post(crate::api_handlers::my_settings::set_user_secret).delete(crate::api_handlers::my_settings::delete_user_secret))
         .route("/api/me/vault/move", post(crate::api_handlers::my_settings::move_user_vault))
@@ -3737,7 +3741,7 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
@@ -3890,6 +3894,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {
@@ -4965,9 +4970,10 @@ pub(crate) fn chat_progress_to_broadcast(
         }
         ChatProgress::Route { line } => Some(BroadcastMessage::route(session_id, line)),
         ChatProgress::Done { .. } => None,
-        ChatProgress::Error { message } => {
-            Some(BroadcastMessage::new(session_id, "error", message))
-        }
+        ChatProgress::Error { message, about } => Some(BroadcastMessage {
+            id: about,
+            ..BroadcastMessage::new(session_id, "error", message)
+        }),
         ChatProgress::RateLimited { wait_secs, attempt } => Some(BroadcastMessage::new(
             session_id,
             "rate_limited",
