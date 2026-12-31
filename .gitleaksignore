@@ -20,3 +20,7 @@ d0efbcd261193010d97bffe525b00be72bc6a463:crates/hub/src/desk_connections/tests.r
 # DW-816's first commit wrote its redaction test's fabricated token whole.
 bd799ff4795c32da9333767b5880dc8d6c08e39d:crates/hub-core/src/hub_core/turn_progress.rs:curl-auth-header:579
 bd799ff4795c32da9333767b5880dc8d6c08e39d:crates/hub-core/src/hub_core/turn_progress.rs:github-pat:579
+
+# A made-up word of twelve characters repeated, in the test that a text told in
+# pieces hides what it does whole; built there since, so it reads as no leak.
+d87ee5291ac545ebf4df079ea92ac761407f2365:crates/common/src/stream_settled.rs:generic-api-key:270

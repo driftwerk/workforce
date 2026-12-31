@@ -1248,6 +1248,15 @@ pub trait BossStore: Send + Sync {
     /// as outranked.
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
+    /// Pauses the conversation for the person's Stop, or, when words of
+    /// theirs after the notice `seq` wait, leaves it as it is: whether it is
+    /// stopped. It is in one step, so no Stop but the person's own is ever
+    /// there to lift.
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool>;
+    /// Pauses the helper `id` for the person's Stop, as it stood when it had
+    /// been started `starts` times ([`Child::starts`]), in one step: whether
+    /// it did, not when it has ended or was started again since.
+    async fn stop_helper(&self, id: Uuid, starts: i64) -> Result<bool>;
     /// Lifts the pause when it is for one of `whys`, or the one the
     /// person's stop of all their conversations holds beneath it: the pause
     /// lifted, when none is left.
@@ -1334,6 +1343,12 @@ pub trait BossStore: Send + Sync {
     async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
+    /// What `turn` and its follow-ups were given, oldest first, settled
+    /// since or not.
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>>;
+    /// Leaves its notice known by `dedupe` done, with `note`, while no turn
+    /// has it: whether this call did.
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool>;
     /// The phones whose words its running turn was given.
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>>;
     /// Marks what `turn` was given done.

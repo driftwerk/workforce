@@ -143,9 +143,9 @@ pub(crate) async fn told(
 ) -> Result<Delivered> {
     let posted = match once {
         Some(once) => crate::desk_surface::posted(service, &c.key.person, &target(c), once)?,
-        None => false,
+        None => None,
     };
-    if posted {
+    if posted.is_some() {
         return Ok(Delivered::Now);
     }
     let cadence = super::updates::of(

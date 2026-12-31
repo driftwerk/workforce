@@ -504,7 +504,7 @@ pub(crate) async fn tell(
     let posted = match answer {
         Some(once) => crate::desk_surface::posted(&service, &c.key.person, &super::target(c), once)
             .map_err(unposted)?,
-        None => false,
+        None => None,
     };
     let given = match answer {
         Some(_) => None,
@@ -520,11 +520,11 @@ pub(crate) async fn tell(
     let named = named.as_slice();
     let answers = heard || answer.is_some() || !named.is_empty();
     let passing = match posted {
-        true => deliver::Passing {
+        Some(_) => deliver::Passing {
             text: text.clone(),
             roundup: false,
         },
-        false => {
+        None => {
             deliver::passing(
                 store,
                 service.sessions.as_ref(),

@@ -24,6 +24,7 @@ use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
 use workforce_desk::phone::speaking;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
+use crate::boss::closing::{goes_on_from, OUT_OF_ROUNDS_MOST};
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
@@ -31,6 +32,8 @@ use crate::boss::store::{
 };
 use crate::desk_crew::deliver::phone_of;
 
+/// What is said of words the person took back before they were answered.
+pub(crate) const TAKEN_BACK: &str = "The person stopped it before it was answered.";
 /// What an ask's `source` starts with, before its notice's key.
 const SOURCE: &str = "asked:";
 /// How many times an ask comes back to the boss before the person is told.
@@ -56,6 +59,15 @@ pub fn is_ask(item: &WorkItem) -> bool {
 /// The key of the notice of the person's words `ask` is the ask of.
 pub fn words_key(ask: &WorkItem) -> Option<&str> {
     ask.source.as_deref()?.strip_prefix(SOURCE)
+}
+
+/// What the person's DM keeps the message `ask` was asked in under, when it
+/// was asked there and in no thread.
+pub(crate) fn message_of(ask: &WorkItem) -> Option<&str> {
+    match words_key(ask).and_then(Via::of_dedupe) {
+        Some((Via::Desk, mark)) => Some(mark),
+        _ => None,
+    }
 }
 
 /// The thread of the person's DM the words of `ask` were said in, if any:
@@ -119,6 +131,86 @@ pub async fn track(store: &dyn BossStore, c: &Conversation, given: &[Notice]) ->
     let now = store.now().await?;
     for ask in given.iter().filter_map(|n| ask_of(c, n, now)) {
         store.add_item(&ask).await?;
+    }
+    Ok(())
+}
+
+/// The person's messages in the DM of `conversation` that its turn `turn`
+/// answers, by what the DM keeps them under: those it was given, and those
+/// what it carries on was asked in.
+pub(crate) async fn messages_of(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    turn: &str,
+) -> Result<Vec<String>> {
+    let given = store.given(conversation, turn).await?;
+    messages_in(store, conversation, given).await
+}
+
+/// [`messages_of`] the turn that was given `given`.
+pub(crate) async fn messages_in(
+    store: &dyn BossStore,
+    conversation: Uuid,
+    mut given: Vec<Notice>,
+) -> Result<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    for _ in 0..=OUT_OF_ROUNDS_MOST {
+        let mut before = None;
+        for n in given {
+            let dedupe = match n.notice.kind {
+                NoticeKind::Person => Some(n.notice.dedupe.clone()),
+                NoticeKind::CarryOn => {
+                    before = before.or_else(|| goes_on_from(&n.notice).map(str::to_string));
+                    carried(store, &n.notice).await?
+                }
+                _ => None,
+            };
+            match dedupe.as_deref().and_then(Via::of_dedupe) {
+                Some((Via::Desk, mark)) if !found.iter().any(|m| m == mark) => {
+                    found.push(mark.to_string());
+                }
+                _ => {}
+            }
+        }
+        let Some(turn) = before else { break };
+        given = store.given(conversation, &turn).await?;
+    }
+    Ok(found)
+}
+
+/// The key of the person's words `notice` has its boss carry on, if any.
+async fn carried(store: &dyn BossStore, notice: &NewNotice) -> Result<Option<String>> {
+    let item = notice
+        .about
+        .as_deref()
+        .and_then(|a| a.strip_prefix("item:"));
+    let Some(id) = item.and_then(|id| id.parse().ok()) else {
+        return Ok(None);
+    };
+    let source = store.item(id).await?.and_then(|item| item.source);
+    Ok(source.and_then(|s| s.strip_prefix(SOURCE).map(str::to_string)))
+}
+
+/// Drops the ask the boss holds of the person's words whose notice in `c`
+/// is keyed `dedupe`: they took them back.
+pub(crate) async fn taken_back(
+    store: &dyn BossStore,
+    c: &Conversation,
+    dedupe: &str,
+) -> Result<()> {
+    let ask = store
+        .item(ask_id(c.id, dedupe))
+        .await?
+        .filter(|i| i.conversation == c.root() && the_boss_holds(i));
+    if let Some(ask) = ask {
+        let now = store.now().await?;
+        let dropped = WorkItem {
+            state: ItemState::Dropped,
+            evidence: Some(TAKEN_BACK.into()),
+            done_at: Some(now),
+            ..ask
+        };
+        store.save_item(&dropped).await?;
     }
     Ok(())
 }
