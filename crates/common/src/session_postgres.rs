@@ -2390,6 +2390,44 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// One query over the DM's sessions, scoped to this agent, `owner` and
+    /// the store's tenant.
+    fn desk_answers(&self, owner: &str) -> Result<Vec<TranscriptEntry>> {
+        let owner = owner.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let rows = scoped
+                .query(
+                    "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts,
+                            a.tokens, a.desk, a.external_id, a.session_id
+                     FROM sessions s
+                     JOIN session_archive a ON a.session_id = s.id
+                          AND a.tenant_id = s.tenant_id
+                     WHERE s.agent_id = $1 AND s.owner = $2 AND s.tenant_id = $3
+                       AND s.channel = $4 AND a.role = 'assistant'
+                       AND a.tool_data IS NULL
+                       AND COALESCE((a.desk->>'told')::boolean, false)
+                       AND a.desk->>'in_reply_to' IS NOT NULL
+                     ORDER BY a.ts, a.seq",
+                    &[
+                        &self.agent_id,
+                        &owner,
+                        &self.tenant_id(),
+                        &crate::channels::desk::DESK_CHANNEL,
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            let mut seen = std::collections::HashSet::new();
+            Ok(rows
+                .iter()
+                .map(|r| archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r))
+                .filter(|e| seen.insert(e.id.clone()))
+                .collect())
+        })
+    }
+
     /// One query through the archive's full-text index, scoped to this
     /// agent, `owner` and the store's tenant. A thread's first row, which
     /// repeats the DM message it is on, is found as that message alone.
@@ -2439,6 +2477,7 @@ impl SessionStore for PostgresSessionStore {
                 .map(|r| ThreadHit {
                     parent: r.get(10),
                     anchor: r.get(11),
+                    answer: r.get(15),
                     entry: archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r),
                     best: ThreadHitCursor {
                         rank: r.get(12),
@@ -3284,7 +3323,9 @@ fn archive_values(
 /// agent, `$2` the owner, `$3` the tenant, `$4` the words, `$5` the role
 /// said by, `$6` the one thread's channel, `$7`/`$8` before and after, `$9`
 /// the channels left out, `$10` asides too, `$11`-`$13` the cursor, `$14`
-/// the threads and `$15` the matches of each.
+/// the threads and `$15` the matches of each. A thread's messages are its
+/// own, the DM message it is on and the DM's answers to that
+/// ([`DeskMark::answers`](crate::channels::desk::DeskMark::answers)).
 fn thread_search_sql() -> String {
     format!(
         "WITH threads AS (
@@ -3297,7 +3338,7 @@ fn thread_search_sql() -> String {
                AND NOT channel = ANY($9::text[])
          ),
          said AS (
-             SELECT {HIT_COLUMNS}, t.parent, false AS anchor
+             SELECT {HIT_COLUMNS}, t.parent, false AS anchor, false AS answer
              FROM threads t
              JOIN sessions s ON s.channel = t.channel AND s.agent_id = $1
                   AND s.owner = $2 AND s.tenant_id = $3
@@ -3306,7 +3347,7 @@ fn thread_search_sql() -> String {
              WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
                AND (a.role <> 'user' OR a.external_id IS DISTINCT FROM t.parent)
              UNION ALL
-             SELECT {HIT_COLUMNS}, t.parent, true AS anchor
+             SELECT {HIT_COLUMNS}, t.parent, true AS anchor, false AS answer
              FROM threads t
              JOIN sessions s ON s.channel = '{DM}' AND s.agent_id = $1
                   AND s.owner = $2 AND s.tenant_id = $3
@@ -3314,6 +3355,17 @@ fn thread_search_sql() -> String {
                   AND a.tenant_id = s.tenant_id
                   AND a.message_id = t.parent
              WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+             UNION ALL
+             SELECT {HIT_COLUMNS}, t.parent, false AS anchor, true AS answer
+             FROM threads t
+             JOIN sessions s ON s.channel = '{DM}' AND s.agent_id = $1
+                  AND s.owner = $2 AND s.tenant_id = $3
+             JOIN session_archive a ON a.session_id = s.id
+                  AND a.tenant_id = s.tenant_id
+                  AND a.desk->>'in_reply_to' = t.parent
+             WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+               AND a.role = 'assistant'
+               AND COALESCE((a.desk->>'told')::boolean, false)
          ),
          kept AS (
              SELECT DISTINCT ON (parent, message_id) * FROM said
@@ -3349,7 +3401,7 @@ fn thread_search_sql() -> String {
          )
          SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
                 r.tokens, r.desk, r.external_id, r.session_id, r.parent,
-                r.anchor, b.best_rank, b.best_ts, b.best_seq
+                r.anchor, b.best_rank, b.best_ts, b.best_seq, r.answer
          FROM ranked r JOIN best b ON b.parent = r.parent
          WHERE r.nth <= $15
          ORDER BY b.best_rank DESC, b.best_ts DESC, b.best_seq DESC, r.nth",
@@ -6442,6 +6494,52 @@ pub(crate) mod tests {
             );
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].entry.session_id, dm.id);
+        })
+        .await;
+    }
+
+    /// The DM's answers are what its agent told the person in reply to a
+    /// message there, in whichever of its sessions, oldest first: never a
+    /// tool row, a plain reply, the person's own words, or another person's
+    /// or agent's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dms_answers_are_what_its_agent_told_in_reply() {
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            let other_agent: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "agent-b");
+            let s = s.as_ref();
+            let parent = in_dm(s, "u1", "a question");
+            let mut first = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            for m in &naming(&parent) {
+                s.append_to_archive(&first.id, m).unwrap();
+            }
+            first.seal();
+            s.save(&first).unwrap();
+            let next = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            assert_ne!(next.id, first.id);
+            let [later, ..] = naming(&parent);
+            s.append_to_archive(&next.id, &later).unwrap();
+
+            let answers = s.desk_answers("u1").unwrap();
+            assert_eq!(
+                answers
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.session_id.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("the quarry is open", first.id.as_str()),
+                    ("quarry aside", first.id.as_str()),
+                    ("quarry notice", first.id.as_str()),
+                    ("quarry failed", first.id.as_str()),
+                    ("the quarry is open", next.id.as_str()),
+                ],
+                "with those told that are no conversation, which the list leaves out"
+            );
+            assert!(s.desk_answers("u2").unwrap().is_empty());
+            assert!(other_agent.desk_answers("u1").unwrap().is_empty());
         })
         .await;
     }

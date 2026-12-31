@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
-use workforce_common::channels::desk::DeskMark;
+use workforce_common::channels::desk::{DeskMark, Mark, ReadPoint};
 use workforce_common::channels::{is_desk_boss_channel, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{
     MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
@@ -1391,13 +1391,12 @@ impl Conversations for HubConversations {
         let unkept = |e: eyre::Report| ConversationError::Unavailable(format!("{e:#}"));
         // Never later than now: a point from a clock running ahead would
         // count everything until then as read.
-        let point = workforce_common::channels::desk::ReadPoint {
+        let point = ReadPoint {
             at: put.at.min(Utc::now()),
             message: put.message,
         };
-        let moved = store
-            .put_desk_read(&owner, &put.channel, &point, put.mark)
-            .map_err(unkept)?;
+        let moved =
+            moved_read(store, agent, &owner, &put.channel, point, put.mark).map_err(unkept)?;
         if moved.is_some() {
             if let Some(push) = crate::session_push::installed() {
                 push.read_changed(&owner, agent, &put.channel).await;
@@ -1463,6 +1462,32 @@ impl Conversations for HubConversations {
         )
         .await
     }
+}
+
+/// Moves `owner`'s point on `channel`, a conversation with `agent` in
+/// `store`, to `point` as `mark` says, and past the answers a thread read to
+/// its end shows from the DM ([`crate::desk_threads::read_through`]): the
+/// point, when it changed.
+pub(crate) fn moved_read(
+    store: &dyn SessionStore,
+    agent: &str,
+    owner: &str,
+    channel: &str,
+    point: ReadPoint,
+    mark: Mark,
+) -> eyre::Result<Option<ReadPoint>> {
+    let through = match mark {
+        Mark::Set => None,
+        Mark::Advance => {
+            let speaker = Speaker::agent(agent, agent);
+            crate::desk_threads::read_through(store, &speaker, owner, channel, &point)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(agent, error = %format!("{e:#}"), "reading the answers a read thread shows failed");
+                    None
+                })
+        }
+    };
+    store.put_desk_read(owner, channel, &through.unwrap_or(point), mark)
 }
 
 /// The Desk conversations `owner` holds with `agent` in `store` whose head

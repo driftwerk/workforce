@@ -678,6 +678,28 @@ fn a_helpers_answer_places_its_thread_and_pages_hold_each_once() {
     }
 }
 
+/// A DM no helper answers in lists its threads as it did: the agent's plain
+/// replies there, which name what they reply to as well, change nothing.
+#[test]
+fn a_dms_plain_replies_change_no_threads_row() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["first".to_string(), "second".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    for (parent, s) in parents.iter().zip([1, 2]) {
+        thread_on(&store, parent, vec![reply("in the thread", at(s))]);
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, Some(at(0)));
+    let before = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(before.threads.len(), 2);
+    let plain = DeskMark {
+        in_reply_to: Some(parents[0].parse().unwrap()),
+        ..DeskMark::default()
+    };
+    in_dm(&store, vec![marked("in the DM", at(9), plain)]);
+    assert_eq!(listed_all(&r, &ThreadsPage::default()), before);
+}
+
 /// Keeps `messages` in `ME`'s conversation on `channel`, archived as said.
 fn archived(store: &dyn SessionStore, channel: &str, messages: &[SessionMessage]) {
     let session = store.get_or_create(channel, ME, "scout").unwrap();
@@ -724,6 +746,85 @@ async fn a_helpers_answer_is_new_in_its_thread_until_read_in_the_dm() {
                 .put_desk_read(ME, DESK_CHANNEL, &point, Mark::Advance)
                 .unwrap();
             assert_eq!(unread().count, 1, "its own reply alone");
+        },
+    )
+    .await;
+}
+
+/// Opening a thread reads the helper's answer it shows from the DM, and it
+/// stays read. A Desk reads a thread through its own newest message, here
+/// the note its helper kept before the answer was posted: a thread read to
+/// there is read through the answer, one read short of it isn't, one marked
+/// unread is unread again, and a later answer is new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_read_to_its_own_end_has_its_helpers_answer_read() {
+    use workforce_common::channels::desk::Mark;
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let store = store.as_ref();
+            let at = |s| t0() + Duration::seconds(s);
+            let row = Uuid::from_u128(1).to_string();
+            let channel = dm_thread_channel(&row);
+            kept_thread(store, "scout", &row, &[]);
+            let told = answer("an index fixes it", &row, at(3));
+            archived(store, DESK_CHANNEL, std::slice::from_ref(&told));
+            let note = marked(
+                "an index fixes it",
+                at(2),
+                DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                },
+            );
+            archived(store, &channel, &[reply("looking", at(1)), note]);
+            let speaker = scout();
+            let r = reading(store, &speaker, Some(at(0)));
+            let unread = || {
+                let got = listed_all(&r, &ThreadsPage::default());
+                assert_eq!(got.threads.len(), 1);
+                got.threads[0].unread.clone().unwrap()
+            };
+            let read = |s: i64, mark: Mark| {
+                let point = ReadPoint {
+                    at: at(s),
+                    message: None,
+                };
+                crate::desk_conversations::moved_read(store, "scout", ME, &channel, point, mark)
+                    .unwrap()
+            };
+            assert_eq!(unread().count, 2);
+
+            read(1, Mark::Advance);
+            let left = unread();
+            assert_eq!(
+                (left.count, left.first),
+                (1, Some(told.id.clone())),
+                "read short of its own newest message"
+            );
+
+            let moved = read(2, Mark::Advance).expect("its point moved");
+            assert_eq!((moved.at, moved.message), (at(3), Some(told.id)));
+            assert_eq!(unread().count, 0, "opened");
+            assert_eq!(unread().count, 0, "and listed again");
+            assert_eq!(
+                store.desk_read(ME, DESK_CHANNEL).unwrap(),
+                None,
+                "the DM's own point is left be"
+            );
+
+            read(1, Mark::Set);
+            assert_eq!(unread().count, 1, "marked unread");
+            read(2, Mark::Advance);
+            assert_eq!(unread().count, 0);
+
+            let later = answer("shipped", &row, at(5));
+            archived(store, DESK_CHANNEL, &[later]);
+            assert_eq!(unread().count, 1, "a later answer is new");
         },
     )
     .await;
