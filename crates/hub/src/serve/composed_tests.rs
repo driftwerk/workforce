@@ -519,13 +519,13 @@ fn the_connectors_that_make_media_share_a_line_for_each_badge() {
     };
     assert_eq!(
         lines(&[]),
-        ["- **elevenlabs, fish_audio**: audio, **seedream**: images [not configured]"]
+        ["- **elevenlabs, fish_audio**: audio, **seedance**: video, **seedream**: images [not configured]"]
     );
     assert_eq!(
         lines(&["fish_audio"]),
         [
             "- **fish_audio**: audio [ready]",
-            "- **elevenlabs**: audio, **seedream**: images [not configured]",
+            "- **elevenlabs**: audio, **seedance**: video, **seedream**: images [not configured]",
         ]
     );
 }

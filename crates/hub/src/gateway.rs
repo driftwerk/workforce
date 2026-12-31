@@ -1910,6 +1910,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::mutes::FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                     workforce_common::channels::desk::DeskSignal::Voices.feature(),
@@ -3740,7 +3741,7 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
@@ -3893,6 +3894,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {

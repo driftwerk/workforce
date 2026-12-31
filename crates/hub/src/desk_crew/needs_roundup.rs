@@ -5,6 +5,8 @@
 //! The day is taken in Postgres, so however many replicas look it comes
 //! once.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use workforce_common::oversight::Route;
 use workforce_core::desk::{DeliveryKind, Importance};
@@ -16,7 +18,7 @@ use workforce_desk::needs_you::{
 use workforce_desk::open_item::OpenItem;
 
 use super::CrewHub;
-use crate::boss::store::ItemState;
+use crate::boss::store::{Holder, ItemState};
 use crate::notices::send::{ride, rode, Sending};
 use crate::notices::{BODY_MAX, TITLE_MAX};
 
@@ -37,6 +39,7 @@ fn roundup_open(
         items
             .iter()
             .filter(|i| i.boss == boss && loudness_of(sources, &i.dedupe_key) != Route::Ask)
+            .filter(|i| !crew.item_muted(i))
             .filter_map(|i| crew.needs_shown(i, now))
             .filter(|n| n.state == NeedsState::Open)
             .collect(),
@@ -89,8 +92,12 @@ impl CrewHub {
                 now - DONE_SINCE
             }
         };
+        let mut quiet = HashSet::new();
         let open = match store.items_not_closed(Some(boss)).await {
-            Ok(items) => roundup_open(self, &items, boss, sources, now),
+            Ok(items) => {
+                quiet.extend(items.iter().filter(|i| self.item_quiet(i)).map(|i| i.id));
+                roundup_open(self, &items, boss, sources, now)
+            }
             Err(e) => {
                 tracing::warn!(boss, error = %format!("{e:#}"), "what waits for the morning roundup couldn't be read: the next look tries");
                 self.roundup_let_go(boss, day).await;
@@ -98,6 +105,12 @@ impl CrewHub {
             }
         };
         let done = self.done_since(boss, since, now).await;
+        // Nothing but what sessions asked while the person had them muted:
+        // it has its own silent cards, and brings no roundup.
+        let muted = |n: &NeedsItem| quiet.contains(&n.id);
+        if done == Done::default() && open.iter().all(muted) {
+            return false;
+        }
         let Some(roundup) = roundup_words(&open, done) else {
             return false;
         };
@@ -117,7 +130,7 @@ impl CrewHub {
 
     /// What `boss` saw done without the person since `since`: its items of
     /// their list that settled, and for one that runs as a conversation,
-    /// its work finished.
+    /// its work finished; none of it by sessions muted then.
     async fn done_since(&self, boss: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> Done {
         let settled = self
             .desk
@@ -129,6 +142,7 @@ impl CrewHub {
                 closed
                     .iter()
                     .filter(|i| state_of(i, now) == NeedsState::Resolved)
+                    .filter(|i| !i.closed_at.is_some_and(|at| self.item_quiet_at(i, at)))
                     .count()
             });
         let work = match (self.state.boss.as_ref(), self.conversing_boss(boss).await) {
@@ -143,6 +157,10 @@ impl CrewHub {
         let (merged, finished) = work
             .iter()
             .filter(|w| w.state == ItemState::Done && w.done_at.is_some_and(|at| at >= since))
+            .filter(|w| match (&w.holder, w.done_at) {
+                (Holder::Session(s), Some(at)) => !self.desk.hushed(*s, at),
+                _ => true,
+            })
             .fold((0, 0), |(m, f), w| match w.pr.is_some() {
                 true => (m + 1, f),
                 false => (m, f + 1),

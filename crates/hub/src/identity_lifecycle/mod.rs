@@ -100,6 +100,8 @@ pub enum Category {
     Pictures,
     /// Bulk mail jobs kept so they can be carried on and undone.
     MailJobs,
+    /// Videos being made for the person at a provider.
+    VideoJobs,
     Signals,
     /// What agents did on the person's computer through Desk, and the
     /// browser screenshots that activity names.
@@ -120,7 +122,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 40] = [
+    pub const ALL: [Category; 41] = [
         Self::IdentityRecord,
         Self::RemoteMcpTokens,
         Self::Devices,
@@ -152,6 +154,7 @@ impl Category {
         Self::GameTallies,
         Self::Pictures,
         Self::MailJobs,
+        Self::VideoJobs,
         Self::Signals,
         Self::DeskActivity,
         Self::Notifications,
@@ -204,7 +207,7 @@ impl Category {
             | Self::Notifications
             | Self::Library
             | Self::Calendars => (M::Move, D::Erase),
-            Self::Pictures | Self::MailJobs => (M::Move, D::Erase),
+            Self::Pictures | Self::MailJobs | Self::VideoJobs => (M::Move, D::Erase),
             Self::CostLedger => (M::Move, D::Keep),
             Self::AuditRecords => (M::Keep, D::Keep),
             Self::ConfigReferences => (M::Report, D::Report),
@@ -221,6 +224,7 @@ impl Category {
             | Self::GameTallies
             | Self::Pictures
             | Self::MailJobs
+            | Self::VideoJobs
             | Self::Signals
             | Self::DeskActivity
             | Self::Notifications
@@ -281,6 +285,7 @@ impl Category {
             | Self::GameTallies
             | Self::Pictures
             | Self::MailJobs
+            | Self::VideoJobs
             | Self::Signals
             | Self::DeskActivity
             | Self::Notifications
@@ -332,6 +337,7 @@ impl Category {
             Self::GameTallies => "game_tallies",
             Self::Pictures => "pictures",
             Self::MailJobs => "mail_jobs",
+            Self::VideoJobs => "video_jobs",
             Self::Signals => "signals",
             Self::DeskActivity => "desk_activity",
             Self::Notifications => "notifications",
@@ -940,6 +946,7 @@ pub fn pausable(category: Category) -> Option<&'static dyn Pausable> {
         | Category::GameTallies
         | Category::Pictures
         | Category::MailJobs
+        | Category::VideoJobs
         | Category::Signals
         | Category::DeskActivity
         | Category::Notifications
@@ -980,6 +987,7 @@ pub fn holding(category: Category) -> &'static dyn Holding {
         Category::GameTallies => &conversations::GameTallies,
         Category::Pictures => &records::Pictures,
         Category::MailJobs => &records::MailJobs,
+        Category::VideoJobs => &records::VideoJobs,
         Category::Signals => &conversations::Signals,
         Category::DeskActivity => &records::DeskActivity,
         Category::Notifications => &records::Notifications,

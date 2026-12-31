@@ -28,10 +28,23 @@ pub struct Downloader {
     trusted: Vec<String>,
 }
 
-enum Failed {
+/// Why a file couldn't be brought in.
+#[derive(Debug)]
+pub enum Unfetched {
     /// Trying again may do.
     Passing(eyre::Report),
+    /// The address no longer gives it: it needs a new one.
+    Gone(eyre::Report),
+    /// It will never do: too big, or not that kind of file.
     Final(eyre::Report),
+}
+
+impl Unfetched {
+    pub fn why(self) -> eyre::Report {
+        match self {
+            Self::Passing(e) | Self::Gone(e) | Self::Final(e) => e,
+        }
+    }
 }
 
 impl Downloader {
@@ -58,23 +71,28 @@ impl Downloader {
 
     /// The file of `kind` at `url`.
     pub async fn fetch(&self, url: &str, kind: Kind) -> Result<Media> {
+        self.try_fetch(url, kind).await.map_err(Unfetched::why)
+    }
+
+    /// [`Self::fetch`], saying whether to try again.
+    pub async fn try_fetch(&self, url: &str, kind: Kind) -> Result<Media, Unfetched> {
         self.fetch_within(url, kind, kind.max_bytes()).await
     }
 
-    async fn fetch_within(&self, url: &str, kind: Kind, max: usize) -> Result<Media> {
-        let url = self.allowed(url)?;
+    async fn fetch_within(&self, url: &str, kind: Kind, max: usize) -> Result<Media, Unfetched> {
+        let url = self.allowed(url).map_err(Unfetched::Final)?;
         let mut tried = 1;
         loop {
             match self.once(&url, max).await {
                 Ok(bytes) => {
-                    let mime = kind.check(&bytes)?;
+                    let mime = kind.check(&bytes).map_err(Unfetched::Final)?;
                     return Ok(Media { bytes, mime });
                 }
-                Err(Failed::Passing(_)) if tried < TRIES => {
+                Err(Unfetched::Passing(_)) if tried < TRIES => {
                     tokio::time::sleep(Duration::from_millis(500 * u64::from(tried))).await;
                     tried += 1;
                 }
-                Err(Failed::Passing(e) | Failed::Final(e)) => return Err(e),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -98,12 +116,12 @@ impl Downloader {
         Ok(url)
     }
 
-    async fn once(&self, url: &reqwest::Url, max: usize) -> Result<Vec<u8>, Failed> {
+    async fn once(&self, url: &reqwest::Url, max: usize) -> Result<Vec<u8>, Unfetched> {
         let unread = |e: reqwest::Error| {
-            Failed::Passing(eyre!("the finished file couldn't be read: {}", plain(e)))
+            Unfetched::Passing(eyre!("the finished file couldn't be read: {}", plain(e)))
         };
         let too_big = || {
-            Failed::Final(eyre!(
+            Unfetched::Final(eyre!(
                 "the finished file is over the {} MB limit",
                 max / (1024 * 1024)
             ))
@@ -113,8 +131,8 @@ impl Downloader {
         if !status.is_success() {
             let e = eyre!("the finished file couldn't be read: the provider answered {status}");
             return Err(match status.is_server_error() || status.as_u16() == 429 {
-                true => Failed::Passing(e),
-                false => Failed::Final(e),
+                true => Unfetched::Passing(e),
+                false => Unfetched::Gone(e),
             });
         }
         if response.content_length().is_some_and(|n| n > max as u64) {
@@ -180,7 +198,8 @@ mod tests {
             .fetch_within(&url, Kind::Image, 4)
             .await
             .unwrap_err();
-        assert!(big.to_string().contains("limit"), "{big}");
+        assert!(matches!(big, Unfetched::Final(_)), "{big:?}");
+        assert!(big.why().to_string().contains("limit"));
     }
 
     #[tokio::test]

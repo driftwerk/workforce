@@ -374,22 +374,57 @@ pub(crate) async fn close_replied(
             .filter(|ask| asks::closed_by_reply(c, ask) && asks::replied_since(ask))
             .collect();
         for ask in closing {
-            let (id, name) = (ask.id, work::name_of(&ask));
-            if asks::close(store, ask, asks::REPLIED, now).await? && super::helpers::is_helper(c) {
-                super::channels::tell_main(
-                    bosses,
-                    c,
-                    super::channels::Event::Answered,
-                    &id.to_string(),
-                    &name,
-                )
-                .await?;
-            }
+            closed_as_replied(bosses, c, ask, now).await?;
         }
         eyre::Ok(())
     };
     if let Err(e) = closed.await {
         tracing::warn!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "the asks a boss turn replied to weren't closed: they come back to it");
+    }
+}
+
+/// Closes `ask`, one `c`'s turn answered, as replied ([`asks::REPLIED`]) at
+/// `now`: main is told of each a helper holds, as of one it said it
+/// finished.
+pub(crate) async fn closed_as_replied(
+    bosses: &super::Bosses,
+    c: &Conversation,
+    ask: WorkItem,
+    now: chrono::DateTime<chrono::Utc>,
+) -> eyre::Result<()> {
+    let store = bosses.store.as_ref();
+    let (id, name) = (ask.id, work::name_of(&ask));
+    let holder = match ask.held_by.filter(|by| Some(*by) != c.holds()) {
+        Some(by) => store.conversation(by).await?,
+        None => Some(c.clone()),
+    };
+    if asks::close(store, ask, asks::REPLIED, now).await? {
+        if let Some(helper) = holder.filter(super::helpers::is_helper) {
+            super::channels::tell_main(
+                bosses,
+                &helper,
+                super::channels::Event::Answered,
+                &id.to_string(),
+                &name,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Notes on `turn` what its reply to the person, `told`, said to the
+/// requests it replies to, and what that tells of their work
+/// ([`work::waits::reply_told`]).
+pub(crate) async fn reply_told(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    told: Option<&Reply>,
+) {
+    if let Some(reply) = told {
+        let to = (reply.answers.as_slice(), reply.place.as_deref());
+        work::waits::reply_told(store, c, turn, to, &reply.text).await;
     }
 }
 

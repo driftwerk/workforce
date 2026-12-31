@@ -214,7 +214,7 @@ pub(crate) async fn told_once(
 /// their Desk draws its buttons: in a row of its own, once however often
 /// it comes.
 pub(crate) async fn card(service: &AgentService, c: &Conversation, card: DeskCard) -> Result<()> {
-    put_card(service, c, &target(c), card).await
+    put_card(service, c, &target(c), card, None).await
 }
 
 /// What every turn of the boss of the group `group` is told, the same each

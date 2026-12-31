@@ -14,8 +14,12 @@ use std::sync::Arc;
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
 use workforce_common::channels::desk::{dm_thread_channel, DESK_CHANNEL};
-use workforce_common::session::{Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch};
-use workforce_desk::conversations::{PAGE_MAX, SNIPPET_CHARS, THREAD_NAME_CHARS};
+use workforce_common::session::{
+    MessageRole, Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch,
+};
+use workforce_desk::conversations::{
+    PAGE_MAX, SNIPPET_CHARS, THREAD_LINE_CHARS, THREAD_NAME_CHARS,
+};
 use workforce_desk::crew::clip;
 use workforce_desk::model::SessionState;
 use workforce_desk::needs_you::{NeedsItem, NeedsState};
@@ -28,6 +32,10 @@ use workforce_desk::{
 use crate::boss::store::{ChannelState, Child, Conversation, Holder, Tally, WorkItem};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
+
+pub(crate) mod summary;
+
+use summary::{Due, Held};
 
 /// Whose threads a listing reads, and where: the person's, with the agent
 /// `speaker`, in its `store`, unread after `floor` on a hub that keeps read
@@ -42,12 +50,14 @@ pub(crate) struct Reading<'a> {
     pub retired: HashMap<String, DateTime<Utc>>,
 }
 
-/// A thread's channel and its newest session: the one a turn runs in, and
-/// when anything last changed in it.
+/// A thread's channel and its newest session: the one a turn runs in, when
+/// anything last changed in it, and its summary, if one was claimed in any
+/// of its sessions.
 struct Head {
     channel: String,
     session: String,
     updated_at: DateTime<Utc>,
+    summary: Option<Held>,
 }
 
 /// The page `page` of the threads on messages of the person's DM that hold
@@ -55,15 +65,16 @@ struct Head {
 /// [`left_retired`](crate::desk_conversations::left_retired) on no page and
 /// in no count: a thread of working notes or notices alone, or of nothing
 /// yet, is none, whatever stands on its parent. Each says whether the agent
-/// answers in it now (`running`, by its session).
+/// answers in it now (`running`, by its session). With them, the summaries
+/// due for those of the page, newest first.
 pub(crate) fn listed(
     r: &Reading<'_>,
     page: &ThreadsPage,
     running: impl Fn(&str) -> bool,
-) -> Result<Threads, ConversationError> {
+) -> Result<(Threads, Vec<Due>), ConversationError> {
     let internal = |e: eyre::Report| ConversationError::Internal(format!("{e:#}"));
     let Some(dm) = r.store.find(DESK_CHANNEL, r.owner).map_err(internal)? else {
-        return Ok(Threads::default());
+        return Ok((Threads::default(), Vec::new()));
     };
     let heads = heads(r.store, r.owner)
         .map_err(internal)?
@@ -80,33 +91,85 @@ pub(crate) fn listed(
         })
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut kept: HashMap<String, (String, Option<Held>)> = HashMap::new();
     let mut listed = walk(heads, page, |head| {
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
             .map_err(internal)?
         {
-            true => thread(r, &head, parent, running(&head.session)),
+            true => Ok(
+                thread(r, &head, parent, running(&head.session))?.inspect(|_| {
+                    kept.insert(
+                        parent.to_string(),
+                        (head.session.clone(), head.summary.clone()),
+                    );
+                }),
+            ),
             false => Ok(None),
         }
     })?;
+    let mut due = Vec::new();
+    let now = Utc::now();
     for t in &mut listed.threads {
-        t.name = parent_named(r.store, &dm.id, &t.parent).map_err(internal)?;
+        let shown = parent_of(r.store, &dm, &t.parent).map_err(internal)?;
+        let text = shown.as_ref().map(|p| p.text.as_str());
+        t.name = text.and_then(name_of);
+        t.line = text
+            .and_then(first_line)
+            .map(|line| clip(line, THREAD_LINE_CHARS));
+        let Some((session, held)) = kept.get(&t.parent) else {
+            continue;
+        };
+        t.summary = held
+            .as_ref()
+            .and_then(|h| h.kept.text())
+            .map(str::to_string);
+        due.extend(
+            shown
+                .as_ref()
+                .and_then(|shown| Due::of(session, &t.parent, shown, held.as_ref(), now)),
+        );
     }
-    Ok(listed)
+    Ok((listed, due))
 }
 
-/// The name of the thread on `parent`, a message of the DM whose head is
-/// `dm`: its first line with words on it, as the DM shows it.
-fn parent_named(store: &dyn SessionStore, dm: &str, parent: &str) -> eyre::Result<Option<String>> {
+/// A thread's parent as the DM shows it, and whether the agent wrote it in
+/// a DM that read a person's private connector
+/// ([`Session::read_personal`]).
+pub(crate) struct Parent {
+    text: String,
+    private: bool,
+}
+
+/// The parent `parent`, a message of the DM `dm`.
+fn parent_of(store: &dyn SessionStore, dm: &Session, parent: &str) -> eyre::Result<Option<Parent>> {
     Ok(
-        crate::desk_surface::message_in_chain(store, dm, parent)?.and_then(|(_, entry)| {
-            crate::desk_surface::shown(&entry.content)
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(|line| clip(line, THREAD_NAME_CHARS))
+        crate::desk_surface::message_in_chain(store, &dm.id, parent)?.map(|(_, entry)| Parent {
+            private: entry.role == MessageRole::Assistant && dm.read_personal(),
+            text: crate::desk_surface::shown(&entry.content),
         }),
     )
+}
+
+/// The first line of `text` with words on it.
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// The name of a thread on a parent saying `text`: its first line with
+/// words on it.
+fn name_of(text: &str) -> Option<String> {
+    first_line(text).map(|line| clip(line, THREAD_NAME_CHARS))
+}
+
+/// The name of the thread on `parent`, a message of the DM `dm`, as the DM
+/// shows it.
+fn parent_named(
+    store: &dyn SessionStore,
+    dm: &Session,
+    parent: &str,
+) -> eyre::Result<Option<String>> {
+    Ok(parent_of(store, dm, parent)?.and_then(|p| name_of(&p.text)))
 }
 
 /// The person's thread channels in `store`, the one changed latest first.
@@ -117,11 +180,13 @@ fn heads(store: &dyn SessionStore, owner: &str) -> eyre::Result<Vec<Head>> {
             channel: s.channel.clone(),
             session: s.id.clone(),
             updated_at: s.updated_at,
+            summary: Held::of(&s),
         };
         heads
             .entry(s.channel.clone())
             .and_modify(|h| {
                 h.updated_at = h.updated_at.max(s.updated_at);
+                h.summary = Held::either(h.summary.take(), Held::of(&s));
                 if !s.is_sealed() {
                     h.session = s.id.clone();
                 }
@@ -221,6 +286,8 @@ fn thread(
         authors,
         working,
         name: None,
+        summary: None,
+        line: None,
         snippet: Some(Snippet {
             who: last.author.clone(),
             text: clip(&last.text, SNIPPET_CHARS),
@@ -282,12 +349,24 @@ impl Family {
         self.items.iter().find(|i| i.id == id)
     }
 
+    /// The work the thread on `parent` is for, or was for before it was
+    /// retired.
+    fn work_of(&self, parent: &str) -> Option<&WorkItem> {
+        let child = self.child(parent)?.child.as_ref()?;
+        self.item(child.item.or(child.retired_item)?)
+    }
+
     /// The name of the work the thread on `parent` is for, or was for before
     /// it was retired: its own, else its title.
     fn work_name(&self, parent: &str) -> Option<String> {
-        let child = self.child(parent)?.child.as_ref()?;
-        self.item(child.item.or(child.retired_item)?)
+        self.work_of(parent)
             .map(|item| clip(&crate::boss::work::name_of(item), THREAD_NAME_CHARS))
+    }
+
+    /// Whether the thread on `parent` is named by its work's own name, which
+    /// it keeps in place of a summary.
+    pub(crate) fn named(&self, parent: &str) -> bool {
+        self.work_of(parent).is_some_and(|item| item.name.is_some())
     }
 
     /// The parents of the threads whose child ([`Self::child`]), or its
@@ -347,6 +426,9 @@ impl Family {
             }
             if let Some(name) = self.work_name(&t.parent) {
                 t.name = Some(name);
+            }
+            if self.named(&t.parent) {
+                t.summary = None;
             }
             t.mark = mark(
                 child,
@@ -641,7 +723,7 @@ fn shown_thread(
     let name = match agent.family.as_ref().and_then(|f| f.work_name(&parent)) {
         Some(name) => Some(name),
         None => dm
-            .map(|dm| parent_named(store, &dm.id, &parent))
+            .map(|dm| parent_named(store, dm, &parent))
             .transpose()?
             .flatten(),
     };
@@ -701,4 +783,4 @@ fn excerpted(marked: &str) -> (String, String) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

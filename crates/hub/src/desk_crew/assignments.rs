@@ -1058,7 +1058,7 @@ impl CrewHub {
         if let Err(e) = self.desk.store().item_open(&item).await {
             tracing::warn!(error = %format!("{e:#}"), "an assignment's item for the person wasn't kept");
         }
-        self.tell_dm(boss, what, Saying::NeedsYou).await;
+        self.tell_dm(boss, session, what, Saying::NeedsYou).await;
     }
 
     /// Tells `old`'s holder to stand down from it: `new` is moved to
@@ -2483,9 +2483,11 @@ impl CrewHub {
             subject,
             format!("let {} go: {note}", short(id)),
         ));
-        Ok(
-            json!({ "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)) }),
-        )
+        Ok(json!({
+            "done": format!("let {} go: Desk sends it within a minute, checked as any order", short(id)),
+            "session_id": a.session,
+            "machine": a.machine,
+        }))
     }
 
     /// Closes `a`, one of the boss `b`'s, as done, when Desk finds its work

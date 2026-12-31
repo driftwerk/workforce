@@ -4537,6 +4537,8 @@ pub(crate) async fn process_admitted(
     extraction::note_personal_read(&service.sessions, &mut session, &result.tool_invocations);
     let answered = save_turn(&service.sessions, &mut session, archive_base..)?;
     turn_journal.clear();
+    #[cfg(feature = "postgres")]
+    crate::desk_threads::summary::after_turn(service, &session);
     if let (Some(record), carry_on::Settled::CarriesOn) = (record, carried) {
         record.keep();
     }
@@ -6633,6 +6635,8 @@ pub(crate) async fn stream_admitted(
                     &mut session,
                     &result.tool_invocations,
                 );
+                #[cfg(feature = "postgres")]
+                crate::desk_threads::summary::after_turn(&me, &session);
                 // Fire-and-forget post-turn extraction (passive memory +
                 // DM-only relationship capture), shared with
                 // `process_message` via `spawn_turn_extraction`.

@@ -23,6 +23,7 @@ use crate::boss::roundup;
 use crate::boss::runner::Hands;
 use crate::boss::store::{BossStore, Conversation, SetBy};
 use crate::boss::updates::{self, Kept};
+use crate::boss::work::waits::{self, Going};
 use crate::boss::work::{self, WorkTool};
 use crate::boss::{newer_word, BossKey};
 use crate::boss_links::conversation::BossConversation;
@@ -300,9 +301,28 @@ impl RemoteTool {
             .ok_or("That isn't one of this group's engines: crew.sessions names them.")?;
         let result = state
             .uplinks
-            .reach(state, self.call(link.link_id, tool, input))
+            .reach(state, self.call(link.link_id, tool, input.clone()))
             .await
             .map_err(|u| unreached(&engine, u))?;
+        let going = result
+            .as_ref()
+            .ok()
+            .filter(|done| merge::status(done) == "ok")
+            .and_then(|done| {
+                let body = match &done["body"] {
+                    Value::String(said) => serde_json::from_str(said).unwrap_or_default(),
+                    body => body.clone(),
+                };
+                Going::by_call(tool, &input, &body, Some(engine.as_str()))
+            });
+        if going.is_some() {
+            match self.conversation().await {
+                Ok(c) => waits::set_going(self.store.as_ref(), &c, going).await,
+                Err(why) => {
+                    tracing::warn!(%why, "the requests a session was set to work for weren't left waiting on it")
+                }
+            }
+        }
         Ok(merge::answer(&engine, result))
     }
 
@@ -495,21 +515,13 @@ pub(crate) async fn tell(
     let heard = given
         .as_ref()
         .is_some_and(|n| crate::boss::work::asks::given_this_turn(c, n));
-    let about_ask: Vec<Uuid> = match (heard, named.is_empty(), answer) {
-        (false, true, None) => deliver::asked_about(store, c, about)
-            .await?
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
-    };
-    let named = match about_ask.is_empty() {
-        true => named,
-        false => about_ask.as_slice(),
-    };
+    let (words_of, named) =
+        deliver::tell_names(store, c, named, answer.is_some(), about, heard).await?;
+    let named = named.as_slice();
     let answers = heard || answer.is_some() || !named.is_empty();
     let passing = match posted {
         true => deliver::Passing {
-            text,
+            text: text.clone(),
             roundup: false,
         },
         false => {
@@ -545,19 +557,25 @@ pub(crate) async fn tell(
     )
     .await
     .map_err(unposted)?;
-    if let Some(unsent) = delivered.unsent(service.config.user_timezone()) {
-        return Ok(deliver::unsent_answer(unsent));
-    }
-    let said = crate::boss::work::asks::told_naming(
+    waits::told(
         store,
         c,
-        "Told the person.".into(),
-        done,
+        (&text, kind, done),
+        (&words_of, answer.is_none()),
         None,
-        named,
+        about,
     )
     .await;
-    Ok(json!({ "told": said, (crate::boss::person::LANDED): crate::boss::person::DM }))
+    Ok(match delivered.unsent(service.config.user_timezone()) {
+        Some(unsent) => deliver::unsent_answer(
+            work::asks::done_naming(store, c, unsent, done, None, named).await,
+        ),
+        None => {
+            let said = "Told the person.".to_string();
+            let said = work::asks::told_naming(store, c, said, done, None, named).await;
+            json!({ "told": said, (crate::boss::person::LANDED): crate::boss::person::DM })
+        }
+    })
 }
 
 /// Refuses a wait `tool` would start on anything but a time: GitHub is read
