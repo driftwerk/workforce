@@ -1,6 +1,7 @@
 //! Desk's pool, each connection watched for how long it is held: the pool is
 //! small, so one held for long can keep others of Desk's waiting, and is
-//! logged by the code that took it.
+//! logged by the code that took it. It is logged as it is given back, so one
+//! that never is isn't logged at all.
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -13,10 +14,14 @@ use workforce_postgres::{PostgresError, PostgresPool};
 /// How long a connection may be held before it is logged.
 const LONG: Duration = Duration::from_secs(5);
 
-/// The store's pool, as its reads and writes borrow from it.
-pub(crate) struct DeskPool<'a>(pub(crate) &'a PostgresPool);
+/// The store's pool, as its reads and writes borrow from it: only watched.
+pub(crate) struct DeskPool<'a>(&'a PostgresPool);
 
 impl<'a> DeskPool<'a> {
+    pub(crate) fn new(pool: &'a PostgresPool) -> Self {
+        Self(pool)
+    }
+
     /// [`PostgresPool::get`], the connection watched from when it is given.
     // Not an `async fn`, which would know only itself as its caller.
     #[track_caller]
@@ -31,14 +36,6 @@ impl<'a> DeskPool<'a> {
                 watch: Watch { by, since },
             })
         }
-    }
-}
-
-impl Deref for DeskPool<'_> {
-    type Target = PostgresPool;
-
-    fn deref(&self) -> &PostgresPool {
-        self.0
     }
 }
 
@@ -77,6 +74,14 @@ pub(crate) struct Watch {
     since: Instant,
 }
 
+#[cfg(test)]
+impl Watch {
+    /// As if held for [`LONG`] already.
+    pub(crate) fn held_long(&mut self) {
+        self.since -= LONG;
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         let held = self.since.elapsed();
@@ -109,7 +114,7 @@ mod tests {
 
             let line = line!() + 1;
             let mut long = store.pool().get().await.unwrap();
-            long.watch.since -= LONG;
+            long.watch.held_long();
             drop(long);
             let said = log.text();
             assert!(said.contains("held for long"), "{said}");

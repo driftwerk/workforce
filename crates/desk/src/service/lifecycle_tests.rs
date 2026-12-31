@@ -165,7 +165,7 @@ async fn a_transcript_is_deleted_only_when_asked_and_never_while_it_runs() {
         let was = closed_external("app-36", "cc-3", None);
         let claude = claude_listing(dir.path(), Some(&[]));
         let d = desk_at_home(pool, dir.path(), Some(&home), claude, &[&was]).await;
-        let store = DeskStore::from_pool(d.0.store.pool().clone());
+        let store = d.0.store.afresh();
         let removed = d
             .remove(was.id, Removal { transcript: true })
             .await
@@ -912,7 +912,7 @@ async fn a_session_a_boss_closed_is_removed_keeping_its_transcript_and_comes_bac
         };
         let claude = claude_listing(dir.path(), Some(&[]));
         let d = desk_at_home(pool, dir.path(), Some(&home), claude, &[&was]).await;
-        let store = DeskStore::from_pool(d.0.store.pool().clone());
+        let store = d.0.store.afresh();
         let kept = d.remove_closed(was.id).await.unwrap().unwrap();
         // Written once it says so: nothing waits on the queue.
         assert!(d.view(was.id).is_err());

@@ -663,6 +663,35 @@ async fn a_plan_written_on_one_hub_holds_off_another_hubs_write() {
     .await;
 }
 
+/// A plan write held for long is logged by the code that asked for it, and
+/// is held until its commit is answered.
+#[tokio::test]
+async fn a_plan_write_held_for_long_is_logged_by_who_asked_for_it_once_committed() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let (log, _logging) = crate::testing::Captured::on_this_thread();
+        let line = line!() + 1;
+        let mut write = d.plan_write().await.unwrap();
+        write._hubs.held_long();
+        drop(write);
+        // Its commit is a task of this one thread, which hasn't run since.
+        let said = log.text();
+        assert!(!said.contains("held for long"), "{said}");
+        let logged = async {
+            while !log.text().contains("held for long") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), logged)
+            .await
+            .expect("logged once committed");
+        let said = log.text();
+        assert!(said.contains(&format!("{}:{line}:", file!())), "{said}");
+    })
+    .await;
+}
+
 /// A finished plan keeps the group it ran in when that is deleted, and
 /// isn't announced again.
 #[tokio::test]

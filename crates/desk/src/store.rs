@@ -76,7 +76,13 @@ impl DeskStore {
     }
 
     pub(crate) fn pool(&self) -> DeskPool<'_> {
-        DeskPool(&self.pool)
+        DeskPool::new(&self.pool)
+    }
+
+    /// Another store on this one's pool, with nothing of what it remembers.
+    #[cfg(test)]
+    pub(crate) fn afresh(&self) -> Self {
+        Self::from_pool(self.pool.clone())
     }
 
     #[cfg(test)]
