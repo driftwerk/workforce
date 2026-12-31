@@ -6347,6 +6347,105 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// What a DM may hold that names its message `parent`, said by the
+    /// agent or the person: first the agent's one answer to it, then what
+    /// is none.
+    fn naming(parent: &str) -> [SessionMessage; 8] {
+        use crate::channels::desk::{DeliveryKind, DeskMark};
+        let told = |mark: DeskMark| DeskMark {
+            told: true,
+            in_reply_to: Some(parent.parse().unwrap()),
+            ..mark
+        };
+        [
+            marked("the quarry is open", told(DeskMark::default())),
+            marked(
+                "quarry aside",
+                told(DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry notice",
+                told(DeskMark {
+                    delivery: Some(DeliveryKind::Notice),
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry failed",
+                told(DeskMark {
+                    failed: true,
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry reply",
+                DeskMark {
+                    told: false,
+                    ..told(DeskMark::default())
+                },
+            ),
+            said_as(
+                MessageRole::User,
+                "quarry from them",
+                Some(told(DeskMark::default())),
+            ),
+            SessionMessage {
+                tool_data: Some(serde_json::json!({ "ok": true })),
+                ..marked("quarry tool output", told(DeskMark::default()))
+            },
+            marked(
+                "quarry on no row",
+                DeskMark {
+                    in_reply_to: None,
+                    ..told(DeskMark::default())
+                },
+            ),
+        ]
+    }
+
+    /// What the agent told the person in the DM in answer to the message a
+    /// thread is on is found as a reply of that thread; nothing else there
+    /// that names the message is: an aside, a notice, a failure, a tool row,
+    /// a plain reply, the person's own words, or another person's or agent's
+    /// answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_finds_the_dms_answer_to_its_parent_alone() {
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            let other_agent: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "agent-b");
+            let s = s.as_ref();
+            let parent = in_dm(s, "u1", "an unrelated question");
+            in_thread(s, "u1", &parent, &[]);
+            let dm = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            for m in &naming(&parent) {
+                s.append_to_archive(&dm.id, m).unwrap();
+            }
+            for (store, owner, agent) in [
+                (s, "u2", "agent-a"),
+                (other_agent.as_ref(), "u1", "agent-b"),
+            ] {
+                let theirs = store.get_or_create(DESK_CHANNEL, owner, agent).unwrap();
+                let [answer, ..] = naming(&parent);
+                store.append_to_archive(&theirs.id, &answer).unwrap();
+            }
+
+            let hits = s.search_desk_threads("u1", &search_for("quarry")).unwrap();
+            assert_eq!(
+                grouped(&hits),
+                [(parent, set(&[("the quarry is open", false)]))]
+            );
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].entry.session_id, dm.id);
+        })
+        .await;
+    }
+
     /// Texts are marked as the archive's index matches them: by stem, the
     /// stop words and what is excluded never marked, a text it misses none.
     #[tokio::test(flavor = "multi_thread")]
