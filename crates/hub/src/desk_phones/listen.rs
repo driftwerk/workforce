@@ -605,7 +605,8 @@ impl Dm {
             // A roundup is of no message.
             (false, None) if mark.told => Vec::new(),
             (false, None) => {
-                let card = mark.card.as_ref().map(|card| card.id.as_str());
+                let cards = said.desk.iter().flat_map(|desk| &desk.suggestions);
+                let card = cards.map(|card| card.id.as_str()).next();
                 self.raised_on(card).await
             }
         };
