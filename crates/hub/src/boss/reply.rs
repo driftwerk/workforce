@@ -559,8 +559,10 @@ pub(crate) async fn delivered(
 /// another place of the person's DM: one given it at once answers it there.
 /// What they were told there of where it stands is kept as a reply to it, so
 /// that turn, given those words ([`stood`]), may find they were the whole
-/// answer; the rest is left unreplied. On a Desk elsewhere everything they
-/// are told is in one place.
+/// answer; the rest is left unreplied. One that answers for another already
+/// is followed by none, so what it told them there stands, its ask coming
+/// back as any open one does ([`asks::after_turn`]). On a Desk elsewhere
+/// everything they are told is in one place.
 async fn unheard(
     teller: &Teller,
     store: &dyn BossStore,
@@ -572,7 +574,10 @@ async fn unheard(
         return;
     }
     let of = &reply.elsewhere;
-    turn.noted_unheard(of.iter().map(|o| o.key.clone()).collect());
+    let owed = of
+        .iter()
+        .filter(|o| !(o.stood && turn.answers_for_another()));
+    turn.noted_unheard(owed.map(|o| o.key.clone()).collect());
     let untold: Vec<Uuid> = of.iter().filter(|o| !o.stood).map(|o| o.ask).collect();
     if let Err(e) = store.unreplied(&untold).await {
         tracing::warn!(conversation = %c.id, turn = turn.id(), error = %format!("{e:#}"), "what a boss turn's reply answers elsewhere couldn't be left unreplied: it is given to a turn all the same");
@@ -1297,6 +1302,38 @@ mod tests {
                 again.closing(store.as_ref(), &c, &ended).await,
                 Closing::Answered
             );
+        }
+    }
+
+    /// A turn answering for another is the last given their words at once: one
+    /// that told them in their DM, not saying it was all, and ends with words
+    /// for a thread leaves the DM's ask open and replied to, to come back,
+    /// and unanswered only when it told them nothing there.
+    #[tokio::test]
+    async fn what_a_turn_answering_for_another_told_them_elsewhere_isnt_unanswered() {
+        use crate::boss::closing::Closing;
+        let keys = ["dm:m1", "thread:p-1:m2"];
+        for told in [true, false] {
+            let (store, c, turn) = heard(&keys).await;
+            asks::replied(store.as_ref(), &c, None).await.unwrap();
+            let owed = keys.map(String::from).to_vec();
+            let again = BossTurn::answering_for("t:2".into(), &turn, owed);
+            let calls = told.then(|| told_in("PR 12 is merged.", false, None));
+            let left = closing("PR 13 is green.", calls.into_iter().collect());
+            let replied = reply(store.as_ref(), &c, &again, &left).await.unwrap();
+            assert_eq!(replied.place.as_deref(), Some("p-1"));
+            let crew = Teller::Crew(Weak::new());
+            unheard(&crew, store.as_ref(), &c, &again, &replied).await;
+            let closes = again.closing(store.as_ref(), &c, &left).await;
+            let unanswered = Closing::Unanswered(vec!["dm:m1".into()]);
+            assert_eq!(closes, if told { Closing::Answered } else { unanswered });
+
+            let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+            close_replied(&bosses, &c, &again, &left, Some(&replied), &[]).await;
+            asks::after_turn(store.as_ref(), &c).await.unwrap();
+            let ask = store.item(ask_of(&c, "dm:m1")).await.unwrap().unwrap();
+            assert!(ask.state.is_open() && ask.carry_at.is_some(), "{ask:?}");
+            assert_eq!(asks::unreplied(&ask), !told, "{ask:?}");
         }
     }
 
