@@ -608,9 +608,9 @@ mod tests {
     fn no_agent_reads_or_writes_a_workspaces_slack_app() {
         for path in [
             "skills/slack/workspaces/default/client_secret",
-            "users/sam/skills/slack/workspaces/nebula/client_secret",
-            "users/sam/skills/slack/workspaces/nebula/client_id",
-            "users/sam//skills/Slack/workspaces/./nebula/CLIENT_SECRET",
+            "users/sam/skills/slack/workspaces/harbor/client_secret",
+            "users/sam/skills/slack/workspaces/harbor/client_id",
+            "users/sam//skills/Slack/workspaces/./harbor/CLIENT_SECRET",
         ] {
             for who in [Some("sam"), Some("system")] {
                 for desk in [true, false] {
