@@ -283,6 +283,16 @@ impl Hands for RemoteHands {
         })
     }
 
+    /// The sessions of a Desk elsewhere, and their mutes, are that Desk's:
+    /// none is known here.
+    fn hushed(&self, _: &Conversation, _: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn muted(&self, _: &Conversation, _: &str) -> bool {
+        false
+    }
+
     fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
         None
     }

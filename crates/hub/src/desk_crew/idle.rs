@@ -523,6 +523,7 @@ impl CrewHub {
                 self.record_turn_left(boss, view, &ask).await;
                 self.tell_dm(
                     boss,
+                    Some(view.id),
                     &format!("{label} finished its turn: {ask}"),
                     Saying::NeedsYou,
                 )
@@ -628,6 +629,7 @@ impl CrewHub {
         .await;
         self.tell_dm(
             boss,
+            Some(view.id),
             &format!(
                 "{} finished its turn, and I couldn't give it its next step (“{step}”): {why}. What should it do next?",
                 view.label()

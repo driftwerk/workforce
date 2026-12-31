@@ -338,6 +338,46 @@ const CLOUDFLARE_HELD: &[&str] = &[
     "skills/cloudflare/api_token",
     "skills/cloudflare/account_id",
 ];
+const ELEVENLABS_FIELDS: &[Field] = &[
+    secret("api_key", "API key", "skills/elevenlabs/api_key", "api_key"),
+    optional(plain(
+        "region",
+        "Region",
+        "Only for a data-residency account: us, eu, in or sg",
+        "skills/elevenlabs/region",
+        "region",
+    )),
+];
+const ELEVENLABS_HELD: &[&str] = &["skills/elevenlabs/api_key", "skills/elevenlabs/region"];
+const FISH_AUDIO_FIELDS: &[Field] = &[secret(
+    "api_key",
+    "API key",
+    "skills/fish_audio/api_key",
+    "api_key",
+)];
+const FISH_AUDIO_HELD: &[&str] = &["skills/fish_audio/api_key"];
+const SEEDANCE_FIELDS: &[Field] = &[
+    secret("api_key", "API key", "skills/seedance/api_key", "api_key"),
+    optional(plain(
+        "region",
+        "Region",
+        "Where the key was made: asia (the usual), eu or china",
+        "skills/seedance/region",
+        "region",
+    )),
+];
+const SEEDANCE_HELD: &[&str] = &["skills/seedance/api_key", "skills/seedance/region"];
+const SEEDREAM_FIELDS: &[Field] = &[
+    secret("api_key", "API key", "skills/seedream/api_key", "api_key"),
+    optional(plain(
+        "region",
+        "Region",
+        "Where the key was made: asia (the usual), eu or china",
+        "skills/seedream/region",
+        "region",
+    )),
+];
+const SEEDREAM_HELD: &[&str] = &["skills/seedream/api_key", "skills/seedream/region"];
 const BANK_FIELDS: &[Field] = &[
     secret(
         "api_key",
@@ -627,6 +667,81 @@ pub const CATALOG: &[Connector] = &[
             done: "I’ve renewed it, check it",
         }),
         reads_only: true,
+    },
+    Connector {
+        id: "elevenlabs",
+        name: "ElevenLabs",
+        about: "Speech, sound effects and music your agents make. What they make is charged to your ElevenLabs account.",
+        sign_in: SignIn::Fields,
+        fields: ELEVENLABS_FIELDS,
+        held: ELEVENLABS_HELD,
+        primary: "skills/elevenlabs/api_key",
+        prefix: Some("skills/elevenlabs/workspaces/"),
+        subs: &["api_key", "region"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[
+            ("skills/elevenlabs/speech_model", "speech_model"),
+            (
+                "skills/elevenlabs/sound_effects_model",
+                "sound_effects_model",
+            ),
+            ("skills/elevenlabs/music_model", "music_model"),
+        ],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "fish_audio",
+        name: "Fish Audio",
+        about: "Speech your agents make. What they make is charged to your Fish Audio account.",
+        sign_in: SignIn::Fields,
+        fields: FISH_AUDIO_FIELDS,
+        held: FISH_AUDIO_HELD,
+        primary: "skills/fish_audio/api_key",
+        prefix: Some("skills/fish_audio/workspaces/"),
+        subs: &["api_key"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[("skills/fish_audio/speech_model", "speech_model")],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "seedance",
+        name: "Seedance",
+        about: "Videos your agents make from words and images. What they make is charged to your ByteDance ModelArk account.",
+        sign_in: SignIn::Fields,
+        fields: SEEDANCE_FIELDS,
+        held: SEEDANCE_HELD,
+        primary: "skills/seedance/api_key",
+        prefix: Some("skills/seedance/workspaces/"),
+        subs: &["api_key", "region"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[("skills/seedance/video_model", "video_model")],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "seedream",
+        name: "Seedream",
+        about: "Images your agents make and edit. What they make is charged to your ByteDance ModelArk account.",
+        sign_in: SignIn::Fields,
+        fields: SEEDREAM_FIELDS,
+        held: SEEDREAM_HELD,
+        primary: "skills/seedream/api_key",
+        prefix: Some("skills/seedream/workspaces/"),
+        subs: &["api_key", "region"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[("skills/seedream/image_model", "image_model")],
+        renewal: None,
+        reads_only: false,
     },
 ];
 

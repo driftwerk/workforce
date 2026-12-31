@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 
 use chrono::Duration;
-use workforce_common::session::{InMemorySessionStore, MessageRole, SessionMessage};
+use workforce_common::session::{
+    InMemorySessionStore, MessageRole, SessionMessage, THREAD_SUMMARY_KEY,
+};
 use workforce_core::desk::{dm_thread_channel, DeliveryKind, DeskMark};
 use workforce_desk::needs_you::{NeedsKind, NeedsState};
 use workforce_desk::{Author, ThreadsCursor};
 
+use super::summary::Kept;
 use super::*;
 use crate::boss::store::{Child, ItemKind, ItemState, Pause, PauseWhy};
 use crate::boss::BossKey;
@@ -76,7 +79,7 @@ fn reading<'a>(
 }
 
 fn listed_all(r: &Reading<'_>, page: &ThreadsPage) -> Threads {
-    listed(r, page, |_| false).unwrap()
+    listed(r, page, |_| false).unwrap().0
 }
 
 /// Every thread of a DM with 600, many with their last replies at the same
@@ -225,7 +228,9 @@ fn a_rolled_over_thread_is_listed_once_and_an_empty_one_never() {
     assert_eq!(got.threads[0].parent, parents[0]);
     assert_eq!(got.threads[0].last_at, t0() + Duration::seconds(1));
 
-    let answering = listed(&r, &ThreadsPage::default(), |s| s == empty).unwrap();
+    let answering = listed(&r, &ThreadsPage::default(), |s| s == empty)
+        .unwrap()
+        .0;
     assert_eq!(
         answering
             .threads
@@ -235,7 +240,9 @@ fn a_rolled_over_thread_is_listed_once_and_an_empty_one_never() {
         [parents[0].as_str()],
         "nothing said in it yet"
     );
-    let running = listed(&r, &ThreadsPage::default(), |s| s == successor.id).unwrap();
+    let running = listed(&r, &ThreadsPage::default(), |s| s == successor.id)
+        .unwrap()
+        .0;
     assert!(running.threads[0].working, "the agent answers in it now");
 }
 
@@ -324,7 +331,9 @@ fn only_threads_holding_a_conversation_are_listed() {
         ..reading(&store, &speaker, None)
     };
 
-    let got = listed(&r, &ThreadsPage::default(), |s| s == working).unwrap();
+    let got = listed(&r, &ThreadsPage::default(), |s| s == working)
+        .unwrap()
+        .0;
 
     assert_eq!(
         got.threads
@@ -474,7 +483,11 @@ fn pages(r: &Reading<'_>, limit: usize) -> Vec<Threads> {
             },
             None => None,
         };
-        pages.push(listed(r, &ThreadsPage { before, limit }, |_| false).unwrap());
+        pages.push(
+            listed(r, &ThreadsPage { before, limit }, |_| false)
+                .unwrap()
+                .0,
+        );
     }
     pages
 }
@@ -1123,4 +1136,648 @@ async fn a_search_of_threads_pages_every_agents_threads_as_one() {
         },
     )
     .await;
+}
+
+/// Writes every summary as `written`, keeping what it was asked, each once
+/// `gate`, if any, lets one through.
+pub(crate) struct Writer {
+    written: summary::Written,
+    pub(crate) asked: parking_lot::Mutex<Vec<String>>,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Writer {
+    pub(crate) fn new(written: summary::Written) -> Arc<Self> {
+        Self::gated(written, None)
+    }
+
+    pub(crate) fn gated(
+        written: summary::Written,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            written,
+            asked: parking_lot::Mutex::new(Vec::new()),
+            gate,
+        })
+    }
+
+    pub(crate) fn summarist(self: &Arc<Self>) -> Arc<summary::Summarist> {
+        Arc::new(summary::Summarist::new(
+            Arc::clone(self) as Arc<dyn summary::Writes>,
+            tokio_util::sync::CancellationToken::new(),
+        ))
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl summary::Writes for Writer {
+    async fn write(&self, _: &str, _: &str, asked: &str) -> summary::Written {
+        self.asked.lock().push(asked.to_string());
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.expect("an open gate").forget();
+        }
+        self.written.clone()
+    }
+}
+
+fn listed_due(r: &Reading<'_>) -> (Threads, Vec<Due>) {
+    listed(r, &ThreadsPage::default(), |_| false).unwrap()
+}
+
+/// A store of `ME`'s DM with one thread, on a message saying `ask`, and the
+/// thread's session.
+fn one_thread(ask: &str) -> (Arc<dyn SessionStore>, String) {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let parents = dm_of(store.as_ref(), &[ask.to_string()]);
+    let session = thread_on(store.as_ref(), &parents[0], vec![reply("on it", t0())]);
+    (store, session)
+}
+
+/// `due` summarised by `summarist`, every summary begun written.
+async fn summarised(
+    store: &Arc<dyn SessionStore>,
+    summarist: &Arc<summary::Summarist>,
+    due: Vec<Due>,
+) {
+    summarist.begin(store, "scout", ME, due);
+    summarist.settled().await;
+}
+
+/// A thread holds its parent's whole first line, its name that line
+/// clipped, and no summary until one is written; it is due one, asked from
+/// its parent's whole text.
+#[test]
+fn a_threads_line_is_its_parents_whole_first_line() {
+    let store = InMemorySessionStore::new();
+    let first =
+        "Could you look over the installer release notes and check every link in them works";
+    let parents = dm_of(&store, &[format!("\n  {first}  \nand the changelog too")]);
+    let session = thread_on(&store, &parents[0], vec![reply("on it", t0())]);
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    let t = &got.threads[0];
+    assert_eq!(t.line.as_deref(), Some(first));
+    assert_eq!(t.name, Some(clip(first, THREAD_NAME_CHARS)));
+    assert_eq!(t.summary, None);
+    assert_eq!(
+        due,
+        [Due {
+            session,
+            parent: parents[0].clone(),
+            asked: format!(
+                "[The message the thread was started on]\n{first}  \nand the changelog too"
+            ),
+            claimed: false,
+        }]
+    );
+}
+
+/// A thread on a parent with no words is due no summary.
+#[test]
+fn a_thread_on_a_parent_with_no_words_is_due_no_summary() {
+    let (store, _) = one_thread(" \n ");
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(store.as_ref(), &speaker, None));
+    assert_eq!(
+        (
+            got.threads[0].line.as_deref(),
+            got.threads[0].name.as_deref()
+        ),
+        (None, None)
+    );
+    assert!(due.is_empty());
+}
+
+/// A summary is written once, kept in its thread's session, and shown on
+/// every read after, which is due none again; a listing read before it
+/// was written asks for none again either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_is_written_once_and_kept_across_reads() {
+    let (store, _) = one_thread("how do the installer docs look?");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let writer = Writer::new(summary::Written::Text("Installer docs review".into()));
+    let summarist = writer.summarist();
+    let (_, stale) = listed_due(&r);
+    summarised(&store, &summarist, stale.clone()).await;
+    for _ in 0..2 {
+        let (got, due) = listed_due(&r);
+        assert_eq!(
+            got.threads[0].summary.as_deref(),
+            Some("Installer docs review")
+        );
+        assert!(due.is_empty(), "written once");
+    }
+    summarised(&store, &summarist, stale).await;
+    assert_eq!(writer.asked(), 1);
+}
+
+/// A summary the model answered nothing usable for leaves the thread named
+/// by its parent, and is never tried again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_that_failed_is_never_tried_again() {
+    let (store, _) = one_thread("what broke the build?");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let writer = Writer::new(summary::Written::Failed);
+    let (_, due) = listed_due(&r);
+    summarised(&store, &writer.summarist(), due.clone()).await;
+    let (got, again) = listed_due(&r);
+    assert_eq!(got.threads[0].summary, None);
+    assert_eq!(
+        got.threads[0].name.as_deref(),
+        Some("what broke the build?")
+    );
+    assert!(again.is_empty(), "tried once");
+    summarised(&store, &writer.summarist(), due).await;
+    assert_eq!(writer.asked(), 1);
+}
+
+/// `session`'s summary as its store keeps it.
+fn held(store: &dyn SessionStore, session: &str) -> serde_json::Value {
+    store.get(session).unwrap().unwrap().metadata[THREAD_SUMMARY_KEY].clone()
+}
+
+/// `session`'s summary kept as `held`.
+fn hold(store: &dyn SessionStore, session: &str, held: serde_json::Value) {
+    store
+        .merge_metadata(
+            session,
+            serde_json::Map::from_iter([(THREAD_SUMMARY_KEY.to_string(), held)]),
+            &[],
+        )
+        .unwrap();
+}
+
+/// A summary no answer came for, as when no plan could take the call or
+/// the call failed, waits to be tried again, longer after each try, and
+/// fails after the last: no read has it asked for while it waits, nor
+/// does a listing read before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_no_answer_came_for_waits_longer_after_each_try() {
+    let (store, session) = one_thread("plan the offsite");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let writer = Writer::new(summary::Written::Unanswered);
+    let summarist = writer.summarist();
+    let (_, stale) = listed_due(&r);
+    let mut waits = Vec::new();
+    for tries in 1..=5 {
+        for _ in 0..2 {
+            summarised(&store, &summarist, listed_due(&r).1).await;
+        }
+        summarised(&store, &summarist, stale.clone()).await;
+        assert_eq!(writer.asked(), tries, "asked once a try");
+        let kept = held(store.as_ref(), &session);
+        if tries == 5 {
+            assert_eq!(
+                kept,
+                serde_json::json!({ "text": null }),
+                "failed after its last try"
+            );
+            break;
+        }
+        assert_eq!(kept["tries"], tries);
+        let at: DateTime<Utc> = kept["retry_after"].as_str().unwrap().parse().unwrap();
+        waits.push(at - Utc::now());
+        hold(
+            store.as_ref(),
+            &session,
+            serde_json::json!({
+                "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(),
+                "tries": tries,
+            }),
+        );
+    }
+    assert!(listed_due(&r).1.is_empty());
+    assert!(
+        waits[0] > Duration::minutes(4) && waits[0] <= Duration::minutes(5),
+        "{waits:?}"
+    );
+    assert!(
+        waits.windows(2).all(|w| w[1] > w[0] + Duration::minutes(4)),
+        "{waits:?}"
+    );
+}
+
+/// A summary the model takes too long over waits to be tried again.
+#[tokio::test(start_paused = true)]
+async fn a_summary_written_too_slowly_waits_to_be_tried_again() {
+    let (store, session) = one_thread("plan the offsite");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let writer = Writer::gated(
+        summary::Written::Text("Planning the offsite".into()),
+        Some(gate),
+    );
+    let (_, due) = listed_due(&r);
+    summarised(&store, &writer.summarist(), due).await;
+    let (got, due) = listed_due(&r);
+    assert_eq!((got.threads[0].summary.as_deref(), due), (None, Vec::new()));
+    assert_eq!(held(store.as_ref(), &session)["tries"], 1);
+}
+
+/// A summary whose writing is stopped as its instance stops is given up:
+/// due again at once, untried, or with the tries it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_stopped_with_its_instance_is_given_up() {
+    for tries in [0, 2] {
+        let (store, session) = one_thread("plan the offsite");
+        if tries > 0 {
+            hold(
+                store.as_ref(),
+                &session,
+                serde_json::json!({
+                    "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(),
+                    "tries": tries,
+                }),
+            );
+        }
+        let speaker = scout();
+        let r = reading(store.as_ref(), &speaker, None);
+        let writer = Writer::gated(
+            summary::Written::Text("Planning the offsite".into()),
+            Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let summarist = Arc::new(summary::Summarist::new(
+            Arc::clone(&writer) as Arc<dyn summary::Writes>,
+            cancel.clone(),
+        ));
+        let (_, due) = listed_due(&r);
+        summarist.begin(&store, "scout", ME, due.clone());
+        while writer.asked() == 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        summarist.settled().await;
+        let kept = held(store.as_ref(), &session);
+        match tries {
+            0 => assert!(kept.is_null(), "{kept}"),
+            _ => {
+                assert_eq!(
+                    (kept["tries"].clone(), kept.get("taker")),
+                    (tries.into(), None)
+                );
+                let at: DateTime<Utc> = kept["retry_after"].as_str().unwrap().parse().unwrap();
+                assert!(at <= Utc::now());
+            }
+        }
+        assert_eq!(listed_due(&r).1, due);
+        summarised(&store, &summarist, due).await;
+        assert_eq!(writer.asked(), 1, "none begun once stopped");
+    }
+}
+
+/// A summary no plan could take a call for waits the longest wait, its
+/// tries uncounted, however often that happens: it is never failed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_no_plan_could_take_waits_and_never_fails_for_it() {
+    let (store, session) = one_thread("plan the offsite");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    hold(
+        store.as_ref(),
+        &session,
+        serde_json::json!({ "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(), "tries": 2 }),
+    );
+    let writer = Writer::new(summary::Written::Unplanned);
+    let summarist = writer.summarist();
+    for asked in 1..=8 {
+        summarised(&store, &summarist, listed_due(&r).1).await;
+        assert!(listed_due(&r).1.is_empty(), "waiting");
+        assert_eq!(writer.asked(), asked);
+        let kept = held(store.as_ref(), &session);
+        assert_eq!(kept["tries"], 2, "uncounted");
+        let wait = kept["retry_after"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            - Utc::now();
+        assert!(
+            wait > Duration::minutes(39) && wait <= Duration::minutes(40),
+            "{wait:?}"
+        );
+        hold(
+            store.as_ref(),
+            &session,
+            serde_json::json!({ "retry_after": (Utc::now() - Duration::seconds(1)).to_rfc3339(), "tries": 2 }),
+        );
+    }
+}
+
+/// A summary begun twice at once on this instance is written once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_begun_twice_at_once_is_written_once() {
+    let (store, _) = one_thread("rotate the staging keys");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let (_, due) = listed_due(&r);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let writer = Writer::gated(
+        summary::Written::Text("Rotating staging keys".into()),
+        Some(Arc::clone(&gate)),
+    );
+    let summarist = writer.summarist();
+    for _ in 0..2 {
+        summarist.begin(&store, "scout", ME, due.clone());
+    }
+    gate.add_permits(2);
+    summarist.settled().await;
+    assert_eq!(writer.asked(), 1);
+    assert_eq!(
+        listed_due(&r).0.threads[0].summary.as_deref(),
+        Some("Rotating staging keys")
+    );
+}
+
+/// A claim left by an instance gone is due again, after the threads never
+/// claimed, and taken over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_left_by_an_instance_gone_is_retaken() {
+    let (store, session) = one_thread("move the docs site");
+    hold(
+        store.as_ref(),
+        &session,
+        serde_json::json!({ "taker": "an-instance-gone" }),
+    );
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let (got, due) = listed_due(&r);
+    assert_eq!(got.threads[0].summary, None);
+    assert!(due[0].claimed);
+    let writer = Writer::new(summary::Written::Text("Moving the docs site".into()));
+    summarised(&store, &writer.summarist(), due).await;
+    assert_eq!(
+        listed_due(&r).0.threads[0].summary.as_deref(),
+        Some("Moving the docs site")
+    );
+}
+
+/// A summary written after its thread's session was read survives that
+/// copy's save.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_survives_a_save_of_a_copy_read_before_it() {
+    let (store, session) = one_thread("check the invoices");
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let mut stale = store.get(&session).unwrap().unwrap();
+    let writer = Writer::new(summary::Written::Text("Checking the invoices".into()));
+    summarised(&store, &writer.summarist(), listed_due(&r).1).await;
+    stale
+        .messages
+        .push(reply("all paid", t0() + Duration::seconds(1)));
+    store.save(&stale).unwrap();
+    let (got, due) = listed_due(&r);
+    assert_eq!(
+        got.threads[0].summary.as_deref(),
+        Some("Checking the invoices")
+    );
+    assert!(due.is_empty());
+}
+
+/// The thread on `parent`, whose session is `first`, rolled over into a
+/// session it carries on in: that one.
+fn rolled_over(store: &dyn SessionStore, parent: &str, first: &str) -> String {
+    let mut sealed = store.get(first).unwrap().unwrap();
+    sealed.seal();
+    store.save(&sealed).unwrap();
+    let mut successor = store
+        .get_or_create(&dm_thread_channel(parent), ME, "scout")
+        .unwrap();
+    successor.set_prev_session_id(first);
+    successor
+        .messages
+        .push(reply("two", t0() + Duration::seconds(1)));
+    store.save(&successor).unwrap();
+    successor.id
+}
+
+/// A thread kept by several sessions, rolled over, shows the summary any
+/// of them holds, and is due none again.
+#[test]
+fn a_rolled_over_thread_keeps_its_summary() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["first".to_string()]);
+    let first = thread_on(&store, &parents[0], vec![reply("one", t0())]);
+    hold(
+        &store,
+        &first,
+        serde_json::json!({ "text": "The first thing" }),
+    );
+    rolled_over(&store, &parents[0], &first);
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    assert_eq!(got.threads[0].summary.as_deref(), Some("The first thing"));
+    assert!(due.is_empty());
+}
+
+/// A rolled-over thread's summary claimed in an earlier session is
+/// written there, never in the session it carries on in as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_over_threads_summary_is_written_where_it_was_claimed() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let parents = dm_of(store.as_ref(), &["first".to_string()]);
+    let first = thread_on(store.as_ref(), &parents[0], vec![reply("one", t0())]);
+    hold(
+        store.as_ref(),
+        &first,
+        serde_json::json!({ "taker": "an-instance-gone" }),
+    );
+    let successor = rolled_over(store.as_ref(), &parents[0], &first);
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let (_, due) = listed_due(&r);
+    assert_eq!(
+        due.iter().map(|d| d.session.as_str()).collect::<Vec<_>>(),
+        [first.as_str()]
+    );
+    let writer = Writer::new(summary::Written::Text("The first thing".into()));
+    summarised(&store, &writer.summarist(), due).await;
+    let (got, due) = listed_due(&r);
+    assert_eq!(got.threads[0].summary.as_deref(), Some("The first thing"));
+    assert!(due.is_empty());
+    assert!(held(store.as_ref(), &successor).is_null());
+}
+
+/// A thread on a message the agent wrote in a DM that read a person's
+/// private connector is due no summary; one on the person's own is.
+#[test]
+fn a_thread_on_the_agents_private_message_is_due_no_summary() {
+    let store = InMemorySessionStore::new();
+    let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+    let asked = dm.add_user_message("what did I spend?", None);
+    let answer = reply("Your card spent this much", t0());
+    let answered = answer.id.clone();
+    dm.messages.push(answer);
+    dm.mark_read_personal();
+    store.save(&dm).unwrap();
+    for parent in [&asked, &answered] {
+        thread_on(&store, parent, vec![reply("on it", t0())]);
+    }
+    let speaker = scout();
+    let (got, due) = listed_due(&reading(&store, &speaker, None));
+    assert_eq!(got.threads.len(), 2);
+    assert_eq!(
+        due.iter().map(|d| d.parent.as_str()).collect::<Vec<_>>(),
+        [asked.as_str()]
+    );
+}
+
+/// The end of a thread's first turn has its summary written, once; a
+/// rolled-over thread's, whose earlier sessions keep it, and a boss's are
+/// left to the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_threads_first_turn_has_its_summary_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _llm) =
+        crate::desk_attachments::tests::agent(dir.path(), "scout", "ok", std::time::Duration::ZERO)
+            .await;
+    let store = &service.sessions;
+    let parents = dm_of(
+        store.as_ref(),
+        &[
+            "tidy the backlog".into(),
+            "and the board".into(),
+            "boss".into(),
+        ],
+    );
+    let session_on = |parent: &str| {
+        let id = thread_on(store.as_ref(), parent, vec![reply("on it", t0())]);
+        store.get(&id).unwrap().unwrap()
+    };
+    let writer = Writer::new(summary::Written::Text("Tidying the backlog".into()));
+    let summarist = writer.summarist();
+    let first = session_on(&parents[0]);
+    for _ in 0..2 {
+        summarist.after_turn(&service, &store.get(&first.id).unwrap().unwrap());
+        summarist.settled().await;
+    }
+    assert_eq!(
+        held(store.as_ref(), &first.id),
+        serde_json::json!({ "text": "Tidying the backlog" })
+    );
+    let mut rolled = session_on(&parents[1]);
+    rolled.set_prev_session_id("an-earlier-session");
+    let mut boss = session_on(&parents[2]);
+    boss.metadata = serde_json::json!({ (workforce_common::session::BOSS_KEY): true });
+    for session in [&rolled, &boss] {
+        summarist.after_turn(&service, session);
+        summarist.settled().await;
+        assert!(held(store.as_ref(), &session.id).is_null());
+    }
+    assert_eq!(
+        *writer.asked.lock(),
+        ["[The message the thread was started on]\ntidy the backlog"]
+    );
+}
+
+/// Of what sessions of one thread hold, the furthest on stands.
+#[test]
+fn a_threads_summary_is_the_furthest_on_its_sessions_hold() {
+    let held = |session: &str, kept: Kept| {
+        Some(Held {
+            session: session.into(),
+            kept,
+        })
+    };
+    let written = || held("a", Kept::Written("words".into()));
+    let failed = || held("b", Kept::Failed);
+    let pending = || {
+        held(
+            "c",
+            Kept::Pending {
+                tries: 1,
+                retry_after: None,
+                claimed: true,
+            },
+        )
+    };
+    for (a, b, furthest) in [
+        (failed(), written(), written()),
+        (written(), failed(), written()),
+        (pending(), failed(), failed()),
+        (written(), pending(), written()),
+        (None, pending(), pending()),
+        (failed(), None, failed()),
+        (None, None, None),
+    ] {
+        assert_eq!(Held::either(a.clone(), b.clone()), furthest, "{a:?} {b:?}");
+    }
+}
+
+/// A listing has summaries written for the first few of its threads due
+/// one, newest first, those never claimed first, past those left out.
+#[test]
+fn a_listing_has_a_few_summaries_written_past_those_left_out() {
+    let due = |n: usize| Due {
+        session: format!("s{n}"),
+        parent: format!("p{n}"),
+        asked: "ask".into(),
+        claimed: n == 0,
+    };
+    let chosen = summary::chosen((0..10).map(due).collect(), |d| d.parent == "p1");
+    assert_eq!(
+        chosen.iter().map(|d| d.parent.as_str()).collect::<Vec<_>>(),
+        ["p2", "p3", "p4"]
+    );
+}
+
+/// A helper's thread named by its work's own name keeps it, and no summary;
+/// one whose work has only a title is summarised.
+#[test]
+fn a_thread_named_by_its_work_keeps_its_name() {
+    let c = child(ChannelState::Open, None);
+    let titled = item(3, None, ItemState::Doing, Holder::Boss);
+    let named = WorkItem {
+        name: Some("installer-docs".into()),
+        ..titled.clone()
+    };
+    let of = |item: WorkItem| Family {
+        children: vec![c.clone()],
+        items: vec![item],
+    };
+    assert!(of(named).named("row-1"));
+    assert!(!of(titled).named("row-1"));
+    assert!(!of(item(9, None, ItemState::Doing, Holder::Boss)).named("row-1"));
+}
+
+/// The model's line as a summary: one line out of its quotes, a few
+/// words with no ending punctuation, and none when nothing is left.
+#[test]
+fn a_summary_is_a_few_plain_words() {
+    for (written, summary) in [
+        ("Installer release notes", Some("Installer release notes")),
+        (
+            "\"Fixing the flaky build.\"",
+            Some("Fixing the flaky build"),
+        ),
+        ("**Q3 budget review**", Some("Q3 budget review")),
+        ("\n\n  Offsite plans!  \nand more", Some("Offsite plans")),
+        (
+            "one two three four five six seven eight nine ten",
+            Some("one two three four five six seven eight"),
+        ),
+        (
+            "Reviewing the extraordinarily comprehensive internationalisation work",
+            Some("Reviewing the extraordinarily comprehensive"),
+        ),
+        ("Fix the login (v2)", Some("Fix the login (v2)")),
+        ("   ", None),
+        ("...", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            summary::shortened(written).as_deref(),
+            summary,
+            "{written:?}"
+        );
+    }
 }

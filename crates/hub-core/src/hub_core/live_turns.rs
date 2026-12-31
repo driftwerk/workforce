@@ -334,6 +334,8 @@ struct Entry {
     cancel: CancellationToken,
     settled: CancellationToken,
     answered: Arc<AtomicBool>,
+    /// Its run is over: what is left is to settle, and let the session go.
+    over: Arc<AtomicBool>,
     inject: mpsc::Sender<InjectedMessage>,
     /// The id of the message the turn began on, when it has one.
     opening: Option<Arc<str>>,
@@ -538,6 +540,34 @@ impl LiveTurns {
             .await
     }
 
+    /// [`Self::begin`] for a message a person sent as a chat. To a client a
+    /// turn has ended once its answer is out, or it is told so, and the turn
+    /// lets the session go only after that: such a turn is waited for,
+    /// [`SETTLE_WAIT`] at most. One still working on its answer refuses the
+    /// message at once, and so does whichever of several messages waiting
+    /// begins first.
+    pub async fn begin_next(
+        self: &Arc<Self>,
+        session_id: &str,
+        self_serve: SelfServe,
+        desk: Option<&DeskTurnContext>,
+        nats: Option<async_nats::Client>,
+    ) -> Result<(LiveTurn, TurnInbox), TurnBusy> {
+        let ending = {
+            let turns = self.turns.lock();
+            turns
+                .get(session_id)
+                .filter(|entry| {
+                    entry.over.load(Ordering::Acquire) || entry.answered.load(Ordering::Acquire)
+                })
+                .map(|entry| entry.settled.clone())
+        };
+        if let Some(settled) = ending {
+            let _ = tokio::time::timeout(SETTLE_WAIT, settled.cancelled()).await;
+        }
+        self.begin(session_id, self_serve, desk, nats).await
+    }
+
     /// [`Self::begin`] on the message that has the id `opening`: one sent
     /// again under it is taken for that message, never a follow-up.
     pub async fn begin_on(
@@ -555,6 +585,7 @@ impl LiveTurns {
             cancel: CancellationToken::new(),
             settled: CancellationToken::new(),
             answered: Arc::new(AtomicBool::new(false)),
+            over: Arc::new(AtomicBool::new(false)),
             inject,
             opening: opening.map(Arc::from),
             heard: heard.clone(),
@@ -747,6 +778,13 @@ impl LiveTurn {
         self.entry.cancel.clone()
     }
 
+    /// The turn runs no more, or never will: the session's next message waits
+    /// for it to let go ([`LiveTurns::begin_next`]). Said before its client is
+    /// told it ended.
+    pub fn over(&self) {
+        self.entry.over.store(true, Ordering::Release);
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.entry.cancel.is_cancelled()
     }
@@ -803,6 +841,7 @@ impl LiveTurn {
                 (handle.await, unanswered)
             }
         };
+        self.over();
         ending(joined, unanswered && self.is_cancelled())
     }
 
@@ -984,6 +1023,99 @@ mod tests {
             .begin("s1", SelfServe::Answerable, None, None)
             .await
             .is_ok());
+    }
+
+    /// A turn for `s1` whose run is over, still holding the session.
+    async fn over(turns: &Arc<LiveTurns>) -> LiveTurn {
+        let (turn, _inbox) = begin(turns, "s1").await;
+        let run = tokio::spawn(async { Ok(crate::serve::reply_only("done".into())) });
+        assert!(matches!(turn.drive(run).await, Ending::Finished(Ok(_))));
+        turn
+    }
+
+    /// A message sent to `s1`: whether it begins a turn, which it holds.
+    fn sent(turns: &Arc<LiveTurns>) -> JoinHandle<Result<(LiveTurn, TurnInbox), TurnBusy>> {
+        let turns = Arc::clone(turns);
+        tokio::spawn(async move {
+            turns
+                .begin_next("s1", SelfServe::Unanswerable, None, None)
+                .await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_as_a_turn_ends_begins_the_next_once_it_lets_go() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let next = sent(&turns);
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        drop(first);
+        assert!(next.await.unwrap().is_ok());
+    }
+
+    /// Web chat takes the answer's end for the turn's, which goes on to check
+    /// and save it.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_once_the_answer_is_out_begins_the_next_turn() {
+        let turns = LiveTurns::new("allan");
+        let (first, _inbox) = begin(&turns, "s1").await;
+        first.watch().note(&ProgressEvent::AnswerSettled);
+        let next = sent(&turns);
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        assert!(!first.is_cancelled(), "which is left to finish");
+        drop(first);
+        assert!(next.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_still_working_refuses_a_message_at_once() {
+        let turns = LiveTurns::new("allan");
+        let (_first, _inbox) = begin(&turns, "s1").await;
+        let asked = tokio::time::Instant::now();
+        assert!(sent(&turns).await.unwrap().is_err());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_never_lets_go_refuses_a_message_after_the_wait() {
+        let turns = LiveTurns::new("allan");
+        let _first = over(&turns).await;
+        let asked = tokio::time::Instant::now();
+        assert!(sent(&turns).await.unwrap().is_err());
+        assert!(asked.elapsed() >= SETTLE_WAIT);
+    }
+
+    /// One begins, and the other is told the session is busy.
+    #[tokio::test(start_paused = true)]
+    async fn of_two_messages_waiting_one_begins_and_the_other_is_refused() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let (one, other) = (sent(&turns), sent(&turns));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!one.is_finished() && !other.is_finished());
+        drop(first);
+        let (one, other) = (one.await.unwrap(), other.await.unwrap());
+        assert_ne!(one.is_ok(), other.is_ok());
+    }
+
+    /// A stop waits for the turn it stops, and not for a message waiting too.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_waiting_holds_up_no_stop() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let next = sent(&turns);
+        let stop = tokio::spawn({
+            let turns = Arc::clone(&turns);
+            async move { turns.apply("s1", Control::Cancel).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let let_go = tokio::time::Instant::now();
+        drop(first);
+        assert_eq!(stop.await.unwrap(), Applied::Settled);
+        assert_eq!(let_go.elapsed(), Duration::ZERO);
+        assert!(next.await.unwrap().is_ok());
     }
 
     #[tokio::test]

@@ -623,6 +623,30 @@ pub(crate) async fn asked_about(
         .map(|ask| ask.id))
 }
 
+/// The session a word of `c`'s boss about `about` is of: named by its id,
+/// or holding the work item named.
+pub(crate) async fn session_about(
+    store: &dyn BossStore,
+    c: &Conversation,
+    about: &str,
+) -> std::result::Result<Option<Uuid>, String> {
+    let about = about.trim();
+    if let Ok(id) = about.parse::<Uuid>() {
+        return Ok(Some(id));
+    }
+    let items = store
+        .items(c.root(), true)
+        .await
+        .map_err(|_| UNREAD.to_string())?;
+    Ok(work::resolved(&items, about)
+        .ok()
+        .and_then(|id| items.iter().find(|i| i.id == id))
+        .and_then(|i| match i.holder {
+            Holder::Session(id) => Some(id),
+            _ => None,
+        }))
+}
+
 /// What `about` names, as a boss says it: one of `items`, its family's
 /// work list, by its handle or id, or a session, by its id, `machine/id`
 /// for one on a machine. A session is named by `label` where this Desk
