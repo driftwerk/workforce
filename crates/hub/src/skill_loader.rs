@@ -1882,8 +1882,9 @@ fn workspace_variable(prefix: &str) -> (&'static str, &'static str) {
 }
 
 /// What a Slack sign-in on Desk keeps: each workspace's person's token and
-/// who they are there, per user, by connection; and the person's own Slack
-/// app. The adapter's
+/// who they are there and that workspace's own Slack app, per user, by
+/// connection; and the one app an earlier Desk kept for the hub, until its
+/// connections take it. The adapter's
 /// pasted `slack.<workspace>.*` tokens are its manifest's.
 fn slack_sign_in_entries() -> Vec<CatalogEntry> {
     let variable = |name: &str, label: &str| CatalogVariable {
@@ -1916,11 +1917,16 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
         ("user_token", "Your Slack token from signing in (xoxp-...)"),
         ("scopes", "What your Slack sign-in allows"),
         ("team", "The workspace's name"),
+        ("team_before", "The workspace's name before it was renamed"),
         ("team_id", "The workspace's team id"),
         ("user", "Your name in the workspace"),
         ("user_id", "Your user id in the workspace"),
         ("url", "The workspace's address"),
-        ("client_id", "The Slack app signed in with"),
+        ("client_id", "This workspace's own Slack app's client id"),
+        (
+            "client_secret",
+            "This workspace's own Slack app's client secret",
+        ),
         ("label", "The name Desk shows for this connection"),
     ]
     .into_iter()
@@ -1934,8 +1940,14 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
         )
     });
     let app = [
-        ("client_id", "Your Slack app's client id"),
-        ("client_secret", "Your Slack app's client secret"),
+        (
+            "client_id",
+            "The one Slack app an earlier Desk kept: its client id",
+        ),
+        (
+            "client_secret",
+            "The one Slack app an earlier Desk kept: its client secret",
+        ),
     ]
     .into_iter()
     .map(|(key, description)| {
@@ -1944,7 +1956,7 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
             description,
             Vec::new(),
             CredScope::Shared,
-            true,
+            false,
         )
     });
     per_workspace.chain(app).collect()
