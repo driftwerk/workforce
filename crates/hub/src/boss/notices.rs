@@ -138,6 +138,17 @@ pub(crate) async fn conversation_of(
     store.find(&key).await
 }
 
+/// Says which bosses miss a change's notices, their conversations unread.
+fn missed(unread: &[(String, eyre::Report)]) {
+    for (agent, e) in unread {
+        tracing::warn!(
+            agent = %agent,
+            error = format!("{e:#}"),
+            "a boss's conversation wasn't read: it misses this change's notices"
+        );
+    }
+}
+
 impl DeskNotices {
     fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>, bus: Arc<dyn BossBus>) -> Self {
         Self {
@@ -151,7 +162,15 @@ impl DeskNotices {
     /// The conversation bosses with a conversation now: one whose
     /// conversation can't be read is left out, and said.
     async fn listeners(&self, crew: &CrewHub) -> Vec<Listener> {
-        let mut listeners = Vec::new();
+        let (listeners, unread) = self.read_listeners(crew).await;
+        missed(&unread);
+        listeners
+    }
+
+    /// The conversation bosses with a conversation now, and those whose
+    /// conversation can't be read, each with why.
+    async fn read_listeners(&self, crew: &CrewHub) -> (Vec<Listener>, Vec<(String, eyre::Report)>) {
+        let (mut listeners, mut unread) = (Vec::new(), Vec::new());
         for (service, o) in crew.conversing() {
             match conversation_of(self.store.as_ref(), crew, &service, &o).await {
                 Ok(Some(c)) => listeners.push(Listener {
@@ -160,14 +179,25 @@ impl DeskNotices {
                     conversation: c.id,
                 }),
                 Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    agent = %service.agent_id,
-                    error = format!("{e:#}"),
-                    "a boss's conversation wasn't read: it misses this change's notices"
-                ),
+                Err(e) => unread.push((service.agent_id.as_str().to_string(), e)),
             }
         }
-        listeners
+        (listeners, unread)
+    }
+
+    /// `listeners` and the bosses on other hubs, listening; none while
+    /// there are none.
+    fn heard_by(&self, crew: Arc<CrewHub>, listeners: Vec<Listener>) -> Option<Box<dyn Listening>> {
+        let linked = remote::linked(&crew);
+        (!listeners.is_empty() || !linked.is_empty()).then(|| {
+            Box::new(Listeners {
+                crew,
+                store: Arc::clone(&self.store),
+                listeners,
+                linked,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Listening>
+        })
     }
 
     /// Tells `boss`, when it runs as one conversation, of `view`'s request
@@ -236,16 +266,24 @@ impl BossNotices for DeskNotices {
     async fn listening(&self) -> Option<Box<dyn Listening>> {
         let crew = self.crew.upgrade()?;
         let listeners = self.listeners(&crew).await;
-        let linked = remote::linked(&crew);
-        (!listeners.is_empty() || !linked.is_empty()).then(|| {
-            Box::new(Listeners {
-                crew,
-                store: Arc::clone(&self.store),
-                listeners,
-                linked,
-                bus: Arc::clone(&self.bus),
-            }) as Box<dyn Listening>
-        })
+        self.heard_by(crew, listeners)
+    }
+
+    async fn all_listening(&self) -> Result<Option<Box<dyn Listening>>> {
+        let Some(crew) = self.crew.upgrade() else {
+            return Ok(None);
+        };
+        let (listeners, unread) = self.read_listeners(&crew).await;
+        // One that may be read later is worth waiting for, whatever another's
+        // reason is.
+        let (passing, lasting): (Vec<_>, Vec<_>) = unread
+            .into_iter()
+            .partition(|(_, e)| workforce_desk::store::told_later(e));
+        if let Some((_, e)) = passing.into_iter().next() {
+            return Err(e.wrap_err("a boss's conversation wasn't read"));
+        }
+        missed(&lasting);
+        Ok(self.heard_by(crew, listeners))
     }
 }
 
