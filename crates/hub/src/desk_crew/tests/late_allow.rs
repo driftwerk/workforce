@@ -342,6 +342,15 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
             prompt.contains(workforce_desk::plan::MERGE_CHECKED),
             "{prompt}"
         );
+        // Only the wording: passed checks don't make it a plain ALLOW, as the
+        // person may ask for more. No rule of theirs is kept here, and none
+        // kept at her home is in what her call is given.
+        let rule = "a rule of the person's asks for a review";
+        assert!(prompt.contains(rule), "{prompt}");
+        assert!(
+            prompt.contains("a review you recorded on yours isn't known here"),
+            "{prompt}"
+        );
         b.decided(
             &given["decideId"],
             "ALLOW: its checks passed",
@@ -663,6 +672,10 @@ async fn an_allow_of_a_merge_whose_checks_cant_be_read_is_refused() {
             }
             assert_eq!(behavior(&out), "deny", "{out}");
             assert!(refused(&out), "{out}");
+            assert!(
+                out.to_string().contains(workforce_desk::plan::MERGE_AGAIN),
+                "its session is told when it may merge, whole: {out}"
+            );
         }
         assert_eq!(allowed, Vec::<String>::new());
     })
@@ -753,6 +766,34 @@ async fn a_merge_not_written_out_goes_back_to_its_session_told_how() {
                 .await;
             assert_eq!(behavior(&answered(asked).await), "allow", "{command}");
         }
+    })
+    .await;
+}
+
+/// A merge Desk can't tell, allowed by her decision call: refused, and its
+/// session is told how to ask it and, whole, when it may merge at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_merge_desk_cant_tell_isnt_told_just_to_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        checks_say(&b.base, &b.head, "completed", r#""success""#);
+        let asked = ask(&b.url, "N=7; gh pr merge $N --squash");
+        let given = b.handed().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        let out = answered(asked).await;
+        assert_eq!(behavior(&out), "deny", "{out}");
+        assert!(
+            out.to_string()
+                .contains(workforce_desk::plan::MERGE_PLAINLY),
+            "{out}"
+        );
     })
     .await;
 }

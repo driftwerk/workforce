@@ -221,6 +221,63 @@ async fn at_act_fully_a_failed_plan_turn_is_told_again_and_the_person_told_once_
     .await;
 }
 
+/// VEL-88: a line whose turn failed and is told again stays kept as said
+/// till then; one whose turn was cancelled doesn't, nor one of a plan that
+/// ended while it was under way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_is_kept_as_said_while_its_failed_turn_is_told_again_and_let_go_when_cancelled() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
+        let id = proposed(&d, dir.path(), "Make the suite green").await;
+        failing(&llm, PLAN, 1).await;
+        let ci = "MAN-1: CI on #7's head 1a2b3c4 is green";
+        crew.say_to_boss(id, vec![(ci.into(), vec!["told:7".into()])]);
+        let keeps = |record: &str| crew.plan_watch.lock().keeps(record);
+        eventually("its turn failed", async || {
+            (sent(&llm, &[PLAN, ci]).await >= 1).then_some(())
+        })
+        .await;
+        assert_eq!(keeps("told:7"), (true, 1), "to be told again");
+        eventually("told again", async || {
+            (sent(&llm, &[PLAN, ci]).await >= 2 && keeps("told:7") == (true, 0)).then_some(())
+        })
+        .await;
+
+        // Cancelled while its boss is busy with something else.
+        let red = "MAN-1: CI on #7's head 1a2b3c4 is red";
+        crew.with_mind("desk", "a test", async {
+            let c = Arc::clone(&crew);
+            crew.say_to_boss(id, vec![(red.into(), vec!["told:red".into()])]);
+            let turn = tokio::spawn(async move { c.plan_turn(id, vec![red.into()]).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(keeps("told:red"), (true, 1), "under way");
+            turn.abort();
+            eventually("let go once cancelled", async || {
+                (keeps("told:red") == (false, 0)).then_some(())
+            })
+            .await;
+
+            // The same words twice, each kept by a record of its own: both
+            // stay, and both are let go as the plan ends.
+            crew.say_to_boss(id, vec![(red.into(), vec!["told:red".into()])]);
+            crew.say_to_boss(id, vec![(red.into(), vec!["told:again".into()])]);
+            assert_eq!(keeps("told:red"), (true, 1), "under way");
+            assert_eq!(keeps("told:again"), (true, 1), "under way");
+            d.drop_plan(id, workforce_desk::OnDrop::Leave, &By::you())
+                .await
+                .unwrap();
+            eventually("let go as its plan ended", async || {
+                let gone = (false, 0);
+                (keeps("told:red") == gone && keeps("told:again") == gone).then_some(())
+            })
+            .await;
+        })
+        .await;
+    })
+    .await;
+}
+
 /// A plan dropped while its turns keep failing has nothing left stuck:
 /// its item closes, though its boss's model never came back.
 #[tokio::test(flavor = "multi_thread")]

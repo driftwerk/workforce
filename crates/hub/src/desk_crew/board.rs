@@ -15,6 +15,7 @@ use workforce_desk::crew::{self, PartyKind};
 use workforce_desk::scope::Seen;
 use workforce_desk::{TicketQuery, TicketView};
 
+use super::review::UNPASSED;
 use super::tools::{cell, Bound};
 use super::watcher::{as_carried, reported, Trigger};
 use super::CrewHub;
@@ -420,10 +421,15 @@ impl CrewHub {
 
     /// `line`, the wake for `session`'s turn ending, with its ticket if that
     /// is still in Doing.
+    /// A review whose changes went to no session is said to be one too.
     pub(super) async fn with_doing(&self, session: Uuid, line: String) -> String {
-        match self.desk.doing_key(session).await {
+        let line = match self.desk.doing_key(session).await {
             Some(key) => format!("{line}; {key} is still Doing"),
             None => line,
+        };
+        match self.ended_unpassed(session).await {
+            true => format!("{line}. {UNPASSED}"),
+            false => line,
         }
     }
 
