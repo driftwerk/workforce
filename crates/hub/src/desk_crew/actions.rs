@@ -1889,6 +1889,7 @@ impl CrewHub {
     ) -> Result<String, String> {
         Box::pin(self.perform_judged(action, by, order))
             .await
+            .map(|p| p.said)
             .map_err(String::from)
     }
 
@@ -1896,26 +1897,6 @@ impl CrewHub {
     /// ([`super::refusal`]): what acts on a refusal by itself, rather than
     /// handing its words to a boss's turn, reads this.
     pub(crate) async fn perform_judged(
-        &self,
-        action: &Action,
-        by: By,
-        order: &super::assignments::Order,
-    ) -> Result<String, Refused> {
-        self.performed(action, by, order).await.map(|p| p.said)
-    }
-
-    /// Sends `action`, a message of Desk's own to a session: done only when
-    /// it is on the session's line. [`Self::perform`] says one kept back
-    /// (the person drives the session, or it was just said) is no failure;
-    /// here that is why it wasn't sent.
-    pub(super) async fn sent(&self, action: &Action, by: By) -> Result<(), String> {
-        let order = super::assignments::Order::default();
-        let done = Box::pin(self.performed(action, by, &order)).await?;
-        done.line.map(|_| ()).ok_or(done.said)
-    }
-
-    /// [`Self::perform_judged`], with all that came of it.
-    async fn performed(
         &self,
         action: &Action,
         by: By,
@@ -1929,6 +1910,16 @@ impl CrewHub {
             self.step_went(&boss, s, done.as_ref().map(|_| ()));
         }
         done
+    }
+
+    /// Sends `action`, a message of Desk's own to a session: done only when
+    /// it is on the session's line. [`Self::perform`] says one kept back
+    /// (the person drives the session, or it was just said) is no failure;
+    /// here that is why it wasn't sent.
+    pub(super) async fn sent(&self, action: &Action, by: By) -> Result<(), String> {
+        let order = super::assignments::Order::default();
+        let done = Box::pin(self.perform_judged(action, by, &order)).await?;
+        done.line.map(|_| ()).ok_or(done.said)
     }
 
     /// [`Self::perform_judged`] for a boss that runs as one conversation
@@ -2209,6 +2200,7 @@ impl CrewHub {
         Ok(Performed {
             said: with_notes(said, &notes),
             line: done.line.map(|(id, _)| id),
+            steered: done.steered,
             started: done.started,
         })
     }
@@ -2460,6 +2452,13 @@ impl CrewHub {
                         .await
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
+                        done.steered = matches!(
+                            rushed,
+                            Some(
+                                workforce_desk::line::Rushed::Steered
+                                    | workforce_desk::line::Rushed::SaidIn
+                            )
+                        );
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "told", &told, rushed, order.conversing)
@@ -2477,7 +2476,12 @@ impl CrewHub {
                 draft,
             } => {
                 apart(|| self.escalate(*message, &by, why, options.clone(), draft.clone())).await?;
-                Ok("gave the question to the person".into())
+                let asked = d.store().line_message(*message).await.ok().flatten();
+                let muted = self.about_muted(asked.and_then(|q| q.from_session()));
+                Ok(match muted {
+                    true => format!("gave the question to the person. {}", super::mutes::HELD),
+                    false => "gave the question to the person".into(),
+                })
             }
             Action::Nudge {
                 to: Target::Agent(a),
@@ -3817,6 +3821,8 @@ impl CrewHub {
 pub(crate) struct Performed {
     pub said: String,
     pub line: Option<Uuid>,
+    /// As [`super::decisions::Done::steered`].
+    pub steered: bool,
     /// The session it started.
     pub started: Option<Uuid>,
 }
@@ -3826,6 +3832,7 @@ impl Performed {
         Self {
             said,
             line: None,
+            steered: false,
             started: None,
         }
     }

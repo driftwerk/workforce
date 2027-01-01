@@ -1,20 +1,29 @@
 use std::collections::VecDeque;
 
+use chrono::SubsecRound;
 use serde_json::json;
 use tokio::sync::Notify;
 
 use super::*;
 use crate::boss::bus::LocalBus;
 use crate::boss::closing::{GO_ON, OUT_OF_ROUNDS_MOST};
+use crate::boss::inbox::{given_as, heard_as, AGAIN};
 use crate::boss::limit::tests::{read, Install};
 use crate::boss::limit::Limits;
-use crate::boss::store::{Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, WorkItem};
+use crate::boss::store::{
+    Holder, ItemState, MemoryBossStore, NewNotice, NoticeKind, NoticeState, WorkItem,
+};
 use crate::boss::{BossKey, BossStore};
+use crate::hub_core::live_turns::{Applied, Control, LiveTurns};
 use workforce_agent::runner::ProgressEvent;
+use workforce_agent::tools::approval::SelfServe;
 use workforce_common::work_use::WorkClass;
 
 /// The key of the person's words an unsaid turn leaves without a reply.
 const UNSAID: &str = "dm:m1";
+
+/// What the person says as a turn is stopped for a message.
+const SINCE: &str = "dm:since";
 
 /// How a scripted turn ends, once the test lets it.
 #[derive(Clone)]
@@ -23,6 +32,8 @@ enum Turn {
     /// Kept, having heard the person's words in their DM and replied to
     /// none of them.
     Unsaid,
+    /// [`Turn::Unsaid`], of the words keyed so.
+    UnsaidOf(&'static [&'static str]),
     /// Kept, the engine having compacted its context on the way.
     Compacted,
     /// Kept, having run out of rounds.
@@ -30,11 +41,26 @@ enum Turn {
     /// Kept, taking none of what it was given mid-run.
     TookNothing,
     Failed,
+    /// Fails, having set the session it names going in `store`.
+    SetsGoingThenFails(Arc<dyn BossStore>, String),
     Stopped,
+    /// Stopped for the person's newest message, who says more as it is:
+    /// given to the turn already, or not; or says nothing more.
+    StoppedForAMessage(Arc<dyn BossStore>, Option<bool>),
+    /// So stopped, then as a whole: by its Stop, or paused by one that found
+    /// it ending.
+    StoppedAsAWhole(Arc<dyn BossStore>, Whole),
     Cut,
     Unrun,
     /// Cut for going silent too long.
     Stalled,
+}
+
+/// How a turn is stopped as a whole.
+#[derive(Clone, Copy)]
+enum Whole {
+    Stop,
+    Pause,
 }
 
 /// The claims of a fleet: one set every replica's hands share.
@@ -313,9 +339,13 @@ impl Hands for Fake {
             closing,
             out_of_rounds: false,
         };
-        match self.script.lock().pop_front().unwrap_or(Turn::Kept) {
+        let ends = self.script.lock().pop_front();
+        match ends.unwrap_or(Turn::Kept) {
             Turn::Kept => kept(Closing::Answered),
             Turn::Unsaid => kept(Closing::Unanswered(vec![UNSAID.into()])),
+            Turn::UnsaidOf(keys) => kept(Closing::Unanswered(
+                keys.iter().map(|k| k.to_string()).collect(),
+            )),
             Turn::Compacted => {
                 self.context.lock()["compactions"] = json!(1);
                 kept(Closing::Answered)
@@ -334,7 +364,25 @@ impl Hands for Fake {
                 }
             }
             Turn::Failed => Ended::Failed("the plan's limit was reached".into()),
+            Turn::SetsGoingThenFails(store, session) => {
+                let id = c.id;
+                let going = async move {
+                    let c = store.conversation(id).await.unwrap().unwrap();
+                    let going = work::waits::Going::of(&session, None);
+                    work::waits::set_going(store.as_ref(), &c, going).await;
+                };
+                crate::boss::hands::within_boss_turn(Some(Arc::clone(turn)), going).await;
+                Ended::Failed("the engine went away".into())
+            }
             Turn::Stopped => Ended::Stopped,
+            Turn::StoppedForAMessage(store, given) => {
+                stopped_for_a_message(store.as_ref(), c, turn, given, None).await;
+                Ended::Stopped
+            }
+            Turn::StoppedAsAWhole(store, whole) => {
+                stopped_for_a_message(store.as_ref(), c, turn, Some(false), Some(whole)).await;
+                Ended::Stopped
+            }
             Turn::Cut => Ended::Cut,
             Turn::Unrun => Ended::Unrun,
             Turn::Stalled => {
@@ -395,6 +443,14 @@ impl Hands for Fake {
         None
     }
 
+    fn hushed(&self, _: &Conversation, _: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn muted(&self, _: &Conversation, _: &str) -> bool {
+        false
+    }
+
     fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
         None
     }
@@ -422,6 +478,14 @@ impl Hands for Fake {
         true
     }
 
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        BTreeMap::new()
+    }
+
     async fn keep_up(&self, _: &Conversation) {}
 
     async fn stop_turns(&self, children: &[Conversation]) {
@@ -430,6 +494,51 @@ impl Hands for Fake {
 
     fn timezone(&self) -> Tz {
         chrono_tz::UTC
+    }
+}
+
+/// Has `turn` of `c` stopped for the newest of the person's words it has,
+/// and them say [`SINCE`], if anything, too late for the stop to know,
+/// `given` to the turn or not; then as a `whole`.
+async fn stopped_for_a_message(
+    store: &dyn BossStore,
+    c: &Conversation,
+    turn: &BossTurn,
+    given: Option<bool>,
+    whole: Option<Whole>,
+) {
+    let opening = given_as(turn.id());
+    let live = LiveTurns::new("desk");
+    let begun = live.begin_on("s1", SelfServe::Unanswerable, None, Some(&opening), None);
+    let (running, _inbox) = begun.await.unwrap();
+    turn.hears_in(running.heard_log());
+    turn.live(Utc::now());
+    let has = store.given(c.id, turn.id()).await.unwrap();
+    let stop = Control::CancelMessage {
+        id: opening,
+        known: has.iter().map(|n| heard_as(n.seq)).collect(),
+    };
+    let ends = async {
+        running.cancel_token().cancelled().await;
+        match whole {
+            Some(Whole::Stop) => {
+                let stop = live.apply("s1", Control::Cancel);
+                let settles = tokio::time::timeout(Duration::from_millis(50), stop);
+                assert!(settles.await.is_err());
+            }
+            Some(Whole::Pause) => {
+                store.pause(c.id, PauseWhy::Stop, None).await.unwrap();
+            }
+            None => {}
+        }
+        drop(running);
+    };
+    let (applied, ()) = tokio::join!(live.apply("s1", stop), ends);
+    assert_eq!(applied, Applied::Settled);
+    let Some(given) = given else { return };
+    let since = kind_of(store, c, NoticeKind::Person, SINCE).await;
+    if given {
+        store.give(c.id, &[since], turn.id()).await.unwrap();
     }
 }
 
@@ -1360,9 +1469,200 @@ async fn comes_due(store: &dyn BossStore, id: Uuid) {
     let owed = ask.carry_at.expect("owed back to the boss");
     store.fire_carry(ask.id, owed, None).await.unwrap();
     store
-        .carry(ask.id, Utc::now() - chrono::Duration::seconds(1))
+        .carry(ask.id, None, Utc::now() - chrono::Duration::seconds(1))
         .await
         .unwrap();
+}
+
+/// A request of `c`'s waiting on a session at work for it: the request,
+/// the session, and when it is due should that work never end.
+async fn at_work_for(store: &dyn BossStore, c: &Conversation) -> (Uuid, String, DateTime<Utc>) {
+    let now = Utc::now().trunc_subsecs(6);
+    let ask = store
+        .add_item(&WorkItem {
+            kind: crate::boss::store::ItemKind::Ask,
+            source: Some("asked:dm:m0".into()),
+            title: "is the nightly build green?".into(),
+            ..work::blank(Uuid::new_v4(), c.id, now, now)
+        })
+        .await
+        .unwrap();
+    let session = Uuid::new_v4().to_string();
+    let due = now + chrono::Duration::hours(2);
+    let since = now - chrono::Duration::seconds(1);
+    let waiting = work::waits::waiting_on(&session, since, due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    (ask.id, session, due)
+}
+
+/// The notice to `c` that `session`'s turn ended.
+async fn turn_ended(store: &dyn BossStore, c: &Conversation, session: &str) {
+    store
+        .record(&NewNotice {
+            conversation: c.id,
+            kind: NoticeKind::TurnEnd,
+            source: "crew".into(),
+            about: Some(format!("session:{session}")),
+            dedupe: format!("turn_end:{session}:1"),
+            text: "The nightly build finished its turn.".into(),
+            at: Utc::now(),
+            digest: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Whether the request `id` still waits on its work as it did, due at
+/// `due`.
+async fn going_on(store: &dyn BossStore, id: Uuid, due: DateTime<Utc>) -> bool {
+    let ask = store.item(id).await.unwrap().unwrap();
+    work::waits::work_waited(&ask)
+        && ask.due_at == Some(due)
+        && ask.carry_at.is_none()
+        && ask.work.iter().all(|w| w.ended.is_none())
+}
+
+/// Marks done what `c` still has to give its boss, so that no sweep of a
+/// later test of the same store runs a turn of it.
+async fn nothing_left(store: &dyn BossStore, c: &Conversation) {
+    let turn = crate::boss::newer_word::turn_id(c.id, store.begin_turn(c.id).await.unwrap());
+    let seqs: Vec<i64> = store
+        .pending(c.id, 40)
+        .await
+        .unwrap()
+        .iter()
+        .map(|n| n.seq)
+        .collect();
+    store.give(c.id, &seqs, &turn).await.unwrap();
+    store.settle(c.id, &turn).await.unwrap();
+}
+
+/// DW-1302 §7.2: the end of a request's work, heard by a turn that never
+/// ran, goes on as it was, and is heard again by the next turn; that one
+/// kept, telling nothing of it, the request is owed back to the boss, still
+/// to be answered.
+pub(super) async fn the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_is_kept(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Unrun, Turn::Kept]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let (ask, session, due) = at_work_for(store.as_ref(), &c).await;
+    turn_ended(store.as_ref(), &c, &session).await;
+
+    r.woken(c.id).await.unwrap();
+    assert!(
+        going_on(store.as_ref(), ask, due).await,
+        "heard by a turn never run: going on as it was"
+    );
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 2, "the end given again");
+    let owed = store.item(ask).await.unwrap().unwrap();
+    assert!(
+        owed.state.is_open()
+            && owed.waits_on.is_none()
+            && owed
+                .carry_at
+                .is_some_and(|at| at - Utc::now() < chrono::Duration::minutes(2)),
+        "told nothing of it: owed back, still to be answered, {owed:?}"
+    );
+    assert!(store
+        .close_item(&owed, "answered", Utc::now())
+        .await
+        .unwrap());
+}
+
+/// DW-1302 §7.2: the end of a request's work heard by a turn that ran and
+/// failed goes on as it was, to be heard again by the next.
+pub(super) async fn the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::Failed]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let (ask, session, due) = at_work_for(store.as_ref(), &c).await;
+    turn_ended(store.as_ref(), &c, &session).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.inputs().len(), 1, "a turn ran, and failed");
+    assert!(
+        going_on(store.as_ref(), ask, due).await,
+        "heard by a failed turn: going on as it was"
+    );
+    nothing_left(store.as_ref(), &c).await;
+}
+
+/// DW-1302 §7.2: a turn that heard a request's work end, set other work
+/// going for it, then failed, leaves the ended work going on as it was,
+/// to be heard again by the next, and the request waiting on both.
+pub(super) async fn work_a_failed_turn_heard_end_and_set_going_waits_on_both(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let c = conversation(store.as_ref()).await;
+    let (x, y) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let fake = Fake::new(
+        &fleet,
+        true,
+        [Turn::SetsGoingThenFails(Arc::clone(&store), y.clone())],
+    );
+    let r = runner(&store, &fake);
+    person(store.as_ref(), &c, "dm:m1", "Rerun the nightly build.").await;
+    let words = store.pending(c.id, 40).await.unwrap();
+    work::asks::track(store.as_ref(), &c, &words).await.unwrap();
+    let id = work::asks::ask_id(c.id, "dm:m1");
+    let ask = store.item(id).await.unwrap().unwrap();
+    let now = Utc::now().trunc_subsecs(6);
+    let due = now + chrono::Duration::hours(2);
+    let waiting = work::waits::waiting_on(&x, now - chrono::Duration::seconds(1), due);
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    turn_ended(store.as_ref(), &c, &x).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(
+        fake.inputs().len(),
+        1,
+        "a turn ran, set work going, and failed"
+    );
+    let after = store.item(id).await.unwrap().unwrap();
+    let sessions: Vec<(&str, bool)> = after
+        .work
+        .iter()
+        .map(|w| (w.session.as_str(), w.ended.is_some()))
+        .collect();
+    assert!(
+        work::waits::work_waited(&after)
+            && after.carry_at.is_none()
+            && sessions == [(x.as_str(), false), (y.as_str(), false)],
+        "its end heard by a failed turn goes on, and the work it set going is kept: {after:?}"
+    );
+    nothing_left(store.as_ref(), &c).await;
+}
+
+/// DW-1302 §7.2: the end of a request's work given a running turn of a
+/// main with no Watch as a follow-up it never takes goes on as it was.
+pub(super) async fn the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_on(
+    store: Arc<dyn BossStore>,
+) {
+    let fleet = Fleet::default();
+    let fake = Fake::new(&fleet, true, [Turn::TookNothing, Turn::Unrun]);
+    let r = runner(&store, &fake);
+    let c = conversation(store.as_ref()).await;
+    let (ask, session, due) = at_work_for(store.as_ref(), &c).await;
+    person(store.as_ref(), &c, "dm:m1", "How is the build?").await;
+    fake.hold();
+    let task = begun(&r, &fake, &c).await;
+    turn_ended(store.as_ref(), &c, &session).await;
+    r.woken(c.id).await.unwrap();
+    assert_eq!(fake.followed.lock().len(), 1, "given as a follow-up");
+    fake.open();
+    task.await.unwrap();
+    assert!(
+        going_on(store.as_ref(), ask, due).await,
+        "never taken: going on as it was"
+    );
+    nothing_left(store.as_ref(), &c).await;
 }
 
 /// The 14 Dec shape: the person asks for a clean-up, and the boss's turn
@@ -1460,7 +1760,10 @@ pub(super) async fn an_ask_the_boss_keeps_leaving_is_said_to_the_person_once(
         );
         r.swept(Duration::ZERO).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(fake.inputs().len(), work::asks::CARRIES_MAX as usize + 1);
+        assert_eq!(
+            fake.inputs_of(c.id).len(),
+            work::asks::CARRIES_MAX as usize + 1
+        );
         assert_eq!(fake.said.lock().len(), 1, "told once");
 
         // Taken back by the boss and left again, it is said again.
@@ -2582,24 +2885,28 @@ pub(super) async fn a_person_left_unanswered_twice_is_told_plainly_it_didn_t_fin
     }
 }
 
-/// Words the person wrote in a thread of the DM are answered there: that
-/// the turns given them didn't finish is said in that thread.
+/// That the turns given the person's words didn't finish is said in each
+/// place they wrote what is left, wherever they wrote last.
 pub(super) async fn what_answers_words_written_in_a_thread_goes_to_that_thread(
     store: Arc<dyn BossStore>,
 ) {
+    const IN_DM: &str = "dm:m0";
+    const IN_THREAD: &str = "thread:p-1:m1";
+    let both = || Turn::UnsaidOf(&[IN_DM, IN_THREAD]);
+    let there = || Some("p-1".to_string());
     for (script, said) in [
-        (vec![Turn::Unsaid, Turn::Kept], vec![]),
-        (
-            vec![Turn::Unsaid, Turn::Unsaid],
-            vec![Some("p-1".to_string())],
-        ),
+        (vec![both(), Turn::Kept], vec![]),
+        (vec![both(), Turn::UnsaidOf(&[IN_THREAD])], vec![there()]),
+        (vec![both(), Turn::UnsaidOf(&[IN_DM])], vec![None]),
+        (vec![both(), both()], vec![None, there()]),
+        (vec![Turn::UnsaidOf(&[IN_DM]), Turn::Failed], vec![None]),
     ] {
         let fleet = Fleet::default();
         let fake = Fake::new(&fleet, true, script);
         let r = runner(&store, &fake);
         let c = conversation(store.as_ref()).await;
-        person(store.as_ref(), &c, "dm:m0", "Categorise the todo tickets.").await;
-        person(store.as_ref(), &c, "thread:p-1:m1", "Only the open ones.").await;
+        person(store.as_ref(), &c, IN_DM, "Categorise the todo tickets.").await;
+        person(store.as_ref(), &c, IN_THREAD, "Only the open ones.").await;
         r.woken(c.id).await.unwrap();
 
         assert_eq!(*fake.said_in.lock(), said);
@@ -2636,6 +2943,96 @@ pub(super) async fn an_answer_the_person_stopped_or_the_hub_cut_says_nothing_mor
             paused.is_none(),
             "stopped, it waits on the person rather than coming back"
         );
+    }
+}
+
+/// A turn stopped for one message, the one that answers for another too,
+/// goes on to what the person said since, though the turn was given it as it
+/// was cut: the message is taken back, and nothing is held.
+pub(super) async fn a_turn_stopped_for_a_message_goes_on_to_what_was_said_since(
+    store: Arc<dyn BossStore>,
+) {
+    for (answers_for, given) in [(false, false), (false, true), (true, false), (true, true)] {
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), Some(given));
+        let script = answers_for.then_some(Turn::Unsaid).into_iter();
+        let fake = Fake::new(&fleet, true, script.chain([stopped, Turn::Kept]));
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let case = format!("answers for another: {answers_for}, given: {given}");
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause, None, "{case}");
+        assert_eq!(fake.inputs().len(), 2 + usize::from(answers_for), "{case}");
+        assert!(fake.inputs().last().unwrap().contains(SINCE), "{case}");
+        let kept = async |dedupe: &str| store.noticed(c.id, dedupe).await.unwrap().unwrap();
+        let stopped = kept(UNSAID).await;
+        assert_eq!(
+            (stopped.state, stopped.note.as_deref()),
+            (NoticeState::Done, Some(work::asks::TAKEN_BACK)),
+            "{case}"
+        );
+        assert_eq!(kept(SINCE).await.state, NoticeState::Done, "{case}");
+    }
+}
+
+/// Stopped as a whole beside, it stays paused: what the person said since
+/// waits for them to resume.
+pub(super) async fn a_turn_stopped_for_a_message_and_as_a_whole_stays_paused(
+    store: Arc<dyn BossStore>,
+) {
+    for whole in [Whole::Stop, Whole::Pause] {
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedAsAWhole(Arc::clone(&store), whole);
+        let fake = Fake::new(&fleet, true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), Some(PauseWhy::Stop));
+        assert_eq!(fake.inputs().len(), 1);
+        let since = store.noticed(c.id, SINCE).await.unwrap().unwrap();
+        assert_eq!(since.state, NoticeState::Pending);
+    }
+}
+
+/// A message a helper is on is neither taken back nor held when the turn it
+/// came in is stopped for it, whether the person said more since or not: the
+/// helper answers it still, and nothing is paused.
+pub(super) async fn a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper(
+    store: Arc<dyn BossStore>,
+) {
+    for since in [None, Some(false)] {
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), since);
+        let fake = Fake::new(&Fleet::default(), true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        let said = store.pending(c.id, 1).await.unwrap();
+        work::asks::track(store.as_ref(), &c, &said).await.unwrap();
+        let ask = work::asks::ask_id(c.id, UNSAID);
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &c, ask, "row-1")
+            .await
+            .unwrap();
+        assert!(store.hand(ask, helper.id).await.unwrap());
+        r.woken(c.id).await.unwrap();
+
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause, None, "{since:?}");
+        let inputs = fake.inputs();
+        assert_eq!(inputs.len(), 2, "{since:?}");
+        assert!(inputs[1].contains(AGAIN), "{since:?}");
+        assert_eq!(inputs[1].contains(SINCE), since.is_some());
+        let kept = store.noticed(c.id, UNSAID).await.unwrap().unwrap();
+        assert_eq!((kept.state, kept.note), (NoticeState::Done, None));
+        let ask = store.item(ask).await.unwrap().unwrap();
+        assert!(ask.state.is_open());
+        assert_eq!(ask.held_by, Some(helper.id));
     }
 }
 
@@ -3065,6 +3462,9 @@ pub(super) async fn resuming_a_stopped_main_wakes_its_watch_for_what_waited(
 }
 
 contract!(
+    a_turn_stopped_for_a_message_and_as_a_whole_stays_paused,
+    a_turn_stopped_for_a_message_a_helper_is_on_leaves_it_to_the_helper,
+    a_turn_stopped_for_a_message_goes_on_to_what_was_said_since,
     resuming_a_stopped_main_wakes_its_watch_for_what_waited,
     a_failing_main_leaves_watch_working_and_a_stopped_one_holds_it,
     watch_runs_again_once_everything_stopped_mid_turn_goes_on,
@@ -3122,6 +3522,10 @@ contract!(
     a_spent_plan_pauses_its_turns_and_is_back_once_at_the_reset,
     a_round_its_limits_cant_weigh_fails_as_a_turn_does,
     an_ask_that_spans_turns_is_finished_without_the_person_repeating_it,
+    the_end_of_a_requests_work_counts_once_a_turn_that_heard_it_is_kept,
+    the_end_of_a_requests_work_in_a_follow_up_never_taken_goes_on,
+    the_end_of_a_requests_work_heard_by_a_failed_turn_goes_on,
+    work_a_failed_turn_heard_end_and_set_going_waits_on_both,
     an_ask_the_boss_keeps_leaving_is_said_to_the_person_once,
     a_hub_stopped_as_it_gives_up_on_an_ask_tells_the_person_once,
     an_ask_given_up_on_is_told_once_the_person_can_be,
@@ -3520,6 +3924,48 @@ async fn a_context_started_over_is_given_the_person_s_own_words_again() {
         !carried.contains("a long brief") && carried.contains(asks[2]),
         "the words a fresh transcript's own input carries aren't given twice"
     );
+}
+
+/// The person's Stop of a conversation, put on as the runner goes on from a
+/// turn stopped for one message, stays.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_put_on_as_a_boss_goes_on_from_a_message_stays() {
+    use crate::boss::store::postgres::PostgresBossStore;
+
+    let build = PostgresBossStore::build_pool;
+    workforce_postgres::test_support::with_test_pool(build, |pool| async move {
+        let store = PostgresBossStore::with_pool(pool.clone()).await.unwrap();
+        let store: Arc<dyn BossStore> = Arc::new(store);
+        let stops = format!(
+            "CREATE FUNCTION stops() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             UPDATE boss.conversations SET paused_why = 'stop', paused_at = now(), \
+             paused_until = NULL WHERE id = NEW.conversation; RETURN NEW; END $$; \
+             CREATE TRIGGER stops AFTER UPDATE ON boss.inbox FOR EACH ROW \
+             WHEN (NEW.note = '{}') EXECUTE FUNCTION stops()",
+            work::asks::TAKEN_BACK
+        );
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&stops)
+            .await
+            .unwrap();
+        let fleet = Fleet::default();
+        let stopped = Turn::StoppedForAMessage(Arc::clone(&store), Some(false));
+        let fake = Fake::new(&fleet, true, [stopped, Turn::Kept]);
+        let r = runner(&store, &fake);
+        let c = conversation(store.as_ref()).await;
+        person(store.as_ref(), &c, UNSAID, "Categorise the todo tickets.").await;
+        r.woken(c.id).await.unwrap();
+
+        let pause = store.conversation(c.id).await.unwrap().unwrap().pause;
+        assert_eq!(pause.map(|p| p.why), Some(PauseWhy::Stop));
+        assert_eq!(fake.inputs().len(), 1);
+        let since = store.noticed(c.id, SINCE).await.unwrap().unwrap();
+        assert_eq!(since.state, NoticeState::Pending);
+    })
+    .await;
 }
 
 /// A work list fuller than any it is given of: 200 items, a third under

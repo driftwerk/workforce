@@ -621,6 +621,13 @@ fn session_drafts(
                 ),
                 Happened::PersonSaid(_) => return None,
             };
+            let text = match &view.muted {
+                Some(m) => format!(
+                    "{text}\n{}",
+                    crate::desk_crew::mutes::told(&m.until_words(view.updated_at, &tz))
+                ),
+                None => text,
+            };
             Some(Draft {
                 kind,
                 about: Some(about_session(view.id)),
@@ -954,7 +961,7 @@ fn undelivered(d: Delivery) -> Option<&'static str> {
         }
         Delivery::Refused => Some("the session has gone"),
         Delivery::Withdrawn => Some(
-            "it was withdrawn before it went in: the person runs it now, or took your message back",
+            "it was withdrawn before it went in: the person runs it now or took your message back, or the question it replied to was answered",
         ),
         Delivery::Queued
         | Delivery::Held

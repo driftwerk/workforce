@@ -20,9 +20,9 @@ use tracing::{debug, info, warn};
 use workforce_agent::runner::ProgressEvent;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskTurn, TurnStamp};
-use workforce_common::session::{DICTATED_TURN_KEY, TTS_MODEL_KEY};
 use workforce_nats::chat::{
     ChatProgress, NatsChatAttachment, NatsChatRequest, TurnControl, TurnControlReply, REFUSED_BUSY,
+    REFUSED_NEWER,
 };
 use workforce_nats::envelope::Envelope;
 
@@ -1910,6 +1910,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::mutes::FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                     workforce_common::channels::desk::DeskSignal::Voices.feature(),
@@ -2290,6 +2291,7 @@ mod desk_frame_tests {
                 since: "2026-10-29T09:00:00Z".parse().unwrap(),
                 status: TurnPhase::Working,
                 text: String::new(),
+                joined: Vec::new(),
                 progress: Some(card.clone()),
             },
         );
@@ -2371,6 +2373,7 @@ mod desk_frame_tests {
                 since: "2026-10-29T09:00:00Z".parse().unwrap(),
                 status: TurnPhase::Writing,
                 text: "Hel".into(),
+                joined: Vec::new(),
                 progress: None,
             },
         );
@@ -2746,7 +2749,7 @@ const RESYNC_WINDOW: Duration = Duration::from_secs(60);
 
 /// Whether a socket resynced at `recent` may be again at `now`, which is
 /// then noted.
-fn room_to_resync(
+pub(crate) fn room_to_resync(
     recent: &mut std::collections::VecDeque<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
@@ -3419,49 +3422,13 @@ async fn handle_ws(
                                 // per message like `voice_turn`: the session
                                 // may last have been spoken to elsewhere.
                                 let mut changed = session.set_rendered_rich(rich);
-                                let turn_changed = session.is_voice_turn() != voice_turn
-                                    || session.is_dictated_turn() != dictated;
-                                if turn_changed || client_msg.voice_mode.is_some() || tts.is_some()
-                                {
-                                    // New sessions start with Null metadata — promote to object
-                                    if session.metadata.is_null() {
-                                        session.metadata = serde_json::json!({});
-                                    }
-                                    if let Some(obj) = session.metadata.as_object_mut() {
-                                        obj.insert(
-                                            "voice_turn".into(),
-                                            serde_json::json!(voice_turn),
-                                        );
-                                        obj.insert(
-                                            DICTATED_TURN_KEY.into(),
-                                            serde_json::json!(dictated),
-                                        );
-                                        if let Some(vm) = client_msg.voice_mode {
-                                            obj.insert("voice_mode".into(), serde_json::json!(vm));
-                                        }
-                                        // Provider and model together: a
-                                        // provider named without one (the
-                                        // mobile app) speaks its default.
-                                        if let Some((provider, model)) = &tts {
-                                            obj.insert(
-                                                "tts_provider".into(),
-                                                serde_json::json!(provider),
-                                            );
-                                            match model {
-                                                Some(m) => {
-                                                    obj.insert(
-                                                        TTS_MODEL_KEY.into(),
-                                                        serde_json::json!(m),
-                                                    );
-                                                }
-                                                None => {
-                                                    obj.remove(TTS_MODEL_KEY);
-                                                }
-                                            }
-                                        }
-                                        changed = true;
-                                    }
+                                changed |= crate::spoken_text::Saying {
+                                    voice_turn,
+                                    dictated,
+                                    voice_mode: client_msg.voice_mode,
+                                    tts,
                                 }
+                                .keep(&mut session);
                                 if changed {
                                     let _ = service.sessions.save(&session);
                                 }
@@ -3740,7 +3707,7 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
@@ -3893,6 +3860,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {
@@ -4654,6 +4622,7 @@ fn applied_by(reply: &TurnControlReply) -> Applied {
     match (reply.applied, reply.refused.as_deref()) {
         (true, _) => Applied::Injected,
         (false, Some(REFUSED_BUSY)) => Applied::Busy,
+        (false, Some(REFUSED_NEWER)) => Applied::Newer,
         (false, _) => Applied::NotLive,
     }
 }
@@ -5009,6 +4978,9 @@ pub(crate) fn chat_progress_to_broadcast(
         } => Some(BroadcastMessage::turn_alive(
             session_id, since, thread, doing,
         )),
+        ChatProgress::UserMessage { id, text, author } => {
+            Some(BroadcastMessage::user_message(session_id, id, text, author))
+        }
     }
 }
 

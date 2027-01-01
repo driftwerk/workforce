@@ -1127,6 +1127,118 @@ async fn a_question_given_to_the_person_is_a_floor_need_until_it_is_answered() {
     .await;
 }
 
+/// A boss's "wait" to a muted session's question given to the person is
+/// refused as its answer would be: here, while the person drives it.
+#[tokio::test]
+async fn a_bosss_wait_is_refused_where_its_answer_would_be() {
+    use crate::charge::{How, Wheel};
+    use crate::mutes::{MuteFor, MuteOf};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let by = By::manager("sarah", "Sarah", "They are out.");
+        d.take_on(s.id, &by.party, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "text": "Which branch?", "wait_seconds": 60}),
+                Some(Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
+        let mut q = row(&d, ask).await;
+        q.to = by.party.clone();
+        q.asked = Some(Asked::Escalated);
+        q.escalation = Some(line::Escalation {
+            why: "Pushing is the person's.".into(),
+            options: vec![],
+            draft: None,
+        });
+        d.0.store.put_line(&q).await.unwrap();
+        for event in [
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "try the other fix"}),
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Tried it."}),
+        ] {
+            hook(&d, s.id, event).await;
+        }
+        assert_eq!(d.wheel_of(s.id), Some(Wheel::Person));
+        for said in ["Main.", "Wait until they are back."] {
+            let refused = d
+                .line_answer(ask, Sender::Overseer(by.clone()), said.into())
+                .await;
+            assert!(
+                matches!(&refused, Err(LineError::Desk(DeskError::Conflict(why))) if why.contains("driving")),
+                "{said}: {refused:?}"
+            );
+        }
+        let thread = d.line_thread(s.id, None, None).await.unwrap();
+        assert!(!thread.iter().any(|m| m.text.contains("Wait until")));
+    })
+    .await;
+}
+
+/// A boss's "wait" still queued as its answer is taken never goes in: the
+/// session doesn't read "hold" after its answer.
+#[tokio::test]
+async fn a_bosss_wait_is_withdrawn_once_the_answer_is_taken() {
+    use crate::mutes::{MuteFor, MuteOf};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let by = sarah_bosses(&d);
+        d.mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "text": "Archive them?", "wait_seconds": 60}),
+                Some(Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
+        let mut q = row(&d, ask).await;
+        q.to = by.party.clone();
+        q.asked = Some(Asked::Escalated);
+        q.escalation = Some(line::Escalation {
+            why: "Archiving is the person's.".into(),
+            options: vec![],
+            draft: None,
+        });
+        d.0.store.put_line(&q).await.unwrap();
+        // Both between two of the plugin's polls.
+        let boss = || Sender::Overseer(by.clone());
+        let hold = "Hold until the person decides.";
+        let wait = d.line_answer(ask, boss(), hold.into()).await.unwrap();
+        assert_eq!(wait.kind, LineKind::Tell);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Queued);
+        let yes = "Yes, archive them.";
+        let answer = d.line_answer(ask, boss(), yes.into()).await.unwrap();
+        assert_eq!(answer.kind, LineKind::Answer);
+        let got = d
+            .line_await(s.id, ask, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(got["answer"].as_str().unwrap().contains(yes), "{got}");
+        assert_eq!(row(&d, answer.id).await.delivery, Delivery::Delivered);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Withdrawn);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_overseers_answer_counts_against_the_session_that_asked() {
     with_test_pool(build_pool, |pool| async move {

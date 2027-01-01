@@ -1,6 +1,6 @@
 //! What the hub keeps of the media connectors' work (schema `media`): the
 //! paid requests whose outcome isn't known, so that no instance sends one
-//! again by accident ([`Ledger`]).
+//! again by accident ([`Ledger`]). Its jobs are in [`crate::media_jobs`].
 
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ impl MigrationRun for Migrations {
 }
 
 pub struct PgMediaStore {
-    pool: PostgresPool,
+    pub(crate) pool: PostgresPool,
 }
 
 impl PgMediaStore {
@@ -99,6 +99,13 @@ impl Ledger for PgMediaStore {
     }
 }
 
+static INSTALLED: std::sync::OnceLock<Arc<PgMediaStore>> = std::sync::OnceLock::new();
+
+/// The hub's store, once [`open`] opened it.
+pub fn installed() -> Option<Arc<PgMediaStore>> {
+    INSTALLED.get().cloned()
+}
+
 /// The hub's store when it has Postgres. When it can't be opened, one that
 /// refuses: a request that couldn't be written down is not sent.
 pub async fn open(config: &WorkforceConfig) -> Option<Arc<dyn Ledger>> {
@@ -108,7 +115,11 @@ pub async fn open(config: &WorkforceConfig) -> Option<Arc<dyn Ledger>> {
         Err(e) => Err(e.into()),
     };
     let store: Arc<dyn Ledger> = match opened {
-        Ok(store) => Arc::new(store),
+        Ok(store) => {
+            let store = Arc::new(store);
+            let _ = INSTALLED.set(Arc::clone(&store));
+            store
+        }
         Err(e) => {
             warn!(
                 error = %format!("{e:#}"),

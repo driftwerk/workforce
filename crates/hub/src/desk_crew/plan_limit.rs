@@ -480,7 +480,7 @@ impl CrewHub {
                 now,
                 self.desk.timezone(),
             );
-            self.tell_dm(&p.boss, &text, Saying::Report(EventKind::Progress))
+            self.tell_dm(&p.boss, None, &text, Saying::Report(EventKind::Progress))
                 .await;
         }
         Some(resumed)

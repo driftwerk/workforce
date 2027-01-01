@@ -155,6 +155,18 @@ pub enum Trouble {
     Unclear(String),
 }
 
+impl Trouble {
+    /// What happened, in words for the person: with nothing an agent is to
+    /// do about it.
+    pub fn said(&self) -> String {
+        match self {
+            Trouble::Refused { message, .. } | Trouble::Unreached(message) => message.clone(),
+            Trouble::Limited(e) => e.to_string(),
+            Trouble::Unclear(why) => why.clone(),
+        }
+    }
+}
+
 impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -289,6 +301,17 @@ impl Access {
         })
     }
 
+    /// Reached in `region` instead of the account's own, for a job started
+    /// there before the account's setting changed.
+    pub fn in_region(mut self, region: &str) -> Result<Self> {
+        let (region, host) = self.service.host(Some(region))?;
+        self.region = region;
+        if self.net.fake.is_none() {
+            self.base = host.to_string();
+        }
+        Ok(self)
+    }
+
     /// `text` without the key, should the provider quote it back.
     pub fn hidden(&self, text: &str) -> String {
         scrub(text, &[&self.key])
@@ -297,6 +320,11 @@ impl Access {
     /// The word for where the account is reached.
     pub fn region(&self) -> &'static str {
         self.region
+    }
+
+    /// A digest of the key, which tells whether it changed and nothing else.
+    pub fn key_print(&self) -> String {
+        super::ledger::print_of(&[self.service.id, &self.key], &Value::Null)
     }
 
     /// With the default models `kept` holds, by the setting's name.
@@ -500,10 +528,7 @@ impl Access {
         let retry = retry_after_secs(response.headers());
         let text = body(response, 256 * 1024).await.unwrap_or_default();
         let (code, said) = said(&text);
-        let said: String = scrub(&said, &[&self.key])
-            .chars()
-            .take(MAX_ERROR_CHARS)
-            .collect();
+        let said: String = self.hidden(&said).chars().take(MAX_ERROR_CHARS).collect();
         let message = match status.as_u16() {
             // A key being connected has no account yet.
             401 if self.account.is_empty() => format!("{name} refused the key: {said}"),

@@ -58,6 +58,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 use uuid::Uuid;
+use workforce_common::secret::Secret;
 use workforce_common::settings::{VaultActor, VaultSource};
 use workforce_desk::connections::{Checked, ConnectionFlow, ConnectionFlowNow, Level, Status};
 use workforce_oauth_client::{SignInStateStore, SignInStates, LAPSED_AT, REFRESHED};
@@ -185,6 +186,17 @@ pub trait Agents: Send + Sync {
     fn all(&self) -> Vec<Agent>;
     fn get(&self, id: &str) -> Option<Agent> {
         self.all().into_iter().find(|a| a.id == id)
+    }
+    /// Whether every agent there is can be looked into: none is still
+    /// starting, failed to load or has no vault open.
+    fn complete(&self) -> bool {
+        self.all().iter().all(|a| a.vault.is_some())
+    }
+    /// The vaults of the agents that aren't loaded, or run without theirs
+    /// open, to read only: what they keep as of now. In words, why one
+    /// couldn't be read.
+    async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        Ok(Vec::new())
     }
     /// Loads `connector` again for `agent`, as `person`, so an adapter that
     /// copied its keys when it loaded (Email) uses what is kept now.
@@ -394,6 +406,9 @@ pub struct ConnectionView {
     /// Whether Desk offers to approve it again: it signs in on the
     /// person's app, and its sign-in lapsed or was on an earlier app.
     pub approve_again: bool,
+    /// For one signed in to on the person's own app: where the app it is
+    /// approved again on is. Slack's is this connection's own.
+    pub app: Option<app::AppState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -409,8 +424,12 @@ pub struct ConnectorView {
     pub sign_in_ready: bool,
     /// For a service signed in to on the person's own app: `ready`,
     /// `missing` (none kept yet) or `moved` (FreeAgent's names an older
-    /// address of this hub).
+    /// address of this hub). Slack's is always `missing`: each workspace
+    /// brings its own as it is added.
     pub app: Option<app::AppState>,
+    /// Each connection signs in on an app of its own (Slack's), given as it
+    /// is added or approved again.
+    pub app_per_connection: bool,
     /// Whether it holds more than one connection.
     pub several: bool,
     /// What a new connection's name should be, as the form says.
@@ -556,8 +575,12 @@ pub struct Connections {
     /// instance the service redirects back to.
     pending: SignInStates<app::Pending>,
     /// Held while flat connections are moved, so two requests never move
-    /// one twice.
+    /// one twice, and while a sign-in on an app of its own is checked and
+    /// kept, so two never keep one app for two workspaces.
     migrating: tokio::sync::Mutex<()>,
+    /// Where a test holds a sign-in that is checked but not kept yet.
+    #[cfg(test)]
+    before_save: Mutex<Option<tests::Gate>>,
 }
 
 fn per_user(tier: VaultSource) -> bool {
@@ -664,6 +687,8 @@ impl Connections {
             flows: Mutex::new(HashMap::new()),
             pending: SignInStates::new(sign_ins, "desk-connection", FLOW_TTL),
             migrating: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_save: Mutex::new(None),
         }
     }
 
@@ -863,6 +888,21 @@ impl Connections {
             .collect()
     }
 
+    /// What Slack calls connection `key`'s workspace; none for a service
+    /// with one app for every connection.
+    fn team_at(
+        &self,
+        c: &Connector,
+        level: &Level,
+        key: &str,
+        tier: VaultSource,
+        person: &str,
+    ) -> Option<String> {
+        app::of(c.id).filter(|app| app.per_connection())?;
+        let vault = self.vault_at(tier, level).ok()?;
+        vault.get(&key_at(tier, person, &c.at(key, "team")))
+    }
+
     /// What a connection is kept as at `tier`: its name and its site.
     fn named_at(
         &self,
@@ -932,6 +972,7 @@ impl Connections {
             used_by,
             approve_again: c.sign_in == SignIn::App
                 && checked.is_some_and(|k| k.status == Status::NeedsReconnect),
+            app: self.conn_app_state(c, conn, person),
         }
     }
 
@@ -993,6 +1034,7 @@ impl Connections {
             }
             self.fold_refreshed_copies(c, person).await;
         }
+        self.adopt_hub_app(person);
     }
 
     /// Folds each copy of an agent's own connection that a token refresh
@@ -1384,6 +1426,7 @@ impl Connections {
                     fields: c.fields,
                     sign_in_ready: self.sign_in_ready(c),
                     app: self.app_state(c),
+                    app_per_connection: app::of(c.id).is_some_and(app::App::per_connection),
                     several: c.named(),
                     name_hint: c.name_hint,
                     renewal: c.renewal,
@@ -1817,6 +1860,8 @@ impl Connections {
     ) -> Result<Disconnected, Refusal> {
         let c = Self::connector(id)?;
         let conn = self.conn(conn)?;
+        // The app it signs in on goes with it, wherever it was kept.
+        self.adopt_slack_app(person).await;
         self.disconnect_conn(c, &conn, person).await
     }
 
@@ -2218,8 +2263,7 @@ impl Connections {
         mine
     }
 
-    /// Starts a sign-in for a new connection of `id`, named `name`, at
-    /// `level`.
+    /// [`Self::start_on`], for a service with no app or one for them all.
     pub async fn start(
         self: &Arc<Self>,
         person: &str,
@@ -2227,6 +2271,20 @@ impl Connections {
         name: Option<&str>,
         level: &str,
         agent: Option<&str>,
+    ) -> Result<Started, Refusal> {
+        self.start_on(person, id, name, level, agent, None).await
+    }
+
+    /// Starts a sign-in for a new connection of `id`, named `name`, at
+    /// `level`, on `app` where each connection has its own (Slack's).
+    pub async fn start_on(
+        self: &Arc<Self>,
+        person: &str,
+        id: &str,
+        name: Option<&str>,
+        level: &str,
+        agent: Option<&str>,
+        app: Option<app::AppKeys>,
     ) -> Result<Started, Refusal> {
         let c = Self::connector(id)?;
         let level = self.level(level, agent)?;
@@ -2247,7 +2305,10 @@ impl Connections {
         };
         match c.sign_in {
             SignIn::Github => self.start_github(person, c, level, key, name).await,
-            SignIn::App => self.begin_app(person, c, level, key, name, false).await,
+            SignIn::App => {
+                self.begin_app(person, c, level, key, name, app::Meant::Typed, false, app)
+                    .await
+            }
             SignIn::Fields => Err(Refusal::Invalid(format!(
                 "{} is connected with a key",
                 c.name
@@ -2471,11 +2532,71 @@ pub fn installed() -> Option<Arc<Connections>> {
     INSTALLED.get().cloned()
 }
 
-/// The hub's agents, from its registry.
-struct Registry(Arc<GatewayState>);
+/// Why Desk takes no new app while some connections can't be read.
+const CANT_TELL: &str = "so it can't tell whether this app is another workspace's";
+
+/// The words for agent `name`'s vault not being read, for `why`.
+fn unread_words(name: &str, why: &crate::vault::Unread) -> String {
+    use crate::vault::Unread;
+    match why {
+        Unread::Agent(_) => format!(
+            "Desk couldn't read {name}'s connections, {CANT_TELL}. Get {name} running or remove it, then try again."
+        ),
+        Unread::Unmigrated => format!(
+            "{name}'s vault was never imported into this hub's database. Desk can't read its connections, {CANT_TELL}. Import it or remove {name}, then try again."
+        ),
+        Unread::Shared(_) => format!(
+            "Desk couldn't read its agents' connections just now, {CANT_TELL}. Try again in a moment."
+        ),
+    }
+}
+
+/// The hub's agents, from its registry, and the config it started with:
+/// where each agent's vault is.
+struct Registry(
+    Arc<GatewayState>,
+    workforce_common::settings::WorkforceConfig,
+);
 
 #[async_trait]
 impl Agents for Registry {
+    fn complete(&self) -> bool {
+        self.0.registry.unloaded().is_empty() && self.all().iter().all(|a| a.vault.is_some())
+    }
+
+    async fn unloaded_vaults(&self) -> Result<Vec<Arc<Vault>>, String> {
+        let unloaded = self.0.registry.unloaded().into_iter().map(|u| {
+            let name = u.config.name.unwrap_or_else(|| u.config.id.clone());
+            (u.config.id, name, u.config.vault, u.config.workspace)
+        });
+        // One that runs without its vault: off, or never imported.
+        let without = self
+            .0
+            .registry
+            .all_services()
+            .into_iter()
+            .filter(|s| s.vault.is_none())
+            .map(|s| {
+                let id = s.agent_id.as_str().to_string();
+                let vault = s.config.agent_by_id(&id).and_then(|a| a.vault.clone());
+                let workspace = s.workspace.to_string_lossy().into_owned();
+                (id, crate::desk_crew::name_of(&s), vault, Some(workspace))
+            });
+        let agents: Vec<_> = unloaded.chain(without).collect();
+        let mut vaults = Vec::new();
+        for (id, name, vault, workspace) in agents {
+            match crate::vault::read_agent(&self.1, &id, vault.as_ref(), workspace.as_deref()).await
+            {
+                Ok(vault) => vaults.extend(vault),
+                Err(why) => {
+                    warn!(agent = %id, error = ?why, "the vault of an agent that isn't open here couldn't be read");
+                    return Err(unread_words(&name, &why));
+                }
+            }
+        }
+        Ok(vaults)
+    }
+
     async fn reload(&self, agent: &str, connector: &str, person: &str) {
         let Some(service) = self.0.registry.get(agent) else {
             return;
@@ -2651,7 +2772,7 @@ pub fn install(
         .get_or_init(|| {
             let connections = Connections::new(
                 state.vault.clone(),
-                Arc::new(Registry(Arc::clone(state))),
+                Arc::new(Registry(Arc::clone(state), config.clone())),
                 Arc::new(desk),
                 Services::live(),
                 config.desk.github_client_id.clone(),
@@ -2709,6 +2830,27 @@ struct StartBody {
     name: Option<String>,
     level: String,
     agent: Option<String>,
+    #[serde(flatten)]
+    app: OwnApp,
+}
+
+/// The app a connection signs in on, where each has its own (Slack's).
+#[derive(Default, Deserialize)]
+struct OwnApp {
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+impl OwnApp {
+    /// The app as given; one half alone is refused where it is read.
+    fn keys(self) -> Option<app::AppKeys> {
+        (self.client_id.is_some() || self.client_secret.is_some()).then(|| app::AppKeys {
+            client_id: Secret::new(self.client_id.unwrap_or_default()),
+            client_secret: Secret::new(self.client_secret.unwrap_or_default()),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -3084,10 +3226,12 @@ async fn approve_again(
     h: HeaderMap,
     Query(q): Query<TokenQuery>,
     Path((connector, connection)): Path<(String, String)>,
+    app: Option<Json<OwnApp>>,
 ) -> Response {
     let person = person!(r, h, q);
+    let app = app.and_then(|Json(app)| app.keys());
     r.connections
-        .approve_again(&person, &connector, &connection)
+        .approve_again_on(&person, &connector, &connection, app)
         .await
         .map(Json)
         .into_response()
@@ -3102,12 +3246,13 @@ async fn start(
 ) -> Response {
     let person = person!(r, h, q);
     r.connections
-        .start(
+        .start_on(
             &person,
             &connector,
             at.name.as_deref(),
             &at.level,
             at.agent.as_deref(),
+            at.app.keys(),
         )
         .await
         .map(Json)

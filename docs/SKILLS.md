@@ -509,9 +509,33 @@ The same request is one that sends the same: the same account, region, address, 
 
 With Postgres the record covers every hub instance; in files, the hubs that share the data folder.
 
-Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music, or a set of Seedream images, asked for where the caller gives up in under 15 minutes, such as a Codex coding round. One Seedream image needs 5. The limit of the job around the call counts too: a sub-agent's (10 minutes unless set) and a scheduled run's. A Claude Code coding round's own limit isn't known to that check, so what is asked for late in one can be sent, cut off and still charged for; the same request is then refused for the day.
+Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music, or a set of Seedream images, asked for where the caller gives up in under 15 minutes, such as a Codex coding round. One Seedream image needs 5. The limit of the job around the call counts too: a sub-agent's (10 minutes unless set) and a scheduled run's. A coding round's own limit isn't known to that check, so what is asked for late in one can be sent, cut off and still charged for; the same request is then refused for the day.
 
 The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
+
+#### Seedance
+
+Make video with ByteDance's Seedance, on your own accounts: from words, from the image it opens (and ends) on, or with images of what to show in it. Accounts, live model lists and defaults work as for ElevenLabs and Fish Audio above.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `seedance` |
+| Makes | `seedance.video`: starts a video and answers with its job |
+| Reads | `seedance.workspaces`, `seedance.models`, `seedance.status` |
+| Required credential | `skills/seedance/workspaces/<name>/api_key` |
+| Default model | `video_model` beside the key |
+| Optional | `region`: where the key was made, `asia` (the usual), `eu` or `china` |
+| Default policy | `allow` |
+
+A video takes minutes, so it is a job. It arrives in the conversation by itself, and goes on when the turn is stopped or the hub restarts. Jobs are kept in Postgres; a hub without it starts none. One made with `deliver: false` isn't shown: `seedance.status` gives its artifact id, for `compose_video` and the other video tools. If it fails, or nobody can say what became of it, the person is still told: where they asked, or in their own Slack or Desk DM when nobody reads there, as with a scheduled run.
+
+When a job failed or can't be checked, `seedance.status` quotes the provider's reason, marked as outside text. A paid call later in that turn then needs the person's yes.
+
+A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day, naming the job, when it can be asked for again, and to look at the account's usage page first. What counts as the same is as for ElevenLabs above, images by what they are. Naming a default ByteDance publishes (`720p`, sound on, a seed of -1) is the same as leaving it out, for the ids it publishes for Seedance 2.6, 2.5 and 2.0; for its 1.0 ids only the seed is. For any other id, naming one makes a new request. When two people are merged into one, a request the one merged away had sent isn't refused if it is asked for again. A finished video is brought in at up to 256 MB. It is tried until ByteDance lets it go, a day after it is made. One that can't be brought in by then, or is too large or no usable video, is reported as made and charged for, wherever the person is told. A job still not finished after seven days, when ByteDance no longer knows it, is reported as one that may have been charged for. Either can be asked for again, and is charged for again.
+
+`seedance.models` carries a note on a model ByteDance is retiring.
+
+Seedance uses the same kind of key as Seedream below. Activate each model in the console first; the 2.x models also need a balance or plan there. Working from an existing video, which Seedance only takes by public address, isn't offered.
 
 #### Seedream
 

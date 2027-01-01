@@ -2630,6 +2630,22 @@ impl AgentService {
             .await
     }
 
+    /// [`Self::begin_live_turn`] for a message a person sent as a chat, which
+    /// waits for a turn that is just ending to let the session go.
+    pub async fn begin_chat_turn(
+        &self,
+        session_id: &str,
+        self_serve: workforce_agent::tools::approval::SelfServe,
+        desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    ) -> Result<
+        (crate::hub_core::live_turns::LiveTurn, TurnInbox),
+        crate::hub_core::live_turns::TurnBusy,
+    > {
+        self.live_turns
+            .begin_next(session_id, self_serve, desk, self.nats())
+            .await
+    }
+
     /// [`Self::begin_live_turn`] on the message that has the id `opening`:
     /// one sent again under it while the turn runs is the message it is on.
     pub async fn begin_live_turn_on(
@@ -3381,6 +3397,9 @@ pub struct TurnInbox {
     /// `None` for an inbox fed some other way, whose turn saves what its run
     /// absorbed.
     pub heard: Option<crate::hub_core::live_turns::HeardLog>,
+    /// The id the turn's frames say its answer is kept under, for a live
+    /// turn shown on Desk.
+    pub reply_id: Option<String>,
 }
 
 /// Tool allowlist for [`crate::hub_core::jobs::AgentProfile::Worker`] — read-only

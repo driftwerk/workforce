@@ -326,10 +326,10 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
             },
         }
     }
-    let ptys = end_all(&state).await;
+    let ptys = end_all(&state, STARTS_WITHIN).await;
     tracing::info!(
         count = ptys.len(),
-        "PTY holder stopping; ended its terminals"
+        "PTY holder stopping; told its terminals to hang up"
     );
     // This process ends next, and what sees them out with it.
     let until = tokio::time::Instant::now() + crate::pty::ENDED_WITHIN;
@@ -347,11 +347,12 @@ pub async fn serve(socket: &Path, token: &str, cancel: CancellationToken) -> Res
 const STARTS_WITHIN: Duration = Duration::from_secs(1);
 
 /// Starts no more terminals and ends every one it has, each as soon as it is
-/// taken out. A start under way is waited for, up to [`STARTS_WITHIN`]: its
-/// terminal gets in after one look, and is taken out at the next.
-async fn end_all(state: &HolderState) -> Vec<Arc<Pty>> {
+/// taken out. A start under way is waited for, up to `within`: its terminal
+/// gets in after one look, and is taken out at the next. One that gets in
+/// later still is told to hang up as it does, unwaited for.
+async fn end_all(state: &HolderState, within: Duration) -> Vec<Arc<Pty>> {
     state.starting.lock().stopping = true;
-    let until = tokio::time::Instant::now() + STARTS_WITHIN;
+    let until = tokio::time::Instant::now() + within;
     let mut ended = Vec::new();
     loop {
         // Before the terminals are taken out, so a start seen done is in.
@@ -664,6 +665,10 @@ fn spawn(
         .ptys
         .lock()
         .insert(id, Entry::new(Arc::clone(&pty), meta, code_rx));
+    // In after a stopping holder gave up waiting for it.
+    if state.starting.lock().stopping {
+        pty.kill();
+    }
     tokio::spawn(on_end(Arc::clone(state), id, pty, exit, code_tx));
     tracing::info!(%id, ?pid, program = %spec.program.display(), "PTY holder started a terminal");
     if let Ok(files) = open_files::used() {
@@ -1196,7 +1201,7 @@ pub(crate) mod tests {
         let under_way = Starting::reserve(&state, id).unwrap();
         let stopping = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { end_all(&state).await }
+            async move { end_all(&state, STARTS_WITHIN).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!stopping.is_finished(), "it didn't wait for the start");
@@ -1238,26 +1243,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_stopping_holder_ends_what_it_has_and_waits_for_a_start_only_so_long() {
+    async fn a_stopping_holder_ends_what_it_has_while_it_waits_for_a_start() {
         let state = HolderState::new(TOKEN);
-        let _stuck = Starting::reserve(&state, Uuid::new_v4()).unwrap();
+        let stuck = Starting::reserve(&state, Uuid::new_v4()).unwrap();
         let (pty, exit) = put_running(&state, Uuid::new_v4());
-        let began = std::time::Instant::now();
         let stopping = tokio::spawn({
             let state = Arc::clone(&state);
-            async move { end_all(&state).await }
+            async move { end_all(&state, Duration::from_secs(60)).await }
         });
-        // Ended at its first look, the stuck start not waited for.
         assert!(
             tokio::time::timeout(WITHIN, exit).await.is_ok(),
             "it wasn't ended"
         );
-        assert!(began.elapsed() < STARTS_WITHIN);
-        let taken = tokio::time::timeout(2 * STARTS_WITHIN, stopping)
+        assert!(!stopping.is_finished(), "it didn't wait for the start");
+        drop(stuck);
+        let taken = tokio::time::timeout(WITHIN, stopping)
             .await
-            .expect("it gave up on the stuck start")
+            .unwrap()
             .unwrap();
-        assert!(began.elapsed() >= STARTS_WITHIN);
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0], &pty));
+    }
+
+    #[tokio::test]
+    async fn a_stopping_holder_waits_for_a_start_only_so_long() {
+        const LIMIT: Duration = Duration::from_millis(100);
+        let state = HolderState::new(TOKEN);
+        let _stuck = Starting::reserve(&state, Uuid::new_v4()).unwrap();
+        let (pty, _exit) = put_running(&state, Uuid::new_v4());
+        let began = Instant::now();
+        let taken = tokio::time::timeout(WITHIN, end_all(&state, LIMIT))
+            .await
+            .expect("it never gave up on the stuck start");
+        assert!(began.elapsed() >= LIMIT);
         assert_eq!(taken.len(), 1);
         assert!(Arc::ptr_eq(&taken[0], &pty));
     }

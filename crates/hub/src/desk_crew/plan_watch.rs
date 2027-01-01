@@ -588,6 +588,20 @@ impl CrewHub {
                 }
             }
         }
+        // What is stuck in a session the person muted is said once that is
+        // over, if it still is.
+        let muted: Vec<&str> = p
+            .tickets
+            .iter()
+            .filter(|t| self.about_muted(t.ticket.ticket.session()))
+            .filter_map(|t| t.ticket.key.as_deref())
+            .collect();
+        stuck.retain(|line| {
+            !muted.iter().any(|key| {
+                line.strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with([' ', '\'']))
+            })
+        });
         // An agreed goal's stall is its check's to say, to its boss alone.
         if p.summary.plan.agreed_at.is_none() {
             self.say_stall(boss, o, p, busy, &stuck, now).await;
@@ -2346,7 +2360,7 @@ impl CrewHub {
             stuck.join("; ")
         );
         tracing::info!(plan = %p.summary.plan.id, "a plan stalled: the person was told");
-        self.tell_dm(boss, &text, Saying::Report(EventKind::Problem))
+        self.tell_dm(boss, None, &text, Saying::Report(EventKind::Problem))
             .await;
     }
 }
