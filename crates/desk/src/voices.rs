@@ -704,7 +704,7 @@ async fn shown(State(s): S, headers: HeaderMap) -> Result<Json<Shown>, Refused> 
             .into_iter()
             .map(|(at, hearing)| Hears { at, hearing })
             .collect(),
-        hears: s.speech.has_key(hearing::HEARS),
+        hears: s.speech.hears(),
         custom: voices.custom,
         providers: CATALOGUE
             .iter()

@@ -2356,6 +2356,18 @@ async fn a_phone_is_told_when_voices_or_their_keys_change() {
             (status, &said["code"]),
             (StatusCode::CONFLICT, &json!("no_key"))
         );
+
+        let hears = async || {
+            let (_, shown) = ask(&app, "GET", "/api/desk/voices", Value::Null).await;
+            shown["hears"].clone()
+        };
+        let account = json!({ "provider": "openai", "api_key": "the-same" }).to_string();
+        vault.set("llm/accounts/openai", &account).unwrap();
+        told().await;
+        assert_eq!(hears().await, false, "agents think with it");
+        vault.set("speech/openai/api_key", "the-same").unwrap();
+        told().await;
+        assert_eq!(hears().await, true);
         stop.cancel();
         telling.await.unwrap();
     })
@@ -2374,6 +2386,13 @@ async fn a_phone_sends_a_minute_of_sound_to_be_heard_and_nothing_else_as_large()
         let kept = json!({ "more": true, "learning": "pt-BR" });
         let key = "voice.hearing.computer/scout";
         hub.phones.desk.put_state(key, kept).await.unwrap();
+
+        // Agents have an OpenAI key to think with, which hears nobody.
+        let account = json!({ "provider": "openai", "api_key": "thinks" }).to_string();
+        let vault = hub.phones.state.vault.clone().unwrap();
+        vault.set("llm/accounts/openai", &account).unwrap();
+        let (_, shown) = ask(&app, "GET", "/api/desk/voices", Value::Null).await;
+        assert_eq!(shown["hears"], false);
 
         let sends = async |path: &str, samples: usize| {
             let size = samples as u32 * 2;
@@ -2398,7 +2417,7 @@ async fn a_phone_sends_a_minute_of_sound_to_be_heard_and_nothing_else_as_large()
         let told = |status: u16, code: &str| (status, code.to_string());
         let minute = 60 * 16_000;
         let hear = "/api/desk/voices/hear?place=computer&agent=scout";
-        // The hub has no key, which is looked for once the sound is read.
+        // The key is looked for once the sound is read.
         assert_eq!(sends(hear, minute).await, told(409, "no_key"));
         assert_eq!(sends(hear, minute + 1).await, told(413, "too_long"));
         assert_eq!(sends(hear, minute * 2).await, told(413, ""));

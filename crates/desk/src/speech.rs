@@ -252,8 +252,15 @@ pub trait Speech: Send + Sync {
         Lookup::NoKey
     }
 
-    /// The words OpenAI hears in `sound`. An error never holds them, nor what
-    /// OpenAI says. How long to wait is the caller's to say.
+    /// Whether a learner can be heard: with the OpenAI key kept for voices
+    /// alone, as in Desk, never with one that only agents think with.
+    fn hears(&self) -> bool {
+        false
+    }
+
+    /// The words OpenAI hears in `sound`, asked with the key [`Self::hears`]
+    /// looks for. An error never holds them, nor what OpenAI says. How long to
+    /// wait is the caller's to say.
     async fn hear(&self, _sound: Hear) -> Result<String, SpeakError> {
         Err(SpeakError::NoKey(SpeechProvider::OpenAi))
     }

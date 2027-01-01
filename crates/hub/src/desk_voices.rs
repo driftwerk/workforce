@@ -239,15 +239,20 @@ fn judge(provider: SpeechProvider, status: u16, body: &str) -> Lookup {
     }
 }
 
-/// The keys there are now, told apart without holding them.
-fn keys_now(keys: &VaultKeys) -> [Option<u64>; SpeechProvider::ALL.len()] {
-    SpeechProvider::ALL.map(|provider| {
-        keys.speech_key(provider.name()).map(|key| {
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            hasher.finish()
-        })
-    })
+/// The keys there are now, to speak with and to hear a learner with, told
+/// apart without holding them.
+fn keys_now(keys: &VaultKeys) -> Vec<Option<u64>> {
+    let told_apart = |key: String| {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    };
+    SpeechProvider::ALL
+        .into_iter()
+        .map(|provider| keys.speech_key(provider.name()))
+        .chain([keys.hearing_key()])
+        .map(|key| key.map(told_apart))
+        .collect()
 }
 
 /// Tells the person's phones of each change to what is kept of their voices
@@ -267,9 +272,10 @@ pub(crate) async fn tell(
             () = cancel.cancelled() => return,
             _ = look.tick() => {
                 let now = keys_now(&keys);
-                if std::mem::replace(&mut known, now) == now {
+                if known == now {
                     continue;
                 }
+                known = now;
                 if let Some(push) = crate::session_push::installed() {
                     let changed = BroadcastMessage::desk_signal(DeskSignal::Voices, None);
                     let _ = push.broadcast().send(changed);

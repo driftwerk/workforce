@@ -246,7 +246,7 @@ these choices, and `voices_changed` tells it to read them again:
 | Field | Meaning |
 |-------|---------|
 | `hearing` | `place`, `agent`, `more` and `learning` of each agent with a choice kept; any other is heard in English. `learning` is `null` while `more` is false, and for a language the hub doesn't know |
-| `hears` | Whether the hub has an OpenAI key |
+| `hears` | Whether the hub has an OpenAI key for voices (`speech/openai/api_key`). One that only agents think with doesn't count |
 
 `POST /api/desk/voices/hear?place=…&agent=…` takes the sound as `audio/wav`:
 plain PCM of 16 kHz, one channel and 16 bits, 0.1 to 60 seconds of it. It
@@ -262,9 +262,9 @@ A refusal has the person's words in `error`, and one of these in `code`:
 |--------|--------|---------|
 | `400` | `invalid` | The query names no agent |
 | `400` | `bad_sound` | It isn't such a WAV, or is shorter than 0.1 seconds |
-| `413` | `too_long` | It is over a minute. A body over 2 MiB is refused with no code |
+| `413` | `too_long` | It is over a minute |
 | `409` | `not_learning` | No language is being learnt with the agent |
-| `409` | `no_key` | The hub has no OpenAI key |
+| `409` | `no_key` | The hub has no OpenAI key for voices |
 | `409` | `no_access` | OpenAI refuses the key, or the key may not use the model |
 | `409` | `no_credit` | The OpenAI account has no credit |
 | `429` | `daily_limit` | The phone was heard for its 2 hours today |
@@ -272,7 +272,9 @@ A refusal has the person's words in `error`, and one of these in `code`:
 | `502` | `unavailable` | OpenAI wasn't reached, took too long or answered something else, or the hub couldn't count it |
 | `403` | `phones_only` | Something other than a phone asked |
 
-The codes that begin with `phone_` are those of every route of a phone's.
+The codes that begin with `phone_` are those of every route of a phone's. Two
+refusals have no code: `413` for a body over 2 MiB, and `408` for one that
+hasn't all come in 30 seconds.
 Whatever the refusal, the phone hears the sound with its own model.
 
 ## REST Endpoints

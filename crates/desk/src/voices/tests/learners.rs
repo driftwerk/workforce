@@ -228,10 +228,16 @@ async fn a_phone_is_shown_what_each_agent_is_heard_in() {
         );
         assert_eq!(shown["agents"], json!([]));
 
-        let keyless = Arc::new(Provider::default());
-        let app = served(&home.desk, &home.phone, &keyless);
-        let (_, shown) = ask(&app, "GET", "/api/desk/voices", Value::Null).await;
-        assert_eq!(shown["hears"], false);
+        for thinks in [false, true] {
+            let keyless = Arc::new(Provider {
+                thinks,
+                ..Provider::default()
+            });
+            let app = served(&home.desk, &home.phone, &keyless);
+            let (_, shown) = ask(&app, "GET", "/api/desk/voices", Value::Null).await;
+            assert_eq!(shown["hears"], false, "a key to think with: {thinks}");
+            assert_eq!(shown["providers"][2]["hasKey"], thinks, "as it speaks");
+        }
     })
     .await;
 }
@@ -302,14 +308,19 @@ async fn what_may_not_be_heard_is_refused_before_it_is_sent_or_counted() {
             assert_eq!(code(&home.hears(wav).await), told);
         }
 
-        let keyless = Arc::new(Provider::default());
-        let app = served(&home.desk, &home.phone, &keyless);
-        let refused = hears(&app, HEAR, sound()).await;
-        assert_eq!(code(&refused), (409, "no_key"));
-        assert!(refused.1["error"].as_str().unwrap().contains("OpenAI"));
+        for thinks in [false, true] {
+            let keyless = Arc::new(Provider {
+                thinks,
+                ..Provider::default()
+            });
+            let app = served(&home.desk, &home.phone, &keyless);
+            let refused = hears(&app, HEAR, sound()).await;
+            assert_eq!(code(&refused), (409, "no_key"), "{thinks}");
+            assert!(refused.1["error"].as_str().unwrap().contains("OpenAI"));
+            assert!(keyless.listened.lock().is_empty());
+        }
 
         assert!(home.provider.listened.lock().is_empty());
-        assert!(keyless.listened.lock().is_empty());
         assert_eq!(home.heard_ms().await, 0);
 
         // The other routes take no more than they did.

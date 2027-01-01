@@ -28,8 +28,10 @@ struct Provider {
     heard: Mutex<Vec<Speak>>,
     looked: Mutex<Vec<String>>,
     listened: Mutex<Vec<Hear>>,
-    /// Whether there is an OpenAI key beside Fish Audio's.
+    /// Whether there is an OpenAI key for voices beside Fish Audio's, and
+    /// whether there is one agents think with.
     openai: bool,
+    thinks: bool,
     fails: Mutex<Option<SpeakError>>,
     holds: Option<Notify>,
     /// How many are being spoken or heard now.
@@ -70,7 +72,12 @@ impl Speech for Provider {
     }
 
     fn has_key(&self, provider: SpeechProvider) -> bool {
-        provider == SpeechProvider::FishAudio || (self.openai && provider == SpeechProvider::OpenAi)
+        provider == SpeechProvider::FishAudio
+            || ((self.openai || self.thinks) && provider == SpeechProvider::OpenAi)
+    }
+
+    fn hears(&self) -> bool {
+        self.openai
     }
 
     async fn hear(&self, sound: Hear) -> Result<String, SpeakError> {

@@ -19,11 +19,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{read, refusal, AgentAt, Daily, Refused, VoicesApi, S};
-use crate::speech::{Hear, Language, SpeechProvider, Unspoken};
+use crate::speech::{Hear, Language, Unspoken};
 use crate::store::DeskStore;
-
-/// Whose key a learner is heard with.
-pub(super) const HEARS: SpeechProvider = SpeechProvider::OpenAi;
 
 const RATE: u32 = 16_000;
 /// Of 16-bit samples of one channel.
@@ -221,7 +218,7 @@ async fn heard(
         _ => Refused::BadSound,
     })?;
     let sound = Sound::in_wav(&body)?;
-    if !s.speech.has_key(HEARS) {
+    if !s.speech.hears() {
         return Err(Refused::NoKey);
     }
     let wav = sound.wav();

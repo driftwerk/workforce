@@ -304,13 +304,22 @@ impl VaultKeys {
     /// The key for `provider`: Desk's voice key, else the provider's
     /// `llm/accounts/*` key (the Gemini key agents think with also talks).
     pub(crate) fn speech_key(&self, provider: &str) -> Option<String> {
+        self.voice_key(provider).or_else(|| {
+            Legacy::default()
+                .account(None, self.vault.clone(), provider)
+                .key()
+        })
+    }
+
+    /// Desk's voice key for `provider`, and no other.
+    fn voice_key(&self, provider: &str) -> Option<String> {
         Caller::new(None, None, self.vault.clone())
             .resolve(&speech_key_path(provider), CredScope::Either)
-            .or_else(|| {
-                Legacy::default()
-                    .account(None, self.vault.clone(), provider)
-                    .key()
-            })
+    }
+
+    /// The key a learner is heard with: the one the person gave for voices.
+    pub(crate) fn hearing_key(&self) -> Option<String> {
+        self.voice_key(SpeechProvider::OpenAi.name())
     }
 }
 
@@ -377,11 +386,14 @@ impl Speech for VaultKeys {
         }
     }
 
+    fn hears(&self) -> bool {
+        self.hearing_key().is_some()
+    }
+
     async fn hear(&self, sound: Hear) -> Result<String, SpeakError> {
-        let openai = SpeechProvider::OpenAi;
         let key = self
-            .speech_key(openai.name())
-            .ok_or(SpeakError::NoKey(openai))?;
+            .hearing_key()
+            .ok_or(SpeakError::NoKey(SpeechProvider::OpenAi))?;
         crate::desk_voices::hear(sound, &key).await
     }
 
@@ -2167,6 +2179,30 @@ mod tests {
     #[test]
     fn no_vault_means_no_voice_keys() {
         assert_eq!(VaultKeys::new(None).api_key(Provider::OpenAi), None);
+    }
+
+    #[tokio::test]
+    async fn a_learner_is_heard_with_the_key_for_voices_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = vault(dir.path());
+        let account = serde_json::json!({ "provider": "openai", "api_key": "oa-thinks" });
+        global
+            .set("llm/accounts/openai", &account.to_string())
+            .unwrap();
+        let keys = VaultKeys::new(Some(Arc::clone(&global)));
+        assert!(keys.has_key(SpeechProvider::OpenAi), "it speaks with it");
+        assert!(!keys.hears());
+        let sound = Hear {
+            wav: Vec::new(),
+            learning: workforce_desk::Language::Spanish,
+        };
+        assert_eq!(
+            keys.hear(sound).await,
+            Err(SpeakError::NoKey(SpeechProvider::OpenAi))
+        );
+        global.set("speech/openai/api_key", "oa-voices").unwrap();
+        assert!(keys.hears());
+        assert_eq!(keys.hearing_key().as_deref(), Some("oa-voices"));
     }
 
     fn speak(provider: SpeechProvider) -> Speak {
