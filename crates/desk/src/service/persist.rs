@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::end_asked::{self, EndAsked};
 use super::terminals::TerminalRecord;
 use super::{asks, lifecycle, Desk, DeskError, YOU};
 use crate::boss_notice::SessionChange;
@@ -67,6 +68,10 @@ pub(super) enum Persist {
     Heard(Uuid, Vec<u8>, DateTime<Utc>),
     /// What a session asks the person now (nothing: it asks nothing).
     Asks(Uuid, Vec<asks::KeptAsk>),
+    /// What was asked of a session's end ([`end_asked`]), or that nothing
+    /// is any more: that, only once the record saying so is written. `done`
+    /// hears once it is written, and is dropped when it is refused.
+    EndAsked(Uuid, Option<EndAsked>, Option<oneshot::Sender<()>>),
     /// Told once everything sent before it was tried: whether none of it is
     /// still to be written ([`Desk::flush`]).
     Flush(oneshot::Sender<bool>),
@@ -77,7 +82,10 @@ impl Persist {
     fn session(&self) -> Option<Uuid> {
         match self {
             Self::Put(r, _) | Self::Now(r, _) => Some(r.id),
-            Self::Closed(id, _) | Self::Attention(id, _) | Self::Asks(id, _) => Some(*id),
+            Self::Closed(id, _)
+            | Self::Attention(id, _)
+            | Self::Asks(id, _)
+            | Self::EndAsked(id, ..) => Some(*id),
             _ => None,
         }
     }
@@ -97,6 +105,9 @@ impl Persist {
             (Self::Closed(id, _), Self::Closed(o, _))
             | (Self::Attention(id, _), Self::Attention(o, _))
             | (Self::Asks(id, _), Self::Asks(o, _)) => id == o,
+            (Self::EndAsked(id, ..), Self::EndAsked(o, ..)) => id == o,
+            // Not part of the record: it stays to be written when that goes.
+            (_, Self::EndAsked(..)) => false,
             (Self::Unhide(engine, cli), Self::Unhide(e, c)) => engine == e && cli == c,
             (Self::Terminal(_) | Self::DeleteTerminal(_), _) => self.terminal() == old.terminal(),
             (Self::Delete(id, _), _) => old.session() == Some(*id),
@@ -110,6 +121,7 @@ impl Persist {
         match self {
             Self::Begins(_, done)
             | Self::Delete(_, Some(done))
+            | Self::EndAsked(.., Some(done))
             | Self::Forget {
                 done: Some(done), ..
             } => {
@@ -124,6 +136,7 @@ impl Persist {
     fn refused(self) -> Option<Self> {
         match self {
             Self::Delete(id, _) => Some(Self::Delete(id, None)),
+            Self::EndAsked(id, asked, _) => Some(Self::EndAsked(id, asked, None)),
             Self::Now(..)
             | Self::Begins(..)
             | Self::Event(_)
@@ -419,6 +432,12 @@ impl Writer {
 
     /// Keeps `op`, refused, in the place of what it replaces.
     fn keep(&mut self, op: Persist) {
+        // Last instead: it may wait for what was refused since.
+        if matches!(op, Persist::EndAsked(..)) {
+            self.refused.retain(|old| !op.replaces(old));
+            self.refused.push(op);
+            return;
+        }
         let at = self
             .refused
             .iter()
@@ -428,14 +447,24 @@ impl Writer {
         self.refused.insert(at, op);
     }
 
-    /// Whether `op` changes a record that was refused, so may not be there.
+    /// Whether `op` waits for a record that was refused: one it changes,
+    /// which may not be there, or the one that says the session ended, when
+    /// it lets go of what was asked of that end. Until then the registry
+    /// has the session running, and a hub that starts needs the request.
     fn waits_for_record(&self, op: &Persist) -> bool {
-        let Persist::Attention(id, _) = op else {
-            return false;
-        };
-        self.refused
-            .iter()
-            .any(|old| matches!(old, Persist::Put(r, _) if r.id == *id))
+        match op {
+            Persist::Attention(id, _) => self
+                .refused
+                .iter()
+                .any(|old| matches!(old, Persist::Put(r, _) if r.id == *id)),
+            Persist::EndAsked(id, None, _) => self.refused.iter().any(|old| match old {
+                // One that runs was started again: nothing is asked of it.
+                Persist::Put(r, _) => r.id == *id && !r.state.is_running(),
+                Persist::Forget { ids, .. } => ids.contains(id),
+                _ => false,
+            }),
+            _ => false,
+        }
     }
 
     /// Whether no delete of session `id` is left refused, one that was tried
@@ -555,6 +584,13 @@ impl Writer {
             Persist::Given(session, given) => store.put_given(*session, given).await,
             Persist::Heard(session, digest, at) => store.given_heard(*session, digest, *at).await,
             Persist::Asks(session, asks) => store.put_open_asks(*session, asks).await,
+            Persist::EndAsked(id, asked, _) => {
+                let key = end_asked::key(*id);
+                match asked {
+                    Some(a) => store.put_state(&key, &serde_json::json!(a)).await.map(drop),
+                    None => store.delete_state(&key).await.map(drop),
+                }
+            }
             Persist::Begins(..) | Persist::Flush(_) => Ok(()),
         }
     }

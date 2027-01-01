@@ -1123,7 +1123,11 @@ async fn clear(
 
 async fn stop(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     guarded!(s, h, q);
-    s.desk.stop(id, Some(By::you())).map(Json).into_response()
+    s.desk
+        .stop_saved(id, Some(By::you()))
+        .await
+        .map(Json)
+        .into_response()
 }
 
 async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
