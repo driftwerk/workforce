@@ -3774,11 +3774,15 @@ async fn run() -> Result<()> {
                 };
 
             if let Some(ref store) = memory_store {
-                tools.register(Arc::new(workforce_hub::memory_tool::MemoryTool::new(
+                let mut memory_tool = workforce_hub::memory_tool::MemoryTool::new(
                     Arc::clone(store),
                     agent_id,
                     workdir.clone(),
-                )));
+                );
+                if let Some(ref cfg) = wf_config {
+                    memory_tool = memory_tool.with_timezone(cfg.user_timezone());
+                }
+                tools.register(Arc::new(memory_tool));
             }
 
             // Set up policy engine

@@ -182,6 +182,9 @@ const UNRECORDED: &str = "Some other memories don't say which app or how their m
 /// Told whenever memories are recalled by app or mode, whatever there is.
 const NOT_SEARCHED: &str = "Notes in files and sealed memory don't say where anything was said, so a recall by app or mode never searches them.";
 
+/// Told whenever they are recalled by date alone.
+const NO_DATES: &str = "Notes in files aren't searched by date.";
+
 /// The most memories looked at for one whose origin nothing says: a store
 /// may leave out another person's only after its limit.
 const MOST_PROBED: usize = 50;
@@ -755,6 +758,8 @@ impl MemoryTool {
         }
         if !asked.origin.is_any() {
             output["not_searched"] = NOT_SEARCHED.into();
+        } else if !asked.is_any() {
+            output["not_searched"] = NO_DATES.into();
         }
         let sealed = match asked.origin.is_any() {
             true => self.recall_sealed(&query, &asked, input.max_results).await,
@@ -797,10 +802,14 @@ impl MemoryTool {
         none_kept
             .excluded_tags
             .extend(workforce_memory::origin::tags(every));
-        let partly = MemoryFilter {
+        // One with an origin asked for too is found, not left out.
+        let mut partly = MemoryFilter {
             origins: asked.may_be(),
             ..one
         };
+        partly
+            .excluded_tags
+            .extend(workforce_memory::origin::tags(asked.asked()));
         for filter in [none_kept, partly] {
             match self.store.list(filter).await {
                 Ok(found) if !found.is_empty() => return true,
@@ -2208,6 +2217,20 @@ mod tests {
         let aloud = origin::tag(MessageOrigin::new(App::Iphone, Mode::Voice));
         with_test_user(|| async {
             let me = crate::user_config::current_identity_id().unwrap();
+            // Typed in Slack too, where how isn't known: found by voice, so
+            // not among those left out.
+            let slack = origin::tag(MessageOrigin::new(App::Slack, Mode::Unknown));
+            let both = Memory::new("ferry said twice", MemoryLayer::Episodic, agent.clone())
+                .with_identity_id(me.clone())
+                .with_tags(vec![aloud.clone(), slack]);
+            let both = store.remember(both).await.unwrap();
+            let by_voice = serde_json::json!({
+                "action": "recall", "query": "ferry", "mode": "voice",
+            });
+            let found = tool.execute(by_voice).await.unwrap();
+            assert_eq!(found.output["count"], 1, "{}", found.output);
+            assert!(found.output["unrecorded"].is_null(), "{}", found.output);
+            store.forget(&both).await.unwrap();
             for (content, who, tags) in [
                 ("ferry said aloud", me.as_str(), vec![aloud.clone()]),
                 ("ferry of old", me.as_str(), Vec::new()),

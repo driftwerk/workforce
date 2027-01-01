@@ -105,7 +105,7 @@ const MOST_LOOKED_AT: usize = 200;
 const INCOMPLETE: &str = "There may be more: search again with words or fewer days.";
 
 /// Told beside what was found, when more might be.
-const UNRECORDED: &str = "Some other messages match but nothing records where they came from, so they are left out. Some may be the person's.";
+const UNRECORDED: &str = "Some other messages match but don't say which app they came from or how they were put in, so they are left out. Some may be the person's.";
 
 /// Whether the caller may read a session.
 enum Scope {
@@ -885,6 +885,7 @@ mod tests {
     #[tokio::test]
     async fn a_search_by_mode_finds_all_the_caller_may_read_and_says_what_it_leaves_out() {
         use workforce_core::origin::{App, MessageOrigin, Mode};
+        let today = chrono::Utc::now().date_naive().to_string();
         let store = Arc::new(InMemorySessionStore::new());
         let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
         let keep = |channel: &str, owner: &str, text: &str, origin| {
@@ -926,7 +927,6 @@ mod tests {
         assert_eq!(found.output["unrecorded"], UNRECORDED);
 
         // By date alone, one that may be theirs isn't left out unsaid.
-        let today = chrono::Utc::now().date_naive().to_string();
         let by_date = serde_json::json!({ "action": "search", "from": today });
         let found = search(by_date.clone()).await;
         assert!(found.output["unrecorded"].is_null(), "{}", found.output);
