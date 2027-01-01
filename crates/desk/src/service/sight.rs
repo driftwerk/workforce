@@ -633,6 +633,7 @@ fn read_files(
     shells: &[String],
     prev: Option<&Sample>,
     redactor: Option<&dyn Redactor>,
+    began: Option<DateTime<Utc>>,
 ) -> Files {
     let Looked {
         records: seen,
@@ -646,6 +647,7 @@ fn read_files(
         SHELL_TOOL,
         prev.map_or(&[][..], |p| &p.followed[..]),
         redactor,
+        began,
     );
     let Some(folder) = tasks.and_then(|t| listed(&t, prev.and_then(|p| p.folder.as_ref()))) else {
         return Files {
@@ -962,6 +964,11 @@ impl Desk {
                     .collect()
             })
             .unwrap_or_default();
+        // When its own process, first in its tree, started.
+        let began = table.zip(tree.first()).and_then(|((_, listed), root)| {
+            let ran = i64::try_from(root.elapsed_secs).ok()?;
+            listed.checked_sub_signed(chrono::Duration::try_seconds(ran)?)
+        });
         let mut files = {
             let desk = self.clone();
             let record = d.record.clone();
@@ -982,6 +989,7 @@ impl Desk {
                     &shells,
                     before.as_ref(),
                     redactor.as_deref(),
+                    began,
                 )
             })
             .await
@@ -1978,7 +1986,7 @@ mod tests {
             names: HashSet::new(),
             born: vec![(main.clone(), at(1001)), (sub.clone(), at(1011))],
         };
-        let looked = open_calls::look(&records, Engine::Claude, SHELL_TOOL, &[], None);
+        let looked = open_calls::look(&records, Engine::Claude, SHELL_TOOL, &[], None, None);
         let file_of = |id: &str| {
             let (id, since) = looked.claims.iter().find(|(held, _)| held == id)?;
             let call = OpenCall {

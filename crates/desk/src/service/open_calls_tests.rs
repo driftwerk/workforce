@@ -77,6 +77,7 @@ fn seen(records: &[&Path], prev: Option<&Looked>) -> Looked {
         "Bash",
         kept,
         Some(redactor.as_ref()),
+        None,
     )
 }
 
@@ -252,6 +253,22 @@ fn a_sub_agents_call_is_the_open_one_until_its_result_is_written() {
 }
 
 #[test]
+fn a_sub_agents_call_from_before_the_sessions_process_began_is_over() {
+    let (dir, main) = record(&call(1, "main"));
+    let sub = sub_record(dir.path(), &call(2, "s"));
+    let records = [main, sub];
+    let began = |n: u32| {
+        let at: DateTime<Utc> = stamp(n).parse().unwrap();
+        look(&records, Engine::Claude, "Bash", &[], None, Some(at))
+    };
+    let running = began(0);
+    assert_eq!((open_id(&running), running.claims.len()), (Some("s"), 2));
+    // Resumed since: only the main record's own call is left to its rules.
+    let resumed = began(60);
+    assert_eq!((open_id(&resumed), resumed.claims.len()), (Some("main"), 1));
+}
+
+#[test]
 fn a_side_line_in_the_main_record_neither_opens_nor_closes_its_calls() {
     let prompt = line(json!({"type": "user", "timestamp": stamp(2),
         "message": {"content": "look into it"}}));
@@ -286,7 +303,7 @@ fn an_input_is_kept_only_redacted() {
     let first = seen(&[&path], None);
     assert_eq!(first.open_call.as_ref().unwrap().input, "echo [secret]");
     assert!(!format!("{:?}", first.followed).contains("SECRET"));
-    let bare = look(&[path], Engine::Claude, "Bash", &[], None);
+    let bare = look(&[path], Engine::Claude, "Bash", &[], None, None);
     assert_eq!(bare.open_call.unwrap().input, "");
 }
 
@@ -309,7 +326,8 @@ fn only_a_call_left_open_is_redacted_and_only_once() {
     let (_dir, path) = record(&[call(1, "a"), result(2, "a")].concat());
     let records = [path.clone()];
     let counts = Counts::default();
-    let after = |kept: &[Followed]| look(&records, Engine::Claude, "Bash", kept, Some(&counts));
+    let after =
+        |kept: &[Followed]| look(&records, Engine::Claude, "Bash", kept, Some(&counts), None);
     let redacted = || counts.0.load(Ordering::Relaxed);
     let closed = after(&[]);
     assert_eq!((open_id(&closed), redacted()), (None, 0));
@@ -332,7 +350,7 @@ fn a_codex_rollout_is_read_on_too() {
             "arguments": "{\"command\":[\"ls\"]}"}),
     ));
     let records = [path.clone()];
-    let first = look(&records, Engine::Codex, "Bash", &[], None);
+    let first = look(&records, Engine::Codex, "Bash", &[], None, None);
     assert_eq!(open_id(&first), Some("c1"));
     append(
         &path,
@@ -341,7 +359,7 @@ fn a_codex_rollout_is_read_on_too() {
             json!({"type": "function_call_output", "call_id": "c1", "output": "ok"}),
         ),
     );
-    let next = look(&records, Engine::Codex, "Bash", &first.followed, None);
+    let next = look(&records, Engine::Codex, "Bash", &first.followed, None, None);
     assert_eq!((next.parsed, open_id(&next)), (1, None));
 }
 
@@ -354,13 +372,13 @@ fn a_codex_web_search_which_gets_no_result_is_over_once_more_comes() {
         "action": {"type": "search", "query": "atlas"}});
     let (_dir, path) = record(&item(1, search));
     let records = [path.clone()];
-    let first = look(&records, Engine::Codex, "Bash", &[], None);
+    let first = look(&records, Engine::Codex, "Bash", &[], None, None);
     assert_eq!(open_id(&first), Some("ws_1"));
     let ran = json!({"type": "function_call", "name": "shell", "call_id": "c1",
         "arguments": "{}"});
     let done = json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
     append(&path, &[item(2, ran), item(3, done)].concat());
-    let next = look(&records, Engine::Codex, "Bash", &first.followed, None);
+    let next = look(&records, Engine::Codex, "Bash", &first.followed, None, None);
     assert_eq!(open_id(&next), None);
 }
 

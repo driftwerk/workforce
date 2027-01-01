@@ -101,13 +101,16 @@ pub(super) struct Looked {
     pub parsed: usize,
 }
 
-/// Reads `records`, an `engine` session's, on from `prev`.
+/// Reads `records`, an `engine` session's, on from `prev`. A sub-agent runs
+/// in the session's process, so a call in its record from before that process
+/// `began` is over, though nothing ever writes it so.
 pub(super) fn look(
     records: &[PathBuf],
     engine: Engine,
     shell: &str,
     prev: &[Followed],
     redactor: Option<&dyn Redactor>,
+    began: Option<DateTime<Utc>>,
 ) -> Looked {
     let mut seen = Vec::new();
     let mut followed = Vec::new();
@@ -133,7 +136,14 @@ pub(super) fn look(
             }
         }
     }
-    let newest: Vec<&OpenCall> = followed.iter().filter_map(|f| f.open.last()).collect();
+    let from = began.and_then(|b| b.checked_sub_signed(sight::procs::SKEW));
+    let newest: Vec<&OpenCall> = followed
+        .iter()
+        .filter_map(|f| {
+            let over = |c: &OpenCall| is_sub_agents(&f.path) && from.is_some_and(|t| c.since < t);
+            f.open.last().filter(|c| !over(c))
+        })
+        .collect();
     let claims = newest
         .iter()
         .filter(|c| c.tool == shell)
