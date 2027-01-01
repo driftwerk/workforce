@@ -2051,6 +2051,11 @@ async fn a_phones_hub_link_is_served_in_memory_says_what_changed_and_ends_with_i
         );
         assert_eq!(
             said().await,
+            Some(json!({ "type": "threads_changed", "agent_id": "scout", "channel": "desk" })),
+            "and with its DM read, the answers its threads count"
+        );
+        assert_eq!(
+            said().await,
             Some(json!({ "type": "notices_changed" })),
             "its person's Needs you may have moved"
         );
