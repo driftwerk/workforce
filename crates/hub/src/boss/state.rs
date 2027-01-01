@@ -44,7 +44,7 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use workforce_common::oversight::{Cadence, Oversight, Runtime};
+use workforce_common::oversight::{Oversight, Runtime};
 
 use super::hands::HubHands;
 use super::remote::hands::RemoteHands;
@@ -247,7 +247,7 @@ pub struct OnTheFloor {
 
 /// The person's main conversations with the boss `agent` its banner reads,
 /// of `scope` alone when it names one: none set aside.
-async fn theirs(
+pub(crate) async fn theirs(
     bosses: &Bosses,
     person: &str,
     agent: &str,
@@ -304,11 +304,11 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/move",
-            post(channels::moved),
+            post(channels::changed),
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/state",
-            post(channels::stated),
+            post(channels::changed),
         )
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/stop",
@@ -317,6 +317,14 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/resume",
             post(channels::resume),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/helpers/{conversation}/stop",
+            post(channels::stop_helper),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/helpers/{conversation}/resume",
+            post(channels::resume_helper),
         );
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),
@@ -393,14 +401,6 @@ impl Boss {
     fn service(&self) -> &Arc<AgentService> {
         match self {
             Self::Desks(service, _) | Self::Groups(service) => service,
-        }
-    }
-
-    /// Its update settings, before any of the person's own.
-    fn cadence(&self, state: &GatewayState) -> Cadence {
-        match self {
-            Self::Desks(_, o) => o.updates.cadence,
-            Self::Groups(service) => state.uplinks.oversight.of(service).updates.cadence,
         }
     }
 

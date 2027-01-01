@@ -481,6 +481,84 @@ Per-user keys: each user saves their own key (and optionally their own From) fro
 
 See [`crates/skills/src/adapters/sendgrid/SKILL.md`](../crates/skills/src/adapters/sendgrid/SKILL.md) for the full tool catalogue and gotchas.
 
+#### ElevenLabs and Fish Audio
+
+Make audio on your own accounts. The finished file is saved as an artifact and posted to the chat, and `compose_video` can use it.
+
+| | ElevenLabs | Fish Audio |
+|---|---|---|
+| Skill name | `elevenlabs` | `fish_audio` |
+| Makes | `elevenlabs.speech`, `elevenlabs.sound_effect`, `elevenlabs.music` | `fish_audio.speech` |
+| Reads | `elevenlabs.workspaces`, `elevenlabs.models`, `elevenlabs.voices` | `fish_audio.workspaces`, `fish_audio.models`, `fish_audio.voices` |
+| Required credential | `skills/elevenlabs/workspaces/<name>/api_key` | `skills/fish_audio/workspaces/<name>/api_key` |
+| Default models | `speech_model`, `sound_effects_model`, `music_model` beside the key | `speech_model` beside the key |
+| Optional | `region`: `us`, `eu`, `in` or `sg`, for a data-residency account | |
+| Default policy | `allow` | `allow` |
+
+**Accounts.** Each has a name, and a call picks one with `workspace`. Add them in **My Settings**, or on Desk in **Settings > Connections**; the key is checked with a call that costs nothing before it is kept. With several, `skills/<skill>/default_workspace` (shared tiers only) names the one a call that doesn't say uses.
+
+**Models.** The lists are read live and kept for an hour; `refresh` reads them again. Choose a default for each account in the same settings, or pass `model` on one call. With neither, nothing is made and the call answers with the models there are. ElevenLabs offers no list of its sound-effect and music models, so those are read from its published API description. Fish Audio bills a model id it doesn't know as another model, so only ids on its list are sent, and the list is read again before each request. An agent is given the ids and what each makes, without the provider's names and descriptions. ElevenLabs' sound-effect and music models and Fish Audio's models also carry a note when the provider marks them deprecated; ElevenLabs' speech models carry none.
+
+**Approval.** After an agent lists voices, a paid call in the same turn needs the person's yes, and is refused where nobody can be asked: other people named those voices, so the list counts as outside content. The same goes for anything else that quotes the provider, such as its reason for refusing a request. Listing models does this only when a model's id is over 100 characters or has any other than letters, digits, `-`, `_` and `.`, and when a refresh fails and the earlier list is given with the reason. A turn whose operator named the tool isn't held.
+
+A key kept under no name (`skills/<skill>/api_key`) is used only when there are no named accounts, as an account called `default`. Unlike other connectors, a person's own unnamed key never stands in for a shared named account, so the account a result names is the one charged.
+
+**Charges.** Everything these make is charged to the account. A request is written down before it is sent, in Postgres or, without it, in `media/paid-requests` under the hub's data folder, and is sent once. If how it ended isn't known (a timeout, a server error, a restart), the tool says so and refuses the same request for a day, saying when it was sent, when it can be asked for again, and to look at the account's usage page first. One that ended, with a file or a refusal, can be made again, and is charged for again.
+
+The same request is one that sends the same: the same account, region, address, model and body, for the same person through the same agent, however it was asked for. A value the provider publishes as its default is the same as leaving it out, and extra spaces or tabs, beside a line break too, make no difference. An account is told by its name and region, so a new key under the same name is the same account. Anything sent otherwise is a new request and is charged for again: other words or line breaks, another setting or model, a voice's settings on ElevenLabs (left out, they are the ones stored with the voice), or the usual format of a music model whose format ElevenLabs doesn't publish. So is the same thing asked for by another person, through another agent, or on another account name with the same key. An argument of the wrong type is refused, whatever `[tools.validation]` says.
+
+With Postgres the record covers every hub instance; in files, the hubs that share the data folder.
+
+Nothing is sent when it couldn't be finished for the caller: speech too long for the format's file, or music, or a set of Seedream images, asked for where the caller gives up in under 15 minutes, such as a Codex coding round. One Seedream image needs 5. The limit of the job around the call counts too: a sub-agent's (10 minutes unless set) and a scheduled run's. A coding round's own limit isn't known to that check, so what is asked for late in one can be sent, cut off and still charged for; the same request is then refused for the day.
+
+The voice-clip keys at `speech/elevenlabs/` and `speech/fish_audio/` are separate and unchanged.
+
+#### Seedance
+
+Make video with ByteDance's Seedance, on your own accounts: from words, from the image it opens (and ends) on, or with images of what to show in it. Accounts, live model lists and defaults work as for ElevenLabs and Fish Audio above.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `seedance` |
+| Makes | `seedance.video`: starts a video and answers with its job |
+| Reads | `seedance.workspaces`, `seedance.models`, `seedance.status` |
+| Required credential | `skills/seedance/workspaces/<name>/api_key` |
+| Default model | `video_model` beside the key |
+| Optional | `region`: where the key was made, `asia` (the usual), `eu` or `china` |
+| Default policy | `allow` |
+
+A video takes minutes, so it is a job. It arrives in the conversation by itself, and goes on when the turn is stopped or the hub restarts. Jobs are kept in Postgres; a hub without it starts none. One made with `deliver: false` isn't shown: `seedance.status` gives its artifact id, for `compose_video` and the other video tools. If it fails, or nobody can say what became of it, the person is still told: where they asked, or in their own Slack or Desk DM when nobody reads there, as with a scheduled run.
+
+When a job failed or can't be checked, `seedance.status` quotes the provider's reason, marked as outside text. A paid call later in that turn then needs the person's yes.
+
+A job is sent once. If the answer doesn't say whether it started, the person is told that it may have been charged for, and the same request is refused for a day, naming the job, when it can be asked for again, and to look at the account's usage page first. What counts as the same is as for ElevenLabs above, images by what they are. Naming a default ByteDance publishes (`720p`, sound on, a seed of -1) is the same as leaving it out, for the ids it publishes for Seedance 2.6, 2.5 and 2.0; for its 1.0 ids only the seed is. For any other id, naming one makes a new request. When two people are merged into one, a request the one merged away had sent isn't refused if it is asked for again. A finished video is brought in at up to 256 MB. It is tried until ByteDance lets it go, a day after it is made. One that can't be brought in by then, or is too large or no usable video, is reported as made and charged for, wherever the person is told. A job still not finished after seven days, when ByteDance no longer knows it, is reported as one that may have been charged for. Either can be asked for again, and is charged for again.
+
+`seedance.models` carries a note on a model ByteDance is retiring.
+
+Seedance uses the same kind of key as Seedream below. Activate each model in the console first; the 2.x models also need a balance or plan there. Working from an existing video, which Seedance only takes by public address, isn't offered.
+
+#### Seedream
+
+Make and edit images with ByteDance's Seedream, on your own accounts. Accounts, live model lists, defaults and charges work as for ElevenLabs and Fish Audio above.
+
+| Field | Value |
+|-------|-------|
+| Skill name | `seedream` |
+| Makes | `seedream.image`: an image from words, or an edit of the images in `images` (artifact ids) |
+| Reads | `seedream.workspaces`, `seedream.models` |
+| Required credential | `skills/seedream/workspaces/<name>/api_key` |
+| Default model | `image_model` beside the key |
+| Optional | `region`: where the key was made, `asia` (the usual), `eu` or `china` |
+| Default policy | `allow` |
+
+Seedream is served by ByteDance's ModelArk. Make a key in the [BytePlus console](https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey), and activate each model there before using it: a listed model that isn't activated is refused, at no charge. A key works in the region it was made in. ModelArk marks images as AI-generated by default. This connector asks it not to, so images carry no mark unless `watermark` is true.
+
+Each image of a set is kept as it arrives, and is named by its place in the set. The answer lists the others by their place too: under `refused`, those ByteDance wouldn't make, which aren't charged for; and under `lost`, those it made and charged for that couldn't be brought in or kept. Asking again makes and charges for the whole set again, so when one is lost the same request is refused for a day. Bringing a set in may take 5 minutes in all, and what isn't here by then counts as lost.
+
+`seedream.models` carries a note on a model ByteDance is retiring.
+
+Naming a default ByteDance publishes for a model is the same request as leaving it out. These are known for the ids it publishes for Seedream 5.5, 5.0-pro, 5.0-flash, 5.0-lite, 4.5 and 4.0; for any other id, such as China's `doubao-` ones, naming one makes a new request.
+
 ## External Skills
 
 External skills are directory-based packages containing a `SKILL.md` file. They can be installed from git repositories or local paths, and provide agent instructions and tool declarations.

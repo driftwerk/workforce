@@ -37,6 +37,8 @@ pub(crate) mod quick;
 #[cfg(feature = "postgres")]
 pub mod remote;
 #[cfg(feature = "postgres")]
+pub(crate) mod reply;
+#[cfg(feature = "postgres")]
 pub(crate) mod resume;
 #[cfg(feature = "postgres")]
 pub(crate) mod roundup;
@@ -157,6 +159,15 @@ impl BossKey {
             scope: format!("{}{}{ask}", self.scope, Self::HELPER),
             ..self.clone()
         }
+    }
+
+    /// The key of the helper for the ask `ask` in this conversation's family.
+    pub fn helper_for(&self, ask: Uuid) -> Self {
+        Self {
+            scope: self.family().to_string(),
+            ..self.clone()
+        }
+        .helper(ask)
     }
 
     /// The scope of its family's main conversation: its own, for a main one.

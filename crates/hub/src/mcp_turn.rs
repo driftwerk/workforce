@@ -170,6 +170,8 @@ impl RoundTools {
             progress: current_progress_tx(),
             approvals: current_turn_approvals(),
             patience: timeout.patience(),
+            client: timeout.client,
+            ends_at: workforce_agent::turn_journal::ends_at(),
             writer: service.permission_writer.read().clone(),
             routed: service
                 .agent_registry
@@ -540,6 +542,9 @@ pub(crate) mod testing {
                 "call": workforce_agent::turn_journal::ToolCall::current()
                     .map(|call| call.id().to_string()),
                 "ledger": current_turn_approvals().is_some(),
+                "waited_for": workforce_agent::turn_journal::ToolCall::current()
+                    .and_then(|call| call.time_left())
+                    .map(|left| left.as_secs()),
             });
             if let (Some(out), Some(extra)) = (output.as_object_mut(), self.output.as_object()) {
                 out.extend(extra.clone());
@@ -1177,6 +1182,22 @@ mod tests {
             ["old_probe", "tool_call"],
             "a round keeps the service it was bound to"
         );
+    }
+
+    /// A paid tool sends nothing its caller won't wait for, so it has to be
+    /// told how long that is.
+    #[tokio::test]
+    async fn a_call_knows_how_long_the_rounds_client_waits_for_it() {
+        let codex = ClientTimeout::for_tool(Duration::from_secs(300));
+        for (timeout, waits) in [(codex, Some(600)), (ClientTimeout::IN_PROCESS, None)] {
+            let (_service, tools) = testing::round_tools(&["probe.*"], timeout).await;
+            let said = testing::call(tools.endpoint(), "probe_probe", serde_json::json!({})).await;
+            let left = output_of(&said)["waited_for"].as_u64();
+            match waits {
+                Some(secs) => assert!((secs - 30..=secs).contains(&left.unwrap()), "{left:?}"),
+                None => assert_eq!(left, None),
+            }
+        }
     }
 
     #[tokio::test]

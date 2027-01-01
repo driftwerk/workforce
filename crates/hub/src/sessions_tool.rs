@@ -334,6 +334,7 @@ fn read_result(entry: &TranscriptEntry, scopes: &Scopes) -> serde_json::Value {
         "role": entry.role,
         "content": entry.content,
         "timestamp": entry.timestamp.to_rfc3339(),
+        "origin": entry.origin,
         PERSONAL_READ_KEY: !scopes.is_empty(),
         SEALED_SCOPES_KEY: scopes,
     })
@@ -359,6 +360,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         s.messages.push(msg);
         let id = s.id.clone();

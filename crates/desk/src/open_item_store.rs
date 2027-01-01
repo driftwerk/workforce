@@ -21,7 +21,7 @@ pub(crate) const COLUMNS: &str = "id, boss, owner, kind, session, line_message, 
      recommendation, options, generalizes, done_when, dedupe_key, opened_at, last_said_at, \
      said_count, changed_at, state, closed_at, closed_by, closed_why, raised_at, sessions, \
      prefer_scope, question, points, recommended, not_blocking, cant_decide, due_at, chased_at, \
-     delivered_at, needs, source, option_notes, snoozed_until, anchor, nudges, next_nudge_at";
+     delivered_at, needs, source, option_notes, snoozed_until, anchor, nudges, next_nudge_at, questions";
 
 /// Opens closed items again, where it is said which. Which phone they were
 /// closed from stays until they are closed anew
@@ -84,6 +84,7 @@ pub(crate) fn item(r: &Row) -> Result<OpenItem> {
             points: serde_json::from_value(r.try_get(25)?).unwrap_or_default(),
             recommended: r.try_get(26)?,
             not_blocking: r.try_get(27)?,
+            questions: serde_json::from_value(r.try_get(39)?).unwrap_or_default(),
         },
         cant_decide: r.try_get(28)?,
         due_at: r.try_get(29)?,
@@ -273,6 +274,7 @@ impl DeskStore {
             None => None,
         };
         let notes = serde_json::to_value(&new.option_notes)?;
+        let questions = serde_json::to_value(&new.layout.questions)?;
         let select = format!(
             "SELECT {COLUMNS} FROM boss_open_items \
              WHERE boss = $1 AND dedupe_key = $2 AND state <> 'closed' FOR UPDATE"
@@ -293,9 +295,9 @@ impl DeskStore {
                          text, holding_up, recommendation, options, generalizes, done_when, \
                          dedupe_key, opened_at, last_said_at, said_count, changed_at, state, \
                          sessions, question, points, recommended, not_blocking, cant_decide, \
-                         due_at, needs, source, option_notes) \
+                         due_at, needs, source, option_notes, questions) \
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                         $16, $14, 'open', $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) \
+                         $16, $14, 'open', $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) \
                          ON CONFLICT (boss, dedupe_key) WHERE state <> 'closed' DO NOTHING \
                          RETURNING {COLUMNS}"
                     ),
@@ -326,6 +328,7 @@ impl DeskStore {
                         &needs,
                         &new.source,
                         &notes,
+                        &questions,
                     ],
                 )
                 .await?;
@@ -362,11 +365,13 @@ impl DeskStore {
             false => was.text.clone(),
         };
         // The answer recommended: the one given, else the one kept while it
-        // is still among the options (new options can drop it).
+        // is still among the options (new options can drop it, and a form
+        // has none).
         let recommended = new.layout.recommended.clone().or_else(|| {
             was.layout.recommended.clone().filter(|r| {
-                new.options.is_empty()
-                    || crate::open_item::matching_option(&new.options, r).is_some()
+                new.layout.questions.is_empty()
+                    && (new.options.is_empty()
+                        || crate::open_item::matching_option(&new.options, r).is_some())
             })
         });
         let changed = text != was.text
@@ -385,7 +390,8 @@ impl DeskStore {
             || (new.due_at.is_some() && new.due_at != was.due_at)
             || (needs.is_some() && needs != was.needs.map(NeedsKind::as_str))
             || (new.source.is_some() && new.source != was.source)
-            || (!new.option_notes.is_empty() && new.option_notes != was.option_notes);
+            || (!new.option_notes.is_empty() && new.option_notes != was.option_notes)
+            || (!new.layout.questions.is_empty() && new.layout.questions != was.layout.questions);
         let first_said = new.said && !was.said();
         let r = tx
             .query_one(
@@ -393,7 +399,8 @@ impl DeskStore {
                     "UPDATE boss_open_items SET text = $2, \
                      holding_up = COALESCE($3, holding_up), \
                      recommendation = COALESCE($4, recommendation), \
-                     options = CASE WHEN $5 = '[]'::jsonb THEN options ELSE $5 END, \
+                     options = CASE WHEN $5 = '[]'::jsonb AND $24 = '[]'::jsonb THEN options \
+                     ELSE $5 END, \
                      line_message = CASE WHEN $9 = 'promise' THEN COALESCE($6, line_message) \
                      ELSE COALESCE(line_message, $6) END, \
                      generalizes = COALESCE(generalizes, $7), \
@@ -413,7 +420,8 @@ impl DeskStore {
                      chased_at = CASE WHEN $20::timestamptz IS NULL THEN chased_at END, \
                      needs = COALESCE($21, needs), \
                      source = COALESCE($22, source), \
-                     option_notes = CASE WHEN $23 = '{{}}'::jsonb THEN option_notes ELSE $23 END \
+                     option_notes = CASE WHEN $23 = '{{}}'::jsonb THEN option_notes ELSE $23 END, \
+                     questions = CASE WHEN $24 = '[]'::jsonb THEN questions ELSE $24 END \
                      WHERE id = $1 RETURNING {COLUMNS}"
                 ),
                 &[
@@ -440,6 +448,7 @@ impl DeskStore {
                     &needs,
                     &new.source,
                     &notes,
+                    &questions,
                 ],
             )
             .await?;
@@ -656,6 +665,26 @@ impl DeskStore {
             )
             .await?
             .is_some())
+    }
+
+    /// The newest item keyed `key`, whichever boss's, that the person was
+    /// ever told of, closed or not: never the watcher's mark of what it told
+    /// a boss.
+    pub async fn item_newest_said(&self, key: &str) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items \
+                     WHERE dedupe_key = $1 AND said_count > 0 \
+                     ORDER BY opened_at DESC, id LIMIT 1"
+                ),
+                &[&key],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
     }
 
     /// When the person last closed `boss`'s item keyed `key`, and why
@@ -985,6 +1014,21 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Item `id`'s first card, held since it opened, was put to the person
+    /// at `at`: it is said again only once as long after that as after any
+    /// card, and this is no saying again.
+    pub async fn item_shown(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET last_said_at = $2 \
+                 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The watcher put `key` to `boss` at `at`: kept on the item of that
     /// key, opened as the watcher's mark (never said to the person) when
     /// there is none.
@@ -1071,6 +1115,76 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(mark.item().needs, None, "the watcher's mark isn't listed");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_forms_questions_are_kept_and_asked_again_they_change_only_when_given() {
+        with_test_pool(build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let form = |questions: serde_json::Value| {
+                let mut new = asked("ask:form");
+                new.layout.questions = crate::questions::parsed(&questions).unwrap();
+                new
+            };
+            let two = form(serde_json::json!([
+                { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                { "key": "name", "question": "What is it called?" },
+            ]));
+            let Opened::New(i) = store.item_open(&two).await.unwrap() else {
+                panic!("a new item");
+            };
+            assert_eq!(i.layout.questions, two.layout.questions);
+            assert_eq!(
+                store.open_item(i.id).await.unwrap().unwrap().layout.questions,
+                two.layout.questions
+            );
+            let plain = store.item_open(&asked("ask:form")).await.unwrap();
+            assert_eq!(
+                plain.item().layout.questions,
+                two.layout.questions,
+                "asked again without them, they stay"
+            );
+            let three = form(serde_json::json!([
+                { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                { "key": "name", "question": "What is it called?" },
+                { "key": "extras", "question": "Which extras?", "options": ["Backups", "Alerts"], "multi": true },
+            ]));
+            let Opened::Again(again) = store.item_open(&three).await.unwrap() else {
+                panic!("the same item");
+            };
+            assert_eq!((again.id, again.layout.questions), (i.id, three.layout.questions.clone()));
+            assert!(
+                again.changed_at > i.changed_at,
+                "new questions are a change"
+            );
+            let mut buttons = asked("ask:buttons");
+            buttons.options = vec!["Warm runner".into(), "Cold runner".into()];
+            buttons.layout.recommended = Some("Warm runner".into());
+            store.item_open(&buttons).await.unwrap();
+            let as_form = NewItem {
+                dedupe_key: "ask:buttons".into(),
+                ..three.clone()
+            };
+            let formed = store.item_open(&as_form).await.unwrap();
+            assert_eq!(
+                (
+                    formed.item().options.clone(),
+                    formed.item().layout.recommended.clone(),
+                    formed.item().layout.questions.len()
+                ),
+                (vec![], None, 3),
+                "asked again as a form, its buttons give way to the form"
+            );
+            assert!(store
+                .item_open(&asked("ask:plain"))
+                .await
+                .unwrap()
+                .item()
+                .layout
+                .questions
+                .is_empty());
         })
         .await;
     }

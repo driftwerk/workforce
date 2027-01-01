@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::oversight::Cadence;
 use workforce_desk::Desk;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::{PostgresConfig, PostgresPool};
@@ -47,6 +48,37 @@ fn conversing(scope: &str) -> String {
     format!(
         "[oversight]\nenabled = true\nlevel = \"act\"\nruntime = \"conversation\"\nwake = {{ settle_seconds = 0 }}\n{scope}"
     )
+}
+
+/// `c`'s cadence keys as `[oversight.updates]` says them.
+fn written(c: &Cadence) -> String {
+    let quiet = c.quiet_hours.map_or(String::new(), |((fh, fm), (uh, um))| {
+        format!("{fh:02}:{fm:02}-{uh:02}:{um:02}")
+    });
+    let roundup = c
+        .needs_you_roundup
+        .map_or(String::new(), workforce_common::oversight::clock_text);
+    let keys = c
+        .preset_keys()
+        .map(|(k, v)| format!("{k} = \"{v}\""))
+        .chain([
+            format!("quiet_hours = \"{quiet}\""),
+            format!("needs_you_roundup = \"{roundup}\""),
+        ])
+        .collect::<Vec<_>>()
+        .join(", ");
+    conversing(&format!("updates = {{ {keys} }}\n"))
+}
+
+/// `c` with no quiet hours and no morning roundup of what needs the
+/// person, so what it lets through and posts never hangs on the time of
+/// day.
+fn all_day(c: Cadence) -> Cadence {
+    Cadence {
+        quiet_hours: None,
+        needs_you_roundup: None,
+        ..c
+    }
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
@@ -239,6 +271,30 @@ impl Hub {
         llm: Arc<wiremock::MockServer>,
         timing: Timing,
     ) -> Self {
+        let cancel = CancellationToken::new();
+        Self::until(cancel, dir, pool, kept, overseer, llm, timing).await
+    }
+
+    /// [`Hub::start`], its crew's loops and its runner stopped from the
+    /// start: nothing sweeps but the test.
+    async fn stopped(dir: &Path, pool: PostgresPool, kept: &Kept, oversight: &str) -> Self {
+        let (overseer, llm) = agent(dir, BOSS, "ok").await;
+        write_config(&overseer, oversight);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        Self::until(cancel, dir, pool, kept, overseer, Arc::new(llm), FAST).await
+    }
+
+    /// [`Hub::over`], its loops running until `cancel`.
+    async fn until(
+        cancel: CancellationToken,
+        dir: &Path,
+        pool: PostgresPool,
+        kept: &Kept,
+        overseer: Arc<AgentService>,
+        llm: Arc<wiremock::MockServer>,
+        timing: Timing,
+    ) -> Self {
         let dm = overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, overseer.agent_id.as_str())
@@ -246,7 +302,6 @@ impl Hub {
         overseer.sessions.save(&dm).unwrap();
         let d = desk(pool, dir).await;
         let bosses = Bosses::local(Arc::clone(&kept.store));
-        let cancel = CancellationToken::new();
         let crew = CrewHub::start(
             hub_with(std::slice::from_ref(&overseer), Some(bosses.clone())),
             d.clone(),
@@ -289,6 +344,15 @@ impl Hub {
             .await
             .unwrap()
             .expect("made once readied")
+    }
+
+    /// The Watch beside the boss's conversation with the person, which
+    /// works every notice but the person's words, kept as a round keeps it.
+    async fn watch(&self) -> Conversation {
+        let main = self.conversation().await;
+        super::channels::kept_watch(&self.bosses, self.overseer.sessions.as_ref(), &main)
+            .await
+            .unwrap()
     }
 
     /// A poller of the boss's watches, on any replica, GitHub saying every
@@ -364,19 +428,57 @@ impl Hub {
             .collect()
     }
 
-    /// The boss's posts in its DM with the person.
-    fn posted(&self, said: &str) -> usize {
-        self.overseer
-            .sessions
-            .find(DESK_CHANNEL, PERSON)
-            .unwrap()
-            .map_or(0, |dm| {
-                dm.messages
-                    .iter()
-                    .filter(|m| m.content.contains(said))
-                    .count()
-            })
+    /// The handle of a piece of `c`'s family's work titled `title`, done, put on
+    /// its work list: what a word to the person that isn't its answer
+    /// names it is about (DW-1302 §8.2).
+    async fn work_on(&self, c: &Conversation, title: &str) -> String {
+        let now = Utc::now();
+        let item = WorkItem {
+            title: title.into(),
+            state: ItemState::Done,
+            ..super::work::blank(Uuid::new_v4(), c.root(), now, now)
+        };
+        self.bosses.store.add_item(&item).await.unwrap();
+        super::work::handle(item.id)
     }
+
+    /// The posts in the boss's DM with the person saying `said`: those the
+    /// person sees, not the notes the hub wrote its model there, such as a
+    /// turn told what the one before it told them.
+    fn posted(&self, said: &str) -> usize {
+        let dm = self.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        said_in(
+            dm.map(|mut dm| {
+                dm.messages
+                    .retain(|m| !crate::desk_surface::hub_note(m.content.trim()));
+                dm
+            }),
+            said,
+        )
+    }
+
+    /// How often `said` was told `c`'s person: posted in their DM, or held
+    /// or kept for them, as Watch's words but the urgent are (DW-1302 H1).
+    async fn told(&self, c: &Conversation, said: &str) -> usize {
+        let held = self.bosses.store.held(c.root()).await.unwrap();
+        self.posted(said) + held.iter().filter(|h| h.text.contains(said)).count()
+    }
+
+    /// The rows saying `said` in `c`'s own session: main's DM, or the
+    /// thread a child keeps.
+    fn shown(&self, c: &Conversation, said: &str) -> usize {
+        said_in(self.overseer.sessions.get(&c.id.to_string()).unwrap(), said)
+    }
+}
+
+/// How many of `session`'s rows say `said`.
+fn said_in(session: Option<workforce_common::session::Session>, said: &str) -> usize {
+    session.map_or(0, |s| {
+        s.messages
+            .iter()
+            .filter(|m| m.content.contains(said))
+            .count()
+    })
 }
 
 /// `json!` of a work item's call.

@@ -16,7 +16,96 @@ use workforce_agent::llm::speech::{
     without_named_directions, Asides, Markup, MarkupSplit, Parted, Plainly,
 };
 use workforce_agent::runner::ProgressEvent;
-use workforce_common::session::Session;
+use workforce_common::channels::desk::DeskTurn;
+use workforce_common::session::{Session, DICTATED_TURN_KEY, TTS_MODEL_KEY};
+
+/// Desk's own voice, which takes no directions: it reads the answers heard on
+/// a phone, and what a boss tells its person.
+pub const PLAIN_VOICE: &str = "kokoro";
+
+/// How a message was said and how its answer comes back, which its session
+/// keeps for the turn it starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Saying {
+    pub voice_turn: bool,
+    /// Spoken in, its answer read.
+    pub dictated: bool,
+    /// Set only by a client that says so ([`Session`]'s `voice_mode`).
+    pub voice_mode: Option<bool>,
+    /// The voice that reads the answer: its provider and model.
+    pub tts: Option<(String, Option<String>)>,
+}
+
+impl Saying {
+    /// What a message says that starts `turn`.
+    pub fn of(turn: &DeskTurn) -> Self {
+        Self {
+            voice_turn: turn.heard(),
+            dictated: turn.dictated(),
+            voice_mode: None,
+            tts: turn
+                .speech()
+                .map(|speech| (speech.provider.clone(), speech.model.clone())),
+        }
+    }
+
+    /// Keeps it in `session`; whether that changed anything of it.
+    pub fn keep(&self, session: &mut Session) -> bool {
+        let turn_changed = session.is_voice_turn() != self.voice_turn
+            || session.is_dictated_turn() != self.dictated;
+        if !turn_changed && self.voice_mode.is_none() && self.tts.is_none() {
+            return false;
+        }
+        // New sessions start with Null metadata.
+        if session.metadata.is_null() {
+            session.metadata = serde_json::json!({});
+        }
+        let Some(kept) = session.metadata.as_object_mut() else {
+            return false;
+        };
+        let was = kept.clone();
+        kept.insert("voice_turn".into(), self.voice_turn.into());
+        kept.insert(DICTATED_TURN_KEY.into(), self.dictated.into());
+        if let Some(voice_mode) = self.voice_mode {
+            kept.insert("voice_mode".into(), voice_mode.into());
+        }
+        // Provider and model together: a provider named without one (the
+        // mobile app) speaks its default.
+        if let Some((provider, model)) = &self.tts {
+            kept.insert("tts_provider".into(), provider.as_str().into());
+            match model {
+                Some(model) => kept.insert(TTS_MODEL_KEY.into(), model.as_str().into()),
+                None => kept.remove(TTS_MODEL_KEY),
+            };
+        }
+        *kept != was
+    }
+
+    /// Puts back in `session` how the message before was said, as `was`, its
+    /// metadata before [`Self::keep`], has it: this one isn't kept. Left as
+    /// it is once another message said it otherwise; whether it was put back.
+    pub fn take_back(&self, session: &mut Session, was: &serde_json::Value) -> bool {
+        if self.keep(&mut session.clone()) {
+            return false;
+        }
+        let Some(kept) = session.metadata.as_object_mut() else {
+            return false;
+        };
+        for key in [
+            "voice_turn",
+            DICTATED_TURN_KEY,
+            "voice_mode",
+            "tts_provider",
+            TTS_MODEL_KEY,
+        ] {
+            match was.get(key) {
+                Some(before) => kept.insert(key.into(), before.clone()),
+                None => kept.remove(key),
+            };
+        }
+        true
+    }
+}
 
 /// How `session`'s turn now running is heard; `None` for one that isn't.
 pub fn spoken_with(session: &Session) -> Option<Markup> {
@@ -490,6 +579,37 @@ mod tests {
         let mut session = Session::new("desk", "u", "a");
         session.metadata = metadata;
         session
+    }
+
+    /// A message that isn't kept leaves its session as it was before: said
+    /// as the last one was, all else of it as it is now.
+    #[test]
+    fn how_a_message_that_isnt_kept_was_said_is_taken_back() {
+        let typed = serde_json::json!({
+            "voice_turn": false,
+            "tts_provider": "fish_audio",
+            TTS_MODEL_KEY: "s1",
+        });
+        for before in [typed, serde_json::Value::Null] {
+            let mut session = session(before.clone());
+            let spoken = Saying {
+                voice_turn: true,
+                dictated: false,
+                voice_mode: Some(true),
+                tts: Some((PLAIN_VOICE.into(), None)),
+            };
+            assert!(spoken.keep(&mut session));
+            session.metadata["seq"] = 7.into();
+            let mut typed_since = session.clone();
+            assert!(Saying::default().keep(&mut typed_since));
+            let since = typed_since.metadata.clone();
+            assert!(!spoken.take_back(&mut typed_since, &before));
+            assert_eq!(typed_since.metadata, since);
+            assert!(spoken.take_back(&mut session, &before));
+            let mut left = before.as_object().cloned().unwrap_or_default();
+            left.insert("seq".into(), 7.into());
+            assert_eq!(session.metadata, serde_json::Value::Object(left));
+        }
     }
 
     #[test]

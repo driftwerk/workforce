@@ -59,8 +59,23 @@ pub mod outbound_mail;
 #[cfg(feature = "postmark")]
 pub mod postmark;
 
+#[cfg(any(feature = "seedance", feature = "seedream"))]
+mod model_ark;
+#[cfg(feature = "seedance")]
+pub mod seedance;
+#[cfg(feature = "seedream")]
+pub mod seedream;
 #[cfg(feature = "sendgrid")]
 pub mod sendgrid;
+
+#[cfg(feature = "media")]
+pub mod media;
+
+#[cfg(feature = "elevenlabs")]
+pub mod elevenlabs;
+
+#[cfg(feature = "fish_audio")]
+pub mod fish_audio;
 
 #[cfg(feature = "xero")]
 pub mod xero;
@@ -94,6 +109,7 @@ pub mod spotify;
     feature = "sendgrid",
     feature = "xero",
     feature = "freeagent",
+    feature = "media",
 ))]
 pub mod messaging;
 
@@ -117,6 +133,7 @@ pub mod messaging;
     feature = "sendgrid",
     feature = "xero",
     feature = "freeagent",
+    feature = "media",
 ))]
 pub mod messaging_routing;
 
@@ -155,6 +172,29 @@ pub mod user_photo;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+/// The connectors that make media: everything the hub needs of one is in
+/// its [`media::tools::Connector`].
+#[cfg(feature = "media")]
+pub fn media_connectors() -> impl Iterator<Item = &'static media::tools::Connector> {
+    const ALL: &[&media::tools::Connector] = &[
+        #[cfg(feature = "elevenlabs")]
+        &elevenlabs::CONNECTOR,
+        #[cfg(feature = "fish_audio")]
+        &fish_audio::CONNECTOR,
+        #[cfg(feature = "seedance")]
+        &seedance::CONNECTOR,
+        #[cfg(feature = "seedream")]
+        &seedream::CONNECTOR,
+    ];
+    ALL.iter().copied()
+}
+
+/// The media connector `id` names.
+#[cfg(feature = "media")]
+pub fn media_connector(id: &str) -> Option<&'static media::tools::Connector> {
+    media_connectors().find(|c| c.service.id == id)
+}
+
 /// Every compiled-in service adapter's definition: its tools and the
 /// policies it suggests for them.
 pub fn definitions() -> Vec<crate::definition::SkillDefinition> {
@@ -183,8 +223,16 @@ pub fn definitions() -> Vec<crate::definition::SkillDefinition> {
         email::EmailSkill::definition,
         #[cfg(feature = "postmark")]
         postmark::PostmarkSkill::definition,
+        #[cfg(feature = "seedance")]
+        seedance::definition,
+        #[cfg(feature = "seedream")]
+        seedream::definition,
         #[cfg(feature = "sendgrid")]
         sendgrid::SendGridSkill::definition,
+        #[cfg(feature = "elevenlabs")]
+        elevenlabs::definition,
+        #[cfg(feature = "fish_audio")]
+        fish_audio::definition,
         #[cfg(feature = "xero")]
         xero::XeroSkill::definition,
         #[cfg(feature = "freeagent")]
@@ -262,6 +310,11 @@ pub fn outside_reads() -> Vec<String> {
     tools.extend_from_slice(notion::READ_TOOLS);
     #[cfg(feature = "github")]
     tools.extend_from_slice(github::READ_TOOLS);
+    // Voices other people published, by the names they gave them.
+    #[cfg(feature = "elevenlabs")]
+    tools.push("elevenlabs.voices");
+    #[cfg(feature = "fish_audio")]
+    tools.push("fish_audio.voices");
     #[cfg(feature = "hubspot")]
     tools.extend(
         hubspot::HubspotSkill::tool_names()

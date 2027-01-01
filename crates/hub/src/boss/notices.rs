@@ -46,6 +46,7 @@ use super::channels::{self, Event};
 use super::store::postgres::{digest_in, record_in};
 use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
+use crate::desk_crew::review::UNPASSED;
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
@@ -137,6 +138,17 @@ pub(crate) async fn conversation_of(
     store.find(&key).await
 }
 
+/// Says which bosses miss a change's notices, their conversations unread.
+fn missed(unread: &[(String, eyre::Report)]) {
+    for (agent, e) in unread {
+        tracing::warn!(
+            agent = %agent,
+            error = format!("{e:#}"),
+            "a boss's conversation wasn't read: it misses this change's notices"
+        );
+    }
+}
+
 impl DeskNotices {
     fn new(crew: &Arc<CrewHub>, store: Arc<dyn BossStore>, bus: Arc<dyn BossBus>) -> Self {
         Self {
@@ -150,7 +162,15 @@ impl DeskNotices {
     /// The conversation bosses with a conversation now: one whose
     /// conversation can't be read is left out, and said.
     async fn listeners(&self, crew: &CrewHub) -> Vec<Listener> {
-        let mut listeners = Vec::new();
+        let (listeners, unread) = self.read_listeners(crew).await;
+        missed(&unread);
+        listeners
+    }
+
+    /// The conversation bosses with a conversation now, and those whose
+    /// conversation can't be read, each with why.
+    async fn read_listeners(&self, crew: &CrewHub) -> (Vec<Listener>, Vec<(String, eyre::Report)>) {
+        let (mut listeners, mut unread) = (Vec::new(), Vec::new());
         for (service, o) in crew.conversing() {
             match conversation_of(self.store.as_ref(), crew, &service, &o).await {
                 Ok(Some(c)) => listeners.push(Listener {
@@ -159,14 +179,25 @@ impl DeskNotices {
                     conversation: c.id,
                 }),
                 Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    agent = %service.agent_id,
-                    error = format!("{e:#}"),
-                    "a boss's conversation wasn't read: it misses this change's notices"
-                ),
+                Err(e) => unread.push((service.agent_id.as_str().to_string(), e)),
             }
         }
-        listeners
+        (listeners, unread)
+    }
+
+    /// `listeners` and the bosses on other hubs, listening; none while
+    /// there are none.
+    fn heard_by(&self, crew: Arc<CrewHub>, listeners: Vec<Listener>) -> Option<Box<dyn Listening>> {
+        let linked = remote::linked(&crew);
+        (!listeners.is_empty() || !linked.is_empty()).then(|| {
+            Box::new(Listeners {
+                crew,
+                store: Arc::clone(&self.store),
+                listeners,
+                linked,
+                bus: Arc::clone(&self.bus),
+            }) as Box<dyn Listening>
+        })
     }
 
     /// Tells `boss`, when it runs as one conversation, of `view`'s request
@@ -235,16 +266,24 @@ impl BossNotices for DeskNotices {
     async fn listening(&self) -> Option<Box<dyn Listening>> {
         let crew = self.crew.upgrade()?;
         let listeners = self.listeners(&crew).await;
-        let linked = remote::linked(&crew);
-        (!listeners.is_empty() || !linked.is_empty()).then(|| {
-            Box::new(Listeners {
-                crew,
-                store: Arc::clone(&self.store),
-                listeners,
-                linked,
-                bus: Arc::clone(&self.bus),
-            }) as Box<dyn Listening>
-        })
+        self.heard_by(crew, listeners)
+    }
+
+    async fn all_listening(&self) -> Result<Option<Box<dyn Listening>>> {
+        let Some(crew) = self.crew.upgrade() else {
+            return Ok(None);
+        };
+        let (listeners, unread) = self.read_listeners(&crew).await;
+        // One that may be read later is worth waiting for, whatever another's
+        // reason is.
+        let (passing, lasting): (Vec<_>, Vec<_>) = unread
+            .into_iter()
+            .partition(|(_, e)| workforce_desk::store::told_later(e));
+        if let Some((_, e)) = passing.into_iter().next() {
+            return Err(e.wrap_err("a boss's conversation wasn't read"));
+        }
+        missed(&lasting);
+        Ok(self.heard_by(crew, listeners))
     }
 }
 
@@ -428,6 +467,9 @@ struct Standing {
     /// The boss sees the session's status alone: none of its words, nor the
     /// person's in it.
     status_only: bool,
+    /// The session is a review that ended asking for changes Desk gives to
+    /// no session.
+    unpassed: bool,
 }
 
 async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Oversight) -> Standing {
@@ -452,6 +494,20 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
         persons: crew.person_has_questions(view, agent),
         ticket: ticket(crew, change).await,
         status_only: false,
+        unpassed: unpassed(crew, change).await,
+    }
+}
+
+/// Whether `change`'s session is a review whose turn finished asking for
+/// changes Desk gives to no session.
+async fn unpassed(crew: &CrewHub, change: &SessionChange) -> bool {
+    if !change.happened.contains(&Happened::Finished) {
+        return false;
+    }
+    let id = change.session.id;
+    match change.reply.as_deref() {
+        Some(reply) => crew.changes_unpassed(id, reply).await,
+        None => crew.ended_unpassed(id).await,
     }
 }
 
@@ -560,7 +616,10 @@ fn session_drafts(
         .filter_map(|happened| {
             let (kind, tag, text, turn) = match happened {
                 Happened::Finished => {
-                    let head = turn_end(view, standing.ticket.as_ref(), words);
+                    let mut head = turn_end(view, standing.ticket.as_ref(), words);
+                    if standing.unpassed && words {
+                        head = format!("{head}\n{UNPASSED}");
+                    }
                     let text = match &kept {
                         Some(_) => told(head),
                         None => format!(
@@ -599,6 +658,13 @@ fn session_drafts(
                     false,
                 ),
                 Happened::PersonSaid(_) => return None,
+            };
+            let text = match &view.muted {
+                Some(m) => format!(
+                    "{text}\n{}",
+                    crate::desk_crew::mutes::told(&m.until_words(view.updated_at, &tz))
+                ),
+                None => text,
             };
             Some(Draft {
                 kind,
@@ -933,7 +999,7 @@ fn undelivered(d: Delivery) -> Option<&'static str> {
         }
         Delivery::Refused => Some("the session has gone"),
         Delivery::Withdrawn => Some(
-            "it was withdrawn before it went in: the person runs it now, or took your message back",
+            "it was withdrawn before it went in: the person runs it now or took your message back, or the question it replied to was answered",
         ),
         Delivery::Queued
         | Delivery::Held
@@ -1014,3 +1080,5 @@ pub(crate) mod remote;
 #[cfg(test)]
 mod tests;
 mod unanswered;
+
+pub(crate) use unanswered::{claims_lapsed, settled_in};

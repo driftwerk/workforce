@@ -1692,7 +1692,8 @@ pub async fn upload(
 
 /// The files of a conversation on the gateway's apps, for `view_attachment`:
 /// what the person attached to their messages (across a rolled-over
-/// conversation's sessions, and a boss's DM's threads), and in a Desk
+/// conversation's sessions, and, for a boss's conversation on its DM or a
+/// thread of it, the DM's threads), and in a Desk
 /// conversation every file kept for it. Bytes come from `agent`'s own store.
 pub(crate) struct SessionFiles {
     agent_id: String,
@@ -1726,11 +1727,30 @@ impl SessionFiles {
     }
 
     /// The sessions whose files the conversation `session_id` is part of
-    /// holds, newest first: its own, and for a boss's one conversation on
-    /// its DM the DM's threads, whose words it takes in too.
+    /// holds, newest first: its own, and for a boss's conversation on its
+    /// DM or a thread of it ([`on_dm`]) the DM's other threads, whose words
+    /// main takes in and hands its helpers, and for one on a thread the DM
+    /// itself, whose message main may have handed it.
     fn held(&self, session_id: &str) -> eyre::Result<Vec<Session>> {
         let chain = self.chain(session_id)?;
-        let threads = match chain.first().filter(|dm| conversing(dm)) {
+        let dm = match chain
+            .first()
+            .filter(|own| on_dm(own) && own.channel != DESK_CHANNEL)
+        {
+            Some(own) => self
+                .sessions
+                .find(DESK_CHANNEL, &own.owner)
+                .and_then(|head| match head.filter(|h| h.agent_id == self.agent_id) {
+                    Some(head) => self.chain(&head.id),
+                    None => Ok(Vec::new()),
+                })
+                .unwrap_or_else(|e| {
+                    warn!(error = %format!("{e:#}"), "a helper's DM couldn't be read for its files");
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
+        let threads = match chain.first().filter(|dm| on_dm(dm)) {
             Some(dm) => {
                 let kept_since = chrono::TimeDelta::from_std(limits().retention)
                     .ok()
@@ -1742,6 +1762,7 @@ impl SessionFiles {
                     })
                     .into_iter()
                     .filter(|s| s.agent_id == self.agent_id)
+                    .filter(|s| !chain.iter().any(|own| own.id == s.id))
                     .filter(|s| kept_since.is_none_or(|since| s.updated_at > since))
                     .filter_map(|s| {
                         self.sessions
@@ -1754,7 +1775,7 @@ impl SessionFiles {
             }
             None => Vec::new(),
         };
-        Ok(chain.into_iter().chain(threads).collect())
+        Ok(chain.into_iter().chain(dm).chain(threads).collect())
     }
 
     /// The session `held` of those the conversation `session_id` holds
@@ -1764,13 +1785,14 @@ impl SessionFiles {
         if let Some(own) = chain.iter().find(|s| s.id == held) {
             return Ok(Some(own.clone()));
         }
-        let Some(dm) = chain.first().filter(|dm| conversing(dm)) else {
+        let Some(dm) = chain.first().filter(|dm| on_dm(dm)) else {
             return Ok(None);
         };
         Ok(self.sessions.get(held)?.filter(|s| {
             s.owner == dm.owner
                 && s.agent_id == self.agent_id
-                && workforce_core::desk::dm_thread_parent(&s.channel).is_some()
+                && (s.channel == DESK_CHANNEL
+                    || workforce_core::desk::dm_thread_parent(&s.channel).is_some())
         }))
     }
 
@@ -1818,9 +1840,13 @@ const INLINE: &str = "inline:";
 /// own alone.
 const THREADS_HELD: usize = 50;
 
-/// Whether `dm` is a boss's one conversation on its Desk DM.
-fn conversing(dm: &Session) -> bool {
-    dm.channel == DESK_CHANNEL && dm.is_boss_conversation()
+/// Whether `s` is a boss's conversation on its Desk DM, its one there or a
+/// helper's on a thread of it: one whose words the person writes in that
+/// DM and its threads alone.
+fn on_dm(s: &Session) -> bool {
+    s.is_boss_conversation()
+        && (s.channel == DESK_CHANNEL
+            || workforce_core::desk::dm_thread_parent(&s.channel).is_some())
 }
 
 #[async_trait]

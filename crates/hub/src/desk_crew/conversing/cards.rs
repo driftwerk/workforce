@@ -24,6 +24,7 @@ use workforce_desk::update_store::HeldCard;
 use super::super::CrewHub;
 use crate::boss::deliver::{card_said, Carded, Delivered, CARD_SHOWN};
 use crate::boss::store::Conversation;
+use crate::desk_surface::Stamp;
 use crate::serve::AgentService;
 
 /// How far back a look finds cards left out of the DM: past the longest
@@ -99,12 +100,13 @@ pub(crate) fn said(id: &str, text: &str, why: &str, told: Option<&str>) -> Value
 }
 
 /// Puts `card` before `c`'s person in `target`, in a row of its own, once
-/// however often it is put.
+/// however often it is put; weighed as `stamp` when that says how.
 pub(crate) async fn put_card(
     service: &AgentService,
     c: &Conversation,
     target: &DeskTarget,
     card: DeskCard,
+    stamp: Option<Stamp>,
 ) -> eyre::Result<()> {
     let row = card_row(c.id, &card.id);
     if has_row(
@@ -112,10 +114,13 @@ pub(crate) async fn put_card(
         &target.channel,
         &c.key.person,
         row,
-    ) {
+    )? {
         return Ok(());
     }
-    let delivery = crate::desk_surface::Delivery::card(card);
+    let delivery = crate::desk_surface::Delivery {
+        stamp,
+        ..crate::desk_surface::Delivery::card(card)
+    };
     crate::desk_surface::deliver_as(service, &c.key.person, target, delivery, row.to_string())
         .await?;
     Ok(())
@@ -126,26 +131,40 @@ pub(crate) fn dm_target() -> DeskTarget {
     DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false)
 }
 
-/// `person`'s conversation on `channel` in `sessions`, with its messages:
-/// a store's head of it may carry none.
+/// `person`'s conversation on `channel` in `sessions`, with its messages,
+/// when it can be read ([`read_conversation`]).
 pub(crate) fn conversation_of(
     sessions: &dyn SessionStore,
     channel: &str,
     person: &str,
 ) -> Option<Session> {
-    sessions
-        .find(channel, person)
-        .ok()
-        .flatten()
-        .and_then(|head| sessions.get(&head.id).ok().flatten())
+    read_conversation(sessions, channel, person).ok().flatten()
+}
+
+/// `person`'s conversation on `channel` in `sessions`, with its messages:
+/// a store's head of it may carry none.
+fn read_conversation(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+) -> eyre::Result<Option<Session>> {
+    match sessions.find(channel, person)? {
+        Some(head) => sessions.get(&head.id),
+        None => Ok(None),
+    }
 }
 
 /// Whether `person`'s conversation on `channel` in `sessions` has the row
-/// `row`.
-pub(crate) fn has_row(sessions: &dyn SessionStore, channel: &str, person: &str, row: Uuid) -> bool {
+/// `row`: an error, never a no, when it can't be read.
+pub(crate) fn has_row(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    person: &str,
+    row: Uuid,
+) -> eyre::Result<bool> {
     let row = row.to_string();
-    conversation_of(sessions, channel, person)
-        .is_some_and(|c| c.messages.iter().any(|m| m.id == row))
+    Ok(read_conversation(sessions, channel, person)?
+        .is_some_and(|c| c.messages.iter().any(|m| m.id == row)))
 }
 
 impl CrewHub {
@@ -204,8 +223,10 @@ impl CrewHub {
 
     /// Puts `s` in the DM of `c`'s person with `service` as their update
     /// settings let it: what needs them, never a notice. One held is
-    /// posted by its roundup; one not posted is left to the next look.
-    /// What became of it, unless it went nowhere.
+    /// posted by its roundup; one not posted is left to the next look. One
+    /// proposing something of a session they muted is there now, to read
+    /// and answer, and no more: no roundup brings it. What became of it,
+    /// unless it went nowhere.
     pub(crate) async fn post_card(
         &self,
         service: &AgentService,
@@ -216,25 +237,35 @@ impl CrewHub {
             id: s.id.clone(),
             text: s.text.clone(),
         };
-        if has_row(
-            service.sessions.as_ref(),
-            DESK_CHANNEL,
-            &c.key.person,
-            card_row(c.id, &card.id),
-        ) {
-            return Some(Delivered::Now);
+        let row = card_row(c.id, &card.id);
+        match has_row(service.sessions.as_ref(), DESK_CHANNEL, &c.key.person, row) {
+            Ok(true) => return Some(Delivered::Now),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(card = %s.id, error = %format!("{e:#}"), "whether a boss's card is before the person couldn't be read: the next look posts it");
+                return None;
+            }
         }
         let (_, o) = self.overseer_named(service.agent_id.as_str())?;
         let store = self.bosses()?.store.clone();
         let carded = Carded::Card { card: card.clone() };
         let target = dm_target();
+        if self.suggestion_muted(s) {
+            return put_card(service, c, &target, card, Some(Stamp::MUTED))
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(card = %s.id, error = %format!("{e:#}"), "a card about a muted session wasn't put in the DM: the next look posts it");
+                })
+                .ok()
+                .map(|()| Delivered::Now);
+        }
         let posted = crate::boss::deliver::deliver_card(
             store.as_ref(),
             c,
             &o.updates.cadence,
             self.desk.timezone(),
             &carded,
-            || put_card(service, c, &target, card),
+            || put_card(service, c, &target, card, None),
         )
         .await;
         posted
@@ -274,7 +305,7 @@ impl CrewHub {
                     .map(drop)
                     .ok_or_else(|| eyre::eyre!("a held card couldn't be put in the DM"))
             }
-            Carded::Card { card } => put_card(service, c, &dm_target(), card.clone()).await,
+            Carded::Card { card } => put_card(service, c, &dm_target(), card.clone(), None).await,
         }
     }
 
@@ -401,6 +432,7 @@ mod tests {
         workforce_postgres::test_support::with_test_pool(
             PostgresSessionStore::build_pool,
             |pool| async move {
+                let rows = pool.clone();
                 let store = PostgresSessionStore::with_pool(pool, "desk")
                     .await
                     .expect("store");
@@ -420,9 +452,19 @@ mod tests {
                         .is_empty(),
                     "its head carries none"
                 );
-                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row));
+                assert!(has_row(sessions, DESK_CHANNEL, "the-person", row).unwrap());
                 let other = card_row(Uuid::new_v4(), "card-2");
-                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other));
+                assert!(!has_row(sessions, DESK_CHANNEL, "the-person", other).unwrap());
+
+                let client = rows.get().await.unwrap();
+                client
+                    .execute("ALTER TABLE sessions RENAME TO sessions_away", &[])
+                    .await
+                    .unwrap();
+                assert!(
+                    has_row(sessions, DESK_CHANNEL, "the-person", row).is_err(),
+                    "unread, it is never said not to be there"
+                );
             },
         )
         .await;

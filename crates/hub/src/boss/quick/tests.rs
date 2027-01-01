@@ -31,6 +31,8 @@ fn conversation(child: bool) -> Conversation {
             watch: false,
             helper: false,
             starts: 0,
+            retired_at: None,
+            retired_item: None,
         }),
     }
 }
@@ -86,6 +88,7 @@ fn words(text: &str) -> Vec<Heard> {
         user: "kingsley".into(),
         external_id: None,
         at: Utc::now(),
+        origin: None,
     }]
 }
 

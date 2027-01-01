@@ -55,9 +55,11 @@ Token is configured via:
 A `chat` sent while the session's turn is still running is absorbed into it
 (the server answers `injected`); once that turn's answer is out, it starts the
 next turn instead. A `chat` with attachments during a live turn is refused with
-an `error`. Set `"answers_approvals": true` on a `chat` when the person can
-answer a `permission_prompt` for it; otherwise tool calls needing approval are
-refused at once.
+an `error`; one sent once that turn's answer is out, or as it ends, waits up to
+8 seconds for it to finish and starts the next turn. Set
+`"answers_approvals": true` on a `chat` when the person can answer a
+`permission_prompt` for it; otherwise tool calls needing approval are refused
+at once.
 
 `cancel` is fully handled before the next frame is read: the turn is stopped,
 settled and released, so a `chat` sent right after it starts a fresh turn.
@@ -129,6 +131,151 @@ arriving right after it closes nothing:
 {"type": "stream_delta", "content": "I'm doing well!", "session_id": "abc-123"}
 {"type": "stream_end", "session_id": "abc-123"}
 ```
+
+## A Phone Hears an Agent (`/api/desk/dm/{agent}/listen`)
+
+A phone paired with Desk hears its person's DM with one agent, as its turns
+are written, on a WebSocket at `GET /api/desk/dm/{agent}/listen` over its own
+link. Its optional query is `messages`: up to 50 `id`s the phone gave messages
+of its own, comma-separated, to be told where they stand; any other value is
+`400`. A hub that has it offers `desk.phone_listen` in the
+`features` of the `hello` it says on that phone's `/ws/desk`; the same hub
+takes `"spoken": true` in `POST /api/desk/dm/{agent}/say`. Without it, a
+phone reads the conversation instead.
+
+The socket only listens. The phone says and stops through
+`/api/desk/dm/{agent}/say` and `/stop`; the one frame it may send here is
+`{"type": "ping"}`, answered `{"type": "pong"}`, and any other does nothing.
+Before the upgrade, a refusal is what those routes answer, and `429` is too
+much open at once.
+
+Each frame is an object with `type`, `content`, `session_id` and `speakable`
+(the agent's words to the person, all but those of a session they muted and a
+notice posted quietly that is of no talk, draft, channel or report), and those
+of these that apply:
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The message the frame is of, as the conversation has it. On a turn's frames, the answer it is writing |
+| `turn_ref` | The turn: for one a phone began, the `id` it gave its message |
+| `answers` | The `id`s of the person's messages it answers or, where `answer` isn't set, is about; those that joined the turn included. A helper's answer that can't name one names the row it is under. Missing when it is about none. On `turn_snapshot`, `turn_alive`, `turn_end`, `message` and `image` |
+| `answer` | `true` when the frame is the answer to `answers`, and not beside it. On `stream_delta`, `message` and `image` |
+| `kind` | Why a message came outside the answer: `quick_reply`, `approval`, `reminder` and the like, or `note` for an agent's note to itself |
+
+| `type` | When |
+|--------|------|
+| `connected` | First, with `features` and `messages` |
+| `message_state` | One of the phone's messages stands otherwise now: its fields are those below |
+| `turn_snapshot` | How the running turn stands: `text` so far, `status` and `since`. After joining, a message joining the turn, and `resync`. It replaces what was heard of the answer |
+| `typing`, `stream_start`, `stream_delta`, `stream_end` | The answer as it is written, each `stream_delta` the next piece in `content` |
+| `stream_discard` | What was streamed is taken back |
+| `message`, `image` | A whole message; `image` has attachments, read in the conversation |
+| `user_message` | What the person said, with its `author` |
+| `tool_start`, `tool_end` | A tool, by its name alone in `content` |
+| `compact_start`, `compact_end` | The conversation is being shortened |
+| `permission_prompt` | The turn waits for an answer: `request_id`, `tool_name` |
+| `connect_prompt` | The agent needs a sign-in, made on the computer: `connect_prompt` has `kind`, `agent_id`, `reason` and `resumes` |
+| `error` | The turn failed |
+| `turn_alive` | A turn without a stream of its own still runs, `since` then |
+| `turn_end` | The turn is over; `id` is the answer as kept |
+| `resync` | Some was missed: read the conversation again. It has `messages`. A running turn's `turn_snapshot` follows |
+| `session_rollover` | The DM went on in the session in `content`: read the conversation again |
+
+Text is as the conversation shows it on a phone, its secrets hidden, so a
+word is told once it is whole. An agent that runs as one conversation
+streams notes to itself (`speakable` is false) and answers in `message`s: the
+words it ends a turn on are a note as they stream, and when they answer the
+person they come whole in a `message`, to be said and shown from that alone.
+
+Where each message the phone sent the agent stands is an object with its `id`,
+`state`, `kept` (whether the conversation holds it), `by` (`person` or `hub`),
+`why` in words, and `replies`, the `id`s of the conversation's messages that
+answer it. `messages` has those the query named, those not over, and those
+over in the last hour; a change is told within about two seconds, and for an
+agent that streams its answer, after the `turn_end`.
+
+| `state` | Meaning |
+|---------|---------|
+| `unknown` | The hub has no such message |
+| `waiting` | It waits for its turn. While `kept` is false, say it again under the same `id` |
+| `held` | It isn't answered until something lifts: `by` whose doing, and `why` |
+| `answering` | A turn that has it runs, or, as `why` then says, a helper of the agent's is on it |
+| `answered` | Its turn is over, and `replies` answer it |
+| `unanswered` | Its turn is over and told the person nothing. A reply that comes later makes it `answered` |
+| `failed` | Its turn failed. While `kept` is false it may be said again under the same `id`. An answer that comes after all makes it `answered` |
+| `stopped` | The person stopped it, and nothing will answer it |
+
+`POST /api/desk/dm/{agent}/stop` stops whatever turn runs in the DM.
+`POST /api/desk/dm/{agent}/stop/{message id}` stops that message: one no turn
+has is taken back, one not said yet is never said, and one in a turn stops that
+turn. The answer comes once that is certain: `stopped`, false when the message
+was answered or had failed already, and `message`, where it stands. A stop
+never cuts a turn the person's newer words have started or joined, judged as it
+is cut: it is given up, `stopped` false and the message still `answering`. A
+turn stopped of an agent that runs as one conversation leaves the message
+`held`, `by` `person`, or `stopped` when the person has said more since, which
+it goes on to. A message a helper is on is not stopped: `stopped` is false, and
+its answer still comes, once nothing holds the helper (`held` until then). Saying a stopped message again answers
+`{"kept": false, "stopped": true}`.
+
+While a hub of several copies is updated, a copy that doesn't know the stop of
+one message refuses it with `403` and the code `phone_not_allowed`, and stops
+nothing: the phone sends it again, as after a `503`.
+
+The hub closes the socket with `1008` once the phone may no longer hear the
+agent, and with `1013` when it is stopping or the phone can't keep up: the
+phone connects again after a moment.
+
+## A Phone Has a Learner Heard (`/api/desk/voices/hear`)
+
+What someone learning a language says to an agent is heard far better by
+OpenAI, told who is talking, than by the models on a phone. A phone paired
+with Desk sends it to the hub over its own link, and the hub asks OpenAI with
+its own key. A hub that has this offers `desk.phone_hearing` in the `features`
+of the `hello` on `/ws/desk`; an older one refuses the route with `403` and the
+code `phone_not_allowed`.
+
+Which agents, and the language, are chosen in Desk and kept in its state as
+`voice.hearing.<place>/<agent>`: `{"more": true, "learning": "pt-BR"}`. The
+place is `computer` or a workspace's origin, as in `voice.agent.…`; `more` is
+whether the agent is heard in more than English, and `learning` is `null` or
+one of `pt-BR`, `pt-PT`, `es`, `fr`, `it`, `de`, `nl`, `ja`, `zh` and `ko`. A
+language counts only while `more` is true. `GET /api/desk/voices` shows a phone
+these choices, and `voices_changed` tells it to read them again:
+
+| Field | Meaning |
+|-------|---------|
+| `hearing` | `place`, `agent`, `more` and `learning` of each agent with a choice kept; any other is heard in English. `learning` is `null` while `more` is false, and for a language the hub doesn't know |
+| `hears` | Whether the hub has an OpenAI key for voices (`speech/openai/api_key`). One that only agents think with doesn't count |
+
+`POST /api/desk/voices/hear?place=…&agent=…` takes the sound as `audio/wav`:
+plain PCM of 16 kHz, one channel and 16 bits, 0.1 to 60 seconds of it. It
+answers `{"text": "…"}`, empty when nothing was heard. The language is the one
+the hub keeps, never one the phone names. OpenAI is given 4 seconds and a fifth
+of the sound's length, at most 15 in all. A phone may be heard for 2 hours a
+day (UTC), counted in every copy of the hub before OpenAI is asked. The hub
+keeps and logs neither the sound nor the words.
+
+A refusal has the person's words in `error`, and one of these in `code`:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| `400` | `invalid` | The query names no agent |
+| `400` | `bad_sound` | It isn't such a WAV, or is shorter than 0.1 seconds |
+| `413` | `too_long` | It is over a minute |
+| `409` | `not_learning` | No language is being learnt with the agent |
+| `409` | `no_key` | The hub has no OpenAI key for voices |
+| `409` | `no_access` | OpenAI refuses the key, or the key may not use the model |
+| `409` | `no_credit` | The OpenAI account has no credit |
+| `429` | `daily_limit` | The phone was heard for its 2 hours today |
+| `429` | `busy` | The phone has two sounds on their way or being heard already, told before the third is read or anything else is looked at; or it has two requests to speech providers open, or OpenAI has too many |
+| `502` | `unavailable` | OpenAI wasn't reached, took too long or answered something else, or the hub couldn't count it |
+| `403` | `phones_only` | Something other than a phone asked |
+
+The codes that begin with `phone_` are those of every route of a phone's. Two
+refusals have no code: `413` for a body over 2 MiB, and `408` for one that
+hasn't all come in 30 seconds.
+Whatever the refusal, the phone hears the sound with its own model.
 
 ## REST Endpoints
 

@@ -21,6 +21,7 @@ fn main() {
     workforce_build_support::track_dir("migrations_floor");
     workforce_build_support::track_dir("migrations_knows");
     workforce_build_support::track_dir("migrations_mail");
+    workforce_build_support::track_dir("migrations_media");
     workforce_build_support::track_dir("migrations_pictures");
     workforce_build_support::track_dir("migrations_surface");
     workforce_build_support::track_dir("migrations_slack_rules");

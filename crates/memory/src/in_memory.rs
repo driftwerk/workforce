@@ -144,6 +144,15 @@ impl MemoryStore for InMemoryStore {
         Ok(())
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        if let Some(mem) = self.memories.write().get_mut(id) {
+            if let Some(tags) = crate::store::with_new(&mem.tags, &tags) {
+                mem.tags = tags;
+            }
+        }
+        Ok(())
+    }
+
     async fn add_tag(
         &self,
         owner: &workforce_core::types::AgentId,
@@ -340,6 +349,11 @@ mod tests {
     #[tokio::test]
     async fn the_add_tag_contract_holds() {
         crate::store::add_tag_contract(&InMemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn the_join_tags_contract_holds() {
+        crate::store::join_tags_contract(&InMemoryStore::new()).await;
     }
 
     #[tokio::test]

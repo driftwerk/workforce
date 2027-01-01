@@ -3416,6 +3416,51 @@ mod uplink_tests {
                "at": chrono::Utc::now().to_rfc3339(), "text": text})
     }
 
+    /// VEL-150: a word a group's boss says once is one row of the group's
+    /// boss conversation, tried again when their settings would hold it: not
+    /// held for a roundup too, as the same words of another event are.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_word_a_groups_boss_says_once_is_one_row_of_its_conversation() {
+        use workforce_desk::update_cadence::Saying;
+        use workforce_desk::update_write::EventKind;
+
+        let (hub, mut s, acme, _, sam) = conversing().await;
+        send(
+            &mut s,
+            notice(acme.link.link_id, Uuid::new_v4(), "turn_end", "done"),
+        )
+        .await;
+        next(&mut s).await.unwrap();
+        let store = hub.fx.state.boss.clone().unwrap().store;
+        let key = crate::boss::remote::key_of(sam, "allan", &acme.link.group_key);
+        let c = store.find(&key).await.unwrap().unwrap();
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+
+        let said = "I've stopped, and it waits on you.";
+        let later = Saying::Report(EventKind::Finished);
+        for (event, saying, held) in [
+            ("stuck:1", Saying::Answer, 0),
+            ("stuck:1", later, 0),
+            ("stuck:2", later, 1),
+        ] {
+            let word = crate::boss::deliver::Word {
+                text: said.into(),
+                thread: None,
+                saying,
+                event: event.into(),
+            };
+            crate::boss::remote::told_once(hub.state(), store.as_ref(), &allan, &c, &word)
+                .await
+                .unwrap();
+            let session = allan.sessions.get(&c.id.to_string()).unwrap().unwrap();
+            let there = session.messages.iter().filter(|m| m.content == said);
+            assert_eq!(there.count(), 1, "{event} {saying:?}");
+            let kept = store.held(c.id).await.unwrap();
+            assert_eq!(kept.len(), held, "{event} {saying:?}: {kept:?}");
+        }
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn an_engines_notices_are_kept_once_in_the_boss_conversation_and_acked_once_kept() {
@@ -4123,6 +4168,7 @@ mod uplink_tests {
                         files: &[],
                         unseen: None,
                         spoken: false,
+                        origin: None,
                     },
                 )
                 .await
@@ -4244,6 +4290,7 @@ mod uplink_tests {
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let session = c.id.to_string();
         let owner = sam.id.to_string();
@@ -4255,6 +4302,155 @@ mod uplink_tests {
         );
         let pending = bosses.store.pending(c.id, 10).await.unwrap();
         assert!(pending.iter().any(|p| p.notice.kind == NoticeKind::Person));
+    }
+
+    /// A group's boss replies to the person with the words a turn given
+    /// theirs ends on, as its tell is: posted once however often their words
+    /// are given, and finishing none of the several messages it answers,
+    /// though one of them waits on something. A later turn's word about the
+    /// open one, named in about, is its answer: told under no other name,
+    /// it closes that one alone.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_remote_boss_replies_once_with_its_closing_words_and_finishes_none_of_several() {
+        use crate::boss::closing::tests::{result, said_in};
+        use crate::boss::closing::BossTurn;
+        use crate::boss::reply::{deliver, Teller};
+        use crate::boss::work::asks;
+        use crate::boss_links::conversation::open;
+
+        const DIAGRAM: &str = "The release flow:\n\n```mermaid\nflowchart LR\n  A --> B\n```";
+        let store = Arc::new(crate::boss::store::MemoryBossStore::default());
+        let hub = bossing_on(store, "conversation").await;
+        let (sam, device, bearer_token) = hub.sam();
+        let acme = links::mint(
+            hub.state(),
+            sam.id,
+            &device.id,
+            &request(&key(), "acme", "devbox"),
+        )
+        .unwrap();
+        let Json(opened) = open(
+            State(Arc::clone(&hub.fx.state)),
+            bearer(&bearer_token),
+            Path(acme.record.id.to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened["runtime"], "conversation");
+        let bosses = hub.fx.state.boss.clone().unwrap();
+        let store = bosses.store.as_ref();
+        let c = store
+            .find(&crate::boss::remote::key_of(
+                sam.id,
+                "allan",
+                &acme.link.group_key,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let given = [said_in("dm:m1"), said_in("dm:m2")];
+        asks::track(store, &c, &given).await.unwrap();
+        let waiting = store
+            .item(asks::ask_id(c.id, "dm:m2"))
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .save_item(&crate::boss::store::WorkItem {
+                waits_on: Some("the release window".into()),
+                ..waiting
+            })
+            .await
+            .unwrap();
+        let turn = BossTurn::new(c.latest_turn(), &given);
+        let left = result(DIAGRAM, &[]);
+        let teller = Teller::Remote(Arc::downgrade(&hub.fx.state));
+
+        let once = deliver(&teller, store, &c, &turn, &left).await;
+        assert!(once.is_some());
+        let lost = BossTurn::new(format!("{}:again", c.latest_turn()), &given);
+        assert_eq!(
+            deliver(&teller, store, &c, &lost, &left).await,
+            once,
+            "their words given again after a lost turn"
+        );
+        let retold = crate::boss::remote::tools::tell(
+            &hub.fx.state,
+            store,
+            &c,
+            crate::boss::remote::tools::Telling {
+                text: DIAGRAM.into(),
+                kind: None,
+                done: false,
+                named: &[],
+                answer: once.as_deref().map(crate::desk_surface::Once::of),
+                about: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            retold,
+            json!({ "told": "Told the person.", (crate::boss::person::LANDED): crate::boss::person::DM }),
+            "a boss of a Desk elsewhere tells only its DM, its reply posted once"
+        );
+
+        let channel = crate::boss_links::conversation::boss_channel(&acme.link.group_key);
+        let allan = hub.fx.state.registry.get("allan").unwrap();
+        let sessions = &allan.sessions;
+        let head = sessions
+            .find(&channel, &sam.id.to_string())
+            .unwrap()
+            .unwrap();
+        let rows = sessions.get(&head.id).unwrap().unwrap().messages;
+        let told: Vec<&str> = rows
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(told, [DIAGRAM], "posted once");
+        for key in ["dm:m1", "dm:m2"] {
+            let ask = store.item(asks::ask_id(c.id, key)).await.unwrap().unwrap();
+            assert!(
+                ask.state.is_open(),
+                "one reply to several messages closes none: {ask:?}"
+            );
+        }
+
+        const FIXED: &str = "The release flow is fixed.";
+        store.begin_turn(c.id).await.unwrap();
+        let c = store.conversation(c.id).await.unwrap().unwrap();
+        let open = asks::ask_id(c.id, "dm:m1");
+        let about = crate::boss::work::handle(open);
+        crate::boss::remote::tools::tell(
+            &hub.fx.state,
+            store,
+            &c,
+            crate::boss::remote::tools::Telling {
+                text: FIXED.into(),
+                kind: Some(workforce_desk::update_write::EventKind::Finished),
+                done: true,
+                named: &[],
+                answer: None,
+                about: Some(&about),
+            },
+        )
+        .await
+        .unwrap();
+        let rows = sessions.get(&head.id).unwrap().unwrap().messages;
+        assert!(
+            rows.iter()
+                .any(|m| m.content == FIXED && m.desk.as_ref().is_some_and(|mark| mark.told)),
+            "under no other name"
+        );
+        let state = |key: &str| {
+            let id = asks::ask_id(c.id, key);
+            async move { store.item(id).await.unwrap().unwrap().state }
+        };
+        assert_eq!(state("dm:m1").await, crate::boss::store::ItemState::Done);
+        assert!(state("dm:m2").await.is_open(), "the other stays open");
     }
 
     /// A group's conversation keeps what waits for it through a config
@@ -4318,6 +4514,11 @@ mod uplink_tests {
         ready().await;
         assert_eq!(paused(main.id).await, None);
         assert_eq!(paused(thread.id).await, None, "its thread goes on too");
+        let thread = bosses.store.conversation(thread.id).await.unwrap().unwrap();
+        assert!(
+            thread.child.is_some_and(|k| k.is_retired()),
+            "an earlier build's thread of a group's DM is retired, its pause lifted first"
+        );
     }
 
     /// A boss switched to classic since its engine connected closes the

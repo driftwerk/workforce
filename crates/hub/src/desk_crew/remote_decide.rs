@@ -384,10 +384,10 @@ impl CrewHub {
                 .decision_call(service, call.system(), prompt)
                 .await
                 .map_err(Failed::from),
-            How::Relayed { boss, group } => self
-                .relayed_decision_call(boss, group, prompt, call, asking)
-                .await
-                .map(Called::from),
+            How::Relayed { boss, group } => {
+                self.relayed_decision_call(boss, group, prompt, call, asking)
+                    .await
+            }
             How::Remote { boss, group } if call == Call::Request => self
                 .remote_decision_call(boss, group, prompt)
                 .await

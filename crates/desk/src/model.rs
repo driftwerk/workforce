@@ -246,6 +246,11 @@ pub struct SessionView {
     pub last_reply: Option<String>,
     pub current_tool: Option<String>,
     pub pending: Option<PendingApproval>,
+    /// Whether what it waits on (`pending`) is a question its dialog asks,
+    /// not a permission request ([`crate::Desk::asks_in_dialog`]), as it was
+    /// when `pending` was read: asked again later, that one may be over.
+    #[serde(skip)]
+    pub asks_in_dialog: bool,
     pub approvals: Approvals,
     /// Codex's own reviewer answers its approvals ("Approve for me").
     pub approve_for_me: bool,
@@ -335,6 +340,10 @@ pub struct SessionView {
     /// person approves it in its terminal, in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,
+    /// The person muted it, or its project: nothing of it pops up, sounds,
+    /// is said aloud or goes to their phone until then ([`crate::mutes`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<crate::mutes::Muted>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -525,6 +534,7 @@ impl SessionView {
             last_reply: r.last_reply.clone(),
             current_tool,
             pending,
+            asks_in_dialog: false,
             approvals: r.approvals,
             approve_for_me: r.approve_for_me,
             fast: r.fast,
@@ -551,6 +561,7 @@ impl SessionView {
             deps: None,
             waits: None,
             untrusted: None,
+            muted: None,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -569,7 +580,7 @@ pub enum DeskEvent {
     },
     /// One of the person's settings changed (`memory.paused`,
     /// `memory.group.<id>`, `memory.session.<id>` for a session's own
-    /// switch): read it again.
+    /// switch; `mute`, for what they muted): read it again.
     Setting {
         key: String,
     },

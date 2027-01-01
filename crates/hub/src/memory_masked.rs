@@ -4,7 +4,9 @@
 //! keeps nothing plain here at all: what it keeps goes to sealed memory
 //! ([`crate::sealed`]). Wrapped around the hub's store where it is opened,
 //! so passive extraction, lessons, preferences, consolidation, flushes and
-//! moves are all kept this way.
+//! moves are all kept this way. Each is also kept with where the messages
+//! it was made from came from ([`workforce_memory::origin`]), as the turn
+//! that keeps it took them in.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use async_trait::async_trait;
 use eyre::{eyre, Result};
 use workforce_common::financial;
 use workforce_core::types::AgentId;
+use workforce_memory::origin;
 use workforce_memory::store::{MemoryStore, MemoryStoreCacheStats, RecallSettings};
 use workforce_memory::types::{Memory, MemoryFilter, MemoryId, MemorySearchResult, Visibility};
 
@@ -44,6 +47,10 @@ impl MemoryStore for Masked {
         }
         memory.content = financial::masked_text(&memory.content);
         memory.tags = masked_tags(memory.tags);
+        let origins = origin::tags(workforce_agent::origins::so_far());
+        if let Some(tags) = origin::joined(&memory.tags, &origins) {
+            memory.tags = tags;
+        }
         self.inner.remember(memory).await
     }
 
@@ -90,6 +97,10 @@ impl MemoryStore for Masked {
 
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
         self.inner.update_tags(id, masked_tags(tags)).await
+    }
+
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.inner.join_tags(id, masked_tags(tags)).await
     }
 
     async fn add_tag(
@@ -147,9 +158,15 @@ impl MemoryStore for Masked {
         id: &MemoryId,
         additional_message_ids: Vec<String>,
     ) -> Result<u32> {
-        self.inner
+        let count = self
+            .inner
             .record_recurrence(id, additional_message_ids)
-            .await
+            .await?;
+        let origins = origin::tags(workforce_agent::origins::so_far());
+        if let Err(e) = origin::join(self.inner.as_ref(), id, &origins).await {
+            tracing::warn!(memory_id = %id, error = %format!("{e:#}"), "where a memory said again came from wasn't kept");
+        }
+        Ok(count)
     }
 }
 
@@ -199,5 +216,41 @@ mod tests {
         .await;
         assert_eq!(refused.unwrap_err().to_string(), KEPT_SEALED_ONLY);
         assert_eq!(inner.count(MemoryFilter::default()).await.unwrap(), 0);
+    }
+
+    /// A memory is kept with where all the messages it was made from came
+    /// from, and one said again with where it was said then too.
+    #[tokio::test]
+    async fn a_memory_carries_each_origin_it_was_said_from() {
+        use workforce_agent::origins::{within, TurnOrigins};
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let slack = MessageOrigin::new(App::Slack, Mode::Text);
+        let inner: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+        let store = masked(Arc::clone(&inner));
+
+        let origins = TurnOrigins::of([aloud]);
+        origins.take_in([typed]);
+        let id = within(origins, store.remember(about("tea at four", Vec::new())))
+            .await
+            .unwrap();
+        let of = |memory: Option<Memory>| origin::of(&memory.unwrap().tags);
+        assert_eq!(of(inner.get(&id).await.unwrap()), [typed, aloud]);
+
+        for _ in 0..2 {
+            within(
+                TurnOrigins::of([slack]),
+                store.record_recurrence(&id, Vec::new()),
+            )
+            .await
+            .unwrap();
+        }
+        let kept = inner.get(&id).await.unwrap().unwrap();
+        assert_eq!(kept.tags.len(), 3, "each once: {:?}", kept.tags);
+        assert!(origin::of(&kept.tags).contains(&slack));
+
+        let id = store.remember(about("a job's", Vec::new())).await.unwrap();
+        assert!(of(inner.get(&id).await.unwrap()).is_empty());
     }
 }
