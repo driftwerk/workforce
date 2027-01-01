@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{Query, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{FromRequest as _, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -190,19 +190,21 @@ pub(super) async fn hear(
     State(s): S,
     headers: HeaderMap,
     at: Result<Query<AgentAt>, QueryRejection>,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Result<Json<Heard>, Unheard> {
-    heard(&s, &headers, at, body)
+    heard(&s, &headers, at, request)
         .await
         .map(|text| Json(Heard { text }))
         .map_err(Unheard)
 }
 
+/// The sound is read only once the one who asks is known to be a phone, and
+/// its agent's to hear.
 async fn heard(
     s: &VoicesApi,
     headers: &HeaderMap,
     at: Result<Query<AgentAt>, QueryRejection>,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Result<String, Refused> {
     let phone = s.phone(headers).await?;
     let Query(at) = at.map_err(|why| Refused::Invalid(why.body_text()))?;
@@ -213,10 +215,12 @@ async fn heard(
     let learning = kept
         .and_then(|kept| kept.learning)
         .ok_or(Refused::NotLearning)?;
-    let body = body.map_err(|why| match why.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => Refused::TooLong,
-        _ => Refused::BadSound,
-    })?;
+    let body = Bytes::from_request(request, &())
+        .await
+        .map_err(|why| match why.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Refused::TooLong,
+            _ => Refused::BadSound,
+        })?;
     let sound = Sound::in_wav(&body)?;
     if !s.speech.hears() {
         return Err(Refused::NoKey);

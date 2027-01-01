@@ -1,5 +1,7 @@
 //! Someone learning a language, heard from a phone.
 
+use axum::body::Bytes;
+
 use super::*;
 use crate::speech::Language;
 use crate::voices::hearing::{Sound, BODY_LIMIT, BYTES_A_MS, HEARD, LONGEST};
@@ -50,10 +52,10 @@ fn claiming(mut wav: Vec<u8>, holds: usize, size: u32) -> Vec<u8> {
     wav
 }
 
-async fn hears(app: &Router, path: &str, wav: Vec<u8>) -> (StatusCode, Value) {
+async fn hears(app: &Router, path: &str, wav: impl Into<Sent>) -> (StatusCode, Value) {
     let request = Request::post(path)
         .header("content-type", "audio/wav")
-        .body(Sent::from(wav))
+        .body(wav.into())
         .unwrap();
     let answer = app.clone().oneshot(request).await.unwrap();
     let status = answer.status();
@@ -327,6 +329,42 @@ async fn what_may_not_be_heard_is_refused_before_it_is_sent_or_counted() {
         let text = "a".repeat(crate::voices::BODY_LIMIT);
         let (status, _) = home.says("nova", &text).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sound_is_read_only_from_a_phone_and_a_broken_one_is_no_sound() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, with_key()).await;
+        let unread = || {
+            Sent::from_stream(futures::stream::poll_fn(
+                |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> {
+                    panic!("the sound was read")
+                },
+            ))
+        };
+        assert_eq!(
+            code(&hears(&home.app, HEAR, unread()).await),
+            (409, "not_learning")
+        );
+        home.learns("pt-BR").await;
+        let speech = || Arc::clone(&home.provider) as Arc<dyn Speech>;
+        let desks = router(home.desk.clone(), allow_all(), speech());
+        let strangers = router(home.desk.clone(), Arc::new(Bearer), speech());
+        let refused = hears(&desks, HEAR, unread()).await;
+        assert_eq!(code(&refused), (403, "phones_only"));
+        let (status, _) = hears(&strangers, HEAR, unread()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let begun = Ok(Bytes::from(said(&samples(100))));
+        let broken = Err(std::io::Error::other("it broke off"));
+        let broken = Sent::from_stream(futures::stream::iter([begun, broken]));
+        assert_eq!(
+            code(&hears(&home.app, HEAR, broken).await),
+            (400, "bad_sound")
+        );
+        assert!(home.provider.listened.lock().is_empty());
     })
     .await;
 }
