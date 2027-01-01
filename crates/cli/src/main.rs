@@ -6605,7 +6605,7 @@ rules:
             // Final backstop: a claim renewal already in flight when the
             // drain began can land after finish_drain's release — sweep once
             // more now that nothing can write.
-            workforce_hub::shutdown::release_owned_claims(&registry_for_slack);
+            workforce_hub::shutdown::release_owned_claims(&registry_for_slack).await;
         }
         Commands::ExecRunner { socket, accept_uid } => {
             let _ = tracing_subscriber::fmt()
