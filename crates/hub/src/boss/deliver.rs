@@ -432,7 +432,7 @@ async fn replied_to(store: &dyn BossStore, c: &Conversation, dedupe: &str) -> bo
 
 /// When a quick reply was last sent the person of `c`'s family in its DM,
 /// or in the thread of it on the row `thread`, as `sessions` keep them.
-fn quick_replied(
+pub(super) fn quick_replied(
     sessions: &dyn SessionStore,
     c: &Conversation,
     thread: Option<&str>,

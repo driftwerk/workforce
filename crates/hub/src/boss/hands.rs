@@ -50,7 +50,6 @@ use crate::desk_surface::Once;
 use crate::hub_core::live_turns::{Applied, Control};
 use crate::hub_core::subscriptions::CliKind;
 use crate::live_turns::{Ending, Shown, Unfreed};
-use crate::quick_reply::QuickTo;
 use crate::serve::AgentService;
 use crate::session_turn_claim::SessionTurnClaim;
 use crate::turn_loop::{Compactor, Pass};
@@ -1063,48 +1062,16 @@ async fn attempt(
     turn.live(Utc::now());
     let shown = Shown::of(&seat.broadcast, service, sid);
     shown.say(sid, ChatProgress::Typing).await;
-    let quick = QuickTo {
+    let quickly = super::quick::Replies {
+        bosses: turns.bosses.clone(),
         service: Arc::clone(service),
-        person: c.key.person.clone(),
-        target: Arc::new({
-            let (c, turn, told) = (c.clone(), Arc::clone(turn), seat.told);
-            move || told(&c, turn.thread())
-        }),
-        words: Arc::new({
-            let turn = Arc::clone(turn);
-            move |heard| {
-                heard
-                    .external_id
-                    .as_deref()
-                    .and_then(|id| turn.person_words_in(id))
-            }
-        }),
-        held: Arc::new({
-            let (turn, person, untaken) = (Arc::clone(turn), c.key.person.clone(), live.untaken());
-            move || turn.waiting_words(&person, &untaken.waiting(), Utc::now())
-        }),
-        after: Arc::new({
-            let (c, turn) = (c.clone(), Arc::clone(turn));
-            move |heard| super::quick::after(&c, turn.spoken_in(heard.external_id.as_deref()))
-        }),
-        context: super::quick::context(
-            turns.bosses.clone(),
-            Arc::clone(service),
-            c.clone(),
-            seat.crew.clone(),
-        ),
-        delivered: Arc::new({
-            let turn = Arc::clone(turn);
-            move |at| turn.replied_quickly(at)
-        }),
-    };
-    if turn.heard_again() {
-        let replied = service.sessions.get(sid).ok().flatten();
-        if let Some(at) = replied.as_ref().and_then(crate::quick_reply::last_replied) {
-            turn.replied_quickly(at);
-        }
+        c: c.clone(),
+        crew: seat.crew.clone(),
+        told: seat.told,
+        turn: Arc::clone(turn),
+        untaken: live.untaken(),
     }
-    let quickly = crate::quick_reply::watch(quick, sid.to_string(), live.untaken());
+    .watched(sid);
     let setting_up = {
         let (service, desk, carried) = (
             Arc::clone(service),
