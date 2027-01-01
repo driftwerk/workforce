@@ -972,6 +972,21 @@ impl Desk {
         st.live.get(&id).is_some_and(Live::asks_in_dialog)
     }
 
+    /// Whether session `id` still asks `question`, a question of its
+    /// dialog's: shown, or behind another ask.
+    pub fn dialog_open(&self, id: Uuid, question: Uuid) -> bool {
+        let st = self.0.state.lock();
+        st.live.get(&id).is_some_and(|l| {
+            l.pending.as_ref().is_some_and(|p| p.id == question)
+                || l.open_question
+                    .as_ref()
+                    .is_some_and(|(q, _)| q.id == question)
+                || l.codex_question
+                    .as_ref()
+                    .is_some_and(|(_, q)| q.id == question)
+        })
+    }
+
     /// Whether the person has the wheel of `id`, which a boss runs: its
     /// boss's messages to it wait.
     pub(crate) fn person_driving(&self, id: Uuid) -> bool {
