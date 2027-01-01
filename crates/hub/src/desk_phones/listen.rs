@@ -400,17 +400,22 @@ impl Dm {
             let Some(again) = id.parse::<Uuid>().ok().filter(|_| is_again(id)) else {
                 continue;
             };
-            if !self.firsts.contains_key(&again) {
-                let all = self.sent().sent_again().await;
-                match all {
-                    Ok(all) => self.firsts.insert(again, all.first(again)),
-                    Err(e) => {
-                        tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which message a phone sent again couldn't be read");
-                        continue;
-                    }
-                };
-            }
-            *id = self.firsts[&again].to_string();
+            let first = match self.firsts.get(&again).copied() {
+                Some(first) => first,
+                None => {
+                    let all = self.sent().sent_again().await;
+                    let first = match all {
+                        Ok(all) => all.first(again),
+                        Err(e) => {
+                            tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which message a phone sent again couldn't be read");
+                            continue;
+                        }
+                    };
+                    self.firsts.insert(again, first);
+                    first
+                }
+            };
+            *id = first.to_string();
         }
         frame
     }
