@@ -36,7 +36,7 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use workforce_identity::lifecycle::{LifecycleOp, OpStatus};
-use workforce_identity::store::{IdentityAndTeamStore, IdentityFilter};
+use workforce_identity::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore};
 use workforce_identity::types::{Identity, IdentityStatus};
 
 pub use orphans::{Named, Orphan, OrphanScan, OwnerKind, Proof};
@@ -1007,6 +1007,25 @@ pub fn holding(category: Category) -> &'static dyn Holding {
     }
 }
 
+/// Give `subject` `status`: whether that changed them, or `None` when there is
+/// no such identity.
+fn save_status<S: IdentityStore + ?Sized>(
+    people: &S,
+    subject: Uuid,
+    status: IdentityStatus,
+) -> eyre::Result<Option<bool>> {
+    let mut is_changed = false;
+    let found = people.change(subject, &mut |now| {
+        // A suspended person's verified email no longer vouches for them.
+        let forgot = status == IdentityStatus::Suspended
+            && crate::verified_email::forget_verified_email(now);
+        is_changed = now.status != status || forgot;
+        now.status = status;
+        Ok(is_changed)
+    })?;
+    Ok(found.map(|_| is_changed))
+}
+
 impl Lifecycle {
     pub(crate) fn context<'a>(&'a self, actor: &'a Actor) -> Context<'a> {
         Context {
@@ -1222,16 +1241,7 @@ impl Lifecycle {
     }
 
     fn set_status(&self, subject: Uuid, status: IdentityStatus) -> Result<(), LifecycleError> {
-        let mut is_changed = false;
-        self.identities
-            .change(subject, &mut |now| {
-                // A suspended person's verified email no longer vouches for them.
-                let forgot = status == IdentityStatus::Suspended
-                    && crate::verified_email::forget_verified_email(now);
-                is_changed = now.status != status || forgot;
-                now.status = status;
-                Ok(is_changed)
-            })?
+        let is_changed = save_status(self.identities.as_ref(), subject, status)?
             .ok_or_else(|| LifecycleError::NotFound(format!("Identity {subject} not found")))?;
         if is_changed {
             crate::standing::forget(subject);

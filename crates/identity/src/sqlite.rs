@@ -245,6 +245,7 @@ impl SqliteIdentityStore {
         Ok(Held {
             who: Self::parse_row(row)?,
             has_links_read: serde_json::from_str::<HashMap<String, String>>(&links).is_ok(),
+            are_links_changed: false,
         })
     }
 
@@ -286,7 +287,7 @@ impl SqliteIdentityStore {
     fn save(conn: &Connection, held: &Held) -> Result<()> {
         let identity = &held.who;
         let linked_ids_json = held
-            .has_links_read
+            .are_links_changed
             .then(|| serde_json::to_string(&identity.linked_ids))
             .transpose()?;
         conn.execute(

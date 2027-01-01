@@ -54,6 +54,8 @@ pub(crate) struct Held {
     /// Whether its links could be read. When not, `who` has none, and those
     /// stored are left as they are.
     pub has_links_read: bool,
+    /// Whether the change made was to their links, which are only then saved.
+    pub are_links_changed: bool,
 }
 
 /// Make `change` to `held`, and answer whether to save them. Someone whose
@@ -76,6 +78,7 @@ pub(crate) fn change_held(held: &mut [Held], change: PeopleChange<'_>) -> Result
             held.who.id
         );
         who.updated_at = now;
+        held.are_links_changed = held.has_links_read && who.linked_ids != held.who.linked_ids;
         held.who = who;
     }
     Ok(true)

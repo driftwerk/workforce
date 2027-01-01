@@ -2096,3 +2096,64 @@ async fn people_changed_beside_new_links() {
     let now = hub.identities.get_by_id(into.id).unwrap().unwrap();
     assert_eq!(now.linked_ids.len(), LINKS + merged + 1);
 }
+
+/// Suspending and resuming Sam, while another hub changes their devices.
+async fn a_status_set_beside_devices(hubs: crate::meanwhile::Hubs) {
+    let sam = Identity::new("Sam", IdentityRole::Member);
+    let save = async |store: Arc<dyn IdentityStore>, sam: Identity| {
+        let saved = save_status(store.as_ref(), sam.id, IdentityStatus::Suspended);
+        assert_eq!(saved.unwrap(), Some(true));
+    };
+    let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
+    assert_eq!(now.status, IdentityStatus::Suspended);
+    assert_eq!(now.linked_ids.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspension_beside_devices() {
+    crate::meanwhile::with_sqlite(a_status_set_beside_devices).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspension_beside_devices_in_postgres() {
+    crate::meanwhile::with_postgres(a_status_set_beside_devices).await;
+}
+
+/// Sam merged into Bea, while another hub pairs Sam a device and moves one of
+/// theirs to Alex.
+async fn merging_beside_devices([here, there]: crate::meanwhile::Hubs) {
+    use crate::device_link::link_to_identity;
+
+    let store = &here.people;
+    let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("ios_device:old", "old");
+    let bea = Identity::new("Bea", IdentityRole::Member);
+    let alex = Identity::new("Alex", IdentityRole::Member);
+    for who in [&sam, &bea, &alex] {
+        store.create(who).unwrap();
+    }
+    let (id, to, other) = (sam.id, alex.id, Arc::clone(&there.people));
+    let meanwhile = crate::meanwhile::Meanwhile::new(Arc::clone(store), move |_| {
+        link_to_identity(other.as_ref(), id, "new", "ios_device").unwrap();
+        link_to_identity(other.as_ref(), to, "old", "ios_device").unwrap();
+    });
+    let (from, into) = (Person::of(&sam), Person::of(&bea));
+    super::access::move_links(&meanwhile, &from, &into, true).unwrap();
+
+    for (who, devices) in [(&sam, vec![]), (&bea, vec!["new"]), (&alex, vec!["old"])] {
+        let now = store.get_by_id(who.id).unwrap().unwrap();
+        let held: Vec<_> = now.linked_ids.values().map(String::as_str).collect();
+        assert_eq!(held, devices, "{}", who.display_name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_beside_devices() {
+    crate::meanwhile::with_sqlite(merging_beside_devices).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_beside_devices_in_postgres() {
+    crate::meanwhile::with_postgres(merging_beside_devices).await;
+}

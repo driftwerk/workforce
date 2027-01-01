@@ -204,6 +204,7 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
             Ok(Held {
                 who: row_to_identity(row)?,
                 has_links_read: serde_json::from_value::<HashMap<String, String>>(links).is_ok(),
+                are_links_changed: false,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -219,7 +220,7 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
 async fn save_identity(client: &impl GenericClient, held: &Held) -> Result<()> {
     let identity = &held.who;
     let linked_ids_json = held
-        .has_links_read
+        .are_links_changed
         .then(|| serde_json::to_value(&identity.linked_ids))
         .transpose()?;
     client

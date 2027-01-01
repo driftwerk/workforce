@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use eyre::Result;
-use workforce_identity::store::Whom;
+use workforce_identity::store::{IdentityStore, Whom};
 use workforce_identity::types::{Identity, IdentityStatus};
 use workforce_permissions::store::PermissionStore;
 use workforce_permissions::types::{ApproverRef, PermissionFilter, PermissionScope};
@@ -74,6 +74,28 @@ pub(super) fn take_links(
     tally
 }
 
+/// Suspend `from` and give their links and email to `into`, as both are now:
+/// what moves, saved only when `apply`.
+pub(super) fn move_links<S: IdentityStore + ?Sized>(
+    people: &S,
+    from: &Person,
+    into: &Person,
+    apply: bool,
+) -> Result<Tally> {
+    let mut tally = Tally::default();
+    people.change_people(Whom::These(&[from.id, into.id]), &mut |both| {
+        let [source, target] = both else {
+            eyre::bail!("an identity of the merge is gone");
+        };
+        tally = take_links(from, source, into, target);
+        source.linked_ids.clear();
+        source.email = None;
+        source.status = IdentityStatus::Suspended;
+        Ok(apply)
+    })?;
+    Ok(tally)
+}
+
 #[async_trait]
 impl Holding for IdentityRecord {
     /// The record is what a missing identity no longer has.
@@ -105,18 +127,7 @@ impl Holding for IdentityRecord {
         into: &Person,
         apply: bool,
     ) -> Result<Tally> {
-        let mut tally = Tally::default();
-        cx.identities
-            .change_people(Whom::These(&[from.id, into.id]), &mut |people| {
-                let [source, target] = people else {
-                    eyre::bail!("an identity of the merge is gone");
-                };
-                tally = take_links(from, source, into, target);
-                source.linked_ids.clear();
-                source.email = None;
-                source.status = IdentityStatus::Suspended;
-                Ok(apply)
-            })?;
+        let tally = move_links(cx.identities.as_ref(), from, into, apply)?;
         if apply {
             crate::standing::forget(from.id);
         }

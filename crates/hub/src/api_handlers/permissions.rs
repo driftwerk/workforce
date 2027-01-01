@@ -1901,15 +1901,20 @@ mod tests {
         use workforce_identity::types::{Identity, IdentityRole};
         type Edit = fn(&mut Identity);
         let linked: Edit = |who| who.link_id("slack", "U1");
+        let unlinked: Edit = |who| {
+            who.linked_ids.remove("ios_device:old");
+        };
         let promoted: Edit = |who| who.set_role(IdentityRole::Manager);
         for (other, count, role, links) in [
-            (linked, 1, IdentityRole::Member, 1),
-            (promoted, 0, IdentityRole::Manager, 0),
+            (linked, 1, IdentityRole::Member, 2),
+            (unlinked, 1, IdentityRole::Member, 0),
+            (promoted, 0, IdentityRole::Manager, 1),
         ] {
             let store: std::sync::Arc<dyn IdentityStore> = std::sync::Arc::new(
                 workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap(),
             );
-            let mut sam = Identity::new("Sam", IdentityRole::Member);
+            let mut sam =
+                Identity::new("Sam", IdentityRole::Member).with_linked_id("ios_device:old", "old");
             sam.set_role_key("auditor");
             store.create(&sam).unwrap();
             let id = sam.id;
