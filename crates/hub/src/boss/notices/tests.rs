@@ -1651,6 +1651,50 @@ async fn a_boss_whose_conversation_cant_be_read_is_said_to_who_can_wait() {
     .await;
 }
 
+/// A try whose commit's answer was lost is known by the notices it left; once
+/// their conversation has gone, so have they, and the change is told again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_lost_commit_told_is_known_while_its_notices_are_there() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) =
+            bossed(dir.path(), pool.clone(), &store, CONVERSING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let change = SessionChange {
+            session: d.view(s.id).unwrap(),
+            happened: vec![Happened::Finished],
+            reply: Some("Done.".into()),
+        };
+        let listening = crew
+            .conversation_notices()
+            .unwrap()
+            .listening()
+            .await
+            .unwrap();
+        let told = listening
+            .address(Noticed::Session(&change))
+            .await
+            .expect("its boss hears of it");
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(!told.recorded(&tx).await.unwrap());
+        told.record(&tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(told.recorded(&tx).await.unwrap());
+        tx.execute(
+            "DELETE FROM boss.conversations WHERE id = $1",
+            &[&conversation],
+        )
+        .await
+        .unwrap();
+        assert!(!told.recorded(&tx).await.unwrap());
+        tx.rollback().await.unwrap();
+    })
+    .await;
+}
+
 /// A ticket whose session runs on the other replica is no orphan of this
 /// one's sweep: each replica stamps the sessions it runs where both read
 /// them, and the one it stops running is told once.

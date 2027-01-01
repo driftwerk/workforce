@@ -1021,12 +1021,39 @@ const START_FIELDS: [&str; 8] = [
     "engine", "name", "cwd", "goal", "prompt", "view", "worktree", "model",
 ];
 
-/// Desk's native side for devbox, as it carries each call: devbox's
-/// sessions (each with the grant there that holds it, or none; none said at
-/// all by an `older` Desk there), and each start as Desk sends it (its own
-/// fields, a plan's start again freeing its worktree unless `older`, with
-/// the session its ticket names, and a plan's grant and the call's boss when it is under one), to devbox's sessions
-/// route; each crew call to devbox's served route, kept in `carried`.
+/// devbox's whole listings as Desk carries them, which a test may hold.
+#[derive(Default)]
+struct Listings {
+    shut: tokio::sync::Mutex<()>,
+    /// One was asked for and waits until they aren't held.
+    waiting: std::sync::atomic::AtomicBool,
+}
+
+impl Listings {
+    /// Returns once they aren't held.
+    async fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.waiting.store(true, SeqCst);
+        let _open = self.shut.lock().await;
+        self.waiting.store(false, SeqCst);
+    }
+
+    /// Holds them while what it returns is kept, one of them asked for by
+    /// now: the hub asks for one only once it is through with the one before,
+    /// so none answered earlier is still to be kept.
+    async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let held = self.shut.lock().await;
+        eventually("a listing held", async || {
+            self.waiting
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(())
+        })
+        .await;
+        held
+    }
+}
+
+/// [`carrying_held`], its listings never held.
 fn carrying(
     crew: &Arc<CrewHub>,
     there: &Desk,
@@ -1035,6 +1062,26 @@ fn carrying(
     carried: &Arc<parking_lot::Mutex<Vec<RelayCall>>>,
     older: bool,
 ) -> tokio::task::JoinHandle<()> {
+    carrying_held(crew, there, served, token, carried, older, &Arc::default())
+}
+
+/// Desk's native side for devbox, as it carries each call: devbox's
+/// sessions (each with the grant there that holds it, or none; none said at
+/// all by an `older` Desk there), and each start as Desk sends it (its own
+/// fields, a plan's start again freeing its worktree unless `older`, with
+/// the session its ticket names, and a plan's grant and the call's boss when it is under one), to devbox's sessions
+/// route; each crew call to devbox's served route, kept in `carried`. Its
+/// listings wait while `listings` are held.
+fn carrying_held(
+    crew: &Arc<CrewHub>,
+    there: &Desk,
+    served: &axum::Router,
+    token: &str,
+    carried: &Arc<parking_lot::Mutex<Vec<RelayCall>>>,
+    older: bool,
+    listings: &Arc<Listings>,
+) -> tokio::task::JoinHandle<()> {
+    let listings = Arc::clone(listings);
     let (crew, there, served, token, carried) = (
         Arc::clone(crew),
         there.clone(),
@@ -1048,6 +1095,10 @@ fn carrying(
             for c in crew.relay_take(Duration::from_millis(200)).await {
                 let (code, body) = match c.tool.as_str() {
                     "desk.sessions" => {
+                        // Not one that asks of some sessions alone.
+                        if c.input.get("ids").is_none() {
+                            listings.pass().await;
+                        }
                         let (code, mut listed) =
                             native(&there, "GET", "/api/desk/sessions", Value::Null).await;
                         for s in listed.as_array_mut().into_iter().flatten() {
@@ -2106,13 +2157,15 @@ async fn works_a_machine_session(
     let served =
         super::super::relay::routes(Arc::clone(&there_crew.state), Arc::clone(&there_crew));
     let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
-    let poller = carrying(
+    let listings = Arc::<Listings>::default();
+    let poller = carrying_held(
         &crew,
         &there,
         &served,
         &there_crew.state.auth_token,
         &carried,
         false,
+        &listings,
     );
     eventually("Desk relaying", async || crew.relaying().then_some(())).await;
 
@@ -2129,9 +2182,12 @@ async fn works_a_machine_session(
     };
     assert!(none(crew.machine_grants(true, false).unwrap()));
     // Asked for the first time: devbox isn't read since, so what it holds
-    // in Ungrouped isn't said either way.
+    // in Ungrouped isn't said either way. The ask itself has it read, so that
+    // is held until it is answered; none was read before.
+    let held = listings.shut.lock().await;
     let cold = crew.machine_grants(true, true).unwrap();
     assert!(!known(&cold) && !cold.ungrouped_known, "{cold:?}");
+    drop(held);
     assert!(none(crew.machine_grants(false, true).unwrap()));
     let w = eventually("devbox's sessions read", async || {
         crew.machine_grants(true, true).filter(|w| {
@@ -2249,11 +2305,14 @@ async fn works_a_machine_session(
     );
 
     // Desk stopped asking a while and asks again: devbox counts as unread
-    // until it is read again, so its Ungrouped grant isn't said gone.
+    // until it is read again, so its Ungrouped grant isn't said gone. A
+    // reading under way is held: kept as Desk asks, it would be one since.
+    let held = listings.hold().await;
     crew.ungrouped_lapsed();
     let again = crew.machine_grants(true, true).unwrap();
     assert!(!known(&again));
     assert!(again.machines["devbox"].grants.is_empty(), "{again:?}");
+    drop(held);
     eventually("devbox read again", async || {
         crew.machine_grants(true, true).filter(known).map(drop)
     })
