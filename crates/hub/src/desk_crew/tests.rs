@@ -143,6 +143,26 @@ pub(crate) async fn answers_after(server: &wiremock::MockServer, marker: &str, a
         .await;
 }
 
+/// The mock model answers the first streamed request carrying `marker`
+/// `after` it came, and each after it at once: a later turn's requests carry
+/// it too, as what was said before.
+pub(crate) async fn answers_first_after(
+    server: &wiremock::MockServer,
+    marker: &str,
+    after: Duration,
+) {
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(marker))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(streamed("ok").set_delay(after))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
 /// The mock model answers the first streamed request carrying `marker` with
 /// a call to `tool` given `arguments`.
 pub(crate) async fn calls_tool_once(
