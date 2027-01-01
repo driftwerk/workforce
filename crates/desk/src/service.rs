@@ -147,6 +147,7 @@ mod moves;
 mod mutes;
 #[cfg(test)]
 mod mutes_tests;
+mod open_calls;
 mod session_account;
 #[cfg(test)]
 mod session_account_tests;

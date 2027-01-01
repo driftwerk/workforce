@@ -96,29 +96,23 @@ pub struct OpenCall {
     pub since: DateTime<Utc>,
 }
 
-/// The newest call still open at the end of `lines`, each a record line's
-/// time and parts, oldest first: a call is closed by its result, and every
-/// call by the turn's end or the next prompt.
-pub fn open_call(lines: impl IntoIterator<Item = (DateTime<Utc>, Vec<Part>)>) -> Option<OpenCall> {
-    lines
-        .into_iter()
-        .fold(Vec::<OpenCall>::new(), |mut open, (at, parts)| {
-            parts.into_iter().for_each(|part| match part {
-                Part::Call {
-                    id, tool, input, ..
-                } => open.push(OpenCall {
-                    id,
-                    tool,
-                    input,
-                    since: at,
-                }),
-                Part::Result { id, .. } => open.retain(|c| c.id != id),
-                Part::Ask { .. } | Part::End { .. } | Part::Compacted { .. } => open.clear(),
-                Part::Text(_) => {}
-            });
-            open
-        })
-        .pop()
+/// What one record line, its time and parts, does to the calls open before
+/// it, oldest first: a call is closed by its result, and every call by the
+/// turn's end or the next prompt.
+pub fn follow(open: &mut Vec<OpenCall>, at: DateTime<Utc>, parts: Vec<Part>) {
+    parts.into_iter().for_each(|part| match part {
+        Part::Call {
+            id, tool, input, ..
+        } => open.push(OpenCall {
+            id,
+            tool,
+            input,
+            since: at,
+        }),
+        Part::Result { id, .. } => open.retain(|c| c.id != id),
+        Part::Ask { .. } | Part::End { .. } | Part::Compacted { .. } => open.clear(),
+        Part::Text(_) => {}
+    });
 }
 
 /// `d` in a few words: "45 s", "12 min", "2 h 50 min", "3 d 4 h".
@@ -508,6 +502,15 @@ mod tests {
 
     fn at(min: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_794_000_000, 0).unwrap() + Duration::minutes(min)
+    }
+
+    /// The newest call still open at the end of `lines`.
+    fn open_call(lines: impl IntoIterator<Item = (DateTime<Utc>, Vec<Part>)>) -> Option<OpenCall> {
+        let mut open = Vec::new();
+        for (at, parts) in lines {
+            follow(&mut open, at, parts);
+        }
+        open.pop()
     }
 
     fn call(id: &str) -> Part {
