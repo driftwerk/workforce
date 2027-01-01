@@ -111,7 +111,7 @@ async fn hub(chrome: Arc<Chrome>) -> u16 {
         "/ws/desk/chrome",
         axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| {
             let chrome = Arc::clone(&chrome);
-            async move { ws.on_upgrade(move |s| chrome.serve(s)) }
+            async move { ws.on_upgrade(move |s| chrome.serve(s, None)) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -487,4 +487,63 @@ async fn an_extension_whose_update_didnt_take_is_reloaded_by_the_person() {
             Some(format!("chrome://extensions/?id={ID}").as_str())
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_goes_with_the_device_that_signed_it_in() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use workforce_identity::store::IdentityStore as _;
+    use workforce_identity::types::{Identity, IdentityRole};
+    use workforce_pairing::PairingStore as _;
+
+    let (fx, devices) = crate::remote_mcp::testing::fixture_with_devices(false);
+    let mut sam = Identity::new("Sam", IdentityRole::SystemAdmin);
+    fx.identities.create(&sam).unwrap();
+    let (device, bearer) = crate::remote_mcp::testing::pair_device(&fx, &devices, &mut sam, "mac");
+
+    // The handler itself, on a Chrome of this test's own.
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = Chrome::new(dir.path().join("chrome-profiles.json"));
+    let (served, state) = (Arc::clone(&chrome), Arc::clone(&fx.state));
+    let app = axum::Router::new().route(
+        "/ws/desk/chrome",
+        axum::routing::get(
+            move |ws: axum::extract::ws::WebSocketUpgrade,
+                  headers: axum::http::HeaderMap,
+                  extensions: axum::http::Extensions| {
+                let (chrome, state) = (Arc::clone(&served), Arc::clone(&state));
+                async move { handler_of(Some(chrome), ws, headers, extensions, state).await }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut request = format!("ws://127.0.0.1:{port}/ws/desk/chrome")
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut e = Ext { key: new_key(), ws };
+    let (_, next) = e.handshake(true).await;
+    assert_eq!(next["type"], "waiting");
+    assert!(chrome.confirm(&chrome.view()[0].id));
+    assert_eq!(e.hear().await["type"], "ready");
+    assert!(chrome.connected());
+
+    devices.revoke_device(&device.id).unwrap();
+    let over = async {
+        while let Some(Ok(m)) = e.ws.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(25), over)
+        .await
+        .expect("closed with its device");
+    assert!(!chrome.connected());
 }
