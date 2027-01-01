@@ -868,9 +868,13 @@ async fn how_long_a_sentence_took_is_logged_and_whether_the_phone_gave_it_up() {
             tokio::spawn(async move { ask(&app, "POST", "/api/desk/voices/say", say).await })
         };
         let begun = async || {
-            while home.provider.speaking.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let begins = async {
+                while home.provider.speaking.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let begins = tokio::time::timeout(Duration::from_secs(15), begins).await;
+            begins.expect("its provider is asked");
         };
         let logged = || {
             let text = log.text();
