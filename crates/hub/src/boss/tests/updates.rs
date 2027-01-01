@@ -776,6 +776,16 @@ async fn asks_held(
     (hub, c, held)
 }
 
+/// Waits until `c`'s roundup `slot` is done with, by whichever sweep claimed
+/// it.
+async fn settled(kept: &Kept, c: &Conversation, slot: &str) {
+    eventually("its roundup settled", async || {
+        let slot = kept.store.roundup_at(c.id, slot).await.unwrap()?;
+        (slot.state == RoundupState::Told).then_some(())
+    })
+    .await;
+}
+
 /// `c`'s roundup still to go, left late so the next sweeps post it
 /// plainly: made here, or the one its sweep made meanwhile, due 15 minutes
 /// ago either way. Its slot. The hub's own sweep may post one made here as
@@ -845,11 +855,7 @@ async fn a_card_held_for_the_roundup_waits_unposted_and_comes_once_up_to_the_per
 
         let late = late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
-        eventually("posted, by whichever sweep claimed it", async || {
-            let slot = kept.store.roundup_at(c.id, &late).await.unwrap()?;
-            (slot.state == RoundupState::Told).then_some(())
-        })
-        .await;
+        settled(&kept, &c, &late).await;
         assert_eq!(
             card_rows(&hub, held.id),
             0,
@@ -874,8 +880,9 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
         let question = "Rename the staging bucket?";
         let (hub, c, held) = asks_held(dir.path(), pool, &kept, Route::Ask, question).await;
         assert_eq!(held.keeping, Keeping::Keep);
-        late_roundup(&hub, &kept, &c).await;
+        let late = late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
+        settled(&kept, &c, &late).await;
         assert_eq!(card_rows(&hub, held.id), 0, "with needs-you off, never");
         assert_eq!(
             kept.store.held(c.id).await.unwrap(),
@@ -896,8 +903,9 @@ async fn a_card_with_needs_you_off_is_never_posted_and_one_answered_meanwhile_is
             kept.store.held(c.id).await.unwrap().is_empty(),
             "settled once answered"
         );
-        late_roundup(&hub, &kept, &c).await;
+        let late = late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
+        settled(&kept, &c, &late).await;
         assert_eq!(card_rows(&hub, held.id), 0, "an answered card isn't posted");
     })
     .await;
@@ -1740,8 +1748,9 @@ async fn a_held_card_of_a_session_muted_since_is_in_no_roundup() {
             .mute(MuteOf::Session(s.id), MuteFor::Always)
             .await
             .unwrap();
-        late_roundup(&hub, &kept, &c).await;
+        let late = late_roundup(&hub, &kept, &c).await;
         swept_twice(&hub).await;
+        settled(&kept, &c, &late).await;
         assert!(rows(&hub, question).is_empty());
         let still = kept.store.held(c.id).await.unwrap();
         assert_eq!(still.len(), 1, "held for after the mute");
