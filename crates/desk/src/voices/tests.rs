@@ -661,7 +661,7 @@ async fn a_day_of_speech_is_counted_in_every_copy_of_the_hub_before_it_is_spoken
     with_test_pool(build_pool, |pool| async move {
         let home = home(pool, Provider::default()).await;
         home.moved().await;
-        let other = DeskStore::from_pool(home.desk.store().pool().clone());
+        let other = home.desk.store().afresh();
         let id = home.phone.id();
         let most = usize::try_from(DAY_BYTES).unwrap();
         assert!(other.phone_speaks(id, most - 10).await.unwrap());

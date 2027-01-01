@@ -18840,7 +18840,8 @@ mod turn_control_tests {
                 "u1",
                 Some(DeskPlace::Dm { thread: None }),
                 false,
-                Some("c-7")
+                Some("c-7"),
+                None,
             ),
             TurnControl::FollowUp {
                 text: "approved, ship it".into(),
