@@ -121,6 +121,7 @@ pub mod plan;
 mod plan_api;
 pub mod plan_group;
 pub mod plan_store;
+mod pool;
 #[cfg(test)]
 mod pool_tests;
 pub mod pr_review_store;
