@@ -64,6 +64,14 @@ async fn the_wait(d: &Desk, s: uuid::Uuid) -> OpenItem {
 }
 
 fn dm(overseer: &AgentService, has: &str) -> Vec<String> {
+    dm_posted(overseer, has)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect()
+}
+
+/// [`dm`], each with when it was posted.
+fn dm_posted(overseer: &AgentService, has: &str) -> Vec<(chrono::DateTime<chrono::Utc>, String)> {
     overseer
         .sessions
         .find(DESK_CHANNEL, PERSON)
@@ -71,11 +79,18 @@ fn dm(overseer: &AgentService, has: &str) -> Vec<String> {
         .map(|dm| {
             dm.messages
                 .into_iter()
-                .map(|m| m.content)
-                .filter(|c| c.contains(has))
+                .filter(|m| m.content.contains(has))
+                .map(|m| (m.timestamp, m.content))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The least between a wait being said, as it opens, and its first
+/// reminder: 10 minutes (1 s). Held against stored times, never against
+/// when a test saw either, which a slow machine makes late.
+fn first_reminder_after() -> chrono::Duration {
+    chrono::Duration::from_std(FAST.minute * 10).unwrap()
 }
 
 async fn closed(d: &Desk, id: uuid::Uuid) -> OpenItem {
@@ -140,7 +155,6 @@ async fn a_session_stopped_on_its_boss_is_the_persons_and_reminded_until_answere
             .pop()
         })
         .await;
-        let carded = std::time::Instant::now();
         // Once a wait, one item: looked at again, nothing new.
         crew.look_at_items().await;
         let open: Vec<_> = d
@@ -155,19 +169,15 @@ async fn a_session_stopped_on_its_boss_is_the_persons_and_reminded_until_answere
 
         // Reminded after 10 minutes (1 s), not before, saying how long it
         // has waited.
-        assert!(
-            dm(&overseer, "**Still waiting on you**").is_empty(),
-            "not yet"
-        );
-        let reminded = eventually("the first reminder", async || {
-            dm(&overseer, "**Still waiting on you** (").pop()
+        let (reminded_at, reminded) = eventually("the first reminder", async || {
+            dm_posted(&overseer, "**Still waiting on you** (")
+                .into_iter()
+                .next()
         })
         .await;
-        assert!(
-            carded.elapsed() >= std::time::Duration::from_millis(800),
-            "on its cadence: {:?}",
-            carded.elapsed()
-        );
+        // From `opened_at`: a reminder moves `last_said_at` on.
+        let after = reminded_at - wait.opened_at;
+        assert!(after >= first_reminder_after(), "on its cadence: {after:?}");
         assert!(
             reminded.contains(" now). Cufflink Migration waits on a decision"),
             "{reminded}"
@@ -243,12 +253,17 @@ async fn a_wait_settled_in_its_session_is_closed_and_said_in_one_line() {
             "{ack}"
         );
         assert!(!ack.contains("Needs you"), "a line, never a card: {ack}");
-        // Past the first reminder's 10 minutes (1 s): none comes.
+        // Past the first reminder's 10 minutes (1 s): none comes. One may
+        // have, on time, if this machine was slow to settle it.
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        assert!(
-            dm(&overseer, "**Still waiting on you**").is_empty(),
-            "never reminded once settled"
-        );
+        let settled_at = done.closed_at.expect("closed");
+        for (at, reminder) in dm_posted(&overseer, "**Still waiting on you**") {
+            assert!(
+                at - wait.opened_at >= first_reminder_after(),
+                "before its time: {reminder}"
+            );
+            assert!(at <= settled_at, "reminded once settled: {reminder}");
+        }
         assert_eq!(dm(&overseer, "You settled it").len(), 1, "said once");
     })
     .await;
