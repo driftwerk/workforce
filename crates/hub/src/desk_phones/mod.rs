@@ -39,6 +39,7 @@ pub mod routes;
 mod say;
 #[cfg(test)]
 mod tests;
+pub(crate) mod voice_key;
 
 pub use owned::lifecycle_phones;
 #[cfg(test)]
@@ -123,6 +124,7 @@ impl DeskPhones {
                     .route("/api/desk/dm/{agent}/listen", get(listen::listen))
                     .route("/api/desk/dm/{agent}/say", post(say::say))
                     .route("/api/desk/dm/{agent}/stop", post(say::stop))
+                    .route("/api/desk/voices/key", post(voice_key::key))
                     .route(
                         "/api/desk/dm/{agent}/stop/{message}",
                         post(say::stop_message),

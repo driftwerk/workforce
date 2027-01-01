@@ -303,6 +303,9 @@ hub/src/desk_floor.rs (the holder, held in a talk)
 hub/src/desk_phones/mod.rs (a route)
   holds: Arc::new(move |person| crate::desk_floor::holder_read(identities.as_ref(), Some(person)))
 
+hub/src/desk_phones/voice_key.rs (a route: whether the hub has one administrator alone)
+  is_run_by_one: role: Some(IdentityRole::SystemAdmin),
+
 hub/src/desk_pool.rs (whose login the hub's own calls run on)
   holder: .filter(|i| crate::authz::is_effective_admin(i.role, i.status))
 
