@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::future::Future;
 
 use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
-use workforce_common::session::{MessageRole, Session, SessionAttachment};
+use workforce_common::session::{MessageRole, Session};
 use workforce_core::origin::{App, MessageOrigin, Mode};
 
 use crate::gateway::GatewayState;
@@ -116,14 +116,11 @@ pub(crate) fn of_phone(spoken: bool) -> MessageOrigin {
     )
 }
 
-/// Where a message sent in Slack with `files` came from: typed, but for one
-/// with a recording, which may be all it says.
-pub(crate) fn of_slack(files: Option<&[SessionAttachment]>) -> MessageOrigin {
-    match files
-        .unwrap_or_default()
-        .iter()
-        .any(|file| is_recording(&file.mime_type))
-    {
+/// Where a message sent in Slack with files of the MIME types `files` came
+/// from: typed, but for one with a recording, fetched or not, which may be
+/// all it says.
+pub(crate) fn of_slack<'a>(mut files: impl Iterator<Item = &'a str>) -> MessageOrigin {
+    match files.any(is_recording) {
         true => of_recording(),
         false => MessageOrigin::new(App::Slack, Mode::Text),
     }
@@ -161,7 +158,8 @@ pub(crate) const fn of_mcp() -> MessageOrigin {
 /// Where the message came from that the answer about to be kept last in
 /// `session` answers: the one the client knows as `asked`, when it names
 /// one there, else the last message given the model, past what the hub wrote
-/// for an answer to go on. None when that is no person's.
+/// for an answer to go on. None when that is no person's, as a decided
+/// approval isn't: which message asked for it isn't kept.
 pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<MessageOrigin> {
     let asked = asked.map(|id| id.to_string());
     let users = || {
@@ -181,9 +179,6 @@ pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<M
                 && !m
                     .content
                     .starts_with(crate::agent_turn::connect::CONNECTED_PROMPT)
-                && !m
-                    .content
-                    .starts_with(crate::approvals::resume::APPROVAL_DIRECTIVE)
                 && !crate::turn_loop::carry_on::continues(&m.content)
         })
     };
@@ -285,15 +280,10 @@ mod tests {
 
     #[test]
     fn a_recording_in_slack_is_not_taken_for_typed() {
-        let file = |mime: &str| SessionAttachment {
-            filename: "clip".into(),
-            mime_type: mime.into(),
-            data: String::new(),
-            artifact_id: None,
-        };
-        assert_eq!(of_slack(None).mode, Mode::Text);
-        assert_eq!(of_slack(Some(&[file("image/png")])).mode, Mode::Text);
-        assert_eq!(of_slack(Some(&[file("audio/mp4")])).mode, Mode::Unknown);
+        let of = |files: &[&'static str]| of_slack(files.iter().copied()).mode;
+        assert_eq!(of(&[]), Mode::Text);
+        assert_eq!(of(&["image/png"]), Mode::Text);
+        assert_eq!(of(&["image/png", "audio/mp4"]), Mode::Unknown);
     }
 
     /// A card says neither how its answer was put in nor, off a phone, where.
@@ -323,12 +313,13 @@ mod tests {
         session.add_user_message("aloud", Some(&asked.to_string()));
         session.came_from(Some(of_phone(true)));
         session.add_user_message("[System note: context was compacted.]", None);
-        session.add_user_message("[Approval] Sam approved your request", None);
         assert_eq!(answered(&session, None), Some(of_phone(true)));
         session.add_user_message("typed since", None);
         session.came_from(Some(of_phone(false)));
         assert_eq!(answered(&session, None), Some(of_phone(false)));
         assert_eq!(answered(&session, Some(asked)), Some(of_phone(true)));
+        session.add_user_message("[Approval] Sam approved your request", None);
+        assert_eq!(answered(&session, None), None);
         session.add_user_message("the nightly report is due", None);
         assert_eq!(answered(&session, None), None);
     }

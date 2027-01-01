@@ -6560,9 +6560,13 @@ pub(crate) async fn stream_admitted(
                                 None,
                                 heard_trust,
                             );
-                            // No registry feeds such an inbox: its one
-                            // surface does, as it began the turn.
-                            session.came_from(origin);
+                            // No registry feeds such an inbox: Slack alone
+                            // does, and each of its messages has an id, where
+                            // a button that began the turn has none.
+                            session.came_from(match follow_up.external_id {
+                                Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
+                                None => origin,
+                            });
                         }
                     }
                 }
