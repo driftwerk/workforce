@@ -2401,6 +2401,65 @@ async fn news_that_stopped_holding_while_it_first_waited_is_not_told() {
     .await;
 }
 
+/// News of a hold is told only while it is so: that nothing asks the person
+/// about it, or that its session wasn't told it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_hold_holds_until_it_is_asked_about_or_held_again() {
+    use workforce_desk::hold_store::{Hold, Until};
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::preference::{PrefState, MAIN};
+    use workforce_desk::rooms::YOU;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, s, store) = (&boss.crew, boss.s, boss.d.store());
+        let at = chrono::Utc::now();
+        let holds = async |about: &str| crew.still_holds(Some(about), at).await;
+        let ask = async |text: &str| {
+            let ask = NewItem::ask("desk", OpenKind::Ask, Some(s), text);
+            store.item_open(&ask).await.unwrap().item().id
+        };
+        let close = async |id: uuid::Uuid| {
+            let closed = store.item_close(id, ClosedBy::Session, "It ended.").await;
+            assert!(closed.unwrap().is_some());
+        };
+        let held = async |says: &str, question: uuid::Uuid| {
+            let directive = store.directive_own(YOU, MAIN, says).await;
+            let h = Hold {
+                session: s,
+                boss: "desk".into(),
+                owner: YOU.into(),
+                directive_id: directive.unwrap().unwrap().id,
+                question,
+                until: Until::PersonAnswers,
+            };
+            store.hold_put(&h).await.unwrap();
+            h
+        };
+
+        let question = ask("Merge it now?").await;
+        let h = held("Releases need my OK", question).await;
+        let unasked = format!("unasked:{s}:{question}");
+        assert!(!holds(&unasked).await, "its question is open");
+        close(question).await;
+        assert!(holds(&unasked).await, "nothing asks them");
+        let again = ask("Ship it today?").await;
+        assert!(!holds(&unasked).await, "asked again");
+        close(again).await;
+        assert!(holds(&unasked).await, "nothing asks them again");
+
+        let unheld = format!("unheld:{s}:{}", h.directive_id);
+        assert!(!holds(&unheld).await, "still held");
+        let gone = store.preference_set_state(h.directive_id, PrefState::Retired);
+        assert!(gone.await.unwrap().is_some());
+        assert!(holds(&unheld).await, "over, and not told");
+        assert!(!holds(&unasked).await, "its hold ended");
+        held("Migrations need my OK", question).await;
+        assert!(!holds(&unheld).await, "held again on another");
+    })
+    .await;
+}
+
 /// What news is about says whether it still holds when it is told;
 /// what can't be told does.
 #[tokio::test(flavor = "multi_thread")]

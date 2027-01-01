@@ -204,6 +204,11 @@ impl CrewHub {
     /// be told, or read, does.
     pub(super) async fn still_holds(&self, about: Option<&str>, at: DateTime<Utc>) -> bool {
         use AssignmentState::{Cancelled, Done, Lapsed, Open, Superseded};
+        if let Some(about) = about {
+            if let Some(still) = self.still_to_see_to(about).await {
+                return still;
+            }
+        }
         let Some((of, id)) = about.and_then(|a| a.split_once(':')) else {
             return true;
         };

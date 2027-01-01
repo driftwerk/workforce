@@ -79,9 +79,11 @@ pub(super) fn failed(e: &eyre::Report) -> bool {
 }
 
 /// Why the turn `live` ended before its run began: the person stopped it,
-/// though it wasn't under way yet, else `why`.
-fn ended_early(live: &crate::live_turns::LiveTurn, why: eyre::Report) -> eyre::Report {
-    match live.is_cancelled() {
+/// though it wasn't under way yet, else `why`. One on a `message` someone
+/// sent is `why` all the same: its words may be kept nowhere, so whoever
+/// sent them is told they didn't arrive.
+fn ended_early(live: &LiveTurn, message: bool, why: eyre::Report) -> eyre::Report {
+    match live.is_cancelled() && !message {
         true => eyre::Report::new(TurnStopped),
         false => why,
     }
@@ -465,7 +467,11 @@ impl CrewHub {
                 model: model.as_deref(),
             };
             if let Some(why) = Box::pin(self.held_by_plan(service, owner, work, on)).await {
-                return Err(ended_early(&live, eyre::Report::new(HeldByPlan(why))));
+                return Err(ended_early(
+                    &live,
+                    author.is_some(),
+                    eyre::Report::new(HeldByPlan(why)),
+                ));
             }
         }
         // A message looked at again before it is kept shows nothing until it
@@ -536,7 +542,7 @@ impl CrewHub {
                     let end = crate::desk_surface::turn_end(service, &sid, &desk, None);
                     shown.say(&sid, ChatProgress::TurnEnd(end)).await;
                 }
-                return Err(ended_early(&live, e));
+                return Err(ended_early(&live, author.is_some(), e));
             }
         };
         if shows_once_kept {
