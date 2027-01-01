@@ -1295,6 +1295,19 @@ async fn past_its_tries(crew: &CrewHub) {
     .await;
 }
 
+/// Prints why each try of a review was counted, should the test that holds
+/// it fail.
+struct SaysTries(Arc<CrewHub>, uuid::Uuid);
+
+impl Drop for SaysTries {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let why = self.0.plan_watch.lock().why_tried(self.1);
+            eprintln!("tries counted: [{why}]");
+        }
+    }
+}
+
 /// Has Postgres refuse to `doing` (`INSERT`, `UPDATE` or `DELETE`) the rows
 /// of `table` that are `when`, till [`allowed`].
 async fn refused(pool: &workforce_postgres::PostgresPool, doing: &str, table: &str, when: &str) {
@@ -1339,6 +1352,7 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
+        let _says = SaysTries(crew.clone(), review.id);
         let recorded = async || {
             let link = d.store().pr_review_of(review.id).await.unwrap();
             link.unwrap().recorded
@@ -1383,6 +1397,7 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
+        let _says = SaysTries(crew.clone(), review.id);
         d.drive(web.id).await.unwrap();
 
         let claude = Claude::started(&base, review.id).await;
