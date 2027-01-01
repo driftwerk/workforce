@@ -995,6 +995,13 @@ impl DeskMark {
     pub fn is_working_note(&self) -> bool {
         self.note && !self.told && self.card.is_none() && self.request_id.is_none()
     }
+
+    /// The message of a DM that a row of the agent's there answers: a
+    /// helper's words to the person, told in the DM as the reply to the row
+    /// its thread is on, so one of that thread's replies too.
+    pub fn answers(&self) -> Option<Uuid> {
+        self.in_reply_to.filter(|_| self.told)
+    }
 }
 
 /// How far a person has read a place: through `at`, the item seen last
