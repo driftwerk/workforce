@@ -1032,7 +1032,63 @@ pub const DESK_CLOSED_KEY: &str = "desk_closed";
 /// can equal, which keeps it admin-only on the owner-scoped read path.
 pub const SHARED_OWNER_PREFIX: &str = "shared:";
 
+/// Whether `rows` (each one's role, Desk mark and client id, oldest first)
+/// hold the person's message sent as `id`, a phone's mark before it or not,
+/// for a turn to answer; and whether one answered it. A reply says which
+/// message it answers, and one that says none answers what the person said
+/// last. Rows only shown count for nothing, and a turn's failure, a working
+/// note or anything delivered but a resumed turn's answer is no answer.
+pub fn asked_and_answered<'a>(
+    rows: impl Iterator<
+        Item = (
+            &'a MessageRole,
+            Option<&'a crate::channels::desk::DeskMark>,
+            Option<&'a str>,
+        ),
+    >,
+    id: &str,
+) -> Option<bool> {
+    use crate::channels::desk::DeliveryKind;
+    let own = id.rsplit(':').next().unwrap_or(id).parse::<Uuid>().ok();
+    let (mut answered, mut last) = (None, false);
+    for (role, desk, sent_as) in rows {
+        if desk.is_some_and(|d| d.is_shown_only()) {
+            continue;
+        }
+        match role {
+            MessageRole::User if sent_as == Some(id) => (answered, last) = (Some(false), true),
+            MessageRole::User => last = false,
+            MessageRole::Assistant if answered == Some(false) => {
+                let to = desk.and_then(|d| d.in_reply_to);
+                let delivered = desk.and_then(|d| d.delivery);
+                let reply = !desk.is_some_and(|d| d.failed || d.note)
+                    && delivered.is_none_or(|kind| kind == DeliveryKind::Resumed);
+                if reply && to.map_or(last, |to| Some(to) == own) {
+                    answered = Some(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    answered
+}
+
 impl SessionMessage {
+    /// Whether it is the person's message the client sent as `id`, for a turn
+    /// to answer: not a row that only shows it, as a boss's DM keeps one
+    /// before its conversation is given it.
+    pub fn asks(&self, id: &str) -> bool {
+        self.role == MessageRole::User
+            && self.external_id.as_deref() == Some(id)
+            && self.is_replayed()
+    }
+
+    /// Whether it is a reply: the agent's, and not one only shown, such as a
+    /// notice.
+    pub fn answers(&self) -> bool {
+        self.role == MessageRole::Assistant && self.is_replayed()
+    }
+
     /// A person's message, new now, under the client's own id when it has
     /// one.
     pub fn user(
@@ -4442,6 +4498,33 @@ pub trait SessionStore: Send + Sync {
             .messages
             .iter()
             .any(|m| m.external_id.as_deref() == Some(external_id)))
+    }
+
+    /// Whether an archive of `agent_id`'s with `owner` on `channel` holds the
+    /// person's message sent as `id`, for a turn to answer, sealed sessions'
+    /// too, and whether that is answered ([`asked_and_answered`]). An error
+    /// when one of them can't be read.
+    fn archive_asks(
+        &self,
+        agent_id: &str,
+        owner: &str,
+        channel: &str,
+        id: &str,
+    ) -> eyre::Result<Option<bool>> {
+        for session in self.list_for_owner_on(owner, channel, 10_000)? {
+            if session.agent_id != agent_id || session.channel != channel {
+                continue;
+            }
+            let kept = self.read_archive_page(&session.id, None, usize::MAX)?;
+            let rows = kept
+                .messages
+                .iter()
+                .map(|m| (&m.role, m.desk.as_ref(), m.external_id.as_deref()));
+            if let Some(answered) = asked_and_answered(rows, id) {
+                return Ok(Some(answered));
+            }
+        }
+        Ok(None)
     }
 
     /// Read a page of a *thread's* transcript, walking `prev_session_id` seams

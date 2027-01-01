@@ -5321,9 +5321,11 @@ rules:
                     tracing::warn!(error = %format!("{e:#}"), "the boss store couldn't be opened; conversation bosses can't run")
                 })
                 .ok()
-                .map(|store| workforce_hub::boss::Bosses {
-                    store,
-                    bus: workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
+                .map(|store| {
+                    workforce_hub::boss::Bosses::new(
+                        store,
+                        workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
+                    )
                 });
             workforce_hub::github_usage::spawn(background_cancel.clone());
             if let Some(bosses) = boss.clone() {

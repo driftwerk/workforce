@@ -21,9 +21,10 @@ use crate::boss::hands::HubHands;
 use crate::boss::helpers;
 use crate::boss::inbox::given_as;
 use crate::boss::limit::Round;
-use crate::boss::person::SPOKEN;
+use crate::boss::person::{Via, SPOKEN};
 use crate::boss::runner::{Ended, Hands as _};
-use crate::boss::store::{Conversation, NewNotice, Notice};
+use crate::boss::store::{Conversation, NewNotice, Notice, NoticeState};
+use crate::boss::turns_claim::TurnsClaim;
 use crate::boss::work::asks::{self, TAKEN_BACK};
 use crate::desk_crew::conversing::cards::put_card;
 use crate::desk_crew::phone_said::turn_over;
@@ -534,6 +535,13 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
                 dm.push_message(row);
             }
         }
+        // A line no turn said answers nothing.
+        let line = DeskMark {
+            told: true,
+            noticed: true,
+            ..DeskMark::default()
+        };
+        dm.push_message(row("l1", "I was switched over.", line));
         scout.sessions.save(&dm).unwrap();
         let states = async || {
             let (_, messages) = hub.asking(phone, &[]).await;
@@ -652,6 +660,83 @@ async fn a_conversing_bosss_messages_are_told_as_it_was_given_them() {
         };
         let ((stopped, message), ()) = tokio::join!(hub.stops(&app, third), held);
         assert!(stopped, "{message}");
+    })
+    .await;
+}
+
+/// A message left open at a switch is over for its phone once its person is
+/// told of it. Sent again, it is heard, answered and told of under the id the
+/// phone gave it, and one stopped before the switch stays stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_left_at_a_switch_is_followed_by_the_id_its_phone_gave_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool, dir.path(), CONVERSING).await;
+        let (conversation, store) = hub.conversation().await;
+        let state = &hub.phones.state;
+        let (scout, bosses) = (hub.scout(), state.boss.as_ref().unwrap().clone());
+        let held = eventually("its turns held off", async || {
+            TurnsClaim::take(&bosses, &scout.sessions, conversation).unwrap()
+        })
+        .await;
+        let phone = hub.paired(false).await;
+        let app = hub.app(phone).await;
+        let [left, stopped] = [(); 2].map(|()| Uuid::new_v4());
+        let says = async |id: Uuid| {
+            let body = json!({ "id": id, "text": "Is it out?" });
+            ask(&app, "POST", SAY, body).await
+        };
+        for id in [left, stopped] {
+            assert_eq!(says(id).await.1["kept"], true);
+        }
+        assert!(hub.stops(&app, stopped).await.0);
+
+        write_config(&scout, BOSS);
+        held.release().await;
+        let crew = crate::desk_crew::for_state(state).unwrap();
+        let hands = HubHands::new(&crew, bosses);
+        let dedupe = Via::Desk.dedupe(&theirs_mark(Some(phone), &left.to_string()));
+        eventually("its person told", async || {
+            hands.ready().await;
+            let words = store.noticed(conversation, &dedupe).await.unwrap();
+            (words.unwrap().state == NoticeState::Done).then_some(())
+        })
+        .await;
+        let mut ws = hub.listening(phone).await;
+        let (_, messages) = hub.asking(phone, &[left]).await;
+        let of = |messages: &Value, id: Uuid| {
+            let all = messages.as_array().unwrap();
+            assert_eq!(all.len(), 2, "each once: {messages}");
+            let of = all.iter().find(|m| m["id"] == json!(id));
+            of.expect("by the id its phone gave it").clone()
+        };
+        let over = of(&messages, left);
+        assert_eq!(
+            (&over["state"], &over["kept"], &over["by"]),
+            (&json!("failed"), &json!(true), &json!("hub"))
+        );
+
+        let (status, said) = says(stopped).await;
+        assert_eq!(
+            (status, said),
+            (StatusCode::OK, json!({ "kept": false, "stopped": true }))
+        );
+        for _ in 0..2 {
+            assert_eq!(says(left).await.1["kept"], true);
+        }
+        let frames = until(&mut ws, "turn_end").await;
+        let end = frames.last().unwrap();
+        assert_eq!(
+            (&end["turn_ref"], &end["answers"]),
+            (&json!(left), &json!([left])),
+            "{end}"
+        );
+        stands(&mut ws, left, "answered").await;
+        let (_, messages) = hub.asking(phone, &[left]).await;
+        let answered = of(&messages, left);
+        assert_eq!(answered["state"], "answered");
+        assert_eq!(answered["replies"], json!([end["id"]]));
+        assert_eq!(hub.stops(&app, left).await, (false, answered));
     })
     .await;
 }

@@ -101,7 +101,7 @@ pub(crate) async fn ensure(
     if let Some(c) = bosses.store.find(&key).await? {
         match service.sessions.get(&c.id.to_string())? {
             Some(s) if !s.is_sealed() => return Ok(c),
-            _ => super::conversation::switched_off(bosses, &c, true).await?,
+            _ => super::conversation::switched_off_elsewhere(bosses, &c, true).await?,
         }
     }
     let opened = crate::boss_links::conversation::ensure_for(state, person, link, false)

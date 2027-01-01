@@ -1858,7 +1858,7 @@ impl CrewHub {
     }
 
     /// Records `notice`, and wakes its conversation for it: whether it was
-    /// kept.
+    /// kept, by what the store has when recording it failed.
     async fn keep_notice(&self, notice: &crate::boss::store::NewNotice) -> bool {
         let Some(bosses) = self.state.boss.as_ref() else {
             return false;
@@ -1872,6 +1872,11 @@ impl CrewHub {
                 true
             }
             Err(e) => {
+                let there = bosses.store.noticed(conversation, &notice.dedupe).await;
+                if matches!(there, Ok(Some(_))) {
+                    bosses.bus.kick(conversation).await;
+                    return true;
+                }
                 tracing::warn!(%conversation, error = %format!("{e:#}"), "the person's answer wasn't kept for their boss");
                 false
             }

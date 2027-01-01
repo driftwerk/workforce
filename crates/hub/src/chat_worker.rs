@@ -165,6 +165,7 @@ async fn run_chat_turn(
             &requested,
             SelfServe::answerable_if(request.answers_approvals),
             request.desk.as_ref(),
+            crate::boss::opening(request.desk.as_ref()).as_deref(),
         )
         .await
     {

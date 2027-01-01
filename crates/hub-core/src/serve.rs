@@ -2631,18 +2631,20 @@ impl AgentService {
     }
 
     /// [`Self::begin_live_turn`] for a message a person sent as a chat, which
-    /// waits for a turn that is just ending to let the session go.
+    /// waits for a turn that is just ending to let the session go, and begins
+    /// on the message as [`Self::begin_live_turn_on`] does.
     pub async fn begin_chat_turn(
         &self,
         session_id: &str,
         self_serve: workforce_agent::tools::approval::SelfServe,
         desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+        opening: Option<&str>,
     ) -> Result<
         (crate::hub_core::live_turns::LiveTurn, TurnInbox),
         crate::hub_core::live_turns::TurnBusy,
     > {
         self.live_turns
-            .begin_next(session_id, self_serve, desk, self.nats())
+            .begin_next(session_id, self_serve, desk, opening, self.nats())
             .await
     }
 

@@ -781,13 +781,7 @@ async fn bossed_on(
     wiremock::MockServer,
 ) {
     let (_overseer, crew, d, llm) = overseeing_at(dir, pool, "ok", oversight, &[], timing).await;
-    install(
-        &crew,
-        &Bosses {
-            store: Arc::clone(store),
-            bus,
-        },
-    );
+    install(&crew, &Bosses::new(Arc::clone(store), bus));
     let c = store
         .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
         .await

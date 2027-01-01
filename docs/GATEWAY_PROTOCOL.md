@@ -191,7 +191,8 @@ Where each message the phone sent the agent stands is an object with its `id`,
 `state`, `kept` (whether the conversation holds it), `by` (`person` or `hub`),
 `why` in words, and `replies`, the `id`s of the conversation's messages that
 answer it. `messages` has those the query named, those not over, and those
-over in the last hour; a change is told within about two seconds, and for an
+over in the last hour; a message sent again under its `id` stands as it was
+sent last, whatever became of it before. A change is told within about two seconds, and for an
 agent that streams its answer, after the `turn_end`.
 
 | `state` | Meaning |

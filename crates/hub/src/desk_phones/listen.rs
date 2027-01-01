@@ -49,6 +49,7 @@ use self::heard::{said_under, Frame, Heard, Hearing, NOTE};
 use super::messages::{Message as Sent, Sent as Messages};
 use super::reach::{Reach, Unreached};
 use crate::boss::helpers::is_helper;
+use crate::boss::is_again;
 use crate::boss::store::NoticeState;
 use crate::boss::work::asks::{is_ask, message_of, messages_in, messages_of};
 use crate::boss::work::held;
@@ -173,6 +174,9 @@ struct Dm {
     turn: Option<String>,
     heard_at: Instant,
     standing: Standing,
+    /// The ids the phone gave messages sent again, by those they are kept
+    /// under.
+    firsts: HashMap<Uuid, Uuid>,
 }
 
 /// Where the phone was told its messages stand.
@@ -207,12 +211,14 @@ impl Standing {
             .into_iter()
             .filter(|m| told.get(&m.id) != Some(m))
             .filter(|m| {
-                let ends = m.over() && m.kept && !told.get(&m.id).is_some_and(Sent::over);
-                if !streams || !ends || named(&ended, m.id) {
+                // Sent again, it has an end of its own.
+                let before = told.get(&m.id).filter(|t| t.under == m.under);
+                let ends = m.over() && m.kept && !before.is_some_and(Sent::over);
+                if !streams || !ends || named(&ended, m.under) {
                     return true;
                 }
                 let seen = !over.insert(m.id);
-                seen && !open.is_some_and(|open| named(open, m.id))
+                seen && !open.is_some_and(|open| named(open, m.under))
             })
             .collect();
         for m in &changed {
@@ -261,6 +267,7 @@ impl Dm {
                 named,
                 ..Standing::default()
             },
+            firsts: HashMap::new(),
             state,
             phone,
             agent,
@@ -288,6 +295,7 @@ impl Dm {
             let drained = self.state.drain_token.clone();
             loop {
                 for frame in frames.drain(..) {
+                    let frame = self.as_named(frame).await;
                     self.send(&mut sender, &frame).await?;
                 }
                 if self.standing.ended.is_some() {
@@ -378,16 +386,45 @@ impl Dm {
         }
     }
 
-    /// Where the phone's messages stand; none when that can't be read.
-    async fn messages(&self) -> Option<Vec<Sent>> {
-        let sent = Messages {
+    fn sent(&self) -> Messages<'_> {
+        Messages {
             state: &self.state,
             crew: &self.crew,
             service: &self.service,
             phone: self.phone.id(),
             person: &self.person,
-        };
-        sent.read(&self.standing.named)
+        }
+    }
+
+    /// `frame`, its turn and what it answers by the ids the phone gave them.
+    async fn as_named(&mut self, mut frame: Frame) -> Frame {
+        for id in frame.turn_ref.iter_mut().chain(&mut frame.answers) {
+            let Some(again) = id.parse::<Uuid>().ok().filter(|_| is_again(id)) else {
+                continue;
+            };
+            let first = match self.firsts.get(&again).copied() {
+                Some(first) => first,
+                None => {
+                    let all = self.sent().sent_again().await;
+                    let first = match all {
+                        Ok(all) => all.first(again),
+                        Err(e) => {
+                            tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "which message a phone sent again couldn't be read");
+                            continue;
+                        }
+                    };
+                    self.firsts.insert(again, first);
+                    first
+                }
+            };
+            *id = first.to_string();
+        }
+        frame
+    }
+
+    /// Where the phone's messages stand; none when that can't be read.
+    async fn messages(&self) -> Option<Vec<Sent>> {
+        self.sent().read(&self.standing.named)
             .await
             .inspect_err(|e| {
                 tracing::warn!(agent = %self.agent, error = %format!("{e:#}"), "where a listening phone's messages stand couldn't be read");
@@ -905,6 +942,27 @@ mod tests {
         // A boss's turn streams nothing that is waited for.
         assert_eq!(told(MessageState::Answering, false, None, None), 1);
         assert_eq!(told(MessageState::Answered, false, Some(&open), None), 1);
+    }
+
+    /// Told over before it was sent again, its answer still waits for the end
+    /// of the turn that gives it.
+    #[test]
+    fn a_message_sent_again_is_told_over_after_its_own_turn() {
+        let (id, under) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut standing = Standing::default();
+        standing.all(&[sent(id, MessageState::Failed, true)]);
+        let again = || {
+            let mut again = sent(under, MessageState::Answered, true);
+            again.id = id;
+            again
+        };
+        let open = [under.to_string()];
+        for _ in 0..3 {
+            let told = standing.changed(vec![again()], true, Some(&open));
+            assert!(told.is_empty(), "{told:?}");
+        }
+        standing.ended = Some(open.to_vec());
+        assert_eq!(standing.changed(vec![again()], true, None).len(), 1);
     }
 
     #[test]

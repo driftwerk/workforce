@@ -31,6 +31,8 @@ pub mod postgres;
 mod tests;
 
 pub use memory::MemoryBossStore;
+#[cfg(test)]
+pub(crate) use memory::Unanswered;
 
 text_enum!(PauseWhy {
     Stop => "stop",
@@ -468,6 +470,11 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Whether it is the person's words marked [`LEFT`], still to be told of.
+    pub fn left(&self) -> bool {
+        self.state != NoticeState::Done && self.note.as_deref() == Some(LEFT)
+    }
+
     /// Whether it is a question its boss was asked that no replica looked
     /// past, nor claimed to give the person since `lapsed_before`
     /// ([`BossStore::claim_ask`]).
@@ -1054,6 +1061,10 @@ fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T>
     }
 }
 
+/// The note of the person's words marked by [`BossStore::leave`]: open, given
+/// to no round ([`Notice::left`]), and for their person to be told of.
+pub const LEFT: &str = "left";
+
 /// What a retired child with a Slack thread is owed: one line there
 /// saying its work moved to main ([`BossStore::retire`]).
 pub const CLOSING_LINE: &str = "retired:slack";
@@ -1249,8 +1260,8 @@ pub trait BossStore: Send + Sync {
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
     /// Pauses the conversation for the person's Stop, or, when words of
-    /// theirs after the notice `seq` wait, leaves it as it is: whether it is
-    /// stopped. It is in one step, so no Stop but the person's own is ever
+    /// theirs after the notice `seq` wait, none marked [`LEFT`], leaves it
+    /// as it is: whether it is stopped. It is in one step, so no Stop but the person's own is ever
     /// there to lift.
     async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool>;
     /// Pauses the helper `id` for the person's Stop, as it stood when it had
@@ -1308,6 +1319,13 @@ pub trait BossStore: Send + Sync {
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
+    /// The person's words
+    /// ([`persons_words`](crate::boss::channels::persons_words)) in any
+    /// conversation of `agent` with `person`, those it no longer runs too,
+    /// whose key is or ends in `id`, oldest first: those sent under it, and
+    /// a child's copy of them in main, never what else a child told of them.
+    /// Until they are pruned.
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>>;
     /// The child of `main`'s, ended and archived ones too, that a notice
     /// known by `dedupe` was recorded for, the first when more were; until
     /// it is pruned.
@@ -1399,6 +1417,26 @@ pub trait BossStore: Send + Sync {
     async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
+    /// [`hand_back`](Self::hand_back), but for the person's words
+    /// ([`persons_words`](crate::boss::channels::persons_words)): those stay
+    /// as they are, marked [`LEFT`].
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()>;
+    /// Marks the notice `seq` [`LEFT`] while no round was ever given it:
+    /// whether it is now.
+    async fn mark_left(&self, seq: i64) -> Result<bool>;
+    /// The notices marked [`LEFT`] and not done in `main` or a child of its,
+    /// archived or not, oldest first.
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>>;
+    /// Leaves the notice `seq` done with `note`, and no turn's any more, so
+    /// nothing gives it again: whether it wasn't done yet.
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool>;
+    /// [`close_words`](Self::close_words) of the notices `seqs` in the
+    /// family of `main`, one message's that no round had, and with them, in
+    /// one step, drops the ask of each while nothing was done on it
+    /// ([`untouched`](crate::boss::work::asks::AskOfWords::untouched)). The
+    /// person's own words with none yet are left a dropped one, so none is
+    /// added after.
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
     /// settled, before `before`, and the charges made before it that went

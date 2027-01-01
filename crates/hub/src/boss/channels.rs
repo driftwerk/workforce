@@ -736,6 +736,72 @@ pub(crate) fn event_of(dedupe: &str) -> Option<Event> {
         .and_then(|event| Event::parse(event).ok())
 }
 
+/// The notice key of the person's `answer` to the boss's question `item`,
+/// typed in Needs you, which closed it `at`: by a digest, as a form's
+/// answers outgrow what a key holds, and by when, as the same answer given
+/// again once the item was open again is another.
+pub(crate) fn answered_key(item: Uuid, answer: &str, at: Option<DateTime<Utc>>) -> String {
+    let how = workforce_desk::needs_you::digest(&serde_json::json!(answer));
+    let at = at.unwrap_or_default().timestamp_micros();
+    format!("item:{item}:{ANSWERED}:{how}:{at}")
+}
+
+/// [`answered_key`], as builds that didn't say when keyed it.
+pub(crate) fn answered_key_undated(key: &str) -> &str {
+    match answered_at(key) {
+        Some(_) => key.rsplit_once(':').map_or(key, |(undated, _)| undated),
+        None => key,
+    }
+}
+
+/// When, in microseconds, the answer an [`answered_key`] is of closed its
+/// item: `None` for one of a build that didn't say.
+pub(crate) fn answered_at(key: &str) -> Option<i64> {
+    key.splitn(5, ':').nth(4)?.parse().ok()
+}
+
+/// What an [`answered_key`] has after its item: no other of what the person
+/// did to an item is in their words.
+const ANSWERED: &str = "answered";
+
+/// Whether `notice` is the person's own words to their boss: said to its
+/// conversation, passed on by a child of its, moved to a channel by an
+/// earlier build, or their answer to its question ([`answered_key`]).
+pub(crate) fn persons_words(notice: &NewNotice) -> bool {
+    match notice.kind {
+        NoticeKind::Person => true,
+        NoticeKind::Channel => {
+            let own = own_key(&notice.dedupe);
+            event_of(&notice.dedupe) == Some(Event::Wrote)
+                && (!own.starts_with("item:") || answered_item(own).is_some())
+        }
+        NoticeKind::Handed => notice.dedupe.starts_with(MOVED),
+        NoticeKind::PersonElsewhere => answered_item(&notice.dedupe).is_some(),
+        _ => false,
+    }
+}
+
+/// The key the person's words of `dedupe` had where they said them: one a
+/// child passed to main names that after the child and what it told.
+pub(crate) fn own_key(dedupe: &str) -> &str {
+    dedupe
+        .strip_prefix("channel:")
+        .and_then(|rest| rest.splitn(3, ':').nth(2))
+        .unwrap_or(dedupe)
+}
+
+/// The child whose copy of the person's words in main `dedupe` is of.
+pub(crate) fn child_of(dedupe: &str) -> Option<Uuid> {
+    let (child, _) = dedupe.strip_prefix("channel:")?.split_once(':')?;
+    child.parse().ok()
+}
+
+/// The item an [`answered_key`] answers.
+pub(crate) fn answered_item(key: &str) -> Option<Uuid> {
+    let (item, how) = key.strip_prefix("item:")?.split_once(':')?;
+    how.starts_with(ANSWERED).then(|| item.parse().ok())?
+}
+
 /// How much a `channel` notice known by `dedupe` matters in main's DM: as
 /// the event it tells of does; important when it tells of none.
 pub(crate) fn weight(dedupe: &str) -> Weight {

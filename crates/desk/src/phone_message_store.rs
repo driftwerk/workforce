@@ -483,6 +483,19 @@ impl DeskStore {
             .map(message)
             .collect()
     }
+
+    /// The ids of all the messages `phone` sent `agent` that are kept here.
+    pub async fn phone_message_ids(&self, phone: Uuid, agent: &str) -> Result<Vec<Uuid>> {
+        let client = self.pool().get().await?;
+        let ids = client
+            .query(
+                "SELECT id FROM desk_phone_messages WHERE phone = $1 AND agent = $2",
+                &[&phone, &agent],
+            )
+            .await
+            .context("reading which messages a phone sent")?;
+        Ok(ids.iter().map(|row| row.get(0)).collect())
+    }
 }
 
 #[cfg(test)]

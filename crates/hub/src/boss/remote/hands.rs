@@ -97,7 +97,7 @@ impl RemoteHands {
         let config_paused = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config);
         if !super::converses(state, service) {
             if !config_paused {
-                conversation::switched_off(&self.bosses, c, false).await?;
+                conversation::switched_off_elsewhere(&self.bosses, c, false).await?;
             }
             return Ok(());
         }
@@ -166,7 +166,7 @@ impl Hands for RemoteHands {
     }
 
     fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
-        hands::claim(&self.session(c)?.0, c, slots)
+        hands::claim(&self.bosses, &self.session(c)?.0, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {

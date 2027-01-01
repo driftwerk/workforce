@@ -3,7 +3,13 @@
 //! keep it as they go ([`workforce_desk::phone_message_store`]); what a boss
 //! that runs as one conversation was given, its inbox says. Told the same by
 //! every copy of the hub.
+//!
+//! One sent again after its boss was switched is kept as a message of its
+//! own, under an id worked out from the first's ([`again_id`]). The phone
+//! knows only the first: under that it is told where the latest stands, and
+//! stops it ([`SentAgain`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +31,7 @@ use crate::boss::person::Via;
 use crate::boss::state::{pause_words, pause_words_on_phone};
 use crate::boss::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState, PauseWhy};
 use crate::boss::work::asks;
+use crate::boss::{again_id, is_again};
 use crate::desk_crew::deliver::theirs_mark;
 use crate::desk_crew::phone_said::{answer_kept, picked_up};
 use crate::desk_crew::plan_limit::at_time;
@@ -85,6 +92,9 @@ pub(super) enum By {
 pub(super) struct Message {
     /// As the phone named it.
     pub(super) id: Uuid,
+    /// The id it is kept under: another once it was sent again.
+    #[serde(skip)]
+    pub(super) under: Uuid,
     pub(super) state: Stand,
     /// Whether the agent's conversation holds it.
     pub(super) kept: bool,
@@ -101,6 +111,7 @@ impl Message {
     fn unknown(id: Uuid) -> Self {
         Self {
             id,
+            under: id,
             state: Stand::Unknown,
             kept: false,
             by: None,
@@ -131,6 +142,45 @@ impl From<PhoneMessage> for Message {
             },
             replies: kept.replies,
             ..Self::unknown(kept.id)
+        }
+    }
+}
+
+/// The messages of a phone's sent again, each with the one it was before.
+#[derive(Debug, Default)]
+pub(super) struct SentAgain(HashMap<Uuid, Uuid>);
+
+impl SentAgain {
+    /// Those among `ids`, all the phone sent its agent.
+    fn among(ids: &[Uuid]) -> Self {
+        let again: HashSet<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|id| is_again(&id.to_string()))
+            .collect();
+        if again.is_empty() {
+            return Self::default();
+        }
+        let pairs = ids.iter().map(|before| (again_id(*before), *before));
+        Self(pairs.filter(|(id, _)| again.contains(id)).collect())
+    }
+
+    /// The id the phone gave the message kept under `id`.
+    pub(super) fn first(&self, mut id: Uuid) -> Uuid {
+        while let Some(before) = self.0.get(&id) {
+            id = *before;
+        }
+        id
+    }
+
+    /// The id the message `id` is kept under as it was sent last.
+    fn last(&self, mut id: Uuid) -> Uuid {
+        loop {
+            let again = again_id(id);
+            if !self.0.contains_key(&again) {
+                return id;
+            }
+            id = again;
         }
     }
 }
@@ -224,14 +274,22 @@ impl Sent<'_> {
 
     /// Where the messages the phone sent stand, oldest first: those `named`,
     /// those not over and those over lately; then those named that it never
-    /// sent.
+    /// sent. One sent again stands as the latest does.
     pub(super) async fn read(&self, named: &[Uuid]) -> Result<Vec<Message>> {
         let store = self.crew.desk().store();
-        let kept = store.phone_messages(self.phone, self.agent(), named);
-        let kept = kept.await?;
+        let again = self.sent_again().await?;
+        let latest: Vec<Uuid> = named.iter().map(|id| again.last(*id)).collect();
+        let kept = store.phone_messages(self.phone, self.agent(), &latest);
+        let mut kept = kept.await?;
+        // One sent again since that was read is told of at the next look.
+        kept.retain(|m| {
+            let first = again.first(m.id);
+            let new = first == m.id && is_again(&m.id.to_string());
+            again.last(m.id) == m.id && (!new || named.contains(&m.id))
+        });
         let unknown: Vec<Message> = named
             .iter()
-            .filter(|id| !kept.iter().any(|m| m.id == **id))
+            .filter(|id| !kept.iter().any(|m| again.first(m.id) == **id))
             .map(|id| Message::unknown(*id))
             .collect();
         let boss = match kept.iter().any(|m| !m.state.over()) {
@@ -240,12 +298,26 @@ impl Sent<'_> {
         };
         let mut told = Vec::with_capacity(kept.len() + unknown.len());
         for message in kept {
-            told.push(match message.state.over() {
+            let id = again.first(message.id);
+            let stands = match message.state.over() {
                 true => message.into(),
                 false => self.stands(message, boss.as_ref()).await?,
-            });
+            };
+            told.push(Message { id, ..stands });
         }
         Ok(told.into_iter().chain(unknown).collect())
+    }
+
+    /// Which of the phone's messages were sent again.
+    pub(super) async fn sent_again(&self) -> Result<SentAgain> {
+        let store = self.crew.desk().store();
+        let ids = store.phone_message_ids(self.phone, self.agent()).await?;
+        Ok(SentAgain::among(&ids))
+    }
+
+    /// Whether the person stopped message `id`.
+    pub(super) async fn stopped(&self, id: Uuid) -> Result<bool> {
+        Ok(self.one(id).await?.state == Stand::Stopped)
     }
 
     async fn one(&self, id: Uuid) -> Result<Message> {
@@ -396,6 +468,8 @@ impl Sent<'_> {
     /// Where `message`, to an agent whose DM runs in turns of its own, stands
     /// when no copy of the hub has said for a while that it is on its way:
     /// with the DM's turn while it has one, else as the conversation shows.
+    /// One a boss kept before it was switched waits until its person is told
+    /// of it.
     async fn lost(&self, message: PhoneMessage) -> Result<Message> {
         let (store, of) = (self.crew.desk().store(), self.of(message.id));
         if let Some(dm) = self.service.sessions.find(DESK_CHANNEL, self.person)? {
@@ -409,6 +483,12 @@ impl Sent<'_> {
         let kept =
             tokio::task::spawn_blocking(move || answer_kept(&service, &person, &mark)).await??;
         match kept {
+            None if message.kept => {
+                if !self.is_to_be_told_of(message.id).await {
+                    return self.had_its_turn(message).await;
+                }
+                store.phone_message_stands(self.agent(), of).await?;
+            }
             None => store.phone_message_failed(self.agent(), of).await?,
             Some(answer) => {
                 // One a later message's turn gave is that message's.
@@ -432,6 +512,23 @@ impl Sent<'_> {
         self.now(message).await
     }
 
+    /// Whether a boss's conversation still has message `id` open, or that
+    /// can't be read.
+    async fn is_to_be_told_of(&self, id: Uuid) -> bool {
+        let Some(bosses) = self.crew.bosses().or(self.state.boss.as_ref()) else {
+            return false;
+        };
+        let (store, id) = (bosses.store.as_ref(), id.to_string());
+        let known = store.words_known(self.agent(), self.person, &id).await;
+        known.map_or_else(
+            |e| {
+                tracing::warn!(agent = %self.agent(), error = %format!("{e:#}"), "whether a boss has a phone's message still couldn't be read");
+                true
+            },
+            |known| known.iter().any(|n| n.state != NoticeState::Done),
+        )
+    }
+
     /// Stops message `id`: takes it back when no turn has it, else stops the
     /// turn that does, unless newer words of the person's are in it. A helper
     /// that has it goes on. Where it stands then, once that is certain, and
@@ -453,13 +550,13 @@ impl Sent<'_> {
                     return Ok(Some((true, message)))
                 }
                 Stand::Answering | Stand::Waiting if is_a_turns => {
-                    match self.cut(id).await? {
+                    match self.cut(message.under).await? {
                         Applied::Newer => return Ok(Some((false, message))),
                         applied => cut |= applied.applied(),
                     }
                     false
                 }
-                _ => self.take_back(id).await?,
+                _ => self.take_back(message.under).await?,
             };
             if Instant::now() > until {
                 return Ok(None);
@@ -571,5 +668,24 @@ impl Sent<'_> {
             true => phones.phone_message_withdrawn(self.agent(), of).await? || taken,
             false => phones.phone_message_stops(self.agent(), of).await?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_sent_again_is_known_by_the_id_it_had_first() {
+        let [first, other] = [(); 2].map(|()| Uuid::new_v4());
+        let again = again_id(first);
+        let once_more = again_id(again);
+        let sent = SentAgain::among(&[once_more, other, first, again]);
+        for id in [first, again, once_more] {
+            assert_eq!((sent.first(id), sent.last(id)), (first, once_more));
+        }
+        assert_eq!((sent.first(other), sent.last(other)), (other, other));
+        let alone = SentAgain::among(&[again]);
+        assert_eq!(alone.first(again), again, "its first isn't kept");
     }
 }

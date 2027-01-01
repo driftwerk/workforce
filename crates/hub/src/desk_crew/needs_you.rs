@@ -460,7 +460,9 @@ impl CrewHub {
             item.closed_by.unwrap_or(ClosedBy::Person),
             item.closed_why.as_deref().unwrap_or_default(),
         );
-        if let Err(e) = store.item_close_again(item.id, by, why).await {
+        // Closed when it was: the notice of their answer is known by that.
+        let again = store.item_close_again(item.id, by, why, item.closed_at);
+        if let Err(e) = again.await {
             tracing::warn!(item = %item.id, error = %format!("{e:#}"), "an item taken back that its boss wasn't told of didn't close again");
         }
         Err(ItemRefused::Cant(

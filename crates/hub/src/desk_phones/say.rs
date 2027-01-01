@@ -27,6 +27,7 @@ use workforce_desk::phone_message_store::MessageState;
 use super::messages::{paused, Sent};
 use super::reach::{Reach, Unreached};
 use crate::boss::person::{given, Via, Words, UNKEPT};
+use crate::boss::resent::{resent, Resent, MAY_HAVE};
 use crate::desk_crew::deliver::{said_on_phone, theirs_mark};
 use crate::desk_crew::phone_said::Said;
 use crate::desk_crew::CrewHub;
@@ -113,6 +114,39 @@ async fn says(
     let service = match Reach::new(&state, &crew, &allowed).talks_with(&agent) {
         Ok(service) => service,
         Err(why) => return why.into_response(),
+    };
+    // Sent again, it may be a message of its own.
+    let unread = |e: eyre::Report| {
+        tracing::warn!(%agent, error = %format!("{e:#}"), "whether a phone's message was sent again couldn't be read");
+        refused(StatusCode::SERVICE_UNAVAILABLE, UNKEPT)
+    };
+    let sent = Sent {
+        state: &state,
+        crew: &crew,
+        service: &service,
+        phone: phone.id(),
+        person: &allowed.person,
+    };
+    let id = match resent(&service, &allowed.person, id).await {
+        Ok(Resent::As(now)) if now != id => {
+            // The first is kept too: the phone knows the message by it.
+            let store = crew.desk().store();
+            match store.phone_message_said(phone.id(), &agent, id).await {
+                Ok(MessageState::Stopped) => return taken_back(),
+                Ok(_) => now,
+                Err(e) => return unread(e),
+            }
+        }
+        Ok(Resent::As(id)) => id,
+        Ok(Resent::Had) => {
+            return match sent.stopped(id).await {
+                Ok(true) => taken_back(),
+                Ok(false) => Json(json!({ "kept": true })).into_response(),
+                Err(e) => unread(e),
+            }
+        }
+        Ok(Resent::Unanswered) => return refused(StatusCode::CONFLICT, MAY_HAVE),
+        Err(e) => return unread(e),
     };
     let message = Message {
         crew: &crew,

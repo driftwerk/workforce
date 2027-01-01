@@ -2914,7 +2914,8 @@ impl SessionStore for PostgresSessionStore {
                 None => None,
             };
 
-            let limit_i = limit as i64;
+            // One more than it is asked of the query: no limit is too large.
+            let limit_i = i64::try_from(limit).unwrap_or(i64::MAX).min(i64::MAX - 1);
             // Fetch the newest `limit` rows below the cursor, then reverse to
             // chronological. `has_more` is whether an older row remains.
             let rows =
@@ -3027,6 +3028,41 @@ impl SessionStore for PostgresSessionStore {
                 .await?;
             scoped.finish().await?;
             Ok(row.get(0))
+        })
+    }
+
+    /// One query, which reads no session's messages: it goes through the
+    /// archives of that conversation's sessions, each by its own index.
+    fn archive_asks(
+        &self,
+        agent_id: &str,
+        owner: &str,
+        channel: &str,
+        id: &str,
+    ) -> Result<Option<bool>> {
+        if agent_id != self.agent_id {
+            return Ok(None);
+        }
+        let (owner, channel, id) = (owner.to_string(), channel.to_string(), id.to_string());
+        let own = id.rsplit(':').next().unwrap_or(&id).to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let row = scoped
+                .query_opt(
+                    ARCHIVE_ASKS,
+                    &[
+                        &self.tenant_id(),
+                        &self.agent_id,
+                        &owner,
+                        &channel,
+                        &id,
+                        &own,
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(row.map(|r| r.get(0)))
         })
     }
 
@@ -3553,6 +3589,38 @@ const FULL_TEXT_MARKED: &str = "SELECT CASE WHEN to_tsvector('english', x.t) @@ 
 const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
      a.desk, a.external_id, a.session_id, a.origin, \
      ts_rank(a.content_tsv, websearch_to_tsquery('english', $4)) AS rank";
+
+/// Whether the message sent as `$5` in the conversation of tenant `$1`,
+/// agent `$2`, owner `$3` and channel `$4` was answered, by the rule of
+/// [`asked_and_answered`](crate::session::asked_and_answered); no row when
+/// no archive of it holds that message for a turn. `$6` is `$5` without a
+/// phone's mark.
+const ARCHIVE_ASKS: &str = "SELECT EXISTS (
+         SELECT 1 FROM session_archive r
+         WHERE r.tenant_id = $1 AND r.session_id = q.session_id AND r.seq > q.seq
+           AND r.role = 'assistant'
+           AND NOT COALESCE((r.desk->>'noticed')::boolean, false)
+           AND r.desk->>'reacts_to' IS NULL
+           AND NOT COALESCE((r.desk->>'failed')::boolean, false)
+           AND NOT COALESCE((r.desk->>'note')::boolean, false)
+           AND COALESCE(r.desk->>'delivery', 'resumed') = 'resumed'
+           AND CASE WHEN r.desk->>'in_reply_to' IS NULL
+                    THEN q.next_seq IS NULL OR r.seq < q.next_seq
+                    ELSE r.desk->>'in_reply_to' = $6 END)
+     FROM (
+         SELECT a.session_id, a.seq, (
+             SELECT min(b.seq) FROM session_archive b
+             WHERE b.tenant_id = $1 AND b.session_id = a.session_id AND b.seq > a.seq
+               AND b.role = 'user'
+               AND NOT COALESCE((b.desk->>'noticed')::boolean, false)
+               AND b.desk->>'reacts_to' IS NULL) AS next_seq
+         FROM sessions s
+         JOIN session_archive a ON a.session_id = s.id AND a.tenant_id = s.tenant_id
+         WHERE s.tenant_id = $1 AND s.agent_id = $2 AND s.owner = $3 AND s.channel = $4
+           AND a.role = 'user' AND a.external_id = $5
+           AND NOT COALESCE((a.desk->>'noticed')::boolean, false)
+           AND a.desk->>'reacts_to' IS NULL
+         ORDER BY a.seq DESC LIMIT 1) q";
 
 /// Whether an archive row's Desk mark makes it an aside, as
 /// [`DeskMark::is_aside`](crate::channels::desk::DeskMark::is_aside) says
@@ -5290,6 +5358,132 @@ pub(crate) mod tests {
                     .any(|m| m.content == "late turn on a sealed session"),
                 "the stale append still landed on the predecessor — no data loss"
             );
+        })
+        .await;
+    }
+
+    /// `messages` in `session`, live and archived, as a turn keeps them.
+    fn keep(store: &dyn SessionStore, session: &str, messages: &[SessionMessage]) {
+        let mut session = store.get(session).unwrap().unwrap();
+        session.messages.extend(messages.iter().cloned());
+        store.save(&session).unwrap();
+        for message in messages {
+            store.append_to_archive(&session.id, message).unwrap();
+        }
+    }
+
+    /// What `store` says of messages in the archives of a DM started afresh
+    /// more often than any list of its sessions goes back.
+    fn archives_say_what_was_asked(store: &dyn SessionStore) {
+        use crate::channels::desk::{DeliveryKind, DeskMark};
+        let said = |id: &str| SessionMessage::user("Do it.", Some(id), None, None);
+        let reply = |desk: Option<DeskMark>| SessionMessage {
+            role: MessageRole::Assistant,
+            desk,
+            ..SessionMessage::user("Done.", None, None, None)
+        };
+        let to = |id: &str| {
+            reply(Some(DeskMark {
+                in_reply_to: Some(id.parse().unwrap()),
+                ..DeskMark::default()
+            }))
+        };
+        let delivered = |kind| {
+            reply(Some(DeskMark {
+                delivery: Some(kind),
+                ..DeskMark::default()
+            }))
+        };
+        let ids: Vec<String> = (0..9).map(|_| Uuid::new_v4().to_string()).collect();
+        let phones = format!("phone:{}", ids[6]);
+        let asks =
+            |channel: &str, id: &str| store.archive_asks("agent-a", "u", channel, id).unwrap();
+
+        let first = store.get_or_create("desk", "u", "agent-a").unwrap().id;
+        keep(store, &first, &[said(&ids[0]), reply(None)]);
+        for _ in 0..205 {
+            store.start_fresh("desk", "u", "agent-a").unwrap();
+        }
+        let dm = store.start_fresh("desk", "u", "agent-a").unwrap().id;
+        let failed = reply(Some(DeskMark {
+            in_reply_to: Some(ids[3].parse().unwrap()),
+            failed: true,
+            ..DeskMark::default()
+        }));
+        let mut shown = said(&ids[4]);
+        shown.desk = Some(DeskMark {
+            noticed: true,
+            ..DeskMark::default()
+        });
+        let note = reply(Some(DeskMark {
+            note: true,
+            ..DeskMark::default()
+        }));
+        let messages = [
+            said(&ids[1]),
+            said(&ids[2]),
+            to(&ids[2]),
+            said(&ids[3]),
+            failed,
+            shown,
+            note,
+            said(&phones),
+            reply(None),
+            said(&ids[7]),
+            delivered(DeliveryKind::QuickReply),
+            said(&ids[8]),
+            delivered(DeliveryKind::Resumed),
+        ];
+        keep(store, &dm, &messages);
+
+        assert_eq!(asks("desk", &ids[0]), Some(true), "in the oldest");
+        assert_eq!(asks("desk", &ids[1]), Some(false), "the reply is another's");
+        assert_eq!(asks("desk", &ids[2]), Some(true));
+        assert_eq!(asks("desk", &ids[3]), Some(false), "a failure is no answer");
+        assert_eq!(asks("desk", &ids[4]), None, "only shown");
+        assert_eq!(asks("desk", &ids[5]), None, "never sent");
+        assert_eq!(asks("desk", &phones), Some(true), "a phone's");
+        assert_eq!(asks("desk", &ids[6]), None, "under its mark alone");
+        assert_eq!(asks("desk", &ids[7]), Some(false), "a quick reply is none");
+        assert_eq!(asks("desk", &ids[8]), Some(true), "a resumed turn's");
+        assert_eq!(asks("desk:thread", &ids[0]), None, "another channel");
+        let others = store.archive_asks("agent-b", "u", "desk", &ids[0]);
+        assert_eq!(others.unwrap(), None, "another agent");
+        let others = store.archive_asks("agent-a", "v", "desk", &ids[0]);
+        assert_eq!(others.unwrap(), None, "another person");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_store_says_alike_what_its_archives_ask() {
+        with_store(|store| async move {
+            archives_say_what_was_asked(store.as_ref());
+        })
+        .await;
+        archives_say_what_was_asked(&crate::session::InMemorySessionStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        let files = crate::session::JsonlSessionStore::new(dir.path()).unwrap();
+        archives_say_what_was_asked(&files);
+        let (asks, id) = (
+            |id: &str| files.archive_asks("agent-a", "v", "desk", id),
+            "m1",
+        );
+        let dm = files.get_or_create("desk", "v", "agent-a").unwrap().id;
+        assert_eq!(asks(id).unwrap(), None);
+        let archive = dir.path().join(format!("sessions/{dm}.archive.jsonl"));
+        std::fs::write(archive, [0xff_u8]).unwrap();
+        assert!(asks(id).is_err(), "one that can't be read");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_archive_is_read_whole_with_no_limit() {
+        with_store(|store| async move {
+            let s: Arc<dyn SessionStore> = store;
+            let session = s.get_or_create("cli", "u", "agent-a").unwrap();
+            for text in ["one", "two"] {
+                s.append_to_archive(&session.id, &user_msg(text)).unwrap();
+            }
+            let page = s.read_archive_page(&session.id, None, usize::MAX).unwrap();
+            assert_eq!((page.messages.len(), page.has_more), (2, false));
         })
         .await;
     }

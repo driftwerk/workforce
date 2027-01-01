@@ -321,6 +321,14 @@ impl HeardLog {
         sent
     }
 
+    /// Notes `said` as arrived, its run never given it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unread(&self, said: Heard) {
+        let mut heard = self.heard.lock();
+        self.arrived.lock().push(said.external_id.clone());
+        heard.push(said);
+    }
+
     /// The clients' ids of what has arrived so far.
     fn ids(&self) -> Vec<String> {
         self.arrived.lock().iter().flatten().cloned().collect()
@@ -695,7 +703,7 @@ impl LiveTurns {
             .await
     }
 
-    /// [`Self::begin`] for a message a person sent as a chat. To a client a
+    /// [`Self::begin_on`] for a message a person sent as a chat. To a client a
     /// turn has ended once its answer is out, or it is told so, and the turn
     /// lets the session go only after that: such a turn is waited for,
     /// [`SETTLE_WAIT`] at most. One still working on its answer refuses the
@@ -706,6 +714,7 @@ impl LiveTurns {
         session_id: &str,
         self_serve: SelfServe,
         desk: Option<&DeskTurnContext>,
+        opening: Option<&str>,
         nats: Option<async_nats::Client>,
     ) -> Result<(LiveTurn, TurnInbox), TurnBusy> {
         let ending = {
@@ -720,7 +729,8 @@ impl LiveTurns {
         if let Some(settled) = ending {
             let _ = tokio::time::timeout(SETTLE_WAIT, settled.cancelled()).await;
         }
-        self.begin(session_id, self_serve, desk, nats).await
+        self.begin_on(session_id, self_serve, desk, opening, nats)
+            .await
     }
 
     /// [`Self::begin`] on the message that has the id `opening`: one sent
@@ -1223,7 +1233,7 @@ mod tests {
         let turns = Arc::clone(turns);
         tokio::spawn(async move {
             turns
-                .begin_next("s1", SelfServe::Unanswerable, None, None)
+                .begin_next("s1", SelfServe::Unanswerable, None, None, None)
                 .await
         })
     }
@@ -1237,6 +1247,37 @@ mod tests {
         assert!(!next.is_finished(), "it waits for the turn before it");
         drop(first);
         assert!(next.await.unwrap().is_ok());
+    }
+
+    /// A message sent again waits as any does, and the turn it then begins
+    /// takes another copy of it for its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_again_waits_and_is_still_the_turns_own() {
+        let turns = LiveTurns::new("allan");
+        let first = over(&turns).await;
+        let next = tokio::spawn({
+            let turns = Arc::clone(&turns);
+            async move {
+                turns
+                    .begin_next("s1", SelfServe::Unanswerable, None, Some("again"), None)
+                    .await
+            }
+        });
+        tokio::time::sleep(SETTLE_WAIT / 2).await;
+        assert!(!next.is_finished(), "it waits for the turn before it");
+        drop(first);
+        let (_turn, mut inbox) = next.await.unwrap().expect("begun");
+        let copy = |id: &str| {
+            Control::Inject(InjectedMessage::UserMessage {
+                text: "ship it".into(),
+                user: "u1".into(),
+                external_id: Some(id.into()),
+            })
+        };
+        assert_eq!(turns.apply("s1", copy("again")).await, Applied::Injected);
+        assert!(inbox.rx.try_recv().is_err(), "it has that one already");
+        assert_eq!(turns.apply("s1", copy("other")).await, Applied::Injected);
+        assert!(inbox.rx.try_recv().is_ok());
     }
 
     /// Web chat takes the answer's end for the turn's, which goes on to check

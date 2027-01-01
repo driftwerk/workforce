@@ -24,6 +24,7 @@ use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
 use workforce_desk::phone::speaking;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
+use crate::boss::channels::{child_of, event_of, own_key, Event};
 use crate::boss::closing::{goes_on_from, OUT_OF_ROUNDS_MOST};
 use crate::boss::person::{self, Via};
 use crate::boss::store::{
@@ -47,6 +48,85 @@ const CARRY_GROWS: i32 = 4;
 /// is keyed `dedupe`.
 pub fn ask_id(conversation: Uuid, dedupe: &str) -> Uuid {
     Uuid::new_v5(&conversation, format!("{SOURCE}{dedupe}").as_bytes())
+}
+
+/// The ask of the person's words a notice is of, as nobody has taken it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AskOfWords {
+    pub id: Uuid,
+    /// The child the words wait for, which may hold it already.
+    pub waits_for: Option<Uuid>,
+}
+
+/// The ask of the person's words `notice` is of: said to its conversation,
+/// or to the child whose copy of them in main it is. None when it is of no
+/// words an ask is made of.
+pub(crate) fn ask_of_words(notice: &NewNotice) -> Option<AskOfWords> {
+    let dedupe = notice.dedupe.as_str();
+    match notice.kind {
+        NoticeKind::Person => Some(AskOfWords {
+            id: ask_id(notice.conversation, dedupe),
+            waits_for: Some(notice.conversation),
+        }),
+        NoticeKind::Channel if event_of(dedupe) == Some(Event::Wrote) => {
+            child_of(dedupe).map(|child| AskOfWords {
+                id: ask_id(child, own_key(dedupe)),
+                waits_for: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+impl AskOfWords {
+    /// Whether nothing was done on `ask`, this one, among its family's
+    /// `items`: it is open, the boss's, never replied to nor brought back to
+    /// carry on, handed to nobody but who its words wait for, no session was
+    /// set to work for it, and nothing is under it.
+    pub(crate) fn untouched<'a>(
+        self,
+        ask: &WorkItem,
+        mut items: impl Iterator<Item = &'a WorkItem>,
+    ) -> bool {
+        ask.state == ItemState::Open
+            && ask.holder == Holder::Boss
+            && ask.replied_at.is_none()
+            && ask.carries == 0
+            && ask.work.is_empty()
+            && (ask.held_by.is_none() || ask.held_by == self.waits_for)
+            && !items.any(|i| i.parent == Some(self.id))
+    }
+}
+
+/// The ask of `notice`, the person's words to a conversation of the family
+/// whose main is `root`, as closing them with `note` at `now` leaves it when
+/// they have none yet: dropped, so a round that read them before makes none.
+/// It says no time it was done at, as nothing was.
+pub(crate) fn dropped(
+    root: Uuid,
+    notice: &NewNotice,
+    note: &str,
+    now: DateTime<Utc>,
+) -> Option<WorkItem> {
+    asked(notice.conversation, root, notice, now).map(|ask| WorkItem {
+        state: ItemState::Dropped,
+        evidence: Some(note.into()),
+        ..ask
+    })
+}
+
+/// Whether anything was done on the ask of the words `notice` is of
+/// ([`ask_of_words`]): not when it has none, or it was dropped.
+pub(crate) async fn taken_up(store: &dyn BossStore, notice: &NewNotice) -> Result<bool> {
+    let Some(of) = ask_of_words(notice) else {
+        return Ok(false);
+    };
+    let ask = store.item(of.id).await?;
+    let Some(ask) = ask.filter(|a| a.state != ItemState::Dropped) else {
+        return Ok(false);
+    };
+    let items = store.items(ask.conversation, false).await?;
+    Ok(!of.untouched(&ask, items.iter()))
 }
 
 /// Whether `item` is the ask of the person's words.
@@ -285,7 +365,8 @@ pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
 
 /// Whether the end of the child `id` opens `ask`, closed, again
 /// ([`BossStore::end_helper`]): it is of the person's words to `id`, not
-/// done with yet, and still owed them ([`no_longer_owed`]).
+/// done with yet nor marked [`LEFT`](crate::boss::store::LEFT), which that
+/// end passes over, and still owed them ([`no_longer_owed`]).
 pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
     let Some(key) = words_key(ask).filter(|key| ask.id == ask_id(id, key)) else {
         return Ok(false);
@@ -295,7 +376,7 @@ pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid)
         && store
             .noticed(id, key)
             .await?
-            .is_some_and(|n| n.state != NoticeState::Done))
+            .is_some_and(|n| n.state != NoticeState::Done && !n.left()))
 }
 
 /// What the boss is told when it closes an ask it never replied to.
