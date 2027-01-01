@@ -4254,7 +4254,7 @@ impl Desk {
     /// one that fails: a next start under that id waits for it. Two at once
     /// would each find the id free, and the one that failed would delete
     /// what the other wrote. Kept only while a start has it.
-    fn start_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn start_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
         let mut st = self.0.state.lock();
         st.named_starts.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = st.named_starts.get(&id).and_then(Weak::upgrade) {
@@ -4282,6 +4282,10 @@ impl Desk {
             return Err(DeskError::Invalid("a session needs a name".into()));
         }
         let named = id.is_some();
+        let _starting = match id {
+            Some(id) => Some(self.start_lock(id).lock_owned().await),
+            None => None,
+        };
         let id = match id {
             Some(id) if self.had(id) => {
                 return Err(DeskError::Conflict(format!(
@@ -4293,10 +4297,6 @@ impl Desk {
         };
         let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
-        let _starting = match named {
-            true => Some(self.start_lock(id).lock_owned().await),
-            false => None,
-        };
         if named {
             self.begins(id).await?;
             // One closed isn't loaded at the hub's start. A record of any

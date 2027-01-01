@@ -1043,8 +1043,7 @@ async fn a_plans_start_sent_again_while_it_starts_is_that_session() {
                            "boss": "local:desk", "level": "act", "sees": "everything",
                            "members": []});
         put(&d, &group, grant).await;
-        let id = Uuid::new_v4();
-        let start = || {
+        let start = |id: Uuid| {
             let mut new = super::given_tests::asking(dir.path(), "acme-7", "Fix the login");
             new.group = Some(group.clone());
             let d = d.clone();
@@ -1055,15 +1054,30 @@ async fn a_plans_start_sent_again_while_it_starts_is_that_session() {
         };
 
         // Held where it looks for a session of its id.
+        let id = Uuid::new_v4();
         let mut client = pool.get().await.unwrap();
         let held = client.transaction().await.unwrap();
         held.batch_execute("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
             .await
             .unwrap();
-        let (first, again) = (start(), start());
+        let (first, again) = (start(id), start(id));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(d.view(id).is_err() && !first.is_finished() && !again.is_finished());
         held.commit().await.unwrap();
+        for started in [first, again] {
+            assert_eq!(started.await.unwrap().unwrap().id, id);
+        }
+
+        // Held once it is on Desk, and not yet in its plan's grant.
+        let id = Uuid::new_v4();
+        let held = d.0.grant_write.lock().await;
+        let first = start(id);
+        super::tests::eventually("its record", async || d.view(id).ok()).await;
+        assert!(d.view(id).unwrap().group.is_none());
+        let again = start(id);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!first.is_finished() && !again.is_finished());
+        drop(held);
         for started in [first, again] {
             assert_eq!(started.await.unwrap().unwrap().id, id);
         }
