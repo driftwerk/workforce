@@ -5,6 +5,9 @@ services:
     build: ..
     container_name: workforce
     restart: unless-stopped
+    # Docker's own 10 seconds would end the hub while it waits for turns
+    # under way and saves what changed last.
+    stop_grace_period: 150s
     ports:
       - "8090:8090"  # Admin API
       - "8091:8091"  # Gateway (WS + REST)

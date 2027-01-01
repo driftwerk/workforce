@@ -2630,8 +2630,14 @@ impl CrewHub {
                 // conversation and folder kept: Undo brings it back.
                 match apart(|| d.remove_closed(*session)).await {
                     Ok(Some(kept)) => {
+                        let unwritten = kept.unwritten;
                         done.removed = Some(kept);
-                        Ok(format!("closed and removed {name}"))
+                        Ok(match unwritten {
+                            false => format!("closed and removed {name}"),
+                            true => format!(
+                                "closed and removed {name}; its removal isn't written yet, and is still being tried"
+                            ),
+                        })
                     }
                     Ok(None) => Ok(format!("closed {name}")),
                     Err(e) => {
