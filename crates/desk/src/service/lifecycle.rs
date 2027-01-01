@@ -893,19 +893,21 @@ impl Desk {
                     live.closing = true;
                     let pty = std::sync::Arc::clone(&live.pty);
                     st.acted.insert(id);
-                    Some(pty)
+                    let kept = self.ask_end(st, id, true, pty.held_as());
+                    Some((pty, kept))
                 }
                 None => None,
             }
         };
         // Its process outlived the hub's hold on it: it is ended with it.
-        if running_here.is_none() && self.held_untaken(id).await {
+        let held_here = running_here.is_some();
+        if !held_here && self.held_untaken(id).await {
+            self.ask_close_held(id).await;
             self.end_held(id).await?;
         }
         match running_here {
-            Some(pty) => {
-                pty.kill();
-                self.stop_firmly(id, &pty);
+            Some((pty, kept)) => {
+                self.end_once_kept(id, pty, kept);
                 let deadline = tokio::time::Instant::now() + END_WAIT;
                 // Until its exit has closed it, so what this answers is so.
                 while self.record(id)?.state != SessionState::Closed {
@@ -929,6 +931,9 @@ impl Desk {
                 });
             }
             None => {}
+        }
+        if !held_here {
+            self.end_asked_done(id, |_| true);
         }
         let busy = matches!(
             r.state,

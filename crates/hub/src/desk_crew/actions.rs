@@ -2542,7 +2542,7 @@ impl CrewHub {
                 if d.view(*session).is_ok_and(|v| v.terminal_id.is_some()) {
                     return Err("That session runs in the person's own Desk terminal, so it can't be stopped; crew.interrupt ends its turn and leaves the shell theirs.".into());
                 }
-                let v = d.stop(*session, Some(by)).map_err(plain)?;
+                let v = d.stop_saved(*session, Some(by)).await.map_err(plain)?;
                 Ok(format!("stopped {}", v.label()))
             }
             Action::Close { session, asked } => {

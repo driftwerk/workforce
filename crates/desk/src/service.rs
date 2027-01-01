@@ -124,6 +124,9 @@ pub use plans::{
     Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
     StartRefused, Started,
 };
+mod end_asked;
+#[cfg(test)]
+mod end_asked_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 mod memory;
@@ -1003,6 +1006,12 @@ struct State {
     /// Sessions signed in again inside (`/login`): on the CLI's own
     /// sign-in until they start afresh.
     relogged: HashSet<Uuid>,
+    /// Sessions asked to close or stop whose process hasn't ended yet.
+    end_asked: HashMap<Uuid, end_asked::EndAsked>,
+    /// The sessions this hub let go of as it stopped, by the holder's
+    /// terminal each runs in: it still answers for a while, and one of them
+    /// can still be asked to stop.
+    let_go: HashMap<Uuid, Option<Uuid>>,
     /// The CLI sign-ins the person said are none of their accounts.
     own_none: HashSet<String>,
     /// Whether the CLI's own sign-in was read yet: until it is, its
@@ -2164,7 +2173,11 @@ impl Desk {
             .into_iter()
             .map(|h| (h.engine, h.cli_session_id))
             .collect();
-        let (holder, held) = connect_holder(opts.holder.as_ref()).await;
+        let (holder, mut held) = connect_holder(opts.holder.as_ref()).await;
+        // What the last hub was asked to close or stop and hadn't seen end:
+        // neither lost nor taken back.
+        let mut end_asked: HashMap<Uuid, end_asked::EndAsked> = end_asked::kept(&store).await?;
+        let mut left_asked = end_asked::LeftAsked::sort(&mut end_asked, &mut held);
         let rooms = store
             .rooms()
             .await?
@@ -2175,7 +2188,9 @@ impl Desk {
         let mut recovered = Vec::new();
         let mut off_removed = HashSet::new();
         for mut r in store.all().await? {
-            let lost = r.state.is_running()
+            let ending = end_asked.contains_key(&r.id) && left_asked.ends(&r);
+            let lost = !ending
+                && r.state.is_running()
                 && match r.origin {
                     Origin::Desk => match r.terminal_id {
                         // Runs in a terminal: lost with it.
@@ -2191,7 +2206,7 @@ impl Desk {
                 r.updated_at = Utc::now();
             }
             // One that runs carries on as it was started.
-            if !r.state.is_running() {
+            if ending || !r.state.is_running() {
                 let account =
                     crate::engine_accounts::still_kept(&engine_accounts, r.engine, r.account);
                 if account != r.account {
@@ -2273,6 +2288,7 @@ impl Desk {
                 links: account_links,
                 own_none,
                 relogged,
+                end_asked,
                 prints,
                 standing,
                 own_standing,
@@ -2378,6 +2394,7 @@ impl Desk {
         let lost_now: HashSet<Uuid> = recovered.iter().map(|r| r.id).collect();
         desk.0.state.lock().lost_at_start = failed.iter().map(|(id, _)| *id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
+        desk.end_left_asked(left_asked);
         {
             let st = desk.0.state.lock();
             for (id, _) in failed {
@@ -2457,6 +2474,13 @@ impl Desk {
     fn shutdown(&self) {
         let (live, terminals): (Vec<_>, Vec<_>) = {
             let mut st = self.0.state.lock();
+            let let_go = st
+                .live
+                .iter()
+                .filter(|(_, l)| l.terminal.is_none())
+                .map(|(id, l)| (*id, l.pty.held_as()))
+                .collect();
+            st.let_go = let_go;
             (
                 st.live.drain().collect(),
                 st.terminal_ptys.drain().collect(),
@@ -2594,6 +2618,12 @@ impl Desk {
     /// only once the holder, its parent, lists it again unreaped, so its
     /// number can't have been another's.
     pub(super) async fn end_held(&self, id: Uuid) -> Result<(), DeskError> {
+        self.end_held_in(id, None).await
+    }
+
+    /// [`Self::end_held`], of the process in the holder's terminal `only`
+    /// when it is given.
+    async fn end_held_in(&self, id: Uuid, only: Option<Uuid>) -> Result<(), DeskError> {
         let Some(holder) = self.holder().await else {
             return Ok(());
         };
@@ -2604,13 +2634,18 @@ impl Desk {
                     .into(),
             )
         };
-        let held = Self::held_running(&holder, id).await.map_err(unconfirmed)?;
+        let running = || async {
+            let mut held = Self::held_running(&holder, id).await?;
+            held.retain(|h| only.is_none_or(|only| h.id == only));
+            Ok::<_, eyre::Report>(held)
+        };
+        let held = running().await.map_err(unconfirmed)?;
         let leaders: Vec<(u32, crate::leader::Leader)> = held
             .iter()
             .filter_map(|h| h.pid)
             .filter_map(|pid| crate::leader::Leader::of(pid).map(|l| (pid, l)))
             .collect();
-        let listed = Self::held_running(&holder, id).await.map_err(unconfirmed)?;
+        let listed = running().await.map_err(unconfirmed)?;
         held.iter().for_each(|h| holder.kill(h.id));
         futures::future::join_all(
             leaders
@@ -2622,11 +2657,9 @@ impl Desk {
                 }),
         )
         .await;
-        let left = read_until(
-            2 * STOP_LOOKS,
-            || Self::held_running(&holder, id),
-            |left| left.as_ref().is_ok_and(Vec::is_empty),
-        )
+        let left = read_until(2 * STOP_LOOKS, running, |left| {
+            left.as_ref().is_ok_and(Vec::is_empty)
+        })
         .await
         .map_err(unconfirmed)?;
         held.iter()
@@ -4698,13 +4731,38 @@ impl Desk {
         self.view(id)
     }
 
+    /// Stops a running session: kept as asked before its process is told to
+    /// end, so it is stopped even when the hub restarts before it has.
     pub fn stop(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
-        let pty = {
-            let mut st = self.0.state.lock();
-            let live = st
-                .live
-                .get_mut(&id)
-                .ok_or_else(|| DeskError::Conflict("session is not running".into()))?;
+        self.stop_as(id, by, true).map(|(view, _)| view)
+    }
+
+    /// [`Self::stop`], answered once what was asked is saved (or that was
+    /// waited for long enough): a hub gone right after still leaves it asked.
+    pub async fn stop_saved(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
+        let (view, saved) = self.stop_as(id, by, true)?;
+        if let Some(saved) = saved {
+            let _ = saved.await;
+        }
+        Ok(view)
+    }
+
+    /// Stops `id` only to start it again: not kept, so a hub that restarts
+    /// in between brings it back.
+    fn stop_to_start_again(&self, id: Uuid) -> Result<SessionView, DeskError> {
+        self.stop_as(id, None, false).map(|(view, _)| view)
+    }
+
+    fn stop_as(
+        &self,
+        id: Uuid,
+        by: Option<By>,
+        keep: bool,
+    ) -> Result<(SessionView, Option<oneshot::Receiver<()>>), DeskError> {
+        let not_running = || DeskError::Conflict("session is not running".into());
+        let mut guard = self.0.state.lock();
+        let st = &mut *guard;
+        let saved = if let Some(live) = st.live.get_mut(&id) {
             if live.terminal.is_some() {
                 return Err(DeskError::Conflict(
                     "this session runs in a terminal; end it there, or interrupt its turn (desk.interrupt)"
@@ -4716,10 +4774,24 @@ impl Desk {
             if by.is_some() {
                 st.acted.insert(id);
             }
-            pty
+            let kept = keep.then(|| self.ask_end(st, id, false, pty.held_as()));
+            drop(guard);
+            match kept {
+                Some(kept) => Some(self.end_once_kept(id, pty, kept)),
+                None => {
+                    pty.kill();
+                    self.stop_firmly(id, &pty);
+                    None
+                }
+            }
+        } else {
+            // Let go of as this hub stops: the next one records it stopped.
+            let terminal = st.let_go.get(&id).copied().filter(|_| keep);
+            let terminal = terminal.ok_or_else(not_running)?;
+            let kept = self.ask_end(st, id, false, terminal);
+            drop(guard);
+            Some(self.end_let_go(id, terminal, kept))
         };
-        pty.kill();
-        self.stop_firmly(id, &pty);
         let view = self.view(id)?;
         if let Some(by) = by {
             self.note(by.event(
@@ -4728,7 +4800,7 @@ impl Desk {
                 format!("stopped {}", view.label()),
             ));
         }
-        Ok(view)
+        Ok((view, saved))
     }
 
     /// After Stop's SIGHUP (the PTY's, which a program may handle and
@@ -5171,7 +5243,7 @@ impl Desk {
         let running = self.0.state.lock().live.contains_key(&id);
         if running {
             self.0.state.lock().acted.insert(id);
-            self.stop(id, None)?;
+            self.stop_to_start_again(id)?;
             for _ in 0..250 {
                 if !self.0.state.lock().live.contains_key(&id) {
                     break;
@@ -5321,7 +5393,7 @@ impl Desk {
         let (done, written) = oneshot::channel();
         {
             // Tracked again since it was hidden, it stays so.
-            let st = self.0.state.lock();
+            let mut st = self.0.state.lock();
             let hidden = hide
                 .into_iter()
                 .filter(|h| st.hidden.contains(&(h.engine, h.cli_session_id.clone())))
@@ -5332,6 +5404,9 @@ impl Desk {
                 memory,
                 done: Some(done),
             });
+            // After its removal, which it waits for: a process left is ended
+            // as no session's.
+            self.end_asked_gone(&mut st, id);
         }
         self.log_turns(vec![TurnOp::Forget {
             subjects: vec![SubjectKey::session(id)],
@@ -6921,6 +6996,7 @@ impl Desk {
             }
             None => spec,
         };
+        self.end_asked_over(r.id).await;
         let started = self.start_pty(&spec, meta).await;
         let (pty, exit) = match started {
             Ok(started) => started,
@@ -7679,6 +7755,7 @@ impl Desk {
         self.claude_ended(id);
         let clean = live.ended || live.stopping;
         let closing = live.closing;
+        let terminal = live.pty.held_as();
         let exited = (!clean && !closing)
             .then(|| self.exited_of(id, code, &live))
             .flatten();
@@ -7698,6 +7775,8 @@ impl Desk {
                 r.state.after_loss()
             };
         });
+        // Only now: the record of its end is written before the request goes.
+        self.end_asked_done(id, |a| a.terminal == terminal);
     }
 
     /// Keeps how `id` ended on its own, `e`: once more, when it ended as it
@@ -7824,7 +7903,7 @@ impl Desk {
                     Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
                         Some(why)
                     }
-                    Some(charge::ServedCheck::Ask(_)) | None => None,
+                    Some(charge::ServedCheck::Ask(_) | charge::ServedCheck::Say(_)) | None => None,
                 },
             ),
             false => None,
@@ -7966,12 +8045,13 @@ impl Desk {
             },
             _ => None,
         };
-        let (held, asked) = match shipped {
+        let (held, asked, beside) = match shipped {
             Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
-                (Some(why), None)
+                (Some(why), None, None)
             }
-            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
-            None => (None, None),
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why), None),
+            Some(charge::ServedCheck::Say(words)) => (None, None, Some(words)),
+            None => (None, None, None),
         };
         // A session a boss served from a grant runs: every call Desk doesn't
         // judge safe for that boss is refused before it runs (asked, while
@@ -7999,12 +8079,13 @@ impl Desk {
             }
             _ => None,
         };
-        let (held, asked) = match late {
+        let (held, asked, beside) = match late {
             Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
-                (Some(why), None)
+                (Some(why), None, None)
             }
-            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
-            None => (held, asked),
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why), None),
+            Some(charge::ServedCheck::Say(words)) => (None, None, Some(words)),
+            None => (held, asked, beside),
         };
         let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
@@ -8017,7 +8098,13 @@ impl Desk {
                 Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)),
             ) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
-            (None, None, false, None) => empty(),
+            // No decision, so it is asked or runs as it would.
+            (None, None, false, Some(charge::ServedCheck::Say(words))) => {
+                claude::context("PreToolUse", &words)
+            }
+            (None, None, false, None) => {
+                beside.map_or_else(empty, |words| claude::context("PreToolUse", &words))
+            }
         };
         // A tool hook heard: what is said beside a call's result reaches it.
         if matches!(hook, Hook::ToolStart { .. } | Hook::ToolEnd { .. }) {

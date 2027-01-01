@@ -11,6 +11,7 @@ use uuid::Uuid;
 use workforce_postgres::test_support::with_test_pool;
 use workforce_postgres::PostgresPool;
 
+use super::end_asked;
 use super::given_tests::asking;
 use super::lifecycle::Hidden;
 use super::terminals::{TerminalPatch, TerminalRecord, TerminalState};
@@ -1138,6 +1139,112 @@ async fn a_delete_still_refused_after_a_failed_start_outlives_the_next_start() {
         assert!(d.flush(Duration::from_secs(5)).await);
         assert_eq!(kept_name(&d, id).await, None, "what the first one left");
         assert!(matches!(again().await, Err(DeskError::Invalid(_))));
+    })
+    .await;
+}
+
+/// The sessions whose asked end is kept.
+async fn ends_kept(d: &Desk) -> Vec<Uuid> {
+    let kept = end_asked::kept(&d.0.store).await.unwrap();
+    kept.into_keys().collect()
+}
+
+/// A hub started before the record of a close is written still needs to
+/// know it was asked, whatever else is asked meanwhile.
+#[tokio::test]
+async fn what_was_asked_is_kept_until_the_record_of_the_end_is_written() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        let other = new_session(&d, dir.path()).await.id;
+        d.persisted().await;
+
+        refuse(&pool, Some(id), REFUSING).await;
+        d.end(id, Some(By::you())).await.unwrap();
+        assert!(!d.flush(Duration::from_secs(5)).await);
+        assert_eq!(ends_kept(&d).await, [id]);
+        d.stop_saved(other, Some(By::you())).await.unwrap();
+        eventually("the other one stopping", async || {
+            (d.view(other).unwrap().state == SessionState::Stopped).then_some(())
+        })
+        .await;
+        eventually("the other's request going", async || {
+            d.persisted().await;
+            (ends_kept(&d).await == [id]).then_some(())
+        })
+        .await;
+
+        let kept = d.0.store.get(id).await.unwrap().unwrap();
+        assert!(kept.state.is_running(), "the registry has it running");
+        let next = desk(pool.clone(), dir.path()).await;
+        assert_eq!(next.view(id).unwrap().state, SessionState::Closed);
+        assert!(!next.restore_offer().iter().any(|o| o.id == id));
+
+        allow(&pool).await;
+        assert!(next.flush(Duration::from_secs(5)).await);
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(ends_kept(&d).await.is_empty());
+        let kept = d.0.store.get(id).await.unwrap().unwrap();
+        assert_eq!(kept.state, SessionState::Closed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_started_again_is_asked_nothing_though_its_end_was_never_written() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+
+        refuse(&pool, Some(id), REFUSING).await;
+        d.stop_saved(id, Some(By::you())).await.unwrap();
+        eventually("it stopping", async || {
+            (d.view(id).unwrap().state == SessionState::Stopped).then_some(())
+        })
+        .await;
+        assert!(!d.flush(Duration::from_secs(5)).await);
+        assert_eq!(ends_kept(&d).await, [id]);
+
+        d.resume(id, None, None).await.unwrap();
+        assert!(!d.flush(Duration::from_secs(5)).await, "still refused");
+        assert!(ends_kept(&d).await.is_empty());
+    })
+    .await;
+}
+
+/// The removal of a closed session, neither of them written, and its undo.
+#[tokio::test]
+async fn an_undone_removal_leaves_nothing_asked_of_the_session() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        refuse(&pool, Some(id), REFUSING).await;
+        sql(&pool, "UPDATE refusing SET deletes = TRUE").await;
+        d.end(id, Some(By::you())).await.unwrap();
+        let removing = tokio::spawn({
+            let d = d.clone();
+            async move { d.remove_closed(id).await }
+        });
+        eventually("its removal sent", async || {
+            d.0.state.lock().forgotten.contains(&id).then_some(())
+        })
+        .await;
+        wait_over().await;
+        let kept = removing
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("what brings it back");
+        assert!(kept.unwritten);
+        assert!(!d.flush(Duration::from_secs(5)).await);
+        assert_eq!(ends_kept(&d).await, [id], "the registry has it running");
+
+        allow(&pool).await;
+        d.restore_removed(&kept).await.unwrap();
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(ends_kept(&d).await.is_empty());
+        let kept = d.0.store.get(id).await.unwrap().unwrap();
+        assert_eq!(kept.state, SessionState::Closed);
     })
     .await;
 }
