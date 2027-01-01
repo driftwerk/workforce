@@ -21,10 +21,10 @@
 //!
 //! # Defence-in-depth redaction
 //!
-//! Errors from upstream pass through
-//! `workforce_common::redact::redact_secrets` before bubbling to
-//! callers, so a vendor that echoes the bearer token in an error
-//! body never leaks it into our logs. The endpoint appears in errors
+//! A server's own words in an error, an HTTP body or a JSON-RPC error
+//! alike, lose the credential the request carried, pass through
+//! `workforce_common::redact::redact_secrets` and are cut to a fixed
+//! length before they reach a caller. The endpoint appears in errors
 //! only as `workforce_common::redact::redact_url` renders it (scheme,
 //! host and port); the rest is never shown. The agent runner's egress
 //! sanitiser still scrubs LLM-bound content; this is the inner
@@ -34,6 +34,7 @@ mod auth;
 mod error;
 mod jsonrpc;
 mod limits;
+mod said;
 mod session;
 mod sse;
 mod transport;

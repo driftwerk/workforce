@@ -18,6 +18,7 @@ use crate::auth::AuthProvider;
 use crate::error::McpError;
 use crate::jsonrpc::{method, Notification, Request, RequestIdGen, Response};
 use crate::limits::McpLimits;
+use crate::said::Said;
 use crate::transport::{PostOutcome, Transport};
 use crate::types::{
     ClientCapabilities, ClientInfo, InitializeResult, McpToolDef, ToolNameInfo, ToolNameSurvey,
@@ -75,23 +76,25 @@ impl McpClient {
             }),
         );
         let outcome = self.transport.post_request(&req, None, None, id).await?;
-        let (response, session_id) = match outcome {
+        let (response, session_id, said) = match outcome {
             PostOutcome::Response {
                 response,
                 session_id,
-            } => (response, session_id),
+                said,
+            } => (response, session_id, said),
             PostOutcome::SessionExpired => {
                 return Err(McpError::Protocol(
                     "server returned 404 on initialize — endpoint URL likely wrong".into(),
                 ));
             }
         };
-        let result = parse_result::<InitializeResult>(response, "initialize")?;
+        let result = parse_result::<InitializeResult>(response, "initialize", &said)?;
         {
             let mut state = self.state.lock().await;
             state.session_id = session_id;
             state.protocol_version = Some(result.protocol_version.clone());
         }
+        let result = said.introduction(result);
         info!(
             protocol_version = %result.protocol_version,
             server = ?result.server_info.as_ref().map(|i| &i.name),
@@ -135,19 +138,22 @@ impl McpClient {
                 None => json!({}),
             };
             let req = Request::new(id, method::TOOLS_LIST, params);
-            let response = self.send_request(req, id).await?;
-            let page = parse_result::<ToolsListResult>(response, method::TOOLS_LIST)?;
+            let (response, said) = self.send_request(req, id).await?;
+            let page = parse_result::<ToolsListResult>(response, method::TOOLS_LIST, &said)?;
             for tool in page.tools {
                 raw_seen += 1;
                 self.limits.check_raw_count(raw_seen)?;
                 if !keep(&tool.name) {
                     continue;
                 }
-                self.limits.check_name(&tool.name)?;
                 self.limits
-                    .check_description(&tool.name, &tool.description)?;
-                self.limits
-                    .check_input_schema(&tool.name, &tool.input_schema)?;
+                    .check_name(&tool.name)
+                    .and_then(|()| self.limits.check_description(&tool.name, &tool.description))
+                    .and_then(|()| {
+                        self.limits
+                            .check_input_schema(&tool.name, &tool.input_schema)
+                    })
+                    .map_err(|e| said.violation(e))?;
                 accumulated.push(tool);
                 self.limits.check_tool_count(accumulated.len())?;
             }
@@ -177,14 +183,16 @@ impl McpClient {
                 None => json!({}),
             };
             let req = Request::new(id, method::TOOLS_LIST, params);
-            let response = self.send_request(req, id).await?;
-            let page = parse_result::<ToolsListResult>(response, method::TOOLS_LIST)?;
+            let (response, said) = self.send_request(req, id).await?;
+            let page = parse_result::<ToolsListResult>(response, method::TOOLS_LIST, &said)?;
             for tool in page.tools {
                 if names.len() >= self.limits.max_raw_tools {
                     truncated = true;
                     break 'paging;
                 }
-                self.limits.check_name(&tool.name)?;
+                self.limits
+                    .check_name(&tool.name)
+                    .map_err(|e| said.violation(e))?;
                 names.push(ToolNameInfo {
                     name: tool.name,
                     description: tool.description,
@@ -222,8 +230,8 @@ impl McpClient {
                 Err(McpError::Cancelled)
             }
             result = self.send_request(req, id) => {
-                let response = result?;
-                parse_result::<Value>(response, method::TOOLS_CALL)
+                let (response, said) = result?;
+                parse_result::<Value>(response, method::TOOLS_CALL, &said)
             }
         }
     }
@@ -235,7 +243,7 @@ impl McpClient {
         &self,
         req: Request<'_, P>,
         request_id: u64,
-    ) -> Result<Response, McpError> {
+    ) -> Result<(Response, Said), McpError> {
         let (sid, pv) = self.snapshot_state().await;
         match self
             .transport
@@ -245,6 +253,7 @@ impl McpClient {
             PostOutcome::Response {
                 response,
                 session_id,
+                said,
             } => {
                 if let Some(sid) = session_id {
                     self.state.lock().await.session_id = Some(sid);
@@ -252,7 +261,7 @@ impl McpClient {
                 if response_is_session_expired(&response) {
                     return self.retry_after_reinit(req, request_id).await;
                 }
-                Ok(response)
+                Ok((response, said))
             }
             PostOutcome::SessionExpired => self.retry_after_reinit(req, request_id).await,
         }
@@ -262,7 +271,7 @@ impl McpClient {
         &self,
         req: Request<'_, P>,
         request_id: u64,
-    ) -> Result<Response, McpError> {
+    ) -> Result<(Response, Said), McpError> {
         warn!("MCP session expired; re-initializing and retrying once");
         self.initialize().await?;
         let (sid, pv) = self.snapshot_state().await;
@@ -274,11 +283,12 @@ impl McpClient {
             PostOutcome::Response {
                 response,
                 session_id,
+                said,
             } => {
                 if let Some(sid) = session_id {
                     self.state.lock().await.session_id = Some(sid);
                 }
-                Ok(response)
+                Ok((response, said))
             }
             PostOutcome::SessionExpired => Err(McpError::Protocol(
                 "session expired immediately after re-initialize".into(),
@@ -324,19 +334,20 @@ impl McpClient {
 fn parse_result<T: serde::de::DeserializeOwned>(
     response: Response,
     method: &str,
+    said: &Said,
 ) -> Result<T, McpError> {
     if let Some(err) = response.error {
-        return Err(McpError::ServerError {
-            code: err.code,
-            message: err.message,
-            data: err.data,
-        });
+        return Err(said.server_error(err));
     }
     let result = response.result.ok_or_else(|| {
         McpError::Protocol(format!("response to {method} had neither result nor error"))
     })?;
-    serde_json::from_value(result)
-        .map_err(|e| McpError::Protocol(format!("malformed result for {method}: {e}")))
+    serde_json::from_value(result).map_err(|e| {
+        McpError::Protocol(format!(
+            "malformed result for {method}: {}",
+            said.clean(&e.to_string())
+        ))
+    })
 }
 
 fn response_is_session_expired(response: &Response) -> bool {

@@ -25,6 +25,7 @@ use workforce_common::redact::redact_url;
 use crate::auth::AuthProvider;
 use crate::error::McpError;
 use crate::jsonrpc::Response;
+use crate::said::Said;
 use crate::sse::SseParser;
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
@@ -68,6 +69,7 @@ impl Transport {
         request_id: u64,
     ) -> Result<PostOutcome, McpError> {
         let headers = self.build_headers(session_id, protocol_version).await?;
+        let said = Said::to(&headers);
         let resp = self
             .http
             .post(self.endpoint.clone())
@@ -94,17 +96,17 @@ impl Transport {
         if status == StatusCode::FORBIDDEN {
             // The server's reason, bounded: a refused person reads
             // differently from a refused credential.
-            let said = read_capped(resp, FORBIDDEN_BODY_MAX)
+            let reason = read_capped(resp, FORBIDDEN_BODY_MAX)
                 .await
                 // Redacted whole: half a secret isn't known for one.
-                .map(|b| scrub(String::from_utf8_lossy(&b).into_owned()))
+                .map(|b| said.clean(&String::from_utf8_lossy(&b)))
                 .unwrap_or_default();
             return Err(McpError::Forbidden {
                 message: format!(
                     "server returned HTTP 403 on {POST} {}",
                     self.redacted_endpoint
                 ),
-                said: said.chars().take(300).collect(),
+                said: reason.chars().take(300).collect(),
             });
         }
         if status == StatusCode::NOT_FOUND {
@@ -121,7 +123,11 @@ impl Transport {
                 .await
                 .unwrap_or_else(|_| "<no body>".to_string());
             return Err(McpError::RateLimited {
-                message: format!("HTTP 429 from {}: {}", self.redacted_endpoint, scrub(body)),
+                message: format!(
+                    "HTTP 429 from {}: {}",
+                    self.redacted_endpoint,
+                    said.clean(&body)
+                ),
                 retry_after_secs,
             });
         }
@@ -134,7 +140,7 @@ impl Transport {
                 "HTTP {} from {}: {}",
                 status.as_u16(),
                 self.redacted_endpoint,
-                scrub(body)
+                said.clean(&body)
             )));
         }
 
@@ -145,13 +151,14 @@ impl Transport {
             .unwrap_or("")
             .to_ascii_lowercase();
         let response = if content_type.starts_with("text/event-stream") {
-            self.read_sse_until(resp, request_id).await?
+            self.read_sse_until(resp, request_id, &said).await?
         } else {
-            self.read_json(resp).await?
+            self.read_json(resp, &said).await?
         };
         Ok(PostOutcome::Response {
             response,
             session_id: new_session,
+            said,
         })
     }
 
@@ -212,10 +219,14 @@ impl Transport {
         Ok(headers)
     }
 
-    async fn read_json(&self, resp: reqwest::Response) -> Result<Response, McpError> {
+    async fn read_json(&self, resp: reqwest::Response, said: &Said) -> Result<Response, McpError> {
         let bytes = read_capped(resp, self.max_content_bytes).await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| McpError::Transport(format!("malformed JSON response: {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            McpError::Transport(format!(
+                "malformed JSON response: {}",
+                said.clean(&e.to_string())
+            ))
+        })
     }
 
     /// Read SSE frames until we see one whose JSON-RPC `id` matches
@@ -226,6 +237,7 @@ impl Transport {
         &self,
         resp: reqwest::Response,
         request_id: u64,
+        said: &Said,
     ) -> Result<Response, McpError> {
         let mut parser = SseParser::new();
         let mut total = 0usize;
@@ -242,7 +254,10 @@ impl Transport {
                 let response: Response = match serde_json::from_str(&payload) {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(error = %e, "skipping malformed SSE frame");
+                        warn!(
+                            error = %said.clean(&e.to_string()),
+                            "skipping malformed SSE frame"
+                        );
                         continue;
                     }
                 };
@@ -266,6 +281,8 @@ pub(crate) enum PostOutcome {
     Response {
         response: Response,
         session_id: Option<String>,
+        /// Cleans the response's text for an error or a log line.
+        said: Said,
     },
     /// Server returned 404 — the session id is stale; caller should
     /// re-`initialize` and retry once.
