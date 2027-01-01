@@ -667,6 +667,26 @@ impl DeskStore {
             .is_some())
     }
 
+    /// The newest item keyed `key`, whichever boss's, that the person was
+    /// ever told of, closed or not: never the watcher's mark of what it told
+    /// a boss.
+    pub async fn item_newest_said(&self, key: &str) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items \
+                     WHERE dedupe_key = $1 AND said_count > 0 \
+                     ORDER BY opened_at DESC, id LIMIT 1"
+                ),
+                &[&key],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
+    }
+
     /// When the person last closed `boss`'s item keyed `key`, and why
     /// ("You answered: …", "You dropped it."), if they did.
     pub async fn item_last_by_person(

@@ -1398,6 +1398,8 @@ struct Inner {
     opts: Options,
     /// What each phone has a speech provider asked for now.
     voiced: crate::phone::Rooms,
+    /// The sounds of each phone's held to be heard.
+    sounds: crate::phone::Rooms,
     /// What the person chose in Settings → Memory, over `opts.memory`.
     memory_choices: Mutex<crate::memory::MemoryChoices>,
     /// One change of those choices at a time: written, then cached.
@@ -2278,6 +2280,7 @@ impl Desk {
             ledger::LedgerRun::new(floor.pricer.clone(), floor.redactor.clone());
         let desk = Self(Arc::new(Inner {
             voiced: Default::default(),
+            sounds: Default::default(),
             memory_choices: Default::default(),
             memory_choose: Default::default(),
             mute_write: Default::default(),
@@ -3753,6 +3756,11 @@ impl Desk {
     /// What each phone has a speech provider asked for now.
     pub(crate) fn voiced(&self) -> &crate::phone::Rooms {
         &self.0.voiced
+    }
+
+    /// The sounds of each phone's held to be heard.
+    pub(crate) fn sounds(&self) -> &crate::phone::Rooms {
+        &self.0.sounds
     }
 
     /// The registry and the crew's tables.

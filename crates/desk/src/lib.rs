@@ -98,6 +98,7 @@ pub mod memory_carry_store;
 pub mod memory_derive_store;
 pub mod memory_index_store;
 pub mod memory_store;
+pub mod merging;
 pub mod mode;
 pub mod model;
 pub mod monitor_held_store;
@@ -215,7 +216,9 @@ pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,
 };
-pub use speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey};
+pub use speech::{
+    Audio, Hear, Language, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey,
+};
 pub use store::DeskStore;
 pub use token_pipe::private_run_dir;
 /// The project a folder belongs to, by git (an update names a session's

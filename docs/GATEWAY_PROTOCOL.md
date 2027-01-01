@@ -226,6 +226,57 @@ The hub closes the socket with `1008` once the phone may no longer hear the
 agent, and with `1013` when it is stopping or the phone can't keep up: the
 phone connects again after a moment.
 
+## A Phone Has a Learner Heard (`/api/desk/voices/hear`)
+
+What someone learning a language says to an agent is heard far better by
+OpenAI, told who is talking, than by the models on a phone. A phone paired
+with Desk sends it to the hub over its own link, and the hub asks OpenAI with
+its own key. A hub that has this offers `desk.phone_hearing` in the `features`
+of the `hello` on `/ws/desk`; an older one refuses the route with `403` and the
+code `phone_not_allowed`.
+
+Which agents, and the language, are chosen in Desk and kept in its state as
+`voice.hearing.<place>/<agent>`: `{"more": true, "learning": "pt-BR"}`. The
+place is `computer` or a workspace's origin, as in `voice.agent.…`; `more` is
+whether the agent is heard in more than English, and `learning` is `null` or
+one of `pt-BR`, `pt-PT`, `es`, `fr`, `it`, `de`, `nl`, `ja`, `zh` and `ko`. A
+language counts only while `more` is true. `GET /api/desk/voices` shows a phone
+these choices, and `voices_changed` tells it to read them again:
+
+| Field | Meaning |
+|-------|---------|
+| `hearing` | `place`, `agent`, `more` and `learning` of each agent with a choice kept; any other is heard in English. `learning` is `null` while `more` is false, and for a language the hub doesn't know |
+| `hears` | Whether the hub has an OpenAI key for voices (`speech/openai/api_key`). One that only agents think with doesn't count |
+
+`POST /api/desk/voices/hear?place=…&agent=…` takes the sound as `audio/wav`:
+plain PCM of 16 kHz, one channel and 16 bits, 0.1 to 60 seconds of it. It
+answers `{"text": "…"}`, empty when nothing was heard. The language is the one
+the hub keeps, never one the phone names. OpenAI is given 4 seconds and a fifth
+of the sound's length, at most 15 in all. A phone may be heard for 2 hours a
+day (UTC), counted in every copy of the hub before OpenAI is asked. The hub
+keeps and logs neither the sound nor the words.
+
+A refusal has the person's words in `error`, and one of these in `code`:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| `400` | `invalid` | The query names no agent |
+| `400` | `bad_sound` | It isn't such a WAV, or is shorter than 0.1 seconds |
+| `413` | `too_long` | It is over a minute |
+| `409` | `not_learning` | No language is being learnt with the agent |
+| `409` | `no_key` | The hub has no OpenAI key for voices |
+| `409` | `no_access` | OpenAI refuses the key, or the key may not use the model |
+| `409` | `no_credit` | The OpenAI account has no credit |
+| `429` | `daily_limit` | The phone was heard for its 2 hours today |
+| `429` | `busy` | The phone has two sounds on their way or being heard already, told before the third is read or anything else is looked at; or it has two requests to speech providers open, or OpenAI has too many |
+| `502` | `unavailable` | OpenAI wasn't reached, took too long or answered something else, or the hub couldn't count it |
+| `403` | `phones_only` | Something other than a phone asked |
+
+The codes that begin with `phone_` are those of every route of a phone's. Two
+refusals have no code: `413` for a body over 2 MiB, and `408` for one that
+hasn't all come in 30 seconds.
+Whatever the refusal, the phone hears the sound with its own model.
+
 ## REST Endpoints
 
 ### POST /api/chat

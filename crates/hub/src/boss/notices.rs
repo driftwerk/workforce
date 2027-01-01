@@ -46,6 +46,7 @@ use super::channels::{self, Event};
 use super::store::postgres::{digest_in, record_in};
 use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
+use crate::desk_crew::review::UNPASSED;
 use crate::desk_crew::{own, reported, tracked, CrewHub};
 use crate::serve::AgentService;
 
@@ -428,6 +429,9 @@ struct Standing {
     /// The boss sees the session's status alone: none of its words, nor the
     /// person's in it.
     status_only: bool,
+    /// The session is a review that ended asking for changes Desk gives to
+    /// no session.
+    unpassed: bool,
 }
 
 async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Oversight) -> Standing {
@@ -452,6 +456,20 @@ async fn standing(crew: &CrewHub, change: &SessionChange, agent: &str, o: &Overs
         persons: crew.person_has_questions(view, agent),
         ticket: ticket(crew, change).await,
         status_only: false,
+        unpassed: unpassed(crew, change).await,
+    }
+}
+
+/// Whether `change`'s session is a review whose turn finished asking for
+/// changes Desk gives to no session.
+async fn unpassed(crew: &CrewHub, change: &SessionChange) -> bool {
+    if !change.happened.contains(&Happened::Finished) {
+        return false;
+    }
+    let id = change.session.id;
+    match change.reply.as_deref() {
+        Some(reply) => crew.changes_unpassed(id, reply).await,
+        None => crew.ended_unpassed(id).await,
     }
 }
 
@@ -560,7 +578,10 @@ fn session_drafts(
         .filter_map(|happened| {
             let (kind, tag, text, turn) = match happened {
                 Happened::Finished => {
-                    let head = turn_end(view, standing.ticket.as_ref(), words);
+                    let mut head = turn_end(view, standing.ticket.as_ref(), words);
+                    if standing.unpassed && words {
+                        head = format!("{head}\n{UNPASSED}");
+                    }
                     let text = match &kept {
                         Some(_) => told(head),
                         None => format!(

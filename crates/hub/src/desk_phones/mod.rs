@@ -48,6 +48,11 @@ use routes::May;
 /// The largest body a phone's request has. It is a message at most: Desk's
 /// own limits are for files and for agents.
 const BODY_MAX: usize = 256 * 1024;
+/// Where a phone sends what a learner said, and the largest body it may have
+/// there: a little more than the route takes, which says itself why it takes
+/// no more.
+const HEARS: &str = "/api/desk/voices/hear";
+const SOUND_MAX: usize = 2 * 1024 * 1024;
 const BODY_WITHIN: Duration = Duration::from_secs(30);
 
 /// What a phone's routes are built on: what this hub serves Desk with.
@@ -141,8 +146,15 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
     for credential in [header::AUTHORIZATION, header::COOKIE] {
         request.headers_mut().remove(credential);
     }
+    let (most, _held) = match request.uri().path() {
+        HEARS => match phone.sound() {
+            Some(room) => (SOUND_MAX, Some(room)),
+            None => return workforce_desk::voices::busy(),
+        },
+        _ => (BODY_MAX, None),
+    };
     let (parts, body) = request.into_parts();
-    let request = match received(body).await {
+    let request = match received(body, most).await {
         Ok(body) => Request::from_parts(parts, body.into()),
         Err(why) => return why,
     };
@@ -167,10 +179,10 @@ async fn lets(phone: &Phone, may: May) -> Result<(), PhoneRefused> {
     }
 }
 
-/// All of `body`, if it is small enough and comes in time.
-async fn received(body: Body) -> Result<Bytes, Response> {
+/// All of `body`, if it is at most `most` bytes and comes in time.
+async fn received(body: Body, most: usize) -> Result<Bytes, Response> {
     let mut request = Request::new(body);
-    DefaultBodyLimit::max(BODY_MAX).apply(&mut request);
+    DefaultBodyLimit::max(most).apply(&mut request);
     tokio::time::timeout(BODY_WITHIN, Bytes::from_request(request, &()))
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT.into_response())?

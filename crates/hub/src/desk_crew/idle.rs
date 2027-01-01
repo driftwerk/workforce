@@ -47,6 +47,7 @@ use workforce_desk::update_cadence::Saying;
 use super::actions::{Action, Target};
 use super::decide::{MARK, WITHIN};
 use super::refusal::{Refusal, Refused};
+use super::review::UNPASSED;
 use super::{name_of, CrewHub};
 
 /// How often every finished session is looked at again.
@@ -447,8 +448,12 @@ impl CrewHub {
         };
         let name = name_of(&service);
         let (session, prefs) = self.session_brief(boss, view, &o).await;
+        let unpassed = match self.ended_unpassed(view.id).await {
+            true => format!("\n\n{UNPASSED}"),
+            false => String::new(),
+        };
         let prompt = format!(
-            "{MARK} A session you oversee finished its turn without asking anything. Decide what happens next, now.\n\n{}{prefs}",
+            "{MARK} A session you oversee finished its turn without asking anything. Decide what happens next, now.\n\n{}{prefs}{unpassed}",
             super::watcher::reported(&session.to_string(), "the session"),
         );
         let mut failed = String::new();
