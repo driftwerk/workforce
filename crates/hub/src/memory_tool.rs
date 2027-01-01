@@ -737,9 +737,8 @@ impl MemoryTool {
             }
         }
 
-        if let (Some(into), Some(identity)) =
-            (input.into, crate::user_config::current_identity_id())
-        {
+        let into = input.into.filter(|into| !into.trim().is_empty());
+        if let (Some(into), Some(identity)) = (into, crate::user_config::current_identity_id()) {
             if !self
                 .join_into(&memory_id, MemoryId(into), &identity)
                 .await?
@@ -948,11 +947,9 @@ impl MemoryTool {
                     duration(),
                 ));
             }
-            let mut tags = mem.tags.clone();
-            if !tags.contains(&"pinned".to_string()) {
-                tags.push("pinned".to_string());
-            }
-            self.store.update_tags(&MemoryId(id.clone()), tags).await?;
+            self.store
+                .join_tags(&MemoryId(id.clone()), vec!["pinned".to_string()])
+                .await?;
             return Ok(ToolResult::success(
                 serde_json::json!({ "memory_id": id, "status": "pinned", "scope": "you only" }),
                 duration(),

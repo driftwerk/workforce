@@ -445,6 +445,25 @@ impl VellevStore {
         Ok(ids.len())
     }
 
+    /// Adds each of `tags` a memory's `objects` don't have, in one step, so
+    /// one given them meanwhile is kept.
+    async fn append_tags(&self, objects: Vec<ObjectId>, tags: Vec<String>) -> Result<()> {
+        if objects.is_empty() || tags.is_empty() {
+            return Ok(());
+        }
+        let append = |object| Change::Append {
+            collection: self.collection.clone(),
+            id: object,
+            property: "tags".to_string(),
+            values: tags.clone(),
+            unique: true,
+        };
+        let changes = objects.into_iter().map(append).collect();
+        self.answered(self.tenants.writes.apply(changes).await)
+            .await?;
+        Ok(())
+    }
+
     fn patch_change(
         &self,
         id: ObjectId,
@@ -1315,21 +1334,7 @@ impl MemoryStore for VellevStore {
     }
 
     async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
-        let objects = self.objects_of(id).await?;
-        if objects.is_empty() || tags.is_empty() {
-            return Ok(());
-        }
-        let append = |object| Change::Append {
-            collection: self.collection.clone(),
-            id: object,
-            property: "tags".to_string(),
-            values: tags.clone(),
-            unique: true,
-        };
-        let changes = objects.into_iter().map(append).collect();
-        self.answered(self.tenants.writes.apply(changes).await)
-            .await?;
-        Ok(())
+        self.append_tags(self.objects_of(id).await?, tags).await
     }
 
     /// A compare-and-set: the importance read is replaced by the clamped
@@ -1409,7 +1414,7 @@ impl MemoryStore for VellevStore {
     }
 
     /// Every object of the owner's is read once; a memory held in several
-    /// objects has its tags set on each, as `update_tags` does.
+    /// objects has the tag added to each, with [`Self::append_tags`].
     async fn add_tag(
         &self,
         owner: &AgentId,
@@ -1442,13 +1447,11 @@ impl MemoryStore for VellevStore {
             held.1.push(object.id);
         }
         let mut tagged = Vec::new();
-        for (memory, (mut tags, objects)) in by_memory {
+        for (memory, (tags, objects)) in by_memory {
             if tags.iter().any(|t| t.starts_with(unless_prefix)) {
                 continue;
             }
-            tags.push(tag.to_string());
-            self.patch_all(&objects, props([("tags", json!(tags))]))
-                .await?;
+            self.append_tags(objects, vec![tag.to_string()]).await?;
             tagged.push(MemoryId(memory));
         }
         if let Some(previous) = self.previous.get() {
