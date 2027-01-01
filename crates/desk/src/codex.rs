@@ -654,6 +654,8 @@ pub enum Stopped {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodexEvent {
+    /// A finished call opened these pull requests ([`crate::opened`]).
+    Opened(Vec<crate::plan::PrRef>),
     /// A conversation (not one of Codex's own side threads) started; its
     /// rollout file, when the server says where.
     Thread {
@@ -2147,9 +2149,17 @@ impl Follower {
                     _ => None,
                 };
                 let own = |event| self.thread.clone().map(|thread| Seen { thread, event });
+                let opened = match method {
+                    "item/completed" => crate::opened::of_codex_item(&params["item"]),
+                    _ => Vec::new(),
+                };
+                let opened = (!opened.is_empty())
+                    .then(|| own(CodexEvent::Opened(opened)))
+                    .flatten();
                 let failure = failure.and_then(own);
                 let ended = ended.and_then(own);
-                (failure.into_iter().chain(seen).chain(ended).collect(), send)
+                let all = opened.into_iter().chain(failure).chain(seen).chain(ended);
+                (all.collect(), send)
             }
             (None, None) => (Vec::new(), None),
         }

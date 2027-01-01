@@ -461,6 +461,95 @@ pub(crate) async fn was_at(cwd: &str, repo: &str, head: &str) -> bool {
         .is_ok_and(|log| log.lines().any(|at| at == head))
 }
 
+/// `cwd` and the other worktrees of its repository.
+pub(crate) async fn worktrees(cwd: &str) -> Vec<String> {
+    let mut all = vec![cwd.to_string()];
+    let dir = Path::new(cwd);
+    if dir.is_dir() {
+        if let Ok(list) = git(dir, &["worktree", "list", "--porcelain"]).await {
+            all.extend(
+                list.lines()
+                    .filter_map(|l| l.strip_prefix("worktree "))
+                    .map(str::to_string),
+            );
+        }
+    }
+    all
+}
+
+/// The branches the folder `cwd` committed on since `since` (Unix seconds),
+/// as its HEAD's reflog tells it, by the name each was pushed to `origin`
+/// under. A [`trunk`] and a branch never pushed are left out.
+pub(crate) async fn worked_on(cwd: &str, since: i64) -> Vec<String> {
+    let dir = Path::new(cwd);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let args = [
+        "log",
+        "-g",
+        "--no-show-signature",
+        "--date=unix",
+        "--format=%gd%x09%gs",
+        "HEAD",
+    ];
+    let Ok(log) = git(dir, &args).await else {
+        return Vec::new();
+    };
+    let on = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .await
+        .ok();
+    let mut pushed = Vec::new();
+    for branch in committed_on(&log, on.as_deref(), since) {
+        let upstream = format!("{branch}@{{upstream}}");
+        let upstream = git(dir, &["rev-parse", "--abbrev-ref", &upstream])
+            .await
+            .ok();
+        let upstream = upstream.as_deref().and_then(|u| u.strip_prefix("origin/"));
+        for name in upstream.into_iter().chain([branch.as_str()]) {
+            let tracked = format!("refs/remotes/origin/{name}");
+            if !trunk(cwd, name).await
+                && git(dir, &["rev-parse", "--verify", "-q", &tracked])
+                    .await
+                    .is_ok()
+            {
+                if !pushed.iter().any(|p| p == name) {
+                    pushed.push(name.to_string());
+                }
+                break;
+            }
+        }
+    }
+    pushed
+}
+
+/// The branches `log` (HEAD's reflog, newest first, as `HEAD@{time}\twhat`)
+/// has a commit on since `since`, HEAD being on `on` now.
+fn committed_on(log: &str, on: Option<&str>, since: i64) -> Vec<String> {
+    let mut on = on.map(str::to_string);
+    let mut branches: Vec<String> = Vec::new();
+    for line in log.lines() {
+        let Some((at, what)) = line.split_once('\t') else {
+            continue;
+        };
+        let at = at
+            .split_once("@{")
+            .and_then(|(_, t)| t.strip_suffix('}'))
+            .and_then(|t| t.parse::<i64>().ok());
+        if at.is_some_and(|at| at < since) {
+            break;
+        }
+        if what.starts_with("commit") || what.starts_with("cherry-pick") {
+            if let Some(b) = on.as_ref().filter(|b| !branches.contains(b)) {
+                branches.push(b.clone());
+            }
+        } else if let Some(moved) = what.strip_prefix("checkout: moving from ") {
+            on = moved.split_once(" to ").map(|(from, _)| from.to_string());
+        }
+    }
+    branches
+}
+
 /// Whether `branch` is one any checkout like `cwd`'s passes through: its
 /// remote's default, or `main` or `master`.
 pub(crate) async fn trunk(cwd: &str, branch: &str) -> bool {
@@ -476,6 +565,23 @@ pub(crate) async fn trunk(cwd: &str, branch: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_counts_by_the_commits_made_on_it_since() {
+        let log = "HEAD@{90}\tcommit: after leaving\n\
+                   HEAD@{80}\tcheckout: moving from fix/b to main\n\
+                   HEAD@{70}\tcommit (amend): b\n\
+                   HEAD@{60}\tcheckout: moving from looked-at to fix/b\n\
+                   HEAD@{50}\tcheckout: moving from fix/a to looked-at\n\
+                   HEAD@{40}\tcommit: a\n\
+                   HEAD@{30}\tcheckout: moving from old to fix/a\n\
+                   HEAD@{10}\tcommit: old";
+        assert_eq!(
+            committed_on(log, Some("main"), 20),
+            ["main", "fix/b", "fix/a"]
+        );
+        assert!(committed_on(log, Some("main"), 95).is_empty());
+    }
 
     #[test]
     fn uncommitted_or_unpushed_work_keeps_it_open_unless_its_merged_head_is_head() {

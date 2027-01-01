@@ -7884,6 +7884,7 @@ impl Desk {
                 }
             };
             self.mode_said(id, &hook, &body);
+            self.keep_opened(id, crate::opened::of_hook(&body)).await;
             let said = self.apply_hook(id, hook, claude::agent_of(&body)).await;
             // Desk's own bosses alone judge Devin's calls (a served boss is
             // never given one, [`crate::engine::boss_safe`]): never closed.
@@ -7901,7 +7902,22 @@ impl Desk {
         };
         self.mode_said(id, &hook, body);
         self.prompts_seen_from(id);
+        if matches!(hook, Hook::ToolEnd { .. }) {
+            self.keep_opened(id, crate::opened::of_hook(body)).await;
+        }
         Some(self.apply_hook(id, hook, claude::agent_of(body)).await)
+    }
+
+    /// Keeps the pull requests a call of session `id` opened.
+    async fn keep_opened(&self, id: Uuid, opened: Vec<crate::plan::PrRef>) {
+        for pr in opened {
+            match self.store().opened_pull_put(id, &pr).await {
+                Ok(()) => tracing::info!(%id, %pr, "a session opened a pull request"),
+                Err(e) => {
+                    tracing::warn!(%id, %pr, error = %format!("{e:#}"), "a pull request a session opened wasn't kept");
+                }
+            }
+        }
     }
 
     /// What Desk says of `command`, a `gh` command a session's shell
@@ -9785,6 +9801,10 @@ impl Desk {
                 }
                 continue;
             }
+            if let CodexEvent::Opened(opened) = &event {
+                self.keep_opened(id, opened.clone()).await;
+                continue;
+            }
             if let CodexEvent::Runs(runs) = &event {
                 self.codex_runs(id, runs);
                 continue;
@@ -10047,6 +10067,7 @@ impl Desk {
                     | CodexEvent::SteerRefused(_)
                     | CodexEvent::Reviewed { .. }
                     | CodexEvent::Runs(_)
+                    | CodexEvent::Opened(_)
                     | CodexEvent::Elsewhere { .. }
                     | CodexEvent::TurnStarted => {}
                 }

@@ -233,6 +233,11 @@ pub(crate) enum Unread {
     Unconfirmed(String),
     /// What the session's account names couldn't be read.
     Account,
+    /// What Desk kept of the pull requests it opened couldn't be read.
+    Record,
+    /// GitHub couldn't say whether this branch, which it committed on and
+    /// pushed, has a pull request open.
+    Branch(String),
 }
 
 impl Unread {
@@ -246,6 +251,10 @@ impl Unread {
                 format!("it names a PR by number alone, and nothing confirms that is {pr}")
             }
             Self::Account => "the pull requests its account names couldn't be read".into(),
+            Self::Record => "what Desk kept of the PRs it opened couldn't be read".into(),
+            Self::Branch(b) => {
+                format!("GitHub couldn't say whether its branch {b} has a PR open")
+            }
         }
     }
 }
@@ -741,14 +750,13 @@ impl CrewHub {
             self.kept_open(boss, v, &not);
             return;
         };
-        let (open, unread, kept) = self.left_behind(service, v, of.as_ref()).await;
-        // The newer session carries its open pull requests with its ticket;
-        // one Desk can't read keeps it open all the same.
-        let open = match why {
-            Finished::Superseded => Vec::new(),
-            _ => open,
-        };
-        if let Some(n) = open.first() {
+        let (mut open, unread, kept) = self.left_behind(service, v, of.as_ref()).await;
+        // A newer session carries those of its open pull requests it names
+        // itself; one Desk can't read keeps it open all the same.
+        if why == Finished::Superseded {
+            self.not_carried(v.id, &mut open).await;
+        }
+        if let Some((_, n)) = open.first() {
             self.kept_open(boss, v, &format!("its PR #{n} is still open"));
             return;
         }
@@ -1006,14 +1014,11 @@ impl CrewHub {
                 return Some("Its tickets couldn't be read, so it stays open for now.".into());
             }
         }
-        let (open, unread, kept) = self.left_behind(&service, v, of.as_ref()).await;
-        // A newer session carries its ticket, and its open pull requests with
-        // it; one Desk can't read keeps it open all the same.
-        let open = match self.superseded(v.id).await {
-            true => Vec::new(),
-            false => open,
-        };
-        if let Some(n) = open.first() {
+        let (mut open, unread, kept) = self.left_behind(&service, v, of.as_ref()).await;
+        // A newer session carries those of its open pull requests it names
+        // itself; one Desk can't read keeps it open all the same.
+        self.not_carried(v.id, &mut open).await;
+        if let Some((_, n)) = open.first() {
             return Some(format!(
                 "Its PR #{n} is still open: it stays open until that's merged or closed."
             ));
@@ -1027,29 +1032,113 @@ impl CrewHub {
     /// Whether a newer session now holds a ticket `session` was on: never
     /// one started to review its pull request, which carries no work.
     pub(crate) async fn superseded(&self, session: Uuid) -> bool {
+        !self.newer_than(session).await.is_empty()
+    }
+
+    /// The newer sessions holding a ticket `session` was on, as
+    /// [`Self::superseded`] counts them: each by its id, when it has one.
+    async fn newer_than(&self, session: Uuid) -> Vec<Option<Uuid>> {
         let tickets = self
             .desk
             .store()
             .linked_tickets(&[session])
             .await
             .unwrap_or_default();
-        let newer = tickets.iter().filter_map(|t| {
+        let others = tickets.iter().filter_map(|t| {
             let a = t.assignee.as_ref()?;
             (!matches!(t.state, TicketState::Done | TicketState::Dropped)
                 && a.kind == workforce_desk::crew::PartyKind::Session
                 && a.id != session.to_string())
             .then_some(a.id.as_str())
         });
-        for other in newer {
-            let reviews = match other.parse::<Uuid>() {
-                Ok(id) => !matches!(self.desk.store().pr_review_of(id).await, Ok(None)),
-                Err(_) => false,
+        let mut newer = Vec::new();
+        for other in others {
+            let id = other.parse::<Uuid>().ok();
+            let reviews = match id {
+                Some(id) => !matches!(self.desk.store().pr_review_of(id).await, Ok(None)),
+                None => false,
             };
             if !reviews {
-                return true;
+                newer.push(id);
             }
         }
-        false
+        newer
+    }
+
+    /// Takes from `open`, `session`'s open pull requests, those a newer
+    /// session carries: ones Desk keeps as that session's, opened or started
+    /// for, or its account names.
+    async fn not_carried(&self, session: Uuid, open: &mut Vec<(String, u64)>) {
+        if open.is_empty() {
+            return;
+        }
+        let mut carried: Vec<(String, u64)> = Vec::new();
+        let store = self.desk.store();
+        for id in self.newer_than(session).await.into_iter().flatten() {
+            let mut kept = store.opened_pulls(id).await.unwrap_or_default();
+            kept.extend(store.session_pull_of(id).await.ok().flatten());
+            carried.extend(kept.iter().filter_map(|pr| {
+                let n = u64::try_from(pr.number).ok()?;
+                Some((format!("{}/{}", pr.owner, pr.repo), n))
+            }));
+            if let Ok(v) = self.desk.view(id) {
+                carried.extend(self.placed(&v).await.1);
+            }
+        }
+        open.retain(|(repo, n)| {
+            !carried
+                .iter()
+                .any(|(r, m)| m == n && r.eq_ignore_ascii_case(repo))
+        });
+    }
+
+    /// The open pull requests `v` opened, and those Desk can't read: every
+    /// one its tool calls were seen to open ([`workforce_desk::opened`]),
+    /// and, unless it reviews, one of each branch its folder committed on
+    /// since it started and pushed, which covers what no call showed.
+    async fn opened(
+        &self,
+        service: &Arc<AgentService>,
+        v: &SessionView,
+        reviews: bool,
+    ) -> (Vec<(String, u64)>, Vec<Unread>) {
+        let (mut open, mut unread) = (Vec::new(), Vec::new());
+        match self.desk.store().opened_pulls(v.id).await {
+            Ok(kept) => {
+                for pr in kept {
+                    let repo = format!("{}/{}", pr.owner, pr.repo);
+                    let Ok(n) = u64::try_from(pr.number) else {
+                        continue;
+                    };
+                    match self.pull(service, &repo, n).await {
+                        Some(p) if p.open => open.push((repo, n)),
+                        Some(_) => {}
+                        None => unread.push(Unread::Unsaid(format!("{repo}#{n}"))),
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::info!(session = %v.id, error = %format!("{e:#}"), "the pull requests a session opened couldn't be read");
+                unread.push(Unread::Record);
+            }
+        }
+        if reviews {
+            return (open, unread);
+        }
+        let Some(origin) = origin_of(&v.cwd).await else {
+            return (open, unread);
+        };
+        for branch in workspace::worked_on(&v.cwd, v.created_at.timestamp()).await {
+            match self.branch_pull(service, &origin, &branch).await {
+                Ok(seen) => open.extend(
+                    seen.value
+                        .filter(|p| p.open)
+                        .map(|p| (origin.clone(), p.number)),
+                ),
+                Err(_) => unread.push(Unread::Branch(branch.clone())),
+            }
+        }
+        (open, unread)
     }
 
     /// The plan watch's bookkeeping for `boss`'s plan `tickets`, before it
@@ -1192,32 +1281,36 @@ impl CrewHub {
     }
 
     /// What closing `v`, started for `of`, leaves behind, read as
-    /// `service`: its pull requests still open (its account's, and the one
-    /// it was started to fix or merge; never one it reviews), those of them
-    /// Desk can't read, and why its folder keeps it open ([`held`]), its merged ones' heads counting as
-    /// pushed.
+    /// `service`: its pull requests still open (those it opened, its
+    /// account's, and the one it was started to fix or merge; never one it
+    /// only reviews), those of them Desk can't read, and why its folder
+    /// keeps it open ([`held`]), its merged ones' heads counting as pushed.
     pub(super) async fn left_behind(
         &self,
         service: &Arc<AgentService>,
         v: &SessionView,
         of: Option<&StartedFor>,
-    ) -> (Vec<u64>, Vec<Unread>, Option<String>) {
+    ) -> (Vec<(String, u64)>, Vec<Unread>, Option<String>) {
         let named = self.closing_pulls(service, v).await;
         let linked = match of {
             Some(of) => self.pull_for(service, of).await,
             None => None,
         };
-        let (open, unread) = match of {
+        let reviews = matches!(of, Some(StartedFor::Review(_)));
+        let (mut open, mut unread) = match of {
             Some(StartedFor::Review(_)) => (Vec::new(), Vec::new()),
             _ => {
-                let mut open: Vec<u64> = named
+                let mut open: Vec<(String, u64)> = named
                     .pulls
                     .iter()
-                    .filter_map(|(_, n, p)| p.as_ref().filter(|p| p.open).map(|_| *n))
-                    .chain(linked.iter().filter(|p| p.open).map(|p| p.number))
+                    .filter_map(|(r, n, p)| p.as_ref().filter(|p| p.open).map(|_| (r.clone(), *n)))
+                    .chain(
+                        of.iter()
+                            .zip(&linked)
+                            .filter(|(_, p)| p.open)
+                            .map(|(of, p)| (full_name(of.pr()), p.number)),
+                    )
                     .collect();
-                open.sort_unstable();
-                open.dedup();
                 let mut unread = named.unread();
                 // The one it was started to fix or merge, named or not.
                 if let (Some(of), None) = (of, &linked) {
@@ -1229,6 +1322,16 @@ impl CrewHub {
                 (open, unread)
             }
         };
+        let (more, unsaid) = self.opened(service, v, reviews).await;
+        open.extend(more);
+        open.iter_mut().for_each(|(r, _)| r.make_ascii_lowercase());
+        open.sort_unstable_by(|(r, n), (s, m)| (n, r).cmp(&(m, s)));
+        open.dedup();
+        for pr in unsaid {
+            if !unread.contains(&pr) {
+                unread.push(pr);
+            }
+        }
         let merged = merged_heads(
             named
                 .pulls
@@ -1342,7 +1445,9 @@ impl CrewHub {
             Some((service, _)) => {
                 let of = self.started_for(v.id).await.ok().flatten();
                 let (open, _, changes) = self.left_behind(&service, v, of.as_ref()).await;
-                (open, changes)
+                let mut numbers: Vec<u64> = open.into_iter().map(|(_, n)| n).collect();
+                numbers.dedup();
+                (numbers, changes)
             }
             None => (Vec::new(), held(&folder(&v.cwd).await, &[])),
         };
@@ -1412,14 +1517,25 @@ impl CrewHub {
     /// says now, and those Desk can't place. Named is all they are: one may
     /// be another session's work.
     pub(super) async fn pulls_of(&self, service: &Arc<AgentService>, v: &SessionView) -> Named {
+        let (mut named, seen) = self.placed(v).await;
+        for (repo, n) in seen {
+            let pull = self.pull(service, &repo, n).await;
+            named.pulls.push((repo, n, pull));
+        }
+        named
+    }
+
+    /// The pull requests `v`'s account names, each in its repository, and
+    /// what of [`Named`] is known before any is read.
+    async fn placed(&self, v: &SessionView) -> (Named, Vec<(String, u64)>) {
         let mut named = Named::default();
         let account = match self.desk.session_account(v.id).await {
             Ok(Some(a)) => a,
-            Ok(None) => return named,
+            Ok(None) => return (named, Vec::new()),
             Err(e) => {
                 tracing::info!(session = %v.id, error = %e, "a session's account couldn't be read");
                 named.account_unread = true;
-                return named;
+                return (named, Vec::new());
             }
         };
         let refs: Vec<(String, Option<String>)> = account
@@ -1430,7 +1546,7 @@ impl CrewHub {
             .map(|r| (r.id.clone(), r.url.clone()))
             .collect();
         if refs.is_empty() {
-            return named;
+            return (named, Vec::new());
         }
         let origin = origin_of(&v.cwd).await;
         let mut seen: Vec<(String, u64)> = Vec::new();
@@ -1449,11 +1565,7 @@ impl CrewHub {
             .filter(|p| !addressed.contains(p))
             .cloned()
             .collect();
-        for (repo, n) in seen {
-            let pull = self.pull(service, &repo, n).await;
-            named.pulls.push((repo, n, pull));
-        }
-        named
+        (named, seen)
     }
 
     /// [`Self::pulls_of`] as closing `v` reads it: of the merged or closed
@@ -1479,7 +1591,7 @@ impl CrewHub {
 
     /// Whether something besides `v`'s folder's remote says `repo#n` is its
     /// own: Desk's link of the two, its folder on that branch now, or its
-    /// head one the folder was at. Neither of the last two says anything of
+    /// head one the folder, or another worktree of it, was at. Neither of the last two says anything of
     /// one from a branch every checkout passes through ([`workspace::trunk`]).
     async fn confirmed(&self, v: &SessionView, repo: &str, n: u64, pull: &Pull) -> bool {
         if let Some(pr) = pr_ref(repo, n) {
@@ -1502,10 +1614,15 @@ impl CrewHub {
             }
         }
         // It left the branch as it merged, as sessions do.
-        match pull.head.as_deref() {
-            Some(head) => workspace::was_at(&v.cwd, repo, head).await,
-            None => false,
+        let Some(head) = pull.head.as_deref() else {
+            return false;
+        };
+        for dir in workspace::worktrees(&v.cwd).await {
+            if workspace::was_at(&dir, repo, head).await {
+                return true;
+            }
         }
+        false
     }
 }
 
