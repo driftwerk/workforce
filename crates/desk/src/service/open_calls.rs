@@ -225,6 +225,14 @@ fn follow_line(
                 .unwrap_or_default();
         }
     }
+    // Codex writes no result for a web search: what comes after it shows it
+    // is over, so it isn't kept as open for the rest of the turn.
+    let moved_on = parts
+        .iter()
+        .any(|p| matches!(p, Part::Call { .. } | Part::Result { .. }));
+    if engine == Engine::Codex && moved_on {
+        open.retain(|c| c.tool != "web_search");
+    }
     sight::follow(open, at, parts);
     open.drain(..open.len().saturating_sub(OPEN_KEPT));
 }

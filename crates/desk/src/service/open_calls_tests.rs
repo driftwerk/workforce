@@ -256,6 +256,25 @@ fn a_codex_rollout_is_read_on_too() {
 }
 
 #[test]
+fn a_codex_web_search_which_gets_no_result_is_over_once_more_comes() {
+    let item = |n: u32, payload: serde_json::Value| {
+        line(json!({"type": "response_item", "timestamp": stamp(n), "payload": payload}))
+    };
+    let search = json!({"type": "web_search_call", "id": "ws_1",
+        "action": {"type": "search", "query": "atlas"}});
+    let (_dir, path) = record(&item(1, search));
+    let records = [path.clone()];
+    let first = look(&records, Engine::Codex, "Bash", &[], None);
+    assert_eq!(open_id(&first), Some("ws_1"));
+    let ran = json!({"type": "function_call", "name": "shell", "call_id": "c1",
+        "arguments": "{}"});
+    let done = json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
+    append(&path, &[item(2, ran), item(3, done)].concat());
+    let next = look(&records, Engine::Codex, "Bash", &first.followed, None);
+    assert_eq!(open_id(&next), None);
+}
+
+#[test]
 fn two_looks_at_once_from_the_same_place_answer_alike() {
     let (_dir, path) = record(&call(1, "a"));
     let first = seen(&[&path], None);
