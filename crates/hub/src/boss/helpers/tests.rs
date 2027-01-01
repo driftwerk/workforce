@@ -935,7 +935,7 @@ async fn a_request_main_gave_a_helper_that_marked_it_done_unanswered_is_main_s_a
 /// opened again, it waits on nothing, so it comes back to main.
 #[tokio::test]
 async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_to_main() {
-    for wait in ["waits_on", "watch", "due_at"] {
+    for wait in ["waits_on", "watch", "due_at", "person"] {
         let f = family().await;
         let store = f.bosses.store.as_ref();
         let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
@@ -944,6 +944,10 @@ async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_t
             waits_on: (wait == "waits_on").then(|| "its own work".into()),
             watch: (wait == "watch").then(Uuid::new_v4),
             due_at: (wait == "due_at").then(|| Utc::now() + chrono::Duration::days(1)),
+            holder: match wait {
+                "person" => Holder::Person,
+                _ => Holder::Boss,
+            },
             ..ask.clone()
         };
         store.save_item(&waiting).await.unwrap().unwrap();

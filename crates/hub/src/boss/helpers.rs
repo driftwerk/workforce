@@ -756,7 +756,8 @@ pub(crate) async fn hands_back(store: &dyn BossStore, helper: &Conversation) -> 
 /// Opens again each of the person's requests `helper`, its turn failed, has
 /// still and marked done without answering them ([`asks::no_longer_owed`]):
 /// those it opened, but for the ones its end opens as it leaves main their
-/// words ([`asks::opens_again`]).
+/// words ([`asks::opens_again`]), and those whose words are marked left, as
+/// their person is told of those instead ([`asks::words_left`]).
 async fn left_unanswered(store: &dyn BossStore, helper: &Conversation) -> Result<Vec<WorkItem>> {
     let mut opened = Vec::new();
     for ask in work::held(store, helper).await? {
@@ -764,6 +765,7 @@ async fn left_unanswered(store: &dyn BossStore, helper: &Conversation) -> Result
             && !ask.state.is_open()
             && !asks::no_longer_owed(&ask, helper.id)
             && !asks::opens_again(store, &ask, helper.id).await?
+            && !asks::words_left(store, &ask, helper.id).await?
             && asks::reopened(store, &ask).await?
         {
             opened.push(ask);

@@ -378,6 +378,21 @@ pub(crate) async fn left_to_main(store: &dyn BossStore, ask: &WorkItem, id: Uuid
             .is_some_and(|n| n.state != NoticeState::Done && !n.left()))
 }
 
+/// Whether the words `ask` is of, said to the child `id` or to its main, are
+/// marked [`LEFT`](crate::boss::store::LEFT): their person is told of them so,
+/// and none of them is answered.
+pub(crate) async fn words_left(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    let Some(key) = words_key(ask) else {
+        return Ok(false);
+    };
+    for to in [id, ask.conversation] {
+        if ask.id == ask_id(to, key) {
+            return Ok(store.noticed(to, key).await?.is_some_and(|n| n.left()));
+        }
+    }
+    Ok(false)
+}
+
 /// Whether main alone answers `ask`, the request the child `id` is on, once
 /// `id` ends: that end leaves main the words it is of ([`left_to_main`]), or
 /// others of the person's to `id`, which may ask after it. One of main's own
@@ -525,12 +540,18 @@ pub(crate) async fn marked_answered(
 
 /// Opens `ask`, closed and never answered, again, unreplied and at its next
 /// revision, waiting on nothing but the work set going for it, which may
-/// still go on, as what closed it was done waiting: so it comes back to the
-/// boss. Whether it did, not when it is gone or another conversation took it
+/// still go on, as what closed it was done waiting, and the boss's unless a
+/// session holds it, whose end the boss hears: so it comes back to the boss.
+/// Whether it did, not when it is gone or another conversation took it
 /// meanwhile.
 pub(crate) async fn reopened(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let holder = match &ask.holder {
+        Holder::Session(session) => Holder::Session(*session),
+        _ => Holder::Boss,
+    };
     let open = WorkItem {
         state: ItemState::Open,
+        holder,
         watch: None,
         waits_on: None,
         due_at: None,
