@@ -86,9 +86,11 @@ on every text field and converts as needed:
   Supported subset: paragraphs, headings (`#` through `######`), `**bold**`,
   `_italic_`, `~~strike~~`, `` `inline code` ``, fenced code blocks with
   optional language hints, `[links](url)`, bullet and ordered lists (including
-  nested), blockquotes, hard and soft breaks. Tables degrade to a placeholder;
-  images render as hyperlinked alt-text; raw HTML and math are dropped. Use a
-  raw ADF object if you need anything outside this subset.
+  nested), blockquotes, hard and soft breaks, and tables. A table inside a
+  list item or a quote is written as one line of text per row, cells separated
+  by ` | `, because ADF allows no table there. Images render as hyperlinked
+  alt-text; raw HTML, math, footnotes and task list markers stay as plain text.
+  Use a raw ADF object if you need anything outside this subset.
 - **Raw ADF object**: passed through unchanged.
 - **`null` or empty / whitespace-only string**: produces an empty ADF doc.
 

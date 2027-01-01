@@ -904,7 +904,7 @@ impl Tool for JiraCreateIssueTool {
                 "project_key": { "type": "string", "description": "Project key, e.g. 'ENG'. Falls back to default_project." },
                 "summary": { "type": "string", "description": "Issue title" },
                 "issue_type": { "type": "string", "description": "Issue type name (e.g. 'Bug', 'Task', 'Story')" },
-                "description": { "type": "string", "description": "Markdown string (rendered to ADF — supports headings, bold, italic, strikethrough, inline code, fenced code blocks, lists, links, blockquotes), raw ADF object, or null." },
+                "description": { "type": ["string", "object"], "description": "Markdown (headings, emphasis, code, lists, links, quotes, tables), a raw ADF object, or null." },
                 "assignee_account_id": { "type": "string", "description": "Optional account ID to assign" },
                 "labels": { "type": "array", "items": { "type": "string" } },
                 "priority": { "type": "string", "description": "Priority name, e.g. 'High'" },
@@ -1004,7 +1004,7 @@ impl Tool for JiraUpdateIssueTool {
                 "workspace": { "type": "string", "description": self.workspace_desc() },
                 "issue_key": { "type": "string" },
                 "summary": { "type": "string" },
-                "description": { "type": "string", "description": "Markdown string (rendered to ADF) or raw ADF object." },
+                "description": { "type": ["string", "object"], "description": "Markdown string (rendered to ADF) or raw ADF object." },
                 "labels": { "type": "array", "items": { "type": "string" } },
                 "priority": { "type": "string" },
                 "fields": { "type": "object", "description": "Raw fields object merged into the update payload (use for custom fields)" },
@@ -1431,7 +1431,7 @@ impl Tool for JiraAddCommentTool {
             "properties": {
                 "workspace": { "type": "string", "description": self.workspace_desc() },
                 "issue_key": { "type": "string" },
-                "body": { "type": "string", "description": "Markdown string (rendered to ADF) or raw ADF object." }
+                "body": { "type": ["string", "object"], "description": "Markdown string (rendered to ADF) or raw ADF object." }
             },
             "required": ["issue_key", "body"]
         })
@@ -2607,7 +2607,7 @@ impl Tool for JiraAddWorklogTool {
                 "workspace": { "type": "string", "description": self.workspace_desc() },
                 "issue_key": { "type": "string" },
                 "time_spent": { "type": "string", "description": "Jira duration string, e.g. '3h 30m'" },
-                "comment": { "type": "string", "description": "Optional comment — markdown string (rendered to ADF) or raw ADF object." },
+                "comment": { "type": ["string", "object"], "description": "Optional comment — markdown string (rendered to ADF) or raw ADF object." },
                 "started": { "type": "string", "description": "Optional ISO-8601 timestamp; defaults to now on the server" }
             },
             "required": ["issue_key", "time_spent"]
@@ -3761,6 +3761,28 @@ mod tests {
         let raw = json!({ "type": "doc", "version": 1, "content": [] });
         let v = to_adf(&raw);
         assert_eq!(v, raw);
+    }
+
+    #[test]
+    fn text_parameters_accept_a_string_or_an_object() {
+        let (clients, prefix) = fixture_clients();
+        let args = (clients, "acme".to_string(), prefix);
+        let create = JiraCreateIssueTool::new(args.0.clone(), args.1.clone(), args.2.clone());
+        let update = JiraUpdateIssueTool::new(args.0.clone(), args.1.clone(), args.2.clone());
+        let comment = JiraAddCommentTool::new(args.0.clone(), args.1.clone(), args.2.clone());
+        let worklog = JiraAddWorklogTool::new(args.0, args.1, args.2);
+        for (schema, key) in [
+            (create.input_schema(), "description"),
+            (update.input_schema(), "description"),
+            (comment.input_schema(), "body"),
+            (worklog.input_schema(), "comment"),
+        ] {
+            assert_eq!(
+                schema["properties"][key]["type"],
+                json!(["string", "object"]),
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -272,7 +272,7 @@ impl JiraSkill {
                             "project_key": { "type": "string" },
                             "summary": { "type": "string" },
                             "issue_type": { "type": "string" },
-                            "description": { "type": "string" },
+                            "description": { "type": ["string", "object"] },
                             "assignee_account_id": { "type": "string" },
                             "labels": { "type": "array", "items": { "type": "string" } },
                             "priority": { "type": "string" },
@@ -290,7 +290,7 @@ impl JiraSkill {
                             "workspace": { "type": "string" },
                             "issue_key": { "type": "string" },
                             "summary": { "type": "string" },
-                            "description": { "type": "string" },
+                            "description": { "type": ["string", "object"] },
                             "labels": { "type": "array", "items": { "type": "string" } },
                             "priority": { "type": "string" },
                             "fields": { "type": "object" },
@@ -333,7 +333,7 @@ impl JiraSkill {
                         "properties": {
                             "workspace": { "type": "string" },
                             "issue_key": { "type": "string" },
-                            "body": { "type": "string" }
+                            "body": { "type": ["string", "object"] }
                         },
                         "required": ["issue_key", "body"]
                     }),
