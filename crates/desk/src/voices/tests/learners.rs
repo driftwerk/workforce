@@ -332,10 +332,14 @@ async fn what_may_not_be_heard_is_refused_before_it_is_sent_or_counted() {
         assert!(home.provider.listened.lock().is_empty());
         assert_eq!(home.heard_ms().await, 0);
 
-        // The other routes take no more than they did.
-        let text = "a".repeat(crate::voices::BODY_LIMIT);
-        let (status, _) = home.says("nova", &text).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The other routes take no more than they did: only its size is wrong
+        // with the longer of these.
+        home.moved().await;
+        let padded = |by: usize| format!("Hi.{}", " ".repeat(by));
+        let spoken = home.says("nova", &padded(1_000)).await;
+        assert_eq!(spoken, (StatusCode::OK, json!("Hi.")));
+        let refused = home.says("nova", &padded(crate::voices::BODY_LIMIT)).await;
+        assert_eq!(code(&refused), (400, "invalid"));
     })
     .await;
 }
