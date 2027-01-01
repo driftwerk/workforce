@@ -72,14 +72,25 @@ base64 = { workspace = true }
 glob = "0.3"
 
 # Global allocator for the `workforce` binary. jemalloc returns freed pages to
-# the OS promptly (background purge threads + short decay), which flattens the
-# RSS ratchet the default glibc malloc produces under this workload — see the
-# `#[global_allocator]` block in `src/main.rs`. Not available on MSVC; the cfg
-# guard there falls back to the system allocator on that target.
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# the OS promptly (short decay, plus background purge threads where jemalloc has
+# them), which flattens the RSS ratchet the default glibc malloc produces under
+# this workload — see the `#[global_allocator]` block in `src/main.rs`. Not
+# available on MSVC; the cfg guard there falls back to the system allocator.
+#
+# Apple targets must not have `background_threads`: the feature turns them on
+# in jemalloc's built-in settings, jemalloc has none on macOS, and its start-up
+# then fails part-way.
+[target.'cfg(all(not(target_env = "msvc"), not(target_vendor = "apple")))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms", "background_threads", "profiling"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms", "profiling"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
 tempfile = "3"
 wiremock = { workspace = true }
+
+# For the test that reads back the allocator's settings (`src/main.rs`).
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemalloc-sys = "0.6"

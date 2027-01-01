@@ -12117,6 +12117,7 @@ dependencies = [
  "serde_json",
  "shlex",
  "tempfile",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-tungstenite",
