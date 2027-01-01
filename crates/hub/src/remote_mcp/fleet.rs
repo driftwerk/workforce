@@ -14,8 +14,8 @@
 //! holder answers through the code a local call runs, so every owner,
 //! agent-reach and acting-agent check is made where the state is. With
 //! nobody subscribed the ask fails at once; a holder that has since let go
-//! answers that it holds nothing, staying subscribed a little while to do
-//! it. Only ids the hub mints (UUIDs) become
+//! answers that it holds nothing, staying subscribed to a request it let go
+//! of a little while to do it. Only ids the hub mints (UUIDs) become
 //! subjects. Without NATS everything stays on the replica, as before.
 //!
 //! Each replica admits at most its own count of a person's running turns
@@ -47,13 +47,15 @@ use super::session_context::session_context;
 const HOLD_WAIT: Duration = Duration::from_secs(2);
 /// How long a holder is given to answer, past what the ask itself waits.
 const ANSWER_MARGIN: Duration = Duration::from_secs(10);
-/// How long a replica stays subscribed to what it has let go of, to answer
-/// that it holds nothing.
+/// How long a replica stays subscribed to a request it has let go of, to
+/// answer that it holds nothing.
 const LINGER: Duration = Duration::from_secs(5);
 /// The longest a subscription outlasts its holding, whatever the bus does.
 const RETIRE_WAIT: Duration = Duration::from_secs(10);
 /// Asks carried to this replica and not yet taken up.
 const INBOX: usize = 64;
+/// What the subject of a [`Key::Turn`] starts with.
+const TURN_SUBJECTS: &str = "workforce.hub.remote_mcp.turn.";
 
 const NO_WORD: &str = "The hub instance holding this didn't answer in time, so what became of it is unknown here: check again with agent.poll or approval.status.";
 const TOO_LARGE: &str = "The answer is too large to carry between the hub's instances. A turn's reply is saved to its session: read it with agent.history.";
@@ -78,6 +80,18 @@ impl Key {
             .ok()
             .filter(|uuid| uuid.to_string() == *id)
             .map(|uuid| format!("workforce.hub.remote_mcp.{kind}.{uuid}"))
+    }
+}
+
+/// How long `subject` lingers once let go of. A turn's doesn't: a talk's
+/// turn takes its id from its message, so the same subject can be held
+/// again, by any replica, and a lingering one would answer over it. A
+/// request's id is new each time.
+fn linger_for(subject: &str) -> Duration {
+    if subject.starts_with(TURN_SUBJECTS) {
+        Duration::ZERO
+    } else {
+        LINGER
     }
 }
 
@@ -280,7 +294,8 @@ impl NatsBus {
         match subscribed {
             Ok(Ok(sub)) => {
                 let (release, released) = oneshot::channel();
-                let pump = pump(self.nats.clone(), sub, self.inbox.clone(), released);
+                let linger = linger_for(&subject);
+                let pump = pump(self.nats.clone(), sub, self.inbox.clone(), released, linger);
                 let holding = Holding::new(move || {
                     let _ = release.send(());
                 });
@@ -339,7 +354,10 @@ async fn pump(
     mut sub: async_nats::Subscriber,
     inbox: mpsc::Sender<Asked>,
     mut released: oneshot::Receiver<()>,
+    linger: Duration,
 ) {
+    // An ask taken off the subscription that the release found still here.
+    let mut left = None;
     loop {
         let msg = tokio::select! {
             biased;
@@ -362,8 +380,8 @@ async fn pump(
             },
         };
         let Some(room) = room else {
-            // Let go while this one waited for room: nothing is held for it.
-            answer_to(&nats, to, &None).await;
+            // Let go while this one waited for room.
+            left = Some(to);
             break;
         };
         let (reply, answered) = oneshot::channel();
@@ -375,10 +393,8 @@ async fn pump(
             }
         });
     }
-    if tokio::time::timeout(RETIRE_WAIT, retire(&nats, &mut sub))
-        .await
-        .is_err()
-    {
+    let retired = tokio::time::timeout(RETIRE_WAIT, retire(&nats, &mut sub, left, linger));
+    if retired.await.is_err() {
         tracing::warn!("remote MCP: letting go of a subject timed out");
     }
 }
@@ -391,8 +407,16 @@ async fn pump(
 /// doesn't close that: the client forgets a draining subscription without
 /// waiting to hear that the server has, so the subscription first lingers
 /// for the asks that follow close on the release.
-async fn retire(nats: &async_nats::Client, sub: &mut async_nats::Subscriber) {
-    let lingered = tokio::time::sleep(LINGER);
+async fn retire(
+    nats: &async_nats::Client,
+    sub: &mut async_nats::Subscriber,
+    left: Option<async_nats::Subject>,
+    linger: Duration,
+) {
+    if let Some(to) = left {
+        answer_to(nats, to, &None).await;
+    }
+    let lingered = tokio::time::sleep(linger);
     tokio::pin!(lingered);
     loop {
         tokio::select! {
@@ -544,6 +568,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_requests_subject_lingers() {
+        let id = Uuid::new_v4().to_string();
+        let subject = |key: Key| key.subject().unwrap();
+        assert_eq!(linger_for(&subject(Key::Request(id.clone()))), LINGER);
+        assert_eq!(linger_for(&subject(Key::Turn(id))), Duration::ZERO);
+    }
+
+    #[test]
     fn an_ask_crosses_as_tagged_json() {
         let ask = Ask::Poll {
             turn_id: "t".into(),
@@ -597,7 +629,8 @@ mod tests {
         assert_eq!(answered.output["for"], "alice");
 
         held.release(&Key::Turn(turn_id.clone()));
-        // No wait: over NATS the subscription is still there for a while.
+        // NATS drops the subscription a moment after the holding goes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let started = std::time::Instant::now();
         assert!(asker.ask("alice", poll(), &config).await.is_none());
         assert!(started.elapsed() < ANSWER_MARGIN, "a miss fails at once");
@@ -656,7 +689,7 @@ mod tests {
         let (holder, mut inbox, asker) = narrow_holder(&url).await;
         let request_id = Uuid::new_v4().to_string();
         let subject = Key::Request(request_id.clone()).subject().unwrap();
-        let (holding, _pump) = holder.hold_pumped(subject.clone()).await.expect("held");
+        let holding = holder.hold(subject.clone()).await.expect("held");
 
         let replies_to = asker.new_inbox();
         let mut replies = asker.subscribe(replies_to.clone()).await.unwrap();
