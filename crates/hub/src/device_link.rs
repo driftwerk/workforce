@@ -110,6 +110,18 @@ fn lookup_keys(device_id: &str) -> impl Iterator<Item = String> + '_ {
         .chain(lookup_kinds().map(str::to_string))
 }
 
+/// Every link that makes someone a holder of `device_id`.
+pub(crate) fn links_to(device_id: &str) -> Vec<(String, String)> {
+    lookup_keys(device_id)
+        .map(|key| (key, device_id.to_string()))
+        .collect()
+}
+
+/// Whether `device_id` under `key` is a link to a device.
+pub(crate) fn is_device_link(key: &str, device_id: &str) -> bool {
+    lookup_keys(device_id).any(|known| known == key)
+}
+
 /// The identity holding `device_id`, under whichever key it was linked.
 fn holder_of(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
     try_holder_of(store, device_id).ok().flatten()
@@ -204,10 +216,9 @@ fn change_holders(
     person: uuid::Uuid,
     change: PeopleChange<'_>,
 ) -> eyre::Result<()> {
-    let keys: Vec<_> = lookup_keys(device_id).collect();
+    let links = links_to(device_id);
     let whom = Whom::Linked {
-        linked: device_id,
-        keys: &keys,
+        links: &links,
         and: person,
     };
     store.change_people(whom, change)?;

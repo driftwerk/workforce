@@ -180,10 +180,11 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
     }
     let (ids, links) = match whom {
         Whom::These(ids) => (ids.to_vec(), Vec::new()),
-        Whom::Linked { linked, keys, and } => (
+        Whom::Linked { links, and } => (
             vec![and],
-            keys.iter()
-                .map(|key| serde_json::json!({ key: linked }))
+            links
+                .iter()
+                .map(|(key, linked)| serde_json::json!({ key: linked }))
                 .collect(),
         ),
     };
@@ -1142,8 +1143,7 @@ mod tests {
     /// Moves the link to `to`, with `held` done while it does.
     fn move_link(store: &PostgresIdentityStore, to: Uuid, held: &mut dyn FnMut()) {
         let whom = Whom::Linked {
-            linked: "d",
-            keys: &["ios_device:d".to_string()],
+            links: &[("ios_device:d".into(), "d".into())],
             and: to,
         };
         let moved = store.change_people(whom, &mut |people| {
@@ -1227,8 +1227,7 @@ mod tests {
             let waits = || {
                 let _on = hub.enter();
                 let whom = Whom::Linked {
-                    linked: "d",
-                    keys: &["ios_device:d".to_string()],
+                    links: &[("ios_device:d".into(), "d".into())],
                     and: sam.id,
                 };
                 store.change_people(whom, &mut |_| Ok(false)).is_err()

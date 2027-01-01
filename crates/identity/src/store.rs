@@ -32,10 +32,10 @@ pub type PeopleChange<'a> = &'a mut dyn FnMut(&mut [Identity]) -> Result<bool>;
 pub enum Whom<'a> {
     /// These, in this order.
     These(&'a [Uuid]),
-    /// Everyone linked to `linked` under one of `keys`, and `and` too.
+    /// Everyone with one of `links`, each a key and what is under it, and
+    /// `and` too.
     Linked {
-        linked: &'a str,
-        keys: &'a [String],
+        links: &'a [(String, String)],
         and: Uuid,
     },
 }
@@ -327,8 +327,7 @@ pub(crate) mod contract {
                             });
                         }
                         let whom = Whom::Linked {
-                            linked: "phone",
-                            keys: &KEYS.map(String::from),
+                            links: &KEYS.map(|key| (key.into(), "phone".into())),
                             and: to,
                         };
                         store.change_people(whom, &mut |holders| {
@@ -350,8 +349,7 @@ pub(crate) mod contract {
             assert_eq!(now.iter().filter(|who| holds(who)).count(), 1, "{now:?}");
         }
         let nobodys = Whom::Linked {
-            linked: "tablet",
-            keys: &KEYS.map(String::from),
+            links: &KEYS.map(|key| (key.into(), "tablet".into())),
             and: Uuid::new_v4(),
         };
         let nobody = stores[0].change_people(nobodys, &mut |_| Ok(true)).unwrap();
@@ -471,8 +469,7 @@ pub(crate) mod contract {
         assert!(store.change_links(id, &|links| links.clear()).is_err());
 
         let linked = Whom::Linked {
-            linked: "phone",
-            keys: &["ios_device".to_string()],
+            links: &[("ios_device".into(), "phone".into())],
             and: id,
         };
         let mut is_begun = false;

@@ -263,18 +263,26 @@ impl SqliteIdentityStore {
                     .map(|held| held.wrap_err("Failed to read an identity"))
                     .collect()
             }
-            Whom::Linked { linked, keys, and } => {
+            Whom::Linked { links, and } => {
+                let ids: Vec<_> = links.iter().map(|(_, linked)| linked).collect();
                 let mut stmt = conn.prepare(
                     "SELECT * FROM identities
-                     WHERE id = ?1 OR instr(linked_ids, ?2) > 0 ORDER BY id",
+                     WHERE id = ?1 OR EXISTS (
+                         SELECT 1 FROM json_each(?2)
+                         WHERE instr(identities.linked_ids, json_each.value) > 0
+                     ) ORDER BY id",
                 )?;
                 let held = stmt
-                    .query_map(params![and.to_string(), linked], Self::parse_held)?
+                    .query_map(
+                        params![and.to_string(), serde_json::to_string(&ids)?],
+                        Self::parse_held,
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .wrap_err("Failed to read identities")?;
                 let has_link = |who: &Identity| {
-                    keys.iter()
-                        .any(|key| who.linked_ids.get(key).is_some_and(|id| id == linked))
+                    links
+                        .iter()
+                        .any(|(key, linked)| who.linked_ids.get(key) == Some(linked))
                 };
                 let linked = held
                     .into_iter()

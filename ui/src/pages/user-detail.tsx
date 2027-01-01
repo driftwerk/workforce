@@ -373,6 +373,11 @@ export default function UserDetailPage() {
           <CardTitle className="text-base">Linked Identities</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {update.isError && (
+            <p role="alert" className="text-sm text-destructive">
+              {apiErrorMessage(update.error)}
+            </p>
+          )}
           {linkedEntries.map(([platform, platformId]) => (
             <div
               key={platform}

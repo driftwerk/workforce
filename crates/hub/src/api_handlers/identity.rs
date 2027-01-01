@@ -5,10 +5,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
-use workforce_identity::store::{IdentityFilter, IdentityStore};
+use workforce_identity::store::{IdentityFilter, IdentityStore, Whom};
 use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
+use crate::device_link;
 use crate::gateway::GatewayState;
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -549,6 +550,38 @@ impl UpdateIdentityRequest {
             Some(links)
         })
     }
+
+    /// Every link that makes someone a holder of a device this names.
+    fn links_to_its_devices(&self) -> Vec<(String, String)> {
+        let replacing = self.linked_ids.iter().flatten();
+        let setting = self.link_changes.iter().flatten();
+        let setting = setting.filter_map(|(key, id)| Some((key, id.as_ref()?)));
+        replacing
+            .chain(setting)
+            .filter(|(key, id)| device_link::is_device_link(key, id))
+            .flat_map(|(_, id)| device_link::links_to(id))
+            .collect()
+    }
+}
+
+fn devices_of(links: &HashMap<String, String>) -> impl Iterator<Item = &String> {
+    links
+        .iter()
+        .filter(|(key, id)| device_link::is_device_link(key, id))
+        .map(|(_, id)| id)
+}
+
+/// Whether `links`, in place of what `who` has, add a device one of `people`
+/// other than them holds.
+fn adds_anothers(people: &[Identity], who: &Identity, links: &HashMap<String, String>) -> bool {
+    devices_of(links)
+        .filter(|device| !devices_of(&who.linked_ids).any(|held| held == *device))
+        .any(|device| {
+            people
+                .iter()
+                .filter(|other| other.id != who.id)
+                .any(|other| devices_of(&other.linked_ids).any(|held| held == device))
+        })
 }
 
 pub async fn update_identity(
@@ -572,9 +605,32 @@ pub async fn update_identity(
             "Give either linked_ids or link_changes, not both",
         ));
     }
+    let device_links = req.links_to_its_devices();
+    let ids = [uuid];
+    // Whoever holds a device the edit names is held with the person, so that
+    // no other edit or pairing gives it away meanwhile.
+    let whom = match device_links.is_empty() {
+        true => Whom::These(&ids),
+        false => Whom::Linked {
+            links: &device_links,
+            and: uuid,
+        },
+    };
     let mut prior_role = String::new();
     let mut prior_status = IdentityStatus::Active;
-    let identity = change_identity(store, uuid, &mut |now| {
+    let mut is_anothers = false;
+    let changed = store.change_people(whom, &mut |people| {
+        let Some(at) = people.iter().position(|who| who.id == uuid) else {
+            return Ok(false);
+        };
+        let links = req.links_of(&people[at]);
+        is_anothers = links
+            .as_ref()
+            .is_some_and(|links| adds_anothers(people, &people[at], links));
+        if is_anothers {
+            return Ok(false);
+        }
+        let now = &mut people[at];
         prior_role = now.effective_role_key().to_string();
         prior_status = now.status;
         if let Some(name) = &req.display_name {
@@ -589,7 +645,7 @@ pub async fn update_identity(
         if let Some(status) = &req.status {
             now.status = IdentityStatus::from_str_lossy(status);
         }
-        if let Some(mut links) = req.links_of(now) {
+        if let Some(mut links) = links {
             // The verified email is a sign-in's to write, never an edit's.
             crate::verified_email::keep_stored_verified(&now.linked_ids, &mut links);
             now.linked_ids = links;
@@ -599,7 +655,18 @@ pub async fn update_identity(
             crate::verified_email::forget_verified_email(now);
         }
         Ok(true)
-    })?;
+    });
+    let changed = changed.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let identity = changed
+        .into_iter()
+        .find(|who| who.id == uuid)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
+    if is_anothers {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "This device is linked to someone else. Remove it there first.",
+        ));
+    }
     record_role_change(
         caller.identity_id,
         uuid,
