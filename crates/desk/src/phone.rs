@@ -18,6 +18,7 @@ use axum::Json;
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -53,6 +54,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 const LOOK_WITHIN: Duration = Duration::from_secs(2);
 /// How long a phone whose standing can't be read is still let look on.
 const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 });
+
+/// How long a phone's standing is read for a sentence its agent is to say,
+/// while it was read well not long ago: its person waits in silence.
+const SPEAKS_WITHIN: Duration = Duration::from_millis(500);
 
 /// The most views one connected phone has open at once: a terminal's screen,
 /// or what changes on Desk. Each begins with all there is to show.
@@ -229,12 +234,71 @@ impl Now {
     }
 }
 
+/// What a connected phone was last read to be: let in, or not. Each of its
+/// links reads for itself: what changed in another copy of the hub, one may
+/// know of before the other, which goes by [`UNREAD_FOR`] at most.
+#[derive(Clone, Default)]
+struct LastRead(Arc<Mutex<Option<Read>>>);
+
+struct Read {
+    /// When reading it let in began, or when it was known not to be.
+    at: Instant,
+    /// While let in: whether any phone was changed here since.
+    moved: Option<watch::Receiver<()>>,
+}
+
+impl LastRead {
+    /// [`look`], remembered.
+    async fn look(&self, desk: &Desk, id: Uuid, holds: &HoldsHub) -> Result<Allowed, PhoneRefused> {
+        let (at, moved) = (Instant::now(), desk.store().phones_moved());
+        let looked = look(desk, id, holds).await;
+        let mut last = self.0.lock();
+        match &looked {
+            Ok(_) if last.as_ref().is_none_or(|last| last.at <= at) => {
+                *last = Some(Read {
+                    at,
+                    moved: Some(moved),
+                });
+            }
+            Ok(_) | Err(PhoneRefused::Unavailable) => {}
+            Err(_) => {
+                *last = Some(Read {
+                    at: Instant::now(),
+                    moved: None,
+                });
+            }
+        }
+        looked
+    }
+
+    /// Whether it was let in when last read, less than [`UNREAD_FOR`] ago,
+    /// with no phone changed here since.
+    fn lets_in(&self) -> bool {
+        self.0.lock().as_ref().is_some_and(|last| {
+            let moved = last.moved.as_ref().map(watch::Receiver::has_changed);
+            matches!(moved, Some(Ok(false))) && last.at.elapsed() < UNREAD_FOR
+        })
+    }
+}
+
+/// How a phone was let in to have a sentence spoken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LetIn {
+    /// As read just now.
+    Now,
+    /// As last read: it couldn't be in time.
+    AsLastRead,
+}
+
 /// One connected phone.
 #[derive(Clone)]
 pub struct Phone {
     id: Uuid,
     desk: Desk,
     holds: HoldsHub,
+    last: LastRead,
+    /// The reading of it for a sentence that goes on, and since when.
+    reading: Arc<Mutex<Option<(Instant, AbortHandle)>>>,
     now: watch::Receiver<Now>,
     views: Arc<Semaphore>,
 }
@@ -269,14 +333,18 @@ impl Phone {
     /// paired or its person no longer holds the hub.
     pub async fn connect(desk: Desk, id: Uuid, holds: HoldsHub) -> Result<Self, PhoneRefused> {
         let moved = desk.store().phones_moved();
-        let looked = look(&desk, id, &holds).await;
+        let last = LastRead::default();
+        let looked = last.look(&desk, id, &holds).await;
         let (tx, now) = watch::channel(Now::of(&looked));
         looked?;
-        tokio::spawn(follow(desk.clone(), id, Arc::clone(&holds), moved, tx));
+        let (followed, held) = (desk.clone(), Arc::clone(&holds));
+        tokio::spawn(follow(followed, id, held, last.clone(), moved, tx));
         Ok(Self {
             id,
             desk,
             holds,
+            last,
+            reading: Arc::default(),
             now,
             views: Arc::new(Semaphore::new(VIEWS_MAX)),
         })
@@ -287,7 +355,42 @@ impl Phone {
     }
 
     pub async fn standing(&self) -> Result<Allowed, PhoneRefused> {
-        look(&self.desk, self.id, &self.holds).await
+        self.last.look(&self.desk, self.id, &self.holds).await
+    }
+
+    /// Whether it is let in to have a sentence of its agent's spoken, and for
+    /// nothing else: as [`Self::standing`] reads it, or as it was last read
+    /// where that takes longer than [`SPEAKS_WITHIN`]. While one that took
+    /// longer goes on, no other is begun: Desk has few connections to read
+    /// with.
+    pub(crate) async fn let_in_to_hear(&self) -> Result<LetIn, PhoneRefused> {
+        if !self.last.lets_in() {
+            return self.standing().await.map(|_| LetIn::Now);
+        }
+        let is_late = |(since, read): &(Instant, AbortHandle)| {
+            !read.is_finished() && since.elapsed() >= SPEAKS_WITHIN
+        };
+        if self.reading.lock().as_ref().is_some_and(is_late) {
+            return Ok(LetIn::AsLastRead);
+        }
+        let phone = self.clone();
+        // It reads on when no longer waited for. Dropped, it would hand the
+        // next one to use its connection a query to wait for; only what takes
+        // longer than LOOK_WITHIN still does.
+        let mut reads = tokio::spawn(async move { phone.standing().await });
+        {
+            let mut reading = self.reading.lock();
+            if reading.as_ref().is_none_or(|(_, read)| read.is_finished()) {
+                *reading = Some((Instant::now(), reads.abort_handle()));
+            }
+        }
+        let read = match tokio::time::timeout(SPEAKS_WITHIN, &mut reads).await {
+            Ok(read) => read,
+            Err(_) if self.last.lets_in() => return Ok(LetIn::AsLastRead),
+            Err(_) => reads.await,
+        };
+        read.unwrap_or(Err(PhoneRefused::Unavailable))
+            .map(|_| LetIn::Now)
     }
 
     /// Whether it may run things, as last read.
@@ -414,6 +517,7 @@ async fn follow(
     desk: Desk,
     id: Uuid,
     holds: HoldsHub,
+    last: LastRead,
     mut moved: watch::Receiver<()>,
     tx: watch::Sender<Now>,
 ) {
@@ -424,7 +528,7 @@ async fn follow(
             _ = moved.changed() => {}
             () = tokio::time::sleep(LOOK_EVERY) => {}
         }
-        let looked = look(&desk, id, &holds).await;
+        let looked = last.look(&desk, id, &holds).await;
         if looked != Err(PhoneRefused::Unavailable) {
             read_at = Instant::now();
         }

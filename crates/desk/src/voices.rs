@@ -28,15 +28,18 @@ use uuid::Uuid;
 use workforce_phone_link::shown_name;
 
 use crate::api::Authorize;
-use crate::phone::{Phone, PhoneRefused};
+use crate::phone::{LetIn, Phone, PhoneRefused};
 use crate::service::{Desk, DeskError};
 use crate::speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken};
 use crate::state::Listed;
 use crate::store::DeskStore;
 
 mod hearing;
+mod timed;
 
 use hearing::Hearing;
+pub use timed::timed;
+use timed::{during, Part};
 
 /// The state all of this is kept as.
 pub const PREFIX: &str = "voice.";
@@ -518,6 +521,16 @@ async fn in_time<T>(within: Duration, asked: impl Future<Output = T>) -> Result<
         .map_err(|_| Refused::Provider(Unspoken::Unavailable))
 }
 
+/// Lets `phone` have a sentence of its agent's spoken, as it was last read
+/// where it can't be in time. Nothing else may go by this.
+pub async fn lets_hear(phone: &Phone) -> Result<(), PhoneRefused> {
+    let let_in = during(Part::Standing, phone.let_in_to_hear()).await?;
+    if let_in == LetIn::AsLastRead {
+        timed::goes_by_kept();
+    }
+    Ok(())
+}
+
 struct VoicesApi {
     desk: Desk,
     auth: Arc<dyn Authorize>,
@@ -572,12 +585,12 @@ impl VoicesApi {
         asked: impl Future<Output = T>,
     ) -> Result<T, Refused> {
         let _open = phone.voiced().ok_or(Refused::Provider(Unspoken::Busy))?;
-        if !counted.await? {
+        if !during(Part::Counted, counted).await? {
             return Err(Refused::DailyLimit);
         }
         tokio::select! {
             () = phone.gone() => Err(Refused::Phone(PhoneRefused::Removed)),
-            answered = in_time(within, asked) => answered,
+            answered = during(Part::Provider, in_time(within, asked)) => answered,
         }
     }
 
@@ -611,6 +624,7 @@ impl VoicesApi {
             speed: (speed != OWN_PACE).then_some(speed as f32),
             live: true,
         };
+        timed::asks(provider.name(), text.len());
         let counted = self.desk.store().phone_speaks(phone.id(), text.len());
         self.asked(phone, counted, PROVIDER_WITHIN, self.speech.speak(&request))
             .await
@@ -856,8 +870,19 @@ struct Say {
     text: String,
 }
 
-async fn say(State(s): S, headers: HeaderMap, body: Body<Say>) -> Result<Response, Refused> {
-    let phone = s.phone(&headers).await?;
+async fn say(State(s): S, headers: HeaderMap, body: Body<Say>) -> Response {
+    let Some(phone) = s.auth.phone() else {
+        let refused = s.let_in(&headers).await.err();
+        return refused.unwrap_or(Refused::PhonesOnly).into_response();
+    };
+    timed(phone.id(), async {
+        said(&s, phone, body).await.into_response()
+    })
+    .await
+}
+
+async fn said(s: &VoicesApi, phone: &Phone, body: Body<Say>) -> Result<Response, Refused> {
+    lets_hear(phone).await.map_err(Refused::Phone)?;
     let Json(Say { at, text }) = body?;
     if !at.is_one() {
         return Err(Refused::Invalid("That isn't an agent.".into()));
@@ -868,7 +893,7 @@ async fn say(State(s): S, headers: HeaderMap, body: Body<Say>) -> Result<Respons
             "A sentence is 1 to {SAY_CHARS} characters."
         )));
     }
-    let voices = s.moved().await?;
+    let voices = during(Part::Voices, s.moved()).await?;
     let default = voices.default.as_ref().ok_or(Refused::NotMoved)?;
     let (voice, speed) = voice_for(voices.agents.get(&at), default);
     s.spoken(phone, voice, speed, text).await.map(sound)

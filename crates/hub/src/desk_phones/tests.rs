@@ -2417,6 +2417,54 @@ async fn a_phone_is_told_when_voices_or_their_keys_change() {
     .await;
 }
 
+/// A phone that can't be read for a moment is still answered in its agent's
+/// voice, in the time it waits for it; nothing else is done for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_sentence_is_spoken_while_what_a_phone_may_do_is_read_too_slowly() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool.clone(), dir.path()).await;
+        let desk = &hub.phones.desk;
+        let voice = json!({ "provider": "fish_audio", "model": "s2.1-pro", "voice": "abc" });
+        desk.put_state("voice.default", voice).await.unwrap();
+        desk.put_state("voice.moved", json!(true)).await.unwrap();
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+
+        let mut client = pool.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE desk_phone_switches IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let say = json!({ "place": "computer", "agent": "scout", "text": "Hi." });
+        // As long as the phone waits in silence.
+        let said = ask(&app, "POST", "/api/desk/voices/say", say);
+        let said = tokio::time::timeout(Duration::from_secs(5), said).await;
+        let (status, said) = said.expect("answered in time");
+        // As far as its provider's key, which this hub has none of.
+        assert_eq!(
+            (status, &said["code"]),
+            (StatusCode::CONFLICT, &json!("no_key")),
+        );
+
+        let chosen = json!({ "place": "computer", "agent": "scout", "voice": null, "speed": 0.8 });
+        let new = json!({ "engine": "claude", "name": "s", "cwd": dir.path() });
+        for (method, path, body) in [
+            ("PUT", "/api/desk/voices/agent", chosen),
+            ("POST", "/api/desk/sessions", new),
+        ] {
+            let (status, said) = ask(&app, method, path, body).await;
+            assert_eq!(
+                (status, &said["code"]),
+                (StatusCode::SERVICE_UNAVAILABLE, &json!("phone_unavailable")),
+                "{path}"
+            );
+        }
+        held.rollback().await.unwrap();
+    })
+    .await;
+}
+
 /// A minute of sound is far more than any other body of a phone's, which
 /// stay small.
 #[tokio::test(flavor = "multi_thread")]
