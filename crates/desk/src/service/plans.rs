@@ -3604,6 +3604,9 @@ impl Desk {
             }
             Err(e) => return Err(e),
         };
+        // Its start may still be under way, whoever asked for it gone: it is
+        // that session's only once it is over, as it may yet fail.
+        drop(self.start_lock(s.session).lock_owned().await);
         if let Ok(view) = self.view(s.session) {
             self.plan_link(t, view.clone(), by).await;
             self.end_start_of(&s).await;
@@ -4125,8 +4128,13 @@ impl Desk {
         // Its own worktree, when another of the plan's tickets works in the
         // same folder and it is a repository: made once, and started in
         // again by each later start of it.
-        let branch = (worktree && crate::worktree::in_repo(Path::new(&folder)).await)
-            .then(|| branch_for(&key));
+        let in_repo = match worktree {
+            true => crate::worktree::in_repo(Path::new(&folder))
+                .await
+                .map_err(|e| DeskError::Invalid(e.to_string()))?,
+            false => false,
+        };
+        let branch = in_repo.then(|| branch_for(&key));
         // A boss that acts fully goes around a folder held by something
         // else, never waiting on it.
         let beside = self.acts_fully(&boss.id);

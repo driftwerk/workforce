@@ -1,35 +1,165 @@
 //! A fresh git worktree for a session, under the repo's own `.worktrees/`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::Duration;
 
 use eyre::{Context, Result};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    git_with(dir, args, &[]).await
+/// How long git may take to answer what only reads the repository's own
+/// small files: far past a cold or busy disk's, so past it git hangs.
+const LOOKS_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long git may take over a repository's files: making a worktree,
+/// removing one, reading what changed in it. Mostly the disk's time, but a
+/// repository with Git LFS or a partial clone downloads what it checks out:
+/// 1 GB at 15 Mbit/s is 9 minutes. Past that it is taken to hang, and the
+/// start waiting on it, with every start behind that one, is let go.
+const FILES_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 10 * 60 });
+
+/// How long git, told to stop, has to clear up after itself before it is
+/// killed.
+const STOPS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Git hadn't ended in its time, and was stopped: what it was asked isn't
+/// known, so it is never read as a no.
+#[derive(Debug, thiserror::Error)]
+#[error("git {asked} took over {}s, so Desk stopped it", .within.as_secs())]
+struct Overran {
+    asked: String,
+    within: Duration,
 }
 
-/// [`git`], with `env` set for it.
-async fn git_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+/// Git's process group, all that git started with it: asked to stop when
+/// git's asker is gone, so git removes what it half made though no one waits
+/// for it (the hub's own stop, too); left alone once git has ended.
+struct Group(Option<i32>);
+
+impl Group {
+    fn signal(&self, signal: i32) {
+        if let Some(pid) = self.0 {
+            // SAFETY: killpg only signals the group git was started in.
+            unsafe {
+                libc::killpg(pid, signal);
+            }
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.signal(libc::SIGTERM);
+    }
+}
+
+/// What git says of the repository at `dir`, read from its own small files
+/// ([`LOOKS_WITHIN`]).
+async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_within(dir, args, &[], LOOKS_WITHIN).await
+}
+
+/// [`git`], none where git says no; an error only when it didn't answer in
+/// time.
+async fn asked(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+    match git(dir, args).await {
+        Ok(said) => Ok(Some(said)),
+        Err(e) if e.is::<Overran>() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Runs git with `env` set for it, for at most `within`: past that, it and
+/// all it started are stopped, first asked to (git then removes what it
+/// half made), and the error is [`Overran`].
+async fn git_within(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    within: Duration,
+) -> Result<String> {
     // git's own words, untranslated: [`unmade`] reads them.
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .env("LC_ALL", "C")
         .arg("-C")
         .arg(dir)
         .args(args)
         .envs(env.iter().copied())
-        .kill_on_drop(true)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .context("running git")?;
-    if !out.status.success() {
+    let mut group = Group(child.id().and_then(|pid| i32::try_from(pid).ok()));
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let ran = tokio::time::timeout(within, async {
+        tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )
+    })
+    .await;
+    let Ok(ran) = ran else {
+        group.signal(libc::SIGTERM);
+        let _ = tokio::time::timeout(STOPS_WITHIN, child.wait()).await;
+        // Whatever of it didn't stop when asked.
+        group.signal(libc::SIGKILL);
+        group.0 = None;
+        if tokio::time::timeout(STOPS_WITHIN, child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(git = %args.join(" "), "git was killed, but hasn't ended");
+        }
+        return Err(Overran {
+            asked: args.join(" "),
+            within,
+        }
+        .into());
+    };
+    let (status, ..) = ran.context("running git")?;
+    group.0 = None;
+    if !status.success() {
         eyre::bail!(
             "git {}: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&err).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// The worktree folders being looked for or made now, each by its branch's
+/// first name for it.
+static MAKING: LazyLock<parking_lot::Mutex<Making>> = LazyLock::new(Default::default);
+
+type Making = HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+
+/// Held while the worktree at `path` is looked for and made: another start
+/// on its branch waits, and never takes a half-made one, which may yet be
+/// removed, for its own.
+async fn making(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut making = MAKING.lock();
+        making.retain(|_, lock| lock.strong_count() > 0);
+        let held = making.get(path).and_then(Weak::upgrade);
+        match held {
+            Some(lock) => lock,
+            None => {
+                let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
+                making.insert(path.to_path_buf(), Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
 }
 
 pub fn slug(branch: &str) -> String {
@@ -143,10 +273,11 @@ impl Place {
 /// or the branch checked out elsewhere, is as `on_taken` says. Beside, a
 /// folder taken between finding it and making it is found afresh once.
 pub async fn create(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<PathBuf, Unmade> {
-    match (place(cwd, branch, on_taken).await?.make().await, on_taken) {
-        (Err(Unmade::Taken(_)), OnTaken::Beside) => {
-            place(cwd, branch, on_taken).await?.make().await
-        }
+    let (root, path) = located(cwd, branch).await?;
+    let _making = making(&path).await;
+    let found = || place_at(&root, path.clone(), branch, on_taken);
+    match (found().await?.make().await, on_taken) {
+        (Err(Unmade::Taken(_)), OnTaken::Beside) => found().await?.make().await,
         (made, _) => made,
     }
 }
@@ -154,7 +285,17 @@ pub async fn create(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<PathB
 /// Where [`create`] finds or makes `branch`'s worktree, nothing made yet.
 pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place, Unmade> {
     let (root, path) = located(cwd, branch).await?;
-    let list: Vec<Listed> = worktrees(&root)
+    place_at(&root, path, branch, on_taken).await
+}
+
+/// [`place`], `path` being `branch`'s own folder in the repository at `root`.
+async fn place_at(
+    root: &Path,
+    path: PathBuf,
+    branch: &str,
+    on_taken: OnTaken,
+) -> Result<Place, Unmade> {
+    let list: Vec<Listed> = worktrees(root)
         .await?
         .into_iter()
         .map(|w| Listed {
@@ -169,7 +310,7 @@ pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place,
     };
     let at = |path: PathBuf| {
         let standing = standing(&list, &canonical(&path), path.exists(), branch);
-        Place::at(&root, branch, path, standing)
+        Place::at(root, branch, path, standing)
     };
     let why = match at(path) {
         Ok(place) => return Ok(place),
@@ -200,6 +341,7 @@ pub async fn place(cwd: &Path, branch: &str, on_taken: OnTaken) -> Result<Place,
 async fn worktrees(root: &Path) -> Result<Vec<Listed>> {
     match git(root, &["worktree", "list", "--porcelain", "-z"]).await {
         Ok(out) => Ok(listed(&out, '\0')),
+        Err(e) if e.is::<Overran>() => Err(e),
         Err(_) => git(root, &["worktree", "list", "--porcelain"])
             .await
             .map(|out| listed(&out, '\n')),
@@ -207,13 +349,15 @@ async fn worktrees(root: &Path) -> Result<Vec<Listed>> {
 }
 
 /// A worktree as `git worktree list --porcelain` says it: its folder, its
-/// branch (none when detached), and whether it is locked; and whether its
-/// folder is gone, as [`create`] finds it.
+/// branch (none when detached), whether it is locked, and whether that is as
+/// git hasn't finished making it; and whether its folder is gone, as
+/// [`create`] finds it.
 #[derive(Debug, PartialEq)]
 struct Listed {
     path: PathBuf,
     branch: Option<String>,
     locked: bool,
+    half_made: bool,
     gone: bool,
 }
 
@@ -236,6 +380,8 @@ fn listed(porcelain: &str, sep: char) -> Vec<Listed> {
                 locked: fields
                     .iter()
                     .any(|f| *f == "locked" || f.starts_with("locked ")),
+                // What git locks one with until it has checked it out.
+                half_made: fields.contains(&"locked initializing"),
                 gone: false,
             })
         })
@@ -275,6 +421,14 @@ enum Standing {
     Taken(String),
 }
 
+/// Why the worktree at `path`, which git hasn't finished making, isn't used.
+fn half_made(path: &Path) -> String {
+    let shown = path.display();
+    format!(
+        "{shown} is only half made: git is still making it, or was cut off. If nothing is making it, remove it (git worktree remove --force --force {shown})"
+    )
+}
+
 fn standing(list: &[Listed], path: &Path, there: bool, branch: &str) -> Standing {
     let at = list.iter().find(|w| w.path == path);
     let elsewhere = list
@@ -282,6 +436,8 @@ fn standing(list: &[Listed], path: &Path, there: bool, branch: &str) -> Standing
         .find(|w| w.path != path && w.branch.as_deref() == Some(branch));
     let shown = path.display();
     match (there, at, elsewhere) {
+        // Never worked in, nor removed here: another git may be at it still.
+        (true, Some(w), _) if w.half_made => Standing::Taken(half_made(path)),
         (true, Some(w), _) if w.branch.as_deref() == Some(branch) => Standing::Own,
         (true, Some(Listed { branch: Some(other), .. }), _) => Standing::Taken(format!(
             "{shown} is there already on {other}, not {branch}: move it away, or check out {branch} in it"
@@ -317,18 +473,20 @@ pub async fn create_at(cwd: &Path, branch: &str, start: &str) -> Result<PathBuf>
 }
 
 /// Where a folder's repository stands: its branch, its HEAD, and what is
-/// uncommitted (`git status --porcelain`). Nothing when it isn't one.
-pub async fn state_of(cwd: &Path) -> (Option<String>, Option<String>, Vec<String>) {
-    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await.ok();
-    let head = git(cwd, &["rev-parse", "--short=12", "HEAD"]).await.ok();
+/// uncommitted (`git status --porcelain`). Nothing when it isn't one; an
+/// error when git didn't answer in time.
+pub async fn state_of(cwd: &Path) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+    let branch = asked(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    let head = asked(cwd, &["rev-parse", "--short=12", "HEAD"]).await?;
     let dirty = match head {
-        Some(_) => git(cwd, &["status", "--porcelain"])
-            .await
-            .map(|s| s.lines().map(str::to_string).collect())
-            .unwrap_or_default(),
+        Some(_) => match git_within(cwd, &["status", "--porcelain"], &[], FILES_WITHIN).await {
+            Ok(said) => said.lines().map(str::to_string).collect(),
+            Err(e) if e.is::<Overran>() => return Err(e),
+            Err(_) => Vec::new(),
+        },
         None => Vec::new(),
     };
-    (branch.filter(|b| b != "HEAD"), head, dirty)
+    Ok((branch.filter(|b| b != "HEAD"), head, dirty))
 }
 
 /// `branch`'s worktree folder in `cwd`'s repository: its root, and
@@ -354,20 +512,16 @@ async fn add(
     start: Option<&str>,
     force: bool,
 ) -> Result<()> {
-    let exists = git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .await
-    .is_ok();
+    let exists = commit_of(root, &format!("refs/heads/{branch}"))
+        .await?
+        .is_some();
     if exists && start.is_some() {
         eyre::bail!("a branch called {branch} already exists");
     }
+    let begins = match exists {
+        true => None,
+        false => commit_of(root, start.unwrap_or("HEAD")).await?,
+    };
     let path_arg = path.to_string_lossy();
     let args: Vec<&str> = ["worktree", "add"]
         .into_iter()
@@ -377,11 +531,95 @@ async fn add(
         .chain(exists.then_some(branch))
         .chain(start)
         .collect();
-    git(root, &args).await.map(drop)
+    let new = begins.as_deref().map(|commit| (branch, commit));
+    add_by(root, path, &args, new, FILES_WITHIN).await
+}
+
+/// The commit `named` is at in the repository at `root`; none when it has
+/// nothing of that name.
+async fn commit_of(root: &Path, named: &str) -> Result<Option<String>> {
+    let commit = format!("{named}^{{commit}}");
+    asked(root, &["rev-parse", "--verify", "--quiet", &commit]).await
+}
+
+/// The folder made for a worktree, until git has made it one: removed when
+/// dropped, though only while it is empty, so one cut off before git took the
+/// folder for its own leaves none.
+struct Bare<'a>(Option<&'a Path>);
+
+impl Drop for Bare<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+/// Adds the worktree `path` by `args` (a `git worktree add`), which makes
+/// the branch and commit `new`, when it makes one, for at most `within`:
+/// stopped then, nothing it made is left. Its folder is made here first, and
+/// only when there is none, so what is removed is never another's.
+async fn add_by(
+    root: &Path,
+    path: &Path,
+    args: &[&str],
+    new: Option<(&str, &str)>,
+    within: Duration,
+) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    }
+    match std::fs::create_dir(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            eyre::bail!("{} already exists", path.display())
+        }
+        made => made.with_context(|| format!("making {}", path.display()))?,
+    }
+    let mut bare = Bare(Some(path));
+    let added = git_within(root, args, &[], within).await;
+    match &added {
+        Ok(_) => bare.0 = None,
+        Err(e) if e.is::<Overran>() => unmake(root, path, new).await,
+        // Git removed what it made of it: at most its empty folder is left.
+        Err(_) => {}
+    }
+    added.map(drop)
+}
+
+/// Removes what a `git worktree add` of `path`, stopped part way, left: its
+/// folder, git's entry for it, and the branch and commit `new` it made,
+/// unless that branch has moved on or is checked out.
+async fn unmake(root: &Path, path: &Path, new: Option<(&str, &str)>) {
+    let folder = path.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(folder) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    })
+    .await;
+    if !matches!(removed, Ok(Ok(()))) {
+        tracing::warn!(path = %path.display(), ?removed, "a half-made worktree's folder stays");
+        return;
+    }
+    // Forced twice: git keeps one it hasn't finished locked. Refused, when
+    // git removed its entry itself as it stopped.
+    let at = path.to_string_lossy();
+    if let Err(e) = git(root, &["worktree", "remove", "--force", "--force", &at]).await {
+        tracing::debug!(path = %path.display(), error = %e, "git has no entry of a half-made worktree to remove");
+    }
+    let Some((branch, commit)) = new else {
+        return;
+    };
+    let now = commit_of(root, &format!("refs/heads/{branch}")).await;
+    if matches!(&now, Ok(Some(now)) if now == commit) {
+        if let Err(e) = git(root, &["branch", "-D", branch]).await {
+            tracing::warn!(%branch, error = %e, "the branch of a half-made worktree stays");
+        }
+    }
 }
 
 async fn create_from(cwd: &Path, branch: &str, start: &str) -> Result<PathBuf> {
     let (root, path) = located(cwd, branch).await?;
+    let _making = making(&path).await;
     if path.exists() {
         eyre::bail!("{} already exists", path.display());
     }
@@ -404,7 +642,12 @@ pub async fn detached(cwd: &Path, name: &str, commit: &str, from: &str) -> Resul
     }
     let root = main_checkout(cwd).await?;
     let path = root.join(".worktrees").join(&slugged);
+    let _making = making(&path).await;
     if path.exists() {
+        let half = |w: &Listed| w.half_made && canonical(&w.path) == canonical(&path);
+        if worktrees(&root).await?.iter().any(half) {
+            eyre::bail!(half_made(&path));
+        }
         let at = git(&path, &["rev-parse", "--show-toplevel", "HEAD"]).await?;
         let here = std::fs::canonicalize(&path).context("reading the worktree")?;
         let on = git(&path, &["branch", "--show-current"]).await?;
@@ -418,15 +661,15 @@ pub async fn detached(cwd: &Path, name: &str, commit: &str, from: &str) -> Resul
             ),
         };
     }
-    if git(&root, &["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .await
-        .is_err()
-    {
+    let head = format!("{commit}^{{commit}}");
+    if asked(&root, &["cat-file", "-e", &head]).await?.is_none() {
         let into = format!(
             "+{from}:refs/remotes/origin/{}",
             from.trim_start_matches("refs/")
         );
-        let own_ssh = git(&root, &["config", "core.sshCommand"]).await.is_ok()
+        let own_ssh = asked(&root, &["config", "core.sshCommand"])
+            .await?
+            .is_some()
             || std::env::var_os("GIT_SSH_COMMAND").is_some();
         let unasked: &[(&str, &str)] = match own_ssh {
             true => &[("GIT_TERMINAL_PROMPT", "0")],
@@ -443,29 +686,22 @@ pub async fn detached(cwd: &Path, name: &str, commit: &str, from: &str) -> Resul
             "origin",
             &into,
         ];
-        let fetch = git_with(&root, &args, unasked);
-        tokio::time::timeout(FETCH_WITHIN, fetch)
+        git_within(&root, &args, unasked, FETCH_WITHIN)
             .await
-            .map_err(|_| eyre::eyre!("fetching it took over {}s", FETCH_WITHIN.as_secs()))
-            .and_then(|r| r)
+            .map_err(|e| match e.is::<Overran>() {
+                true => eyre::eyre!("fetching it took over {}s", FETCH_WITHIN.as_secs()),
+                false => e,
+            })
             .with_context(|| format!("{commit} isn't here and couldn't be fetched"))?;
     }
-    git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            &path.to_string_lossy(),
-            commit,
-        ],
-    )
-    .await?;
+    let at = path.to_string_lossy();
+    let args: [&str; 5] = ["worktree", "add", "--detach", &at, commit];
+    add_by(&root, &path, &args, None, FILES_WITHIN).await?;
     Ok((path, true))
 }
 
 /// How long [`detached`] waits on fetching a head it hasn't got.
-pub const FETCH_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+pub const FETCH_WITHIN: Duration = Duration::from_secs(60);
 
 /// Removes the worktree [`detached`] made at `path` for `commit`: refused,
 /// and kept, while it holds changes of its own or is no longer at it.
@@ -475,9 +711,9 @@ pub async fn remove(path: &Path, commit: &str) -> Result<()> {
         eyre::bail!("{} moved on from {commit} to {head}", path.display());
     }
     let root = main_checkout(path).await?;
-    git(&root, &["worktree", "remove", &path.to_string_lossy()])
-        .await
-        .map(drop)
+    let at = path.to_string_lossy();
+    let args: [&str; 3] = ["worktree", "remove", &at];
+    git_within(&root, &args, &[], FILES_WITHIN).await.map(drop)
 }
 
 /// The main checkout of `cwd`'s repository, from a linked worktree too.
@@ -501,7 +737,7 @@ pub const FRESH_TRIES: usize = 50;
 /// branch nor a copy yet, from HEAD. Returns its path and branch. A folder
 /// outside any repository says so plainly.
 pub async fn create_fresh(cwd: &Path, base: &str) -> Result<(PathBuf, String)> {
-    if !in_repo(cwd).await {
+    if !in_repo(cwd).await? {
         eyre::bail!(
             "{} isn't in a git repository, so Desk can't make a separate copy of it",
             cwd.display()
@@ -518,17 +754,9 @@ pub async fn create_fresh(cwd: &Path, base: &str) -> Result<(PathBuf, String)> {
             n => format!("{base}-{n}"),
         };
         let taken = root.join(".worktrees").join(slug(&branch)).exists()
-            || git(
-                &root,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{branch}"),
-                ],
-            )
-            .await
-            .is_ok();
+            || commit_of(&root, &format!("refs/heads/{branch}"))
+                .await?
+                .is_some();
         if taken {
             continue;
         }
@@ -538,9 +766,11 @@ pub async fn create_fresh(cwd: &Path, base: &str) -> Result<(PathBuf, String)> {
     eyre::bail!("every name from {base} to {base}-{FRESH_TRIES} is taken")
 }
 
-/// Whether `cwd` is in a git repository: only one can have a worktree.
-pub async fn in_repo(cwd: &Path) -> bool {
-    git(cwd, &["rev-parse", "--show-toplevel"]).await.is_ok()
+/// Whether `cwd` is in a git repository: only one can have a worktree. An
+/// error when git didn't say in time.
+pub async fn in_repo(cwd: &Path) -> Result<bool> {
+    let root = asked(cwd, &["rev-parse", "--show-toplevel"]).await?;
+    Ok(root.is_some())
 }
 
 /// The project a session's folder belongs to: the repo for one of Desk's
@@ -615,7 +845,7 @@ pub(crate) async fn test_repo(dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -825,6 +1055,215 @@ mod tests {
         match e {
             Unmade::Taken(why) => why,
             Unmade::Failed(e) => panic!("failed, not taken: {e:#}"),
+        }
+    }
+
+    /// Has what git checks out at `repo` from now on hang, its one file's
+    /// filter writing to the file returned for as long as it runs, and
+    /// taking no notice of being asked to stop.
+    pub(crate) async fn checkouts_hang(repo: &Path, beats: &Path) {
+        std::fs::write(repo.join(".gitattributes"), "*.dat filter=hangs\n").unwrap();
+        std::fs::write(repo.join("big.dat"), "much\n").unwrap();
+        git(repo, &["add", "."]).await.unwrap();
+        let commit = [
+            "-c",
+            "user.email=d@e",
+            "-c",
+            "user.name=d",
+            "commit",
+            "-qm",
+            "big",
+        ];
+        git(repo, &commit).await.unwrap();
+        let hangs = format!(
+            "trap '' TERM; while :; do echo . >> '{}'; sleep 0.1; done",
+            beats.display()
+        );
+        git(repo, &["config", "filter.hangs.smudge", &hangs])
+            .await
+            .unwrap();
+    }
+
+    /// Nothing has written to `beats` for a while, though something did.
+    pub(crate) async fn stopped(beats: &Path) {
+        let size = || std::fs::metadata(beats).unwrap().len();
+        let was = size();
+        assert!(was > 0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(size(), was, "what git started still runs");
+    }
+
+    /// Git hanging as it makes a worktree is stopped in its time, with what
+    /// it started, and leaves no folder, no entry and no branch; another
+    /// start on the branch waits meanwhile, and never takes the half-made
+    /// one. Made again, it is whole.
+    #[tokio::test]
+    async fn a_worktree_git_hangs_on_is_stopped_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, beats) = (base.join("web"), base.join("beats"));
+        std::fs::create_dir(&repo).unwrap();
+        test_repo(&repo).await;
+        checkouts_hang(&repo, &beats).await;
+
+        let (on, started) = (repo.clone(), std::time::Instant::now());
+        let first = tokio::spawn(async move { create(&on, "man-1", OnTaken::Refuse).await });
+        while !beats.exists() {
+            assert!(!first.is_finished() && started.elapsed() < FILES_WITHIN);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let on = repo.clone();
+        let next = tokio::spawn(async move { create(&on, "man-1", OnTaken::Refuse).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!next.is_finished(), "it waits for the one being made");
+        // The next is made whole, once the first is given up on.
+        git(&repo, &["config", "filter.hangs.smudge", "cat"])
+            .await
+            .unwrap();
+        let why = first.await.unwrap().unwrap_err().to_string();
+        assert!(why.contains("took over 15s"), "{why}");
+        let made = next.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(made.join("big.dat")).unwrap(),
+            "much\n"
+        );
+        stopped(&beats).await;
+
+        // With none after it, nothing of one given up on is left.
+        let hangs = format!(
+            "while :; do echo . >> '{}'; sleep 0.1; done",
+            beats.display()
+        );
+        git(&repo, &["config", "filter.hangs.smudge", &hangs])
+            .await
+            .unwrap();
+        create(&repo, "man-2", OnTaken::Refuse).await.unwrap_err();
+        stopped(&beats).await;
+        assert!(!repo.join(".worktrees/man-2").exists());
+        let listed = git(&repo, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        assert!(!listed.contains("man-2"), "{listed}");
+        assert_eq!(commit_of(&repo, "refs/heads/man-2").await.unwrap(), None);
+    }
+
+    /// Git making a worktree no one waits for any more stops, and removes
+    /// what it made.
+    #[tokio::test]
+    async fn a_worktree_whose_asker_leaves_part_way_isnt_left_half_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, beats) = (base.join("web"), base.join("beats"));
+        std::fs::create_dir(&repo).unwrap();
+        test_repo(&repo).await;
+        checkouts_hang(&repo, &beats).await;
+        let hangs = format!(
+            "while :; do echo . >> '{}'; sleep 0.1; done",
+            beats.display()
+        );
+        git(&repo, &["config", "filter.hangs.smudge", &hangs])
+            .await
+            .unwrap();
+        let on = repo.clone();
+        let asked = tokio::spawn(async move { create(&on, "man-1", OnTaken::Refuse).await });
+        let waited = std::time::Instant::now();
+        while !beats.exists() {
+            assert!(!asked.is_finished() && waited.elapsed() < FILES_WITHIN);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        asked.abort();
+        assert!(asked.await.unwrap_err().is_cancelled());
+        let (made, waited) = (repo.join(".worktrees/man-1"), std::time::Instant::now());
+        while made.exists() {
+            assert!(waited.elapsed() < FILES_WITHIN, "it stays");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stopped(&beats).await;
+    }
+
+    /// One cut off as git starts, before git has made anything of its folder,
+    /// leaves no folder either: it would be taken for someone else's.
+    #[tokio::test]
+    async fn a_worktree_cut_off_as_git_starts_leaves_no_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        test_repo(&repo).await;
+        let path = repo.join(".worktrees/man-1");
+        let at = path.to_string_lossy();
+        let args: [&str; 5] = ["worktree", "add", "-b", "man-1", &at];
+        let adding = add_by(&repo, &path, &args, None, FILES_WITHIN);
+        // Begun, and dropped at once.
+        tokio::time::timeout(Duration::ZERO, adding)
+            .await
+            .unwrap_err();
+        assert!(repo.join(".worktrees").exists(), "it had begun");
+        let waited = std::time::Instant::now();
+        while path.exists() {
+            assert!(waited.elapsed() < FILES_WITHIN, "it stays");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// One git was cut off making, as git's own lock on it says, is never
+    /// worked in as if it were whole, nor removed: a git may be at it still.
+    #[tokio::test]
+    async fn a_half_made_worktree_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        test_repo(&repo).await;
+        let head = commit_of(&repo, "HEAD").await.unwrap().unwrap();
+        let made = create(&repo, "man-1", OnTaken::Refuse).await.unwrap();
+        let (review, _) = detached(&repo, "review 7", &head, PULL).await.unwrap();
+        for half in [&made, &review] {
+            let at = half.to_string_lossy();
+            let lock: [&str; 5] = ["worktree", "lock", "--reason", "initializing", &at];
+            git(&repo, &lock).await.unwrap();
+        }
+        for on_taken in [OnTaken::Refuse, OnTaken::Beside] {
+            let why = taken(create(&repo, "man-1", on_taken).await.unwrap_err());
+            assert!(why.contains("only half made"), "{why}");
+        }
+        let why = detached(&repo, "review 7", &head, PULL).await.unwrap_err();
+        assert!(why.to_string().contains("only half made"), "{why}");
+        assert!(made.exists() && review.exists());
+    }
+
+    /// What git leaves when it is killed before it clears up, its entry
+    /// locked, goes too; a branch that moved on since stays.
+    #[tokio::test]
+    async fn a_half_made_worktree_goes_though_git_keeps_it_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        test_repo(&repo).await;
+        let begun = commit_of(&repo, "HEAD").await.unwrap().unwrap();
+        for moved in [false, true] {
+            let made = create(&repo, "man-1", OnTaken::Refuse).await.unwrap();
+            git(&repo, &["worktree", "lock", &made.to_string_lossy()])
+                .await
+                .unwrap();
+            if moved {
+                let commit = [
+                    "-c",
+                    "user.email=d@e",
+                    "-c",
+                    "user.name=d",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "work",
+                ];
+                git(&made, &commit).await.unwrap();
+            }
+            std::fs::remove_file(made.join(".git")).unwrap();
+            unmake(&repo, &made, Some(("man-1", begun.as_str()))).await;
+            assert!(!made.exists());
+            let listed = git(&repo, &["worktree", "list", "--porcelain"])
+                .await
+                .unwrap();
+            assert!(!listed.contains("man-1"), "{listed}");
+            let branch = commit_of(&repo, "refs/heads/man-1").await.unwrap();
+            assert_eq!(branch.is_some(), moved);
         }
     }
 
@@ -1137,24 +1576,28 @@ mod tests {
                     path: "/dev/atlas".into(),
                     branch: Some("main".into()),
                     locked: false,
+                    half_made: false,
                     gone: false,
                 },
                 Listed {
                     path: "/dev/atlas/.worktrees/man-5".into(),
                     branch: None,
                     locked: false,
+                    half_made: false,
                     gone: false,
                 },
                 Listed {
                     path: "/gone/man-6".into(),
                     branch: Some("man-6".into()),
                     locked: false,
+                    half_made: false,
                     gone: false,
                 },
                 Listed {
                     path: "/dev/atlas/.worktrees/man-7".into(),
                     branch: Some("man-7".into()),
                     locked: true,
+                    half_made: false,
                     gone: false,
                 },
             ]
