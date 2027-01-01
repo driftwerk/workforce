@@ -9,6 +9,8 @@
 //! session that either runs (the start finishes) or doesn't (it is started
 //! again with the same id), so a ticket is never started twice.
 
+use std::future::Future;
+
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use tokio_postgres::Row;
@@ -19,6 +21,7 @@ use crate::board::{Ticket, TicketState};
 use crate::engine::{Engine, View};
 use crate::goal::{Met, MetBy};
 use crate::plan::{Change, Paused, Plan, PlanState, Revision};
+use crate::pool::Watch;
 use crate::store::DeskStore;
 
 pub(crate) const PLAN: &str =
@@ -299,12 +302,21 @@ const PLAN_WRITES_WAIT: &str = "30s";
 /// connection given back to the pool. One that can't end it is closed, so
 /// the lock never stays held.
 pub struct PlanWrites {
-    held: Option<HeldTransaction>,
+    held: Option<(HeldTransaction, Watch)>,
+}
+
+#[cfg(test)]
+impl PlanWrites {
+    /// As if held for long already.
+    pub(crate) fn held_long(&mut self) {
+        let (_, watch) = self.held.as_mut().expect("held until this drops");
+        watch.held_long();
+    }
 }
 
 impl Drop for PlanWrites {
     fn drop(&mut self) {
-        let Some(held) = self.held.take() else {
+        let Some((held, watch)) = self.held.take() else {
             return;
         };
         // Outside a runtime, `held` drops here, which closes its connection.
@@ -313,6 +325,8 @@ impl Drop for PlanWrites {
                 if let Err(e) = held.commit().await {
                     tracing::warn!(error = %e, "plan writes weren't let go; their connection is closed");
                 }
+                // Held until its commit was answered.
+                drop(watch);
             });
         }
     }
@@ -322,18 +336,27 @@ impl DeskStore {
     /// Waits until no other hub writes a plan, and holds plan writes until
     /// the [`PlanWrites`] returned drops: a plan is written whole from one
     /// read, so two hubs writing one at once would undo one another. Given
-    /// up while it waits, it leaves no connection inside a transaction.
-    pub async fn hold_plan_writes(&self) -> Result<PlanWrites> {
-        let held = HeldTransaction::begin(
-            self.pool().get().await?,
-            &format!(
-                "BEGIN; SET LOCAL lock_timeout = '{PLAN_WRITES_WAIT}'; \
-                 SELECT pg_advisory_xact_lock(hashtext('desk_plan_writes'))"
-            ),
-        )
-        .await
-        .context("holding plan writes")?;
-        Ok(PlanWrites { held: Some(held) })
+    /// up while it waits, it leaves no connection inside a transaction. Its
+    /// connection is logged, if held for long, by the caller of this.
+    // Not an `async fn`, which would know only itself as its caller.
+    #[track_caller]
+    pub fn hold_plan_writes(&self) -> impl Future<Output = Result<PlanWrites>> + Send + '_ {
+        let conn = self.pool().get();
+        async move {
+            let (conn, watch) = conn.await?.into_parts();
+            let held = HeldTransaction::begin(
+                conn,
+                &format!(
+                    "BEGIN; SET LOCAL lock_timeout = '{PLAN_WRITES_WAIT}'; \
+                     SELECT pg_advisory_xact_lock(hashtext('desk_plan_writes'))"
+                ),
+            )
+            .await
+            .context("holding plan writes")?;
+            Ok(PlanWrites {
+                held: Some((held, watch)),
+            })
+        }
     }
 
     /// Writes `p` whole, new or changed.
