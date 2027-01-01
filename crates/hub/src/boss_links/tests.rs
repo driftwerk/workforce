@@ -4168,6 +4168,7 @@ mod uplink_tests {
                         files: &[],
                         unseen: None,
                         spoken: false,
+                        origin: None,
                     },
                 )
                 .await
@@ -4289,6 +4290,7 @@ mod uplink_tests {
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let session = c.id.to_string();
         let owner = sam.id.to_string();

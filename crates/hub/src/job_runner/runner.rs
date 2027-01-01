@@ -1849,10 +1849,12 @@ async fn execute_agent_job(
         ..config.clone()
     };
 
+    let limit = std::time::Duration::from_secs(timeout_secs);
+    let run = executor.run_agent_job(&config, channel);
     let outcome = tokio::select! {
-        r = executor.run_agent_job(&config, channel) => r,
+        r = workforce_agent::turn_journal::ends_within(limit, run) => r,
         _ = cancel_rx.changed() => bail!("Job cancelled"),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+        _ = tokio::time::sleep(limit) => {
             Err(eyre::eyre!("Job timed out after {timeout_secs}s"))
         }
     };
@@ -2437,6 +2439,35 @@ mod agent_job_tests {
             }
         }
         panic!("agent job did not finish");
+    }
+
+    /// Answers with the time a call made in the job has.
+    struct TimeLeft;
+
+    #[async_trait::async_trait]
+    impl AgentExecutor for TimeLeft {
+        async fn run_agent_job(
+            &self,
+            _config: &AgentJobConfig,
+            _channel: &str,
+        ) -> Result<AgentRunResult> {
+            let call = workforce_agent::turn_journal::ToolCall::new(None, serde_json::Value::Null);
+            Ok(AgentRunResult {
+                response: format!("{:?}", call.time_left().map(|left| left.as_secs() / 60)),
+                ..AgentRunResult::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_in_an_agent_job_knows_when_the_job_is_cut_off() {
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let executor: Arc<dyn AgentExecutor> = Arc::new(TimeLeft);
+        let config = agent_config("look into X");
+        let (output, _) = execute_agent_job(Some(&executor), &config, "c", None, cancelled, 630)
+            .await
+            .unwrap();
+        assert!(format!("{output:?}").contains("Some(10)"), "{output:?}");
     }
 
     /// Who a tool call reached the executor as.

@@ -15,7 +15,8 @@
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
 //! work channel or thread begins a turn the person didn't start there or
 //! ends one, `{"type": "threads_changed", "agent_id", "channel"}` beside each,
-//! a delivery to a DM thread and a read moved on one, and with neither field
+//! a delivery to a DM thread and a read moved on one or on the DM, whose
+//! answers its threads count unread, and with neither field
 //! beside `notices_changed`, since what waits on the person marks threads,
 //! `{"type": "talks_changed"}` when one of their talks between agents
 //! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
@@ -30,10 +31,12 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
+use workforce_common::channels::desk::{DeskDelivered, DeskSignal, DESK_CHANNEL};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
+use crate::desk_phones::listen;
+use crate::desk_phones::reach::Reach;
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
 use crate::socket_limits::{admit, bounded, Origin};
 
@@ -104,7 +107,8 @@ impl<'a> LinkFrame<'a> {
 
     /// The `threads_changed` sent beside it, when what it says moved a DM
     /// thread's replies, mark or unread: of that thread when it names one,
-    /// else of every thread.
+    /// of any of the agent's when it names the DM, whose answers are unread
+    /// in their threads until read there, else of every thread.
     fn threads_moved(&self) -> Option<Self> {
         let of = |agent_id: &'a str, channel: &'a str| Self::ThreadsChanged {
             agent_id: Some(agent_id),
@@ -113,7 +117,9 @@ impl<'a> LinkFrame<'a> {
         let a_thread = |channel: &str| workforce_core::desk::dm_thread_parent(channel).is_some();
         match self {
             Self::ChannelsChanged { agent_id, channel } => Some(of(agent_id, channel)),
-            Self::ReadChanged { agent_id, channel } if a_thread(channel) => {
+            Self::ReadChanged { agent_id, channel }
+                if a_thread(channel) || *channel == DESK_CHANNEL =>
+            {
                 Some(of(agent_id, channel))
             }
             Self::DeskDelivered(d) if a_thread(&d.channel) => Some(of(&d.agent_id, &d.channel)),
@@ -302,6 +308,26 @@ async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Opt
         .then(|| holds(state, &listener.identity))
 }
 
+/// The agents the phone a link was admitted `by` talks with now.
+async fn talks_with(state: &Arc<GatewayState>, by: &By) -> Vec<String> {
+    let Some(allowed) = by.phone().map(Phone::standing) else {
+        return Vec::new();
+    };
+    let (Ok(allowed), Some(crew)) = (allowed.await, crate::desk_crew::for_state(state)) else {
+        return Vec::new();
+    };
+    let reach = Reach::new(state, &crew, &allowed);
+    let mut agents: Vec<String> = state
+        .registry
+        .agent_ids()
+        .into_iter()
+        .map(|id| id.0)
+        .filter(|agent| reach.talks_with(agent).is_ok())
+        .collect();
+    agents.sort();
+    agents
+}
+
 async fn send(
     socket: &mut futures::stream::SplitSink<WebSocket, Message>,
     frame: &LinkFrame<'_>,
@@ -322,8 +348,12 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     let (mut sender, mut receiver) = socket.split();
     let mut broadcasts = state.broadcast_tx.subscribe();
     let mut runs = by.phone().and_then(Phone::runs);
+    let mut talks = talks_with(&state, &by).await;
     let hello = LinkFrame::Hello {
-        features: desk_features(true),
+        features: desk_features(true)
+            .into_iter()
+            .chain(by.phone().map(|_| listen::FEATURE.to_string()))
+            .collect(),
     };
     if !send(&mut sender, &hello).await {
         return;
@@ -336,6 +366,7 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
             }
             now = switched(by.phone(), runs) => {
                 runs = Some(now);
+                talks = talks_with(&state, &by).await;
                 if !send(&mut sender, &LinkFrame::FloorChanged).await {
                     return;
                 }
@@ -370,6 +401,13 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
                             return;
                         };
                         listener.holds = holds;
+                        let now = talks_with(&state, &by).await;
+                        if talks != now {
+                            talks = now;
+                            if !send(&mut sender, &LinkFrame::FloorChanged).await {
+                                return;
+                            }
+                        }
                         if !send(&mut sender, &LinkFrame::Pong).await {
                             return;
                         }
@@ -462,6 +500,16 @@ mod tests {
             moved(LinkFrame::ReadChanged {
                 agent_id: "scout",
                 channel: "desk"
+            }),
+            Some(serde_json::json!({
+                "type": "threads_changed", "agent_id": "scout", "channel": "desk",
+            })),
+            "an answer read in the DM is read in its thread"
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: "desk:boss:general"
             }),
             None
         );

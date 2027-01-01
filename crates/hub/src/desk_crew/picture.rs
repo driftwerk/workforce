@@ -288,6 +288,18 @@ impl CrewHub {
         }
     }
 
+    /// Whether the person drives session `s`, which `boss` runs: they have
+    /// its wheel, and no instruction of `boss`'s goes to it meanwhile.
+    pub(super) fn person_drives(&self, boss: &str, s: Uuid) -> bool {
+        let gap = || {
+            self.overseer_named(boss).map_or_else(
+                || self.answer_gap(&workforce_common::oversight::Oversight::default()),
+                |(_, o)| self.answer_gap(&o),
+            )
+        };
+        self.desk.wheel_of(s).is_some_and(|w| w.person()) && self.desk.person_in_control(s, gap())
+    }
+
     /// `action`, a boss's message to session `s`, checked against the
     /// picture as it is now, in `s`'s lane: `Err` (starting [`STALE`]) when
     /// the picture moved since the turn decided it, `Ok(Some)` when it
@@ -317,16 +329,7 @@ impl CrewHub {
         // - A session the boss only oversees has no wheel: the focused
         //   calls wait out the person's input there themselves.
         let instruction = matches!(action, Action::Nudge { reply_to: None, .. });
-        let gap = || {
-            self.overseer_named(boss).map_or_else(
-                || self.answer_gap(&workforce_common::oversight::Oversight::default()),
-                |(_, o)| self.answer_gap(&o),
-            )
-        };
-        if instruction
-            && self.desk.wheel_of(s).is_some_and(|w| w.person())
-            && self.desk.person_in_control(s, gap())
-        {
+        if instruction && self.person_drives(boss, s) {
             return Ok(Some(format!(
                 "not sent: the person is driving {name} now, so nothing of yours goes to it. When they hand it back (or stop giving it input for a while) you're woken, with what they said in it, and decide then. If the person asked you to tell it this, say so to them in your DM instead."
             )));

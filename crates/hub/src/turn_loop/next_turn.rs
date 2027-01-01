@@ -4,11 +4,12 @@
 //! hub answers it itself as the conversation's next turn, whether or not any
 //! Desk is there to ask again. A Desk reconciles both by that id.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext};
+use workforce_common::channels::desk::{DeskPlace, DeskTurn, DeskTurnContext};
 use workforce_common::session::{Session, SessionStore};
 use workforce_common::trust::TrustLevel;
 
@@ -89,18 +90,7 @@ pub(crate) fn heard_in(
 /// The person's own turn in their DM on `channel`.
 fn persons_dm_turn(channel: &str) -> DeskTurnContext {
     DeskTurnContext::new(
-        DeskTurn {
-            place: DeskPlace::Dm { thread: None },
-            speaker: DeskSpeaker::Person,
-            hop: 0,
-            context: Vec::new(),
-            message: None,
-            spoken: false,
-            voice: None,
-            members: Vec::new(),
-            edit: None,
-            starts_thread: false,
-        },
+        DeskTurn::in_dm(),
         channel,
         None,
         false,
@@ -172,6 +162,20 @@ pub(crate) struct NextTurn {
     pub trust_level: Option<TrustLevel>,
     pub desk: DeskTurnContext,
     pub prompt: String,
+    /// The ids of all the follow-ups kept for it, its question's last.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub kept: Vec<String>,
+}
+
+/// The ids the follow-ups `of` are kept under, each once.
+pub(crate) fn ids_of(of: &[Heard]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in of.iter().filter_map(|h| h.external_id.as_ref()) {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
 }
 
 /// Has the follow-ups `heard` holds of a turn of `owner`'s DM that ended
@@ -195,17 +199,11 @@ pub(crate) async fn answer_heard(
     let Some((next, prompt)) = desk.as_ref().and_then(|desk| next_of(desk, &after)) else {
         return Ok(());
     };
-    // Each once, however often it was sent.
-    let ids = |of: &[Heard]| -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
-        for id in of.iter().filter_map(|h| h.external_id.as_ref()) {
-            if !ids.contains(id) {
-                ids.push(id.clone());
-            }
-        }
-        ids
-    };
-    let (look, last) = (looks(ids(&after)), looks(ids(&after[after.len() - 1..])));
+    let kept = ids_of(&after);
+    let (look, last) = (
+        looks(kept.clone()),
+        looks(ids_of(&after[after.len() - 1..])),
+    );
     let left = LeftInDm {
         agent: service.agent_id.as_str().to_string(),
         owner: owner.to_string(),
@@ -225,6 +223,7 @@ pub(crate) async fn answer_heard(
             trust_level,
             desk: next,
             prompt,
+            kept,
         };
         tokio::spawn(kept_if(Some(last), answer_left(service, next)));
         eyre::Ok(())
@@ -343,15 +342,18 @@ async fn claimed_dm(
 /// Answers the follow-up `next` names as the session's next turn, once the
 /// turn before it has let the session go, and tells the person's Desks of
 /// the answer. No client is needed: a Desk that is there reads it by its
-/// ids, and one that comes later reads it from the conversation.
+/// ids, and one that comes later reads it from the conversation. When no turn
+/// could take it up and its conversation is over, the person is told
+/// (`CrewHub::tell_unread`).
 pub(crate) async fn answer_left(service: Arc<AgentService>, next: NextTurn) {
     let (service, next) = (&service, &next);
+    let settled = &AtomicBool::new(false);
     match crate::live_turns::when_free(
         service,
         || Some(next.session_id.clone()),
         WAIT,
         crate::shutdown::begun(),
-        move || attempt(service, next),
+        move || attempt(service, next, settled),
     )
     .await
     {
@@ -363,14 +365,30 @@ pub(crate) async fn answer_left(service: Arc<AgentService>, next: NextTurn) {
             tracing::warn!(session = %next.session_id, error = %e, "answering a follow-up its turn never read failed");
         }
     }
+    #[cfg(feature = "postgres")]
+    if !settled.load(Ordering::SeqCst) {
+        if let Some(crew) = crate::desk_crew::for_service(service) {
+            crew.tell_unread(service, &next.session_id, &next.channel, &next.kept)
+                .await;
+        }
+    }
 }
 
-async fn attempt(service: &Arc<AgentService>, next: &NextTurn) -> eyre::Result<String> {
+/// Runs the turn `next` once. `settled` says that a turn took the follow-ups
+/// up, or its look refused them, which tells the person itself.
+async fn attempt(
+    service: &Arc<AgentService>,
+    next: &NextTurn,
+    settled: &AtomicBool,
+) -> eyre::Result<String> {
     let (mut live, inbox) = service
         .begin_live_turn(&next.session_id, SelfServe::Unanswerable, Some(&next.desk))
         .await?;
     // Before a command in it runs.
-    super::kept_if::looked().await?;
+    if let Err(refused) = super::kept_if::looked().await {
+        settled.store(true, Ordering::SeqCst);
+        return Err(refused);
+    }
     let progress = HELD_ONLY
         .scope(
             (),
@@ -402,6 +420,7 @@ async fn attempt(service: &Arc<AgentService>, next: &NextTurn) -> eyre::Result<S
             )),
         )
         .await?;
+    settled.store(true, Ordering::SeqCst);
     let quick =
         crate::quick_reply::QuickTo::at(Arc::clone(service), &next.user, next.desk.target.clone());
     let conducted = crate::live_turns::conduct(

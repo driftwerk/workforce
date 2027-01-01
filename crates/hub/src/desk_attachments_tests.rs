@@ -233,7 +233,7 @@ pub(crate) fn gateway(
 }
 
 /// The next text frame on `socket`.
-async fn frame(
+pub(crate) async fn frame(
     socket: &mut (impl futures::Stream<
         Item = Result<
             tokio_tungstenite::tungstenite::Message,
@@ -255,7 +255,7 @@ async fn frame(
 }
 
 /// Frames on `socket` until one of type `kind`, which it answers with.
-async fn until(
+pub(crate) async fn until(
     socket: &mut (impl futures::Stream<
         Item = Result<
             tokio_tungstenite::tungstenite::Message,
@@ -269,11 +269,12 @@ async fn until(
         if next["type"] == kind {
             return next;
         }
+        assert_ne!(next["type"], "error", "waiting for {kind}: {next}");
     }
 }
 
 /// `state`'s gateway on a port of its own: where it listens.
-async fn serve_on_a_port(state: &Arc<GatewayState>) -> std::net::SocketAddr {
+pub(crate) async fn serve_on_a_port(state: &Arc<GatewayState>) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = crate::gateway::router(Arc::clone(state));
@@ -664,6 +665,32 @@ async fn the_reported_conversation(
         until(&mut socket, "turn_end").await;
     }
     (reads(state, alice).await, [a, b, c], bobs)
+}
+
+/// An image sent as soon as the reply before it is said to have ended, and
+/// before that turn has let the conversation go, is kept and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_sent_just_as_a_reply_ends_is_kept_and_answered() {
+    // A turn's end runs this before it lets go. The frame that says it ended
+    // waits on this same worker, so what the worker holds is handed to the
+    // others first: the client hears of the end while the turn sleeps.
+    workforce_hub_core::hub_core::live_turns::on_turn_end(Box::new(|_| {
+        use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+        if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == MultiThread) {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(300)));
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let (scout, _llm) = agent(dir.path(), "scout", "Seen.", Duration::ZERO).await;
+    let (state, [(_, alice), (_, bob)]) = gateway(&scout);
+    store();
+    let (page, [_, _, c], _) = the_reported_conversation(&state, &alice, &bob).await;
+    let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["two of these", "Seen.", "", "Seen.", "more chat", "Seen."]
+    );
+    assert_eq!(page.messages[2].attachments[0].artifact_id, c);
 }
 
 /// The DM with scout, as the person `token` signs in reads it.

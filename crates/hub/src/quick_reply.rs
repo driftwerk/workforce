@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use workforce_agent::llm::provider::with_reasoning_suppressed;
 use workforce_agent::llm::types::LlmMessage;
 use workforce_agent::runner::{with_served_log, InjectedMessage};
+use workforce_agent::security::external_content::unfenced_from_last;
 use workforce_agent::security::monitor::carries_fence;
 use workforce_common::channels::desk::{DeliveryKind, DeskTarget};
 use workforce_common::cost::{CostEntry, TokenCounts};
@@ -106,7 +107,7 @@ impl QuickTo {
             service,
             person: person.to_string(),
             target: Arc::new(move || target.clone()),
-            words: Arc::new(|heard| Some(heard.text.clone())),
+            words: Arc::new(|heard| (!only_thanks(&heard.text)).then(|| heard.text.clone())),
             held: Arc::new(Vec::new),
             after: Arc::new(|_| QUICK_AFTER),
             delivered: Arc::new(|_| {}),
@@ -285,6 +286,31 @@ pub(crate) fn watch(
                 outcome = outcome.as_str(),
                 "a quick reply was owed"
             );
+        }
+    }))
+}
+
+/// [`watch`]es each of the `places` the person's words waiting on the turn
+/// of `session_id` were said in, from when it is first one, replying to
+/// those said there through what `to` gives for it: so no reply covers words
+/// said in two.
+pub(crate) fn watch_each(
+    places: impl Fn() -> Vec<Option<String>> + Send + 'static,
+    to: impl Fn(Option<String>) -> QuickTo + Send + 'static,
+    session_id: String,
+    untaken: Untaken,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LOOK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut watched = std::collections::HashMap::new();
+        loop {
+            tick.tick().await;
+            for place in places() {
+                watched.entry(place).or_insert_with_key(|place| {
+                    watch(to(place.clone()), session_id.clone(), untaken.clone())
+                });
+            }
         }
     }))
 }
@@ -799,6 +825,95 @@ fn promises(line: &str) -> bool {
         && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
 }
 
+/// Thanks, lowercased, the longest first.
+const THANKS: &[&str] = &[
+    "thank you again",
+    "thank you",
+    "thanks again",
+    "thanks",
+    "thx",
+    "ty",
+    "cheers",
+    "much appreciated",
+];
+/// What says all is well, lowercased.
+const WELL: &[&str] = &["all good", "no worries", "no problem"];
+/// What says the person has read what they were told, lowercased.
+const TAKEN_IN: &[&str] = &["okay", "ok", "got it", "noted", "understood"];
+/// What may also answer a question of the agent's, lowercased.
+const YES: &[&str] = &["yes", "yeah", "yep", "yup"];
+/// What may go with those and asks for nothing, lowercased.
+const AROUND: &[&str] = &[
+    "so much",
+    "very much",
+    "a lot",
+    "so",
+    "great",
+    "perfect",
+    "lovely",
+    "brilliant",
+    "awesome",
+    "nice",
+    "cool",
+    "oh",
+    "ah",
+];
+/// What may stand between or after those words: any other sign may ask.
+const PLAIN: &str = ".,!;:-()'\u{2019}\u{2013}\u{2014}\u{2026}\u{1F44D}\u{1F44C}\u{1F64F}\u{1F642}\u{1F60A}\u{2764}\u{FE0F}";
+
+/// Whether `text`, a message of the person's as they wrote it or as a boss
+/// is given it, fenced, only thanks the agent or says they have read it
+/// ("ok, cheers"), so it is owed no quick reply. Unsure, it doesn't: a
+/// request missed is worse than one acknowledged for nothing.
+pub(crate) fn only_thanks(text: &str) -> bool {
+    let said = unfenced_from_last(text).unwrap_or_else(|| text.to_string());
+    if !said
+        .chars()
+        .all(|c| c.is_alphanumeric() || c.is_whitespace() || PLAIN.contains(c))
+    {
+        return false;
+    }
+    let words = said
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut rest = words.as_str();
+    let (mut thanks, mut well, mut taken_in, mut yes) = (false, false, false, false);
+    while !rest.is_empty() {
+        rest = if let Some(after) = past(rest, THANKS) {
+            thanks = true;
+            after
+        } else if let Some(after) = past(rest, WELL) {
+            well = true;
+            after
+        } else if let Some(after) = past(rest, TAKEN_IN) {
+            taken_in = true;
+            after
+        } else if let Some(after) = past(rest, YES) {
+            yes = true;
+            after
+        } else if let Some(after) = past(rest, AROUND) {
+            after
+        } else {
+            return false;
+        };
+    }
+    match yes {
+        true => thanks && well,
+        false => thanks || well || taken_in,
+    }
+}
+
+/// What follows in `line` the first of `openings` it opens on.
+fn past<'a>(line: &'a str, openings: &[&str]) -> Option<&'a str> {
+    openings
+        .iter()
+        .find_map(|opening| opens(line, opening))
+        .map(str::trim_start)
+}
+
 /// What follows `opening` in `line`, when `line` opens on it as whole
 /// words.
 fn opens<'a>(line: &'a str, opening: &str) -> Option<&'a str> {
@@ -835,6 +950,7 @@ mod tests {
             user: "u1".into(),
             external_id: None,
             at,
+            origin: None,
         }
     }
 
@@ -974,6 +1090,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         }];
         let read = Duration::from_millis(3_000);
         let to = QuickTo {
@@ -1040,6 +1157,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?")]));
         let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1188,6 +1306,7 @@ mod tests {
             user: person.clone(),
             external_id: external_id.map(str::to_string),
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?", None)]));
         let to = QuickTo {
@@ -1325,7 +1444,13 @@ mod tests {
             .unwrap();
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
         let to = QuickTo {
-            context: quick::context(bosses.clone(), Arc::clone(&service), main.clone(), None),
+            context: quick::context(
+                bosses.clone(),
+                Arc::clone(&service),
+                main.clone(),
+                None,
+                None,
+            ),
             after: Arc::new(|_| quick::MAIN_AFTER),
             ..QuickTo::at(Arc::clone(&service), &person, dm)
         };
@@ -1540,6 +1665,58 @@ mod tests {
         for text in news {
             assert!(!holds_off(text), "{text}");
         }
+    }
+
+    /// Only thanks, or words saying the person has read it, are owed no
+    /// quick reply; anything that may ask for something, or answer a
+    /// question, is.
+    #[test]
+    fn only_words_that_surely_ask_for_nothing_are_only_thanks() {
+        let thanks = [
+            "ok",
+            "Okay.",
+            "ok, cheers",
+            "Got it!",
+            "Got it, thank you so much",
+            "Thanks \u{1F64F}",
+            "Perfect, cheers.",
+            "all good",
+            "no worries, yep, cheers",
+        ];
+        let more = [
+            "cheers, and send the menu as well",
+            "Thanks! Can you also send it to Sam?",
+            "ok do it",
+            "ok?",
+            "all good?",
+            "ok, again",
+            "yes",
+            "yes thanks",
+            "yes ok",
+            "yeah all good",
+            "no thanks",
+            "great",
+            "thanks \u{1F914}",
+            "thanks #12",
+            "okra",
+            "\u{1F44D}",
+            "",
+        ];
+        for text in thanks {
+            assert!(only_thanks(text), "{text}");
+        }
+        for text in more {
+            assert!(!only_thanks(text), "{text}");
+        }
+
+        let own = |text| crate::desk_crew::own(text, "the person");
+        let on = own("Shall I send the menu?");
+        assert!(only_thanks(&format!("{on}\n{}", own("ok, cheers"))));
+        assert!(!only_thanks(&format!("{}\n{}", own("ok"), own("send it"))));
+        assert!(
+            !only_thanks(&format!("{}\nThey attached \"menu.pdf\".", own("thanks"))),
+            "a file sent with them may ask for something"
+        );
     }
 
     #[test]

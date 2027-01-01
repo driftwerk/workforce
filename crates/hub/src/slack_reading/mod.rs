@@ -17,7 +17,7 @@ mod routes;
 pub mod rules;
 pub mod sending;
 pub mod store;
-mod tell;
+pub(crate) mod tell;
 mod tools;
 
 use std::collections::{HashMap, HashSet};

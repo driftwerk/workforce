@@ -26,6 +26,14 @@ use crate::llm::provider::LlmProvider;
 use crate::llm::types::{ContentBlock, LlmMessage, LlmResponse};
 use crate::runner::with_served_log;
 
+/// What a compaction flushes to memory, and where the messages it was made
+/// from came from: what the turn compacting them answers is another.
+#[derive(Debug, Default)]
+struct Flush {
+    text: String,
+    origins: Vec<workforce_core::origin::MessageOrigin>,
+}
+
 /// Trait for persisting memory flush output to durable storage.
 ///
 /// Implemented by the hub crate using `MemoryManager` to write flush output
@@ -107,7 +115,7 @@ pub struct CompactionEngine {
     agent_id: Option<String>,
     /// Flushes held for [`Self::write_held_flushes`] rather than written as
     /// they are made; none when they are written at once.
-    held_flushes: Option<parking_lot::Mutex<Vec<(String, &'static str)>>>,
+    held_flushes: Option<parking_lot::Mutex<Vec<(Flush, &'static str)>>>,
 }
 
 /// The ambient identity for cost attribution, when a user is in scope.
@@ -169,8 +177,8 @@ impl CompactionEngine {
             .as_ref()
             .map(|held| std::mem::take(&mut *held.lock()))
             .unwrap_or_default();
-        for (text, label) in held {
-            self.write_flush(session, &text, label).await;
+        for (flush, label) in held {
+            self.write_flush(session, &flush, label).await;
         }
     }
 
@@ -586,7 +594,7 @@ impl CompactionEngine {
     /// This is a separate, short LLM call that asks the model to identify
     /// any important information that should be persisted before old messages
     /// are discarded.
-    async fn memory_flush(&self, session: &Session) -> Result<String> {
+    async fn memory_flush(&self, session: &Session) -> Result<Flush> {
         self.memory_flush_with_keep(session, self.config.keep_recent_messages)
             .await
     }
@@ -595,15 +603,16 @@ impl CompactionEngine {
     ///
     /// Used by adaptive and emergency compaction paths where the keep window
     /// differs from the configured default.
-    async fn memory_flush_with_keep(
-        &self,
-        session: &Session,
-        keep_recent: usize,
-    ) -> Result<String> {
+    async fn memory_flush_with_keep(&self, session: &Session, keep_recent: usize) -> Result<Flush> {
         let messages_to_summarise = self.messages_to_compact_with_keep(session, keep_recent);
         if messages_to_summarise.is_empty() {
-            return Ok(String::new());
+            return Ok(Flush::default());
         }
+        let origins = messages_to_summarise
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .filter_map(|m| m.origin)
+            .collect();
 
         let conversation_text = format_messages_for_summary(&messages_to_summarise);
 
@@ -653,11 +662,11 @@ impl CompactionEngine {
             "Memory flush complete"
         );
 
-        Ok(text)
+        Ok(Flush { text, origins })
     }
 
     /// Writes one flush to daily notes through the memory writer.
-    async fn write_flush(&self, session: &Session, text: &str, label: &str) {
+    async fn write_flush(&self, session: &Session, flush: &Flush, label: &str) {
         let Some(writer) = &self.memory_writer else {
             warn!(
                 session_id = %session.id,
@@ -665,7 +674,9 @@ impl CompactionEngine {
             );
             return;
         };
-        match writer.write_flush(text, label).await {
+        let origins = crate::origins::TurnOrigins::of(flush.origins.iter().copied());
+        let text = flush.text.as_str();
+        match crate::origins::within(origins, writer.write_flush(text, label)).await {
             Ok(()) => info!(
                 session_id = %session.id,
                 chars = text.len(),
@@ -688,13 +699,13 @@ impl CompactionEngine {
     async fn persist_flush_result(
         &self,
         session: &Session,
-        flush_result: Result<String>,
+        flush_result: Result<Flush>,
         label: &'static str,
     ) {
         match flush_result {
-            Ok(text) if !text.is_empty() => match &self.held_flushes {
-                Some(held) => held.lock().push((text, label)),
-                None => self.write_flush(session, &text, label).await,
+            Ok(flush) if !flush.text.is_empty() => match &self.held_flushes {
+                Some(held) => held.lock().push((flush, label)),
+                None => self.write_flush(session, &flush, label).await,
             },
             Ok(_) => {} // empty flush, nothing to persist
             Err(e) => {
@@ -1404,6 +1415,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

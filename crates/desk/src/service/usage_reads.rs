@@ -1,15 +1,21 @@
-//! Desk reads its logins' plans itself (DW-976): an idle login that is full
-//! or nearly full and unheard of for a while, or whose reset has passed, is
-//! read with the probe a move makes ([`Desk::read_claude`]), which keeps its
-//! windows as any reading is and lifts a stop or refusal from before when it
-//! serves. A full login's probe is refused, so costs nothing. This
-//! computer's Codex is read through its own `account/rateLimits/read`.
-//! Reads that fail wait longer each time; Check now reads every login at
-//! once.
+//! Desk reads its logins' plans itself (DW-976) with the probe a move
+//! makes ([`Desk::read_claude`]), which keeps its windows as any reading is
+//! and lifts a stop or refusal from before when it serves. A full login's
+//! probe is refused, so costs nothing: one full or stopped and unheard of
+//! for a quarter of an hour is read whoever is there, as is one never read.
+//! A probe of a login with room is a one-word call, which may start its
+//! 5-hour window, so one nearly full and unheard of for a quarter of an
+//! hour, one whose reset has passed, or one unread for half an hour is read
+//! only while Desk's window is in front of the person. This computer's
+//! Codex is read through its own `account/rateLimits/read`, which costs
+//! nothing, on the same cadence whoever is there. Reads that fail wait
+//! longer each time; Check now reads every login, a few at a time. A window
+//! past its reset is said as begun again.
 
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use uuid::Uuid;
-use workforce_common::usage::{self, PlanKind};
+use workforce_common::usage::{self, PlanKind, ReadDue, READS_AT_ONCE};
 
 use super::failover::{when, Probing, Read};
 use super::{Desk, DeskError, State};
@@ -18,8 +24,8 @@ use crate::engine_accounts::{self as accounts, Probe, Standing};
 use crate::model::SessionState;
 use crate::usage::{CheckState, LimitWindow, LocalPlan, UsageCheck};
 
-/// How recently a login must have been heard of for Check now to report it
-/// as it stands instead of reading it again.
+/// How recently a login's plan must have been read for Check now to report
+/// it as it stands instead of reading it again.
 const CHECKED_WITHIN: chrono::Duration = chrono::Duration::minutes(1);
 
 /// What this computer's Codex is called when its plan is said.
@@ -59,7 +65,7 @@ fn opening(name: &str) -> String {
 }
 
 /// How `name` stands as `standing` and `refused` say at `now`, the windows
-/// `windows`.
+/// `windows` as they stand then.
 fn standing_check(
     kind: PlanKind,
     name: &str,
@@ -70,6 +76,7 @@ fn standing_check(
     tz: chrono_tz::Tz,
 ) -> UsageCheck {
     let named = opening(name);
+    let windows: Vec<LimitWindow> = windows.into_iter().map(|w| w.as_of(now)).collect();
     let (state, said, until) = match (refused, standing.full_by(now)) {
         (Some(why), _) => (
             CheckState::Refused,
@@ -174,9 +181,9 @@ impl Desk {
     }
 
     /// Reads every login's plan now (of `kind` alone when given), as the
-    /// person asked: one heard of in the last minute is said as it stands,
-    /// the rest read at once, those waiting after failed reads or turned
-    /// away too. An account whose sign-in can't be used is said so.
+    /// person asked: one read in the last minute is said as it stands,
+    /// the rest read a few at a time, those waiting after failed reads or
+    /// turned away too. An account whose sign-in can't be used is said so.
     pub async fn check_usage(&self, kind: Option<PlanKind>) -> Vec<UsageCheck> {
         if self.0.plans.is_none() {
             return Vec::new();
@@ -204,9 +211,7 @@ impl Desk {
                 .usage_logins(&st)
                 .into_iter()
                 .filter(|(of, _)| of_kind(of.kind()))
-                .partition(|(of, _)| {
-                    Self::heard_of(&st, *of).is_some_and(|heard| now - heard < CHECKED_WITHIN)
-                });
+                .partition(|(of, _)| Self::read_lately(&st, *of, now));
             let fresh: Vec<UsageCheck> = fresh
                 .into_iter()
                 .map(|(of, name)| Self::as_stands(&st, of, &name, now, tz))
@@ -243,22 +248,60 @@ impl Desk {
         accounts.chain(own).chain(codex).collect()
     }
 
+    /// The app said whether Desk's window is in front of the person: back
+    /// in front of them, the logins due are read at once.
+    pub fn attended(&self, attending: bool) {
+        let back = {
+            let mut st = self.0.state.lock();
+            let now = Utc::now();
+            let was = Self::attended_now(&st, now);
+            st.attended_at = attending.then_some(now);
+            attending && !was
+        };
+        if back {
+            self.0.usage_kick.notify_one();
+        }
+    }
+
+    /// When the app last said Desk's window is in front of the person.
+    #[cfg(test)]
+    pub(crate) fn attended_at(&self) -> Option<DateTime<Utc>> {
+        self.0.state.lock().attended_at
+    }
+
+    /// Whether Desk's window is in front of the person at `now`, as the app
+    /// last said within [`crate::away::PRESENCE_FRESH`].
+    fn attended_now(st: &State, now: DateTime<Utc>) -> bool {
+        let fresh = crate::away::of_minutes(crate::away::PRESENCE_FRESH);
+        st.attended_at.is_some_and(|at| now - at <= fresh)
+    }
+
     /// Whether login `of` is read now by the loop: due by what was last
-    /// heard of it ([`Standing::read_due`]), no session working on it, not
-    /// turned away until a re-check yet, and not waiting after failed reads.
+    /// heard of it ([`Standing::read_due`]), a Claude login whose probe
+    /// would serve (and so cost a call) only while Desk is in front of the
+    /// person, no session working on it, not turned away until a re-check
+    /// yet, and not waiting after failed reads.
     pub(super) fn read_due(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
-        let tried = st.usage_tries.get(&of);
-        let waits =
-            tried.is_some_and(|t| t.failures > 0 && now < t.at + usage::read_backoff(t.failures));
-        let answered = tried.filter(|t| t.failures == 0).map(|t| t.at);
+        let waits = st
+            .usage_tries
+            .get(&of)
+            .is_some_and(|t| t.failures > 0 && now < t.at + usage::read_backoff(t.failures));
+        let standing = Self::standing_for(st, of);
+        let due = standing.read_due(Self::answered(st, of), now);
         !waits
             && match of {
                 ReadOf::Claude(side) => {
                     side.is_none_or(|id| !Self::refused_now(st, id, now))
                         && !Self::working_on(st, side)
-                        && Self::standing_of(st, Self::canonical(st, side)).read_due(answered, now)
+                        && due.is_some_and(|why| match why {
+                            ReadDue::Never => true,
+                            ReadDue::Full if standing.full(now).is_some() => true,
+                            ReadDue::Full | ReadDue::Limit | ReadDue::Idle => {
+                                Self::attended_now(st, now)
+                            }
+                        })
                 }
-                ReadOf::Codex => st.codex.read_due(answered, now),
+                ReadOf::Codex => due.is_some(),
             }
     }
 
@@ -273,22 +316,39 @@ impl Desk {
         })
     }
 
-    /// When anything was last heard of login `of`.
-    fn heard_of(st: &State, of: ReadOf) -> Option<DateTime<Utc>> {
+    /// What Desk knows of login `of`'s plan.
+    fn standing_for(st: &State, of: ReadOf) -> Standing {
         match of {
-            ReadOf::Claude(side) => Self::standing_of(st, Self::canonical(st, side)).heard_at(),
-            ReadOf::Codex => st.codex.heard_at(),
+            ReadOf::Claude(side) => Self::standing_of(st, Self::canonical(st, side)),
+            ReadOf::Codex => st.codex.clone(),
         }
     }
 
-    /// Reads each of `logins` at once.
+    /// When Desk's last read of login `of` answered, unless one failed since.
+    fn answered(st: &State, of: ReadOf) -> Option<DateTime<Utc>> {
+        st.usage_tries
+            .get(&of)
+            .filter(|t| t.failures == 0)
+            .map(|t| t.at)
+    }
+
+    /// Whether login `of`'s plan was read in the last [`CHECKED_WITHIN`] at
+    /// `now`: a reading of it, or a read that answered. A call that served
+    /// says nothing of its windows.
+    fn read_lately(st: &State, of: ReadOf, now: DateTime<Utc>) -> bool {
+        Self::standing_for(st, of)
+            .read_at
+            .max(Self::answered(st, of))
+            .is_some_and(|read| now - read < CHECKED_WITHIN)
+    }
+
+    /// Reads each of `logins`, [`READS_AT_ONCE`] at a time, in order.
     async fn read_all(&self, logins: Vec<(ReadOf, String)>) -> Vec<UsageCheck> {
-        futures::future::join_all(
-            logins
-                .into_iter()
-                .map(|(of, name)| async move { self.read_one(of, &name).await }),
-        )
-        .await
+        futures::stream::iter(logins)
+            .map(|(of, name)| async move { self.read_one(of, &name).await })
+            .buffered(READS_AT_ONCE)
+            .collect()
+            .await
     }
 
     /// Reads login `of`, called `name`, and keeps when, and whether it
@@ -473,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_read_again_only_when_nearly_full_and_after_an_answer_waits() {
+    fn codex_is_read_on_a_steady_cadence_sooner_when_nearly_full_and_after_an_answer_waits() {
         let now = Utc::now();
         let mins = chrono::Duration::minutes;
         let mut st = State::default();
@@ -498,8 +558,250 @@ mod tests {
         );
         st.codex.windows = vec![window(30.0, 300, Some(now + mins(120)))];
         assert!(
+            !Desk::read_due(&st, ReadOf::Codex, now + mins(30)),
+            "room: not yet half an hour since the answer"
+        );
+        assert!(
+            Desk::read_due(&st, ReadOf::Codex, now + mins(40)),
+            "room: half an hour since the answer"
+        );
+        st.usage_tries.insert(
+            ReadOf::Codex,
+            Tried {
+                at: now + mins(40),
+                failures: 2,
+            },
+        );
+        assert!(
             !Desk::read_due(&st, ReadOf::Codex, now + mins(60)),
-            "room: left alone"
+            "a failed read waits out its backoff"
+        );
+        assert!(Desk::read_due(&st, ReadOf::Codex, now + mins(70)));
+    }
+
+    #[test]
+    fn a_claude_login_whose_probe_would_serve_is_read_only_while_desk_is_in_front_of_the_person() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let id = Uuid::new_v4();
+        let of = ReadOf::Claude(Some(id));
+        let mut st = State::default();
+        assert!(
+            Desk::read_due(&st, of, now),
+            "never read: read whoever is there"
+        );
+        let read_as = |windows, read_at| Standing {
+            windows,
+            read_at: Some(read_at),
+            ..Default::default()
+        };
+        st.standing.insert(
+            Some(id),
+            read_as(
+                vec![window(40.0, 300, Some(now + mins(120)))],
+                now - mins(40),
+            ),
+        );
+        assert!(!Desk::read_due(&st, of, now), "room: nobody at Desk");
+        st.attended_at = Some(now - mins(1));
+        assert!(
+            Desk::read_due(&st, of, now),
+            "room: Desk in front of the person"
+        );
+        st.attended_at = Some(now - mins(4));
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "the app stopped saying so a while ago"
+        );
+        st.attended_at = None;
+        st.standing.insert(
+            Some(id),
+            read_as(
+                vec![
+                    window(30.0, 300, Some(now + mins(120))),
+                    window(90.0, 10_080, Some(now + mins(3_000))),
+                ],
+                now - mins(20),
+            ),
+        );
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "nearly full with room: its probe would serve, nobody at Desk"
+        );
+        st.standing.insert(
+            Some(id),
+            read_as(
+                vec![window(100.0, 300, Some(now - mins(2)))],
+                now - mins(10),
+            ),
+        );
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "its reset passed: its probe would serve, nobody at Desk"
+        );
+        st.attended_at = Some(now);
+        assert!(
+            Desk::read_due(&st, of, now),
+            "its reset passed: Desk in front of the person"
+        );
+        st.attended_at = None;
+        st.standing.insert(
+            Some(id),
+            read_as(
+                vec![window(100.0, 300, Some(now + mins(60)))],
+                now - mins(20),
+            ),
+        );
+        assert!(
+            Desk::read_due(&st, of, now),
+            "full: its probe is turned away, read whoever is there"
+        );
+        st.standing.insert(
+            Some(id),
+            Standing {
+                hit_at: Some(now - mins(30)),
+                hit_until: Some(now + mins(60)),
+                ..read_as(Vec::new(), now - mins(20))
+            },
+        );
+        assert!(
+            Desk::read_due(&st, of, now),
+            "stopped on its limit: read whoever is there"
+        );
+        st.standing.insert(
+            Some(id),
+            Standing {
+                started_at: Some(now - mins(10)),
+                ..read_as(
+                    vec![window(100.0, 300, Some(now + mins(60)))],
+                    now - mins(20),
+                )
+            },
+        );
+        assert!(
+            !Desk::read_due(&st, of, now),
+            "full as read before a session started since: its probe may serve, nobody at Desk"
+        );
+        st.attended_at = Some(now);
+        assert!(
+            Desk::read_due(&st, of, now),
+            "full as read before a session started since: Desk in front of the person"
+        );
+        st.codex = read_as(
+            vec![window(40.0, 300, Some(now + mins(120)))],
+            now - mins(40),
+        );
+        assert!(
+            Desk::read_due(&st, ReadOf::Codex, now),
+            "Codex costs nothing to read: on its cadence whoever is there"
+        );
+    }
+
+    #[tokio::test]
+    async fn coming_back_to_desk_reads_the_logins_due_at_once() {
+        use workforce_postgres::test_support::with_test_pool;
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = crate::testing::desk_on(pool, dir.path()).await;
+            let wait = std::time::Duration::from_millis(100);
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_ok(),
+                "back in front of the person"
+            );
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_err(),
+                "still there: no new round"
+            );
+            d.attended(false);
+            d.attended(true);
+            assert!(
+                tokio::time::timeout(wait, d.0.usage_kick.notified())
+                    .await
+                    .is_ok(),
+                "back again"
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn check_now_reports_a_login_as_it_stands_only_when_its_plan_was_read_lately() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let mut st = State {
+            codex: Standing {
+                windows: vec![window(40.0, 300, Some(now + mins(120)))],
+                read_at: Some(now - mins(10)),
+                ok_at: Some(now),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            !Desk::read_lately(&st, ReadOf::Codex, now),
+            "a call that served says nothing of its windows"
+        );
+        st.usage_tries.insert(
+            ReadOf::Codex,
+            Tried {
+                at: now - chrono::Duration::seconds(30),
+                failures: 0,
+            },
+        );
+        assert!(
+            Desk::read_lately(&st, ReadOf::Codex, now),
+            "a read answered"
+        );
+        st.usage_tries.insert(
+            ReadOf::Codex,
+            Tried {
+                at: now,
+                failures: 1,
+            },
+        );
+        assert!(!Desk::read_lately(&st, ReadOf::Codex, now), "a read failed");
+        st.codex.read_at = Some(now);
+        assert!(Desk::read_lately(&st, ReadOf::Codex, now), "a reading");
+    }
+
+    #[test]
+    fn a_window_past_its_reset_is_said_as_begun_again() {
+        let now = Utc::now();
+        let mins = chrono::Duration::minutes;
+        let tz = chrono_tz::Europe::London;
+        let reset = Standing {
+            windows: vec![
+                window(100.0, 300, Some(now - mins(5))),
+                window(40.0, 10_080, Some(now + mins(600))),
+            ],
+            read_at: Some(now - mins(60)),
+            ..Default::default()
+        };
+        let c = standing_check(
+            PlanKind::Claude,
+            "work",
+            &reset,
+            None,
+            reset.windows.clone(),
+            now,
+            tz,
+        );
+        assert_eq!(
+            (c.state, c.said.as_str()),
+            (CheckState::Room, "Work has room: 5-hour 0%, weekly 40%")
+        );
+        assert_eq!(
+            c.windows,
+            [
+                window(0.0, 300, Some(now - mins(5))),
+                window(40.0, 10_080, Some(now + mins(600)))
+            ]
         );
     }
 

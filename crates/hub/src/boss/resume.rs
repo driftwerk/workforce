@@ -94,19 +94,13 @@ async fn paused(bosses: &Bosses, c: &Conversation) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use uuid::Uuid;
 
     use super::*;
-    use crate::boss::bus::LocalBus;
     use crate::boss::limit::tests::{memory, Install};
 
     fn bosses(install: &Install) -> Bosses {
-        Bosses {
-            store: install.store(),
-            bus: Arc::new(LocalBus::default()),
-        }
+        Bosses::local(install.store())
     }
 
     async fn paused(install: &Install, c: &Conversation, why: PauseWhy) -> Conversation {

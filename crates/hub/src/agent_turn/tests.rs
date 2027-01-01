@@ -261,6 +261,7 @@ impl Hub {
                     rx,
                     self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                     heard: None,
+                    reply_id: None,
                 }),
                 None,
                 None,
@@ -2585,7 +2586,10 @@ async fn a_boss_turn_on_claude_code_answers_the_person_by_its_tell_not_by_what_i
             hub.stream(ALICE, message, None, None).await.1.unwrap();
         })
     };
-    let waiting = || turn.waiting_words(ALICE, &[], chrono::Utc::now()).len();
+    let waiting = || {
+        turn.waiting_words(ALICE, None, &[], chrono::Utc::now())
+            .len()
+    };
 
     hub.claude.script(None, &print(&answer("Looking into it.")));
     round("What's the status?").await;

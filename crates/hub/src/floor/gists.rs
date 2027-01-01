@@ -1181,6 +1181,14 @@ impl Call {
         heavy: false,
     };
 
+    /// A Desk thread's summary: a few words naming it.
+    pub(crate) const THREAD_SUMMARY: Call = Call {
+        max_tokens: 32,
+        task: "desk_thread_summary",
+        description: "desk:thread-summary",
+        heavy: false,
+    };
+
     /// The session paragraphs of a boss's update.
     pub(crate) const UPDATE: Call = Call {
         max_tokens: 700,
@@ -1189,6 +1197,21 @@ impl Call {
         heavy: true,
     };
 }
+
+/// Why a call was made on no plan: each signed-in one is signed out,
+/// cooling down or at its limit.
+#[derive(Debug)]
+pub(crate) struct NoPlan;
+
+impl std::fmt::Display for NoPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no signed-in plan could take the call: each is signed out, cooling down or at its limit",
+        )
+    }
+}
+
+impl std::error::Error for NoPlan {}
 
 /// [`answer_on`], `quiet` as [`written_on`] has it, for `call`: the text,
 /// the model that wrote it, and what paid for it (a plan when a
@@ -1293,11 +1316,7 @@ async fn answer_with(
                 billing,
             ));
         }
-        Err(failed.unwrap_or_else(|| {
-            eyre::eyre!(
-                "no signed-in plan could take the call: each is signed out, cooling down or at its limit"
-            )
-        }))
+        Err(failed.unwrap_or_else(|| eyre::Report::new(NoPlan)))
     })
     .await
 }
@@ -1335,6 +1354,36 @@ impl HubModel {
         }
         .or_else(|| registry.host())
         .ok_or_else(|| eyre::eyre!("no agent to write with"))?;
+        self.answer_on(service, owner, system, user, call).await
+    }
+
+    /// [`Self::answer_billed`] on `agent`'s own account and the plans it may
+    /// fall back to, never on the hub's host: none once `agent` is gone.
+    pub(crate) async fn answer_as(
+        &self,
+        agent: &str,
+        owner: Option<&str>,
+        system: &str,
+        user: &str,
+        call: Call,
+    ) -> eyre::Result<(String, String, workforce_desk::account::Billing)> {
+        let service = self
+            .state
+            .registry
+            .get(agent)
+            .ok_or_else(|| eyre::eyre!("no agent {agent} to write with"))?;
+        self.answer_on(service, owner, system, user, call).await
+    }
+
+    async fn answer_on(
+        &self,
+        service: Arc<crate::serve::AgentService>,
+        owner: Option<&str>,
+        system: &str,
+        user: &str,
+        call: Call,
+    ) -> eyre::Result<(String, String, workforce_desk::account::Billing)> {
+        let registry = &self.state.registry;
         let admits = |agent: &str, person: &str| registry.admits(agent, person);
         answer_on_hub(
             service,

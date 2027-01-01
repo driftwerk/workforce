@@ -25,8 +25,8 @@ use workforce_orchestrator::workflow::instance::{
 };
 
 use super::{
-    anchored, clear_child_started, delivery_context, instance_of, instance_principal, principal_of,
-    send_status_message, ChildLaunch, WorkflowRuntime, REJECTED,
+    anchored, clear_child_started, delivery_context, held_to_a_talk, instance_of,
+    instance_principal, principal_of, send_status_message, ChildLaunch, WorkflowRuntime, REJECTED,
 };
 use crate::def_write_auth::DefWriter;
 pub use crate::hub_core::workflows::{
@@ -875,6 +875,7 @@ impl WorkflowRuntime {
         instance_id: &str,
         ask: Settle,
     ) -> Result<DecisionMade, DecisionRefused> {
+        held_to_a_talk()?;
         let row = self
             .get_instance_status(instance_id)?
             .ok_or(DecisionRefused::NotWaiting)?;
@@ -1324,6 +1325,7 @@ impl WorkflowRuntime {
         ask: ResumeAsk,
         steerer: &Steerer,
     ) -> Result<Resumed, ResumeRefused> {
+        held_to_a_talk().map_err(|e| ResumeRefused::Failed(format!("{e:#}")))?;
         let open = self
             .load_instance(id)
             .ok()

@@ -787,6 +787,24 @@ impl PairingStore for PostgresPairingStore {
         })
     }
 
+    fn stated_device_kind(&self, id: &str) -> Result<Option<String>> {
+        let id = id.to_string();
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let row = conn
+                .query_opt(
+                    "SELECT device_kind FROM device_pairing_requests
+                     WHERE status = 'approved'
+                       AND (id = $1 OR client_id = (SELECT client_id FROM approved_devices
+                                                    WHERE id = $1))
+                     ORDER BY created_at DESC LIMIT 1",
+                    &[&id],
+                )
+                .await?;
+            Ok(row.and_then(|r| r.get(0)))
+        })
+    }
+
     fn find_device_by_client_id(&self, client_id: &str) -> Result<Option<ApprovedDevice>> {
         let client_id = client_id.to_string();
         self.block_on(async move {
@@ -994,6 +1012,14 @@ mod tests {
     async fn parity_device_requests_keep_their_identity_hint_and_kind() {
         with_embedded_pg(|store| async move {
             crate::store::device_request_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parity_a_device_is_the_kind_it_said_it_was() {
+        with_embedded_pg(|store| async move {
+            crate::store::stated_kind_contract(store.as_ref());
         })
         .await;
     }

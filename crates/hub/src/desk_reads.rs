@@ -5,7 +5,7 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use workforce_common::channels::desk::{DeliveryKind, DeskMark, ReadPoint, DESK_CHANNEL};
 use workforce_common::session::SessionStore;
-use workforce_desk::{Author, ConversationRead, ConversationUnread, Cursor, Page, Speaker};
+use workforce_desk::{Author, ConversationRead, ConversationUnread, Cursor, Page, Said, Speaker};
 
 /// The most unread messages one conversation counts before it says so.
 pub(crate) const UNREAD_CAP: i64 = 100;
@@ -65,6 +65,65 @@ pub(crate) fn unread_of(
     }
 }
 
+/// `said`, a thread's messages, with those of `answers` it hasn't already,
+/// both oldest first: each before the first message said after it, so
+/// `said` keeps its order.
+pub(crate) fn with_answers(mut said: Vec<Said>, answers: &[Said]) -> Vec<Said> {
+    for answer in answers {
+        if said.iter().any(|m| m.id == answer.id) {
+            continue;
+        }
+        let at = said
+            .iter()
+            .position(|m| m.at > answer.at)
+            .unwrap_or(said.len());
+        said.insert(at, answer.clone());
+    }
+    said
+}
+
+/// What is unread in a thread whose newest messages are `page`, after
+/// `point` as [`unread_of`] has it, with `answers`, those its DM holds,
+/// oldest first. An answer is in both places, so one read in the DM
+/// (`in_dm`) is read here too; marking the thread read passes them all.
+pub(crate) fn thread_unread(
+    page: &Page,
+    answers: &[Said],
+    point: Option<&ReadPoint>,
+    in_dm: Option<&ReadPoint>,
+    floor: DateTime<Utc>,
+) -> ConversationUnread {
+    if answers.is_empty() {
+        return unread_of(page, point, floor);
+    }
+    // One older than the page is counted no more than the thread's own
+    // messages from then are: the count says it is capped.
+    let from = page.messages.first().filter(|_| page.more).map(|m| m.at);
+    let fresh: Vec<Said> = answers
+        .iter()
+        .filter(|m| from.is_none_or(|from| m.at >= from))
+        .filter(|m| in_dm.is_none_or(|p| m.at.trunc_subsecs(6) > p.at))
+        .cloned()
+        .collect();
+    let whole = Page {
+        messages: with_answers(page.messages.clone(), &fresh),
+        more: page.more,
+        ..Page::default()
+    };
+    let unread = unread_of(&whole, point, floor);
+    let newest = answers.last().map(|m| ConversationRead {
+        at: m.at,
+        message_id: Some(m.id.clone()),
+    });
+    ConversationUnread {
+        last: match (unread.last, newest) {
+            (Some(own), Some(answer)) if own.at >= answer.at => Some(own),
+            (own, answer) => answer.or(own),
+        },
+        ..unread
+    }
+}
+
 /// How many messages a count reads back at most: enough for the cap, the
 /// person's own between the agent's.
 const COUNT_READ: usize = 200;
@@ -108,7 +167,6 @@ pub(crate) fn unread_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workforce_desk::Said;
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-10-30T10:00:00Z")

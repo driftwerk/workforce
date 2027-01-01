@@ -17,10 +17,13 @@ use super::{
     HeldKind, Holder, ItemKind, ItemState, Keeping, LineWaits, NewDigest, NewNotice, NewSlackLine,
     Notice, NoticeKind, NoticeState, Opened, Outcome, Pause, PauseWhy, Pausing, RoundupSlot,
     RoundupState, SameEvent, SetBy, SlackDone, SlackLine, SlackThread, Tally, Transcript,
-    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, CLOSING_LINE, DIGEST_ATTEMPTS,
-    STOPPED_WAITS_ON,
+    TurnDigest, UpdateSettings, Watch, WatchKind, WorkItem, WorkWait, CLOSING_LINE,
+    DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
 };
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::helpers::is_ended;
+use crate::boss::work::asks;
+use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -46,6 +49,11 @@ const SEARCH_PATH: &str = "SET search_path TO boss, public";
 const PRUNE_BATCH: i64 = 5_000;
 
 const OPEN_ITEM: &str = "state NOT IN ('done', 'dropped')";
+
+/// The items `$1`, locked by id: replies on several of the same requests at
+/// once take them in one order, so none waits on another that waits on it.
+const ITEMS_LOCKED: &str =
+    "SELECT id FROM work_items WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
 
 /// What a conversation's `role` says of its family's Watch.
 const WATCH_ROLE: &str = "watch";
@@ -226,6 +234,31 @@ async fn hands_locked(tx: &Transaction<'_>, family: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// `item` as it is added in `tx`: its conversation's own when the helper it
+/// is for has ended. What a child acts on is added under its family's
+/// [`hands_locked`], as the end of a helper hands back what it holds: added
+/// before that, it is handed back too; after it, the helper has ended.
+async fn added_as(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
+    if item.parent.is_none() && item.held_by.is_none() {
+        return Ok(item.clone());
+    }
+    hands_locked(tx, item.conversation).await?;
+    let ended = match item.held_by {
+        Some(by) => tx
+            .query_opt("SELECT * FROM conversations WHERE id = $1", &[&by])
+            .await?
+            .as_ref()
+            .map(conversation_of)
+            .transpose()?
+            .is_some_and(|c| is_ended(&c)),
+        None => false,
+    };
+    Ok(WorkItem {
+        held_by: item.held_by.filter(|_| !ended),
+        ..item.clone()
+    })
+}
+
 /// [`PostgresBossStore::handed`], inside the caller's transaction `tx`,
 /// under its family's [`hands_locked`].
 async fn handed_in(
@@ -291,9 +324,94 @@ async fn handed_in(
     Ok(true)
 }
 
-/// Leaves every notice of `id`'s not done done with `note`, recording
-/// first, oldest first, each one `told` words for its main, from the phone
-/// it came from: whether any was.
+/// Puts the ask of the person's words `left`, told to their main `root`,
+/// on its list, main's, unless they have one: what is told alone is owed
+/// by nobody.
+async fn asked_in(tx: &Transaction<'_>, left: &Notice, root: Uuid) -> Result<()> {
+    let at = left.done_at.unwrap_or(left.recorded_at);
+    let Some(ask) = asks::asked(left.notice.conversation, root, &left.notice, at) else {
+        return Ok(());
+    };
+    ask_in(tx, &ask).await
+}
+
+/// Puts `ask`, of the person's words, on its list unless it is there. One
+/// that another transaction is adding is waited for.
+async fn ask_in(tx: &Transaction<'_>, ask: &WorkItem) -> Result<()> {
+    tx.execute(
+        "INSERT INTO work_items (id, conversation, kind, title, detail, state, holder, source, \
+             created_at, updated_at, evidence) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING",
+        &[
+            &ask.id,
+            &ask.conversation,
+            &ask.kind.as_str(),
+            &ask.title,
+            &ask.detail,
+            &ask.state.as_str(),
+            &ask.holder.to_string(),
+            &ask.source,
+            &ask.created_at,
+            &ask.updated_at,
+            &ask.evidence,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The asks of the person's words among `left`, notices of the child `id`
+/// told to its main, that are no longer owed ([`asks::no_longer_owed`]).
+/// One `id` marked done and never answered whole is opened again,
+/// unreplied, for main to answer. What `id` holds is locked with them, by
+/// id, so none is closed as it ends and a reply on several never deadlocks.
+async fn settled_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    left: &[(NewNotice, &Notice)],
+) -> Result<HashSet<Uuid>> {
+    let words: Vec<Uuid> = left
+        .iter()
+        .filter(|(_, n)| n.notice.kind == NoticeKind::Person)
+        .map(|(_, n)| asks::ask_id(id, &n.notice.dedupe))
+        .collect();
+    if words.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (settled, owed): (Vec<WorkItem>, Vec<WorkItem>) = tx
+        .query(
+            "SELECT * FROM work_items WHERE id = ANY($1) OR held_by = $2 \
+             ORDER BY id FOR NO KEY UPDATE",
+            &[&words, &id],
+        )
+        .await?
+        .iter()
+        .map(item_of)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|i| words.contains(&i.id))
+        .partition(|ask| asks::no_longer_owed(ask, id));
+    let unanswered: Vec<Uuid> = owed
+        .iter()
+        .filter(|ask| !ask.state.is_open())
+        .map(|ask| ask.id)
+        .collect();
+    tx.execute(
+        "UPDATE work_items SET state = 'open', evidence = NULL, done_at = NULL, \
+             replied_at = NULL, work_rev = work_rev + 1, updated_at = now() WHERE id = ANY($1)",
+        &[&unanswered],
+    )
+    .await?;
+    Ok(settled.into_iter().map(|ask| ask.id).collect())
+}
+
+/// Leaves every notice of `id`'s not done and not
+/// [`LEFT`](super::LEFT) done with `note`, recording first, oldest first,
+/// each one `told` words for its main, from the phone it came from, the
+/// person's words an ask of main's ([`asked_in`]), but for those no longer
+/// owed ([`settled_in`]): whether any was. Under the family's
+/// [`hands_locked`] the caller holds, as a turn there puts the same asks on
+/// the list under it.
 async fn left_in(
     tx: &Transaction<'_>,
     id: Uuid,
@@ -304,7 +422,8 @@ async fn left_in(
         .query(
             "UPDATE inbox SET state = 'done', done_at = now(), note = $2 \
              WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
-                 AND state <> 'done' ORDER BY seq FOR NO KEY UPDATE) \
+                 AND state <> 'done' AND note IS DISTINCT FROM 'left' \
+                 ORDER BY seq FOR NO KEY UPDATE) \
              RETURNING *",
             &[&id, &note],
         )
@@ -313,15 +432,23 @@ async fn left_in(
         .map(notice_of)
         .collect::<Result<Vec<_>>>()?;
     left.sort_by_key(|n| n.seq);
-    let mut said = false;
-    for (notice, n) in left
+    let left: Vec<(NewNotice, &Notice)> = left
         .iter()
         .filter_map(|n| told(n).map(|notice| (notice, n)))
-    {
+        .collect();
+    let settled = settled_in(tx, id, &left).await?;
+    let mut said = false;
+    for (notice, n) in left {
+        if n.notice.kind == NoticeKind::Person
+            && settled.contains(&asks::ask_id(id, &n.notice.dedupe))
+        {
+            continue;
+        }
         let recorded = record_ended_in(tx, &notice, n.ended_well);
         said |= workforce_desk::phone::speaking(n.phone, recorded)
             .await?
             .is_some();
+        asked_in(tx, n, notice.conversation).await?;
     }
     Ok(said)
 }
@@ -355,13 +482,24 @@ async fn given_back_in(tx: &Transaction<'_>, id: Uuid, root: Uuid) -> Result<Vec
     Ok(ids)
 }
 
+/// Which rows of `inbox` are the person's own words, as
+/// [`persons_words`](crate::boss::channels::persons_words) says.
+const PERSONS_WORDS: &str = "(kind = 'person' \
+    OR (kind = 'channel' AND dedupe LIKE 'channel:%' AND split_part(dedupe, ':', 3) = 'wrote' \
+        AND (split_part(dedupe, ':', 4) <> 'item' \
+            OR starts_with(split_part(dedupe, ':', 6), 'answered'))) \
+    OR (kind = 'handed' AND starts_with(dedupe, 'moved:')) \
+    OR (kind = 'person_elsewhere' AND starts_with(dedupe, 'item:') \
+        AND starts_with(split_part(dedupe, ':', 3), 'answered')))";
+
 /// Which of a main `$1`'s children [`BossStore::retire`] retires: those
 /// neither a helper nor the Watch not retired, or opened, handed work, sent
-/// a notice or left a question open since ([`Notice::asked_open`], claims
-/// lapsed before `$2`).
+/// a notice not [`LEFT`] or left a question open since
+/// ([`Notice::asked_open`], claims lapsed before `$2`).
 const RETIRING: &str = "c.parent = $1 AND c.role IS NULL AND (c.retired_at IS NULL \
      OR c.channel_state <> 'archived' \
-     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (i.state IN ('pending', 'given') \
+     OR EXISTS (SELECT 1 FROM inbox i WHERE i.conversation = c.id AND (\
+         (i.state IN ('pending', 'given') AND i.note IS DISTINCT FROM 'left') \
          OR (i.kind = 'asked' AND i.waited_at IS NULL \
              AND (i.wait_claimed_at IS NULL OR i.wait_claimed_at < $2)))) \
      OR EXISTS (SELECT 1 FROM work_items w WHERE w.held_by = c.id AND w.conversation = c.parent))";
@@ -659,6 +797,8 @@ fn item_of(row: &Row) -> Result<WorkItem> {
         carries: row.try_get("carries")?,
         carry_at: row.try_get("carry_at")?,
         replied_at: row.try_get("replied_at")?,
+        work: serde_json::from_value(row.try_get("work_sessions")?)?,
+        work_rev: row.try_get("work_rev")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         done_at: row.try_get("done_at")?,
@@ -898,8 +1038,35 @@ async fn rescoped_in(tx: &Transaction<'_>, id: Uuid, scope: &str) -> Result<()> 
     Ok(())
 }
 
-/// [`BossStore::pause`], inside the caller's transaction `tx`.
-async fn paused_in(
+/// [`BossStore::resume`], inside the caller's transaction `tx`.
+async fn resumed_in(tx: &Transaction<'_>, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
+    let (pause, beneath) = locked_pauses(tx, id).await?;
+    let held = |p: &Option<Pause>| p.as_ref().is_some_and(|p| whys.contains(&p.why));
+    let (cleared, lifted) = match pause.as_ref().map(|p| p.why) {
+        Some(PauseWhy::GlobalStop) => (
+            held(&beneath).then_some(
+                "UPDATE conversations SET beneath_why = NULL, beneath_at = NULL, \
+                 beneath_until = NULL WHERE id = $1",
+            ),
+            None,
+        ),
+        Some(_) if held(&pause) => (
+            Some(
+                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
+                 paused_until = NULL WHERE id = $1",
+            ),
+            pause,
+        ),
+        _ => (None, None),
+    };
+    if let Some(sql) = cleared {
+        tx.execute(sql, &[&id]).await?;
+    }
+    Ok(lifted)
+}
+
+/// Pauses conversation `id` for `why` until then ([`BossStore::pause`]).
+async fn pause_in(
     tx: &Transaction<'_>,
     id: Uuid,
     why: PauseWhy,
@@ -936,33 +1103,6 @@ async fn paused_in(
         true => Pausing::Outranked,
         false => pausing,
     })
-}
-
-/// [`BossStore::resume`], inside the caller's transaction `tx`.
-async fn resumed_in(tx: &Transaction<'_>, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
-    let (pause, beneath) = locked_pauses(tx, id).await?;
-    let held = |p: &Option<Pause>| p.as_ref().is_some_and(|p| whys.contains(&p.why));
-    let (cleared, lifted) = match pause.as_ref().map(|p| p.why) {
-        Some(PauseWhy::GlobalStop) => (
-            held(&beneath).then_some(
-                "UPDATE conversations SET beneath_why = NULL, beneath_at = NULL, \
-                 beneath_until = NULL WHERE id = $1",
-            ),
-            None,
-        ),
-        Some(_) if held(&pause) => (
-            Some(
-                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
-                 paused_until = NULL WHERE id = $1",
-            ),
-            pause,
-        ),
-        _ => (None, None),
-    };
-    if let Some(sql) = cleared {
-        tx.execute(sql, &[&id]).await?;
-    }
-    Ok(lifted)
 }
 
 #[async_trait]
@@ -1188,7 +1328,8 @@ impl BossStore for PostgresBossStore {
                    AND NOT (c.channel_state = 'open' \
                      AND EXISTS (SELECT 1 FROM work_items w WHERE w.id = $4 AND w.held_by = c.id) \
                      AND EXISTS (SELECT 1 FROM inbox i \
-                         WHERE i.conversation = c.id AND i.state <> 'done')) \
+                         WHERE i.conversation = c.id AND i.state <> 'done' \
+                             AND i.note IS DISTINCT FROM 'left')) \
                  RETURNING id",
                 &[&id, &HELPER_ROLE, &starts, &ask, &scope],
             )
@@ -1237,9 +1378,9 @@ impl BossStore for PostgresBossStore {
         else {
             return Ok(None);
         };
+        hands_locked(&tx, ended.root()).await?;
         let asked = asks_moved_in(&tx, id, ended.root(), settled, lapsed_before).await?;
         let said = left_in(&tx, id, note, told).await?;
-        hands_locked(&tx, ended.root()).await?;
         given_back_in(&tx, id, ended.root()).await?;
         tx.commit().await?;
         Ok(Some((ended, asked || said)))
@@ -1550,9 +1691,47 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Pausing> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let pausing = paused_in(&tx, id, why, until).await?;
+        let pausing = pause_in(&tx, id, why, until).await?;
         tx.commit().await?;
         Ok(pausing)
+    }
+
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let (pause, _) = locked_pauses(&tx, id).await?;
+        let said: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM inbox WHERE conversation = $1 AND seq > $2 \
+                 AND state = 'pending' AND note IS DISTINCT FROM 'left' AND kind = $3)",
+                &[&id, &seq, &NoticeKind::Person.as_str()],
+            )
+            .await?
+            .try_get(0)?;
+        if said && pause.is_none_or(|p| p.why != PauseWhy::Stop) {
+            return Ok(false);
+        }
+        pause_in(&tx, id, PauseWhy::Stop, None).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn stop_helper(&self, id: Uuid, starts: i64) -> Result<bool> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let at_work = tx
+            .query_opt(
+                "SELECT 1 FROM conversations WHERE id = $1 AND role = $2 AND starts = $3 \
+                 AND channel_state = 'open' FOR NO KEY UPDATE",
+                &[&id, &HELPER_ROLE, &starts],
+            )
+            .await?
+            .is_some();
+        if at_work {
+            pause_in(&tx, id, PauseWhy::Stop, None).await?;
+            tx.commit().await?;
+        }
+        Ok(at_work)
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
@@ -1615,8 +1794,10 @@ impl BossStore for PostgresBossStore {
             .query(
                 "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
                      paused_until = NULL \
-                 WHERE (id = $1 OR (parent = $1 AND channel_state <> 'archived')) \
-                   AND paused_why = $2 RETURNING id",
+                 WHERE id IN (SELECT id FROM conversations \
+                     WHERE (id = $1 OR (parent = $1 AND channel_state <> 'archived')) \
+                       AND paused_why = $2 ORDER BY id FOR NO KEY UPDATE) \
+                 RETURNING id",
                 &[&main.id, &PauseWhy::Config.as_str()],
             )
             .await?
@@ -1635,7 +1816,7 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let now = main_locked(&tx, main).await?;
         if now.imported_at.is_some() || pauses(&now) {
-            paused_in(&tx, main.id, OFF, None).await?;
+            pause_in(&tx, main.id, OFF, None).await?;
             tx.execute(
                 "UPDATE conversations SET imported_at = NULL WHERE id = $1",
                 &[&main.id],
@@ -1653,7 +1834,7 @@ impl BossStore for PostgresBossStore {
         for row in &children {
             let child = conversation_of(row)?;
             if pauses(&child) {
-                paused_in(&tx, child.id, OFF, None).await?;
+                pause_in(&tx, child.id, OFF, None).await?;
             }
         }
         if let Some(scope) = aside.filter(|_| now.key == main.key) {
@@ -1832,6 +2013,21 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>> {
+        self.many(
+            &format!(
+                "SELECT * FROM inbox WHERE \
+                 (dedupe = $3 OR right(dedupe, length($3) + 1) = ':' || $3) AND {PERSONS_WORDS} \
+                 AND conversation IN (SELECT id FROM conversations \
+                     WHERE agent = $1 AND person = $2) \
+                 ORDER BY seq"
+            ),
+            &[&agent, &person, &id],
+            notice_of,
+        )
+        .await
+    }
+
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
         self.first(
             "SELECT conversation FROM inbox \
@@ -1878,7 +2074,7 @@ impl BossStore for PostgresBossStore {
         );
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             AND kind = ANY($3) ORDER BY seq LIMIT $2",
+             AND note IS DISTINCT FROM 'left' AND kind = ANY($3) ORDER BY seq LIMIT $2",
             &[&conversation, &self::limit(limit), &kinds],
             notice_of,
         )
@@ -1893,7 +2089,7 @@ impl BossStore for PostgresBossStore {
     ) -> Result<Vec<Notice>> {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 AND state = 'pending' \
-             AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
+             AND note IS DISTINCT FROM 'left' AND (kind = ANY($3) OR (kind = 'channel' AND starts_with(dedupe, 'channel:') \
                  AND split_part(dedupe, ':', 3) = ANY($4))) \
              ORDER BY seq LIMIT $2",
             &[
@@ -1923,7 +2119,8 @@ impl BossStore for PostgresBossStore {
                 "UPDATE inbox SET state = 'given', given_turn = $3, given_at = now(), \
                  gives = gives + 1 \
                  WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
-                     AND seq = ANY($2) AND state = 'pending' ORDER BY seq FOR NO KEY UPDATE) \
+                     AND seq = ANY($2) AND state = 'pending' \
+                     AND note IS DISTINCT FROM 'left' ORDER BY seq FOR NO KEY UPDATE) \
                  RETURNING seq",
                 &[&conversation, &seqs, &turn],
                 |row| Ok(row.try_get(0)?),
@@ -1931,6 +2128,27 @@ impl BossStore for PostgresBossStore {
             .await?;
         given.sort_unstable();
         Ok(given)
+    }
+
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE conversation = $1 \
+             AND (given_turn = $2 OR starts_with(given_turn, $2 || ':')) ORDER BY seq",
+            &[&conversation, &turn],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool> {
+        let taken = self
+            .changed(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $3 \
+                 WHERE conversation = $1 AND dedupe = $2 AND state = 'pending'",
+                &[&conversation, &dedupe, &note],
+            )
+            .await?;
+        Ok(taken == 1)
     }
 
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
@@ -2000,7 +2218,8 @@ impl BossStore for PostgresBossStore {
         self.many(
             "SELECT * FROM inbox WHERE conversation = $1 \
              AND kind IN ('person', 'person_elsewhere') \
-             AND (state = 'pending' OR given_at > $2) ORDER BY seq",
+             AND ((state = 'pending' AND note IS DISTINCT FROM 'left') OR given_at > $2) \
+             ORDER BY seq",
             &[&conversation, &since],
             notice_of,
         )
@@ -2032,7 +2251,8 @@ impl BossStore for PostgresBossStore {
                  FROM inbox i WHERE i.conversation = c.id \
                  AND CASE i.state WHEN 'pending' THEN i.recorded_at WHEN 'given' THEN i.given_at END \
                      < now() - make_interval(secs => $1::double precision) \
-                 AND NOT (i.state = 'pending' AND i.kind = 'channel' AND i.dedupe LIKE ANY($2))) \
+                 AND NOT (i.state = 'pending' AND (i.note IS NOT DISTINCT FROM 'left' \
+                     OR (i.kind = 'channel' AND i.dedupe LIKE ANY($2))))) \
              ORDER BY c.created_at, c.id",
             &[&age.as_secs_f64(), &crate::boss::channels::unwoken()],
             conversation_of,
@@ -2098,6 +2318,7 @@ impl BossStore for PostgresBossStore {
             .query_one(
                 "SELECT \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'pending' \
+                     AND note IS DISTINCT FROM 'left' \
                      AND NOT (kind = 'channel' AND dedupe LIKE ANY($2))), \
                  (SELECT count(*) FROM inbox WHERE conversation = $1 AND state = 'given'), \
                  (SELECT count(*) FROM work_items WHERE conversation = $1 \
@@ -2125,6 +2346,104 @@ impl BossStore for PostgresBossStore {
         .await
     }
 
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()> {
+        self.changed(
+            &format!(
+                "UPDATE inbox SET note = CASE WHEN {PERSONS_WORDS} THEN 'left' ELSE $2 END, \
+                 state = CASE WHEN {PERSONS_WORDS} THEN state ELSE 'done' END, \
+                 done_at = CASE WHEN {PERSONS_WORDS} THEN done_at ELSE now() END \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE conversation = $1 \
+                     AND state <> 'done' AND note IS DISTINCT FROM 'left' \
+                     ORDER BY seq FOR NO KEY UPDATE)"
+            ),
+            &[&conversation, &note],
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn mark_left(&self, seq: i64) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET note = 'left' \
+                 WHERE seq = $1 AND state = 'pending' AND gives = 0",
+                &[&seq],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>> {
+        self.many(
+            "SELECT * FROM inbox WHERE state <> 'done' AND note = 'left' \
+             AND conversation IN (SELECT id FROM conversations WHERE id = $1 OR parent = $1) \
+             ORDER BY seq",
+            &[&main],
+            notice_of,
+        )
+        .await
+    }
+
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool> {
+        Ok(self
+            .changed(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $2, given_turn = NULL \
+                 WHERE seq = $1 AND state <> 'done'",
+                &[&seq, &note],
+            )
+            .await?
+            == 1)
+    }
+
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        hands_locked(&tx, main).await?;
+        let closed = tx
+            .query(
+                "UPDATE inbox SET state = 'done', done_at = now(), note = $2, given_turn = NULL \
+                 WHERE seq IN (SELECT seq FROM inbox WHERE seq = ANY($1) AND state <> 'done' \
+                     ORDER BY seq FOR NO KEY UPDATE) \
+                 RETURNING *",
+                &[&seqs, &note],
+            )
+            .await?
+            .iter()
+            .map(notice_of)
+            .collect::<Result<Vec<_>>>()?;
+        // First, so one a round is adding is there for the update.
+        for n in closed.iter().filter(|n| n.gives == 0) {
+            let at = n.done_at.unwrap_or(n.recorded_at);
+            if let Some(ask) = asks::dropped(main, &n.notice, note, at) {
+                ask_in(&tx, &ask).await?;
+            }
+        }
+        let unheard: Vec<asks::AskOfWords> = closed
+            .iter()
+            .filter(|n| n.gives == 0)
+            .filter_map(|n| asks::ask_of_words(&n.notice))
+            .collect();
+        let ids: Vec<Uuid> = unheard.iter().map(|of| of.id).collect();
+        tx.query(ITEMS_LOCKED, &[&ids]).await?;
+        for of in unheard {
+            // As `AskOfWords::untouched` says.
+            tx.execute(
+                "UPDATE work_items w SET state = 'dropped', evidence = $2, carry_at = NULL, \
+                     updated_at = now() \
+                 WHERE w.id = $1 AND w.state = 'open' AND w.holder = 'boss' \
+                   AND w.replied_at IS NULL AND w.carries = 0 \
+                   AND w.work_sessions = '[]'::jsonb \
+                   AND (w.held_by IS NULL OR w.held_by = $3) \
+                   AND NOT EXISTS (SELECT 1 FROM work_items u \
+                       WHERE u.conversation = w.conversation AND u.parent = w.id)",
+                &[&of.id, &note, &of.waits_for],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
         let mut removed = 0;
         for sql in [
@@ -2142,6 +2461,8 @@ impl BossStore for PostgresBossStore {
             "DELETE FROM turn_digests WHERE id IN (SELECT id FROM turn_digests \
                  WHERE recorded_at < $1 AND state IN ('ready', 'plain') \
                  ORDER BY recorded_at LIMIT $2)",
+            "DELETE FROM asks_checked WHERE matter IN (SELECT matter FROM asks_checked \
+                 WHERE checked_at < $1 ORDER BY checked_at LIMIT $2)",
             "DELETE FROM charges WHERE session IN (SELECT c.session FROM charges c \
                  WHERE c.since < $1 AND NOT EXISTS (SELECT 1 FROM work_items w \
                      WHERE w.conversation = c.root AND w.holder = 'session:' || c.session \
@@ -2435,7 +2756,9 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem> {
-        let client = self.pool.get().await?;
+        let mut pooled = self.pool.get().await?;
+        let client = pooled.transaction().await?;
+        let item = &added_as(&client, item).await?;
         let added = client
             .query_opt(
                 "INSERT INTO work_items (id, conversation, parent, position, kind, title, \
@@ -2489,18 +2812,23 @@ impl BossStore for PostgresBossStore {
                 }
             },
         };
+        client.commit().await?;
         owned_by(item_of(&row)?, item.conversation, |i| i.conversation)
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let kept = "($13::text = $19 OR (waits_on = $19 AND $13::text IS NULL))";
         Ok(self
             .many(
-                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                &format!(
+                    "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
                      detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = $13, due_at = $14, evidence = $15, done_at = $16, name = $18, \
-                     updated_at = now() \
+                     waits_on = CASE WHEN {kept} THEN waits_on ELSE $13 END, \
+                     due_at = CASE WHEN {kept} THEN due_at ELSE $14 END, \
+                     evidence = $15, done_at = $16, name = $18, updated_at = now() \
                  WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
-                 RETURNING *",
+                 RETURNING *"
+                ),
                 &[
                     &item.id,
                     &item.conversation,
@@ -2520,6 +2848,7 @@ impl BossStore for PostgresBossStore {
                     &item.done_at,
                     &item.held_by,
                     &item.name,
+                    &WORK_WAIT,
                 ],
                 item_of,
             )
@@ -2616,13 +2945,69 @@ impl BossStore for PostgresBossStore {
         Ok(seq)
     }
 
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool> {
         self.changed(
             &format!(
-                "UPDATE work_items SET carry_at = $2 \
-                 WHERE id = $1 AND carry_at IS NULL AND {OPEN_ITEM}"
+                "UPDATE work_items SET carry_at = $3 \
+                 WHERE id = $1 AND carry_at IS NOT DISTINCT FROM $2::timestamptz AND {OPEN_ITEM}"
             ),
-            &[&id, &at],
+            &[&id, &was, &at],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
+        let to_work = serde_json::to_value(&to.work)?;
+        self.changed(
+            &format!(
+                "UPDATE work_items SET waits_on = $8, due_at = $9, due_told_at = $10, \
+                     carry_at = $11, work_sessions = $12, work_rev = work_rev + 1, \
+                     updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND holder = $3 AND {OPEN_ITEM} \
+                     AND watch IS NOT DISTINCT FROM $4 \
+                     AND waits_on IS NOT DISTINCT FROM $5 AND due_at IS NOT DISTINCT FROM $6 \
+                     AND due_told_at IS NOT DISTINCT FROM $7 \
+                     AND carry_at IS NOT DISTINCT FROM $13 AND work_rev = $14"
+            ),
+            &[
+                &was.id,
+                &was.state.as_str(),
+                &was.holder.to_string(),
+                &was.watch,
+                &was.waits_on,
+                &was.due_at,
+                &was.due_told_at,
+                &to.waits_on,
+                &to.due_at,
+                &to.due_told_at,
+                &to.carry_at,
+                &to_work,
+                &was.carry_at,
+                &was.work_rev,
+            ],
+        )
+        .await
+        .map(|n| n > 0)
+    }
+
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool> {
+        self.changed(
+            &format!(
+                "UPDATE work_items SET state = $5, evidence = $6, done_at = $7, updated_at = now() \
+                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $3 \
+                     AND {OPEN_ITEM} AND waits_on IS NOT DISTINCT FROM $4 AND work_rev = $8"
+            ),
+            &[
+                &was.id,
+                &was.conversation,
+                &was.held_by,
+                &was.waits_on,
+                &ItemState::Done.as_str(),
+                &evidence,
+                &at,
+                &was.work_rev,
+            ],
         )
         .await
         .map(|n| n > 0)
@@ -2655,7 +3040,10 @@ impl BossStore for PostgresBossStore {
 
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()> {
         self.changed(
-            "UPDATE work_items SET replied_at = GREATEST(replied_at, $2) WHERE id = ANY($1)",
+            &format!(
+                "UPDATE work_items SET replied_at = GREATEST(replied_at, $2) \
+                 WHERE id IN ({ITEMS_LOCKED})"
+            ),
             &[&ids, &at],
         )
         .await
@@ -2664,7 +3052,7 @@ impl BossStore for PostgresBossStore {
 
     async fn unreplied(&self, ids: &[Uuid]) -> Result<()> {
         self.changed(
-            "UPDATE work_items SET replied_at = NULL WHERE id = ANY($1)",
+            &format!("UPDATE work_items SET replied_at = NULL WHERE id IN ({ITEMS_LOCKED})"),
             &[&ids],
         )
         .await
@@ -2692,14 +3080,23 @@ impl BossStore for PostgresBossStore {
         let tx = client.transaction().await?;
         let Some(taken) = tx
             .query_opt(
-                "UPDATE work_items SET carry_at = NULL, carries = carries + $3 \
-                 WHERE id = $1 AND carry_at = $2 RETURNING COALESCE(held_by, conversation)",
+                &format!(
+                    "UPDATE work_items SET carry_at = NULL, \
+                         carries = carries + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END, \
+                         work_sessions = CASE WHEN $3 = 1 AND {OPEN_ITEM} THEN '[]'::jsonb \
+                             ELSE work_sessions END, \
+                         work_rev = work_rev + CASE WHEN {OPEN_ITEM} THEN $3 ELSE 0 END \
+                     WHERE id = $1 AND carry_at = $2 \
+                     RETURNING COALESCE(held_by, conversation), {OPEN_ITEM}"
+                ),
                 &[&id, &carry_at, &i32::from(notice.is_some())],
             )
             .await?
         else {
             return Ok(None);
         };
+        let open: bool = taken.try_get(1)?;
+        let notice = notice.filter(|_| open);
         let seq = match notice {
             Some(notice) if taken.try_get::<_, Uuid>(0)? != notice.conversation => {
                 return Err(eyre!("work item {id}'s notice is for another conversation"))
@@ -2841,6 +3238,29 @@ impl BossStore for PostgresBossStore {
         )
         .await
         .map(drop)
+    }
+
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
+        let within = within.as_secs_f64();
+        let recent = self
+            .changed(
+                "UPDATE asks_checked SET checked_at = now() WHERE matter = $1 \
+                 AND checked_at >= now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?;
+        if recent == 1 {
+            return Ok(false);
+        }
+        Ok(self
+            .changed(
+                "INSERT INTO asks_checked (matter) VALUES ($1) \
+                 ON CONFLICT (matter) DO UPDATE SET checked_at = now() \
+                 WHERE asks_checked.checked_at < now() - make_interval(secs => $2::double precision)",
+                &[&matter, &within],
+            )
+            .await?
+            == 1)
     }
 
     async fn drop_update_settings(&self, conversation: Uuid) -> Result<bool> {

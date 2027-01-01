@@ -161,8 +161,10 @@ async fn a_boss_that_leaves_its_scope_and_comes_back_has_a_conversation_and_dm_e
 
 /// A boss that leaves its scope sets main aside with its threads beside
 /// it: each thread moves with main once, never set aside on its own. Only
-/// the test sweeps, as the hub's own first sweep could retire the thread
-/// before its boss leaves.
+/// the test sweeps: the hub's own first sweep could retire the thread before
+/// its boss leaves, which
+/// [`a_thread_retired_before_its_boss_leaves_moves_unpaused_and_runs_no_turn`]
+/// covers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
     on_postgres(|pool, kept| async move {
@@ -202,10 +204,11 @@ async fn a_boss_that_leaves_its_scope_sets_main_aside_with_its_threads_once() {
 }
 
 /// A sweep of a boss over its scope retires the threads of main's DM. One
-/// retired before its boss leaves moves with main, and is paused for
-/// nothing: it is done with, and what it was owed is main's.
+/// retired just before its boss leaves moves with main and is not paused,
+/// as only main's children not archived are. It runs no turn for want of a
+/// pause: its boss no longer runs its family, so the runner refuses it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_retired_before_its_boss_leaves_moves_with_main_unpaused() {
+async fn a_thread_retired_before_its_boss_leaves_moves_unpaused_and_runs_no_turn() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
@@ -235,7 +238,30 @@ async fn a_thread_retired_before_its_boss_leaves_moves_with_main_unpaused() {
         assert_eq!(left.pause.as_ref().map(|p| p.why), Some(PauseWhy::Config));
         let moved = store.conversation(thread.id).await.unwrap().unwrap();
         assert_eq!(moved.key, left.key.child(None, "row-1"));
-        assert_eq!(moved.pause, None);
+        assert_eq!(moved.pause, None, "{moved:?}");
+
+        // Woken for something new, the thread is refused by the runner that
+        // runs the boss's conversation of the scope it is over now.
+        let acme = of_scope(store, "acme").await.expect("its own");
+        let (late, heard) = ("Ticket 1 finished late.", "Ticket 2 finished.");
+        hub.record(&moved, NoticeKind::TurnEnd, late).await;
+        hub.record(&acme, NoticeKind::TurnEnd, heard).await;
+        let runner = hub.replica();
+        runner.woken(moved.id).await.unwrap();
+        runner.woken(acme.id).await.unwrap();
+        eventually("the boss's own conversation run", async || {
+            let rows = kept.inbox(acme.id).await;
+            rows.iter().all(|r| r.state == "done").then_some(())
+        })
+        .await;
+        let rows = kept.inbox(moved.id).await;
+        assert!(
+            matches!(rows.as_slice(), [r] if r.state == "pending" && r.gives == 0),
+            "{rows:?}"
+        );
+        let sent = hub.sent().await;
+        assert!(sent.iter().any(|body| body.contains(heard)));
+        assert!(!sent.iter().any(|body| body.contains(late)));
     })
     .await;
 }

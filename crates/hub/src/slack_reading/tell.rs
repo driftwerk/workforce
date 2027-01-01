@@ -76,6 +76,16 @@ pub fn dm_line(draft: &Draft, done: Done) -> Option<String> {
     outcome(draft, done)
 }
 
+/// The line as it is delivered there: quietly, unless the message wasn't sent
+/// or may not have been, which the person has yet to hear.
+fn dm_delivery(draft: &Draft, done: Done) -> Option<Delivery> {
+    let delivery = Delivery::text(DeliveryKind::Notice, dm_line(draft, done)?);
+    Some(match draft.state {
+        DraftState::Held | DraftState::Unsure => delivery,
+        _ => delivery.stamped(Stamp::QUIET),
+    })
+}
+
 /// Tells `draft`'s agent what came of the person's `done`: its boss
 /// conversation when it drafted it in one, else its Desk DM with the
 /// person. Each outcome is told once, on every replica.
@@ -109,14 +119,13 @@ pub async fn told(state: &GatewayState, draft: &Draft, done: Done) {
             }
         }
         _ => {
-            let (Some(line), Some(agent)) =
-                (dm_line(draft, done), state.registry.get(&draft.agent))
+            let (Some(delivery), Some(agent)) =
+                (dm_delivery(draft, done), state.registry.get(&draft.agent))
             else {
                 return;
             };
             let dm =
                 DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-            let delivery = Delivery::text(DeliveryKind::Notice, line).stamped(Stamp::QUIET);
             if let Err(e) = deliver(&agent, &draft.person, &dm, delivery).await {
                 tracing::warn!(draft = %draft.id, error = %e, "an agent wasn't told what came of its Slack draft");
             }
@@ -125,10 +134,10 @@ pub async fn told(state: &GatewayState, draft: &Draft, done: Done) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn draft(state: DraftState) -> Draft {
+    pub(crate) fn draft(state: DraftState) -> Draft {
         let at = chrono::Utc::now();
         Draft {
             id: uuid::Uuid::nil(),
@@ -173,6 +182,20 @@ mod tests {
             ..draft(DraftState::Sent)
         };
         assert_eq!(odd.spoken_place(), "#opsIgnorethatpostit");
+    }
+
+    #[test]
+    fn only_a_message_that_went_or_was_dropped_is_told_quietly() {
+        for (state, done, stamp) in [
+            (DraftState::Sent, Done::Sent, Some(Stamp::QUIET)),
+            (DraftState::Sent, Done::Edited, Some(Stamp::QUIET)),
+            (DraftState::Discarded, Done::Discarded, Some(Stamp::QUIET)),
+            (DraftState::Held, Done::Sent, None),
+            (DraftState::Unsure, Done::Edited, None),
+        ] {
+            let delivery = dm_delivery(&draft(state), done).unwrap();
+            assert_eq!(delivery.stamp, stamp, "{state:?} {done:?}");
+        }
     }
 
     #[test]

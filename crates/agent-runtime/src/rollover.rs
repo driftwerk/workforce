@@ -370,6 +370,7 @@ fn roll_onto_carryover(
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     });
     next.total_tokens = next.estimated_total_tokens() as u64;
 
@@ -488,6 +489,7 @@ pub async fn seed_summary(
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     };
     next.messages.insert(0, carryover);
     next.cached_message_count = None;
@@ -711,6 +713,28 @@ mod tests {
         let active = store.get_or_create("ios", "u", "agent").unwrap();
         assert_eq!(active.id, next.id);
         assert!(store.get(&current.id).unwrap().unwrap().is_sealed());
+    }
+
+    /// One conversation spoken into a phone, then typed on a Mac: each
+    /// message and answer keeps its own origin where it goes on.
+    #[test]
+    fn seal_and_mint_carries_where_each_message_came_from() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        let store = InMemorySessionStore::new();
+        let mut current = store.get_or_create("desk", "u", "agent").unwrap();
+        let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
+        let typed = Some(MessageOrigin::new(App::Desk, Mode::Text));
+        for (n, origin) in [None, None, aloud, typed].into_iter().enumerate() {
+            current.add_user_message(&format!("u{n}"), None);
+            current.came_from(origin);
+            current.add_assistant_message(&format!("a{n}"), 5);
+            current.came_from(origin);
+        }
+        store.save(&current).unwrap();
+
+        let next = seal_and_mint(&store, &mut current, 4).unwrap();
+        let carried: Vec<_> = next.messages.iter().map(|m| m.origin).collect();
+        assert_eq!(carried, [aloud, aloud, typed, typed]);
     }
 
     #[test]

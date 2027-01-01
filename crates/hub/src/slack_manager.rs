@@ -4065,47 +4065,58 @@ pub fn spawn_slack_dispatch_loop(
                             }
                         }
 
+                        // One with no message in Slack is a playbook's own
+                        // step or a button's: no one wrote it.
+                        let origin = message_ts.is_some().then(|| {
+                            crate::message_origin::of_slack(
+                                files.iter().map(|f| f.mimetype.as_str()),
+                            )
+                        });
                         let progress_result =
-                            crate::serve::chat_turn(svc.process_message_with_progress(
-                                &session_key,
-                                &effective_user,
-                                None,
-                                &content,
-                                message_ts.as_deref(),
-                                None,
-                                attachments,
-                                system_prompt.as_deref(),
-                                Some(&channel),
-                                thread_ts.as_deref().or(message_ts.as_deref()),
-                                Some(crate::serve::TurnInbox {
-                                    rx: inject_rx,
-                                    self_serve:
-                                        workforce_agent::tools::approval::SelfServe::Answerable,
-                                    heard: None,
-                                }),
-                                playbook_display.as_deref(),
-                                None,
-                                None,
-                                None,
-                                // Context eviction ON for interactive chat
-                                // (DW-418 machinery, previously step-only): a
-                                // code-question turn can pull hundreds of KB of
-                                // tool output that then rides every later
-                                // round — the observed thrash reached 453K
-                                // input tokens. Conservative on purpose: every
-                                // 8th round, keep the last 5 outputs per tool,
-                                // so a cited read is essentially never evicted
-                                // before the answer (the F12 risk) and the
-                                // prompt-cache prefix is rarely invalidated.
-                                Some(8),
-                                Some(5),
-                                None,
-                                None,
-                                Some(&workspace_id),
-                                session_trust_level,
-                                Some(cancel_token.clone()),
-                                None, // Slack turns are typed, never spoken,
-                                None,
+                            crate::serve::chat_turn(crate::message_origin::came_from(
+                                origin,
+                                svc.process_message_with_progress(
+                                    &session_key,
+                                    &effective_user,
+                                    None,
+                                    &content,
+                                    message_ts.as_deref(),
+                                    None,
+                                    attachments,
+                                    system_prompt.as_deref(),
+                                    Some(&channel),
+                                    thread_ts.as_deref().or(message_ts.as_deref()),
+                                    Some(crate::serve::TurnInbox {
+                                        rx: inject_rx,
+                                        self_serve:
+                                            workforce_agent::tools::approval::SelfServe::Answerable,
+                                        heard: None,
+                                        reply_id: None,
+                                    }),
+                                    playbook_display.as_deref(),
+                                    None,
+                                    None,
+                                    None,
+                                    // Context eviction ON for interactive chat
+                                    // (DW-418 machinery, previously step-only): a
+                                    // code-question turn can pull hundreds of KB of
+                                    // tool output that then rides every later
+                                    // round — the observed thrash reached 453K
+                                    // input tokens. Conservative on purpose: every
+                                    // 8th round, keep the last 5 outputs per tool,
+                                    // so a cited read is essentially never evicted
+                                    // before the answer (the F12 risk) and the
+                                    // prompt-cache prefix is rarely invalidated.
+                                    Some(8),
+                                    Some(5),
+                                    None,
+                                    None,
+                                    Some(&workspace_id),
+                                    session_trust_level,
+                                    Some(cancel_token.clone()),
+                                    None, // Slack turns are typed, never spoken,
+                                    None,
+                                ),
                             ))
                             .await;
 
@@ -5532,20 +5543,23 @@ pub fn spawn_slack_dispatch_loop(
                                 format!("{} {}", command, text)
                             };
 
-                            match crate::serve::chat_turn(svc.process_message(
-                                &session_key,
-                                &user,
-                                &prompt,
-                                None,
-                                None,
-                                Some(&channel),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
+                            match crate::serve::chat_turn(crate::message_origin::came_from(
+                                Some(crate::message_origin::of_slack(std::iter::empty())),
+                                svc.process_message(
+                                    &session_key,
+                                    &user,
+                                    &prompt,
+                                    None,
+                                    None,
+                                    Some(&channel),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                ),
                             ))
                             .await
                             {
@@ -12054,12 +12068,14 @@ fn answered_in_session(channel: &str) -> bool {
 
 /// Re-run a turn in `session` as `principal`, with `prompt` as its message,
 /// so a job's run-as identity and billing lane carry over. A principal with
-/// no run-as runs as the session's owner.
+/// no run-as runs as the session's owner. `message_id` is the message in
+/// `session` the turn it re-runs began on, for one a restart cut.
 pub async fn resume_turn(
     svc: &Arc<crate::serve::AgentService>,
     session: &workforce_common::session::Session,
     principal: &workforce_common::session::TurnPrincipal,
     delivery: &ResumeDelivery,
+    message_id: Option<&str>,
     prompt: &str,
 ) -> Result<String> {
     let run_as = principal.run_as.as_deref();
@@ -12103,7 +12119,7 @@ pub async fn resume_turn(
                 });
                 workforce_agent::runner::with_desk(
                     desk,
-                    resume_in_session(svc, session, run_as, prompt),
+                    resume_on_its_messages(svc, session, run_as, message_id, prompt),
                 )
                 .await
             }
@@ -12195,7 +12211,7 @@ pub async fn rerun_unanswered(
             .content_scope
             .as_ref()
             .map(|kept| crate::monitor::scope::guard_of(kept, &waiter.message_id));
-        let rerun = resume_turn(svc, &session, &waiter.principal, &delivery, prompt);
+        let rerun = resume_turn(svc, &session, &waiter.principal, &delivery, None, prompt);
         match workforce_agent::runner::with_content_guard(kept, rerun).await {
             Ok(answer) => {
                 deliver_resumed(svc, &delivery, surfaces, push, session_id, answer).await;
@@ -12210,22 +12226,53 @@ pub async fn rerun_unanswered(
     .unwrap_or(Ok(()))
 }
 
+/// [`resume_in_session`], on the messages from a phone the turn begun on
+/// `message_id` answered, when one's: they stand, stream and stop as before.
+async fn resume_on_its_messages(
+    svc: &Arc<crate::serve::AgentService>,
+    session: &workforce_common::session::Session,
+    run_as: Option<&str>,
+    message_id: Option<&str>,
+    prompt: &str,
+) -> Result<String> {
+    #[cfg(feature = "postgres")]
+    if let Some((phone, theirs)) =
+        message_id.and_then(|id| crate::desk_crew::phone_said::picked_up(session, id))
+    {
+        let resumed = resume_in_session(svc, session, run_as, Some(theirs), prompt);
+        return workforce_desk::phone::speaking(Some(phone), resumed).await;
+    }
+    #[cfg(not(feature = "postgres"))]
+    let _ = message_id;
+    resume_in_session(svc, session, run_as, None, prompt).await
+}
+
 /// Re-run an interrupted turn in the session it was interrupted in, by id,
 /// so a surface keyed by user rather than by thread resumes that session
-/// rather than whichever is newest.
+/// rather than whichever is newest. `theirs` are the messages from a phone
+/// it answers, not run once the person stopped them.
 async fn resume_in_session(
     svc: &Arc<crate::serve::AgentService>,
     session: &workforce_common::session::Session,
     run_as: Option<&str>,
+    theirs: Option<crate::live_turns::PickedUp>,
     prompt: &str,
 ) -> Result<String> {
     let (mut live, inbox) = svc
-        .begin_live_turn(
+        .begin_live_turn_on(
             &session.id,
             workforce_agent::tools::approval::SelfServe::Unanswerable,
-            None,
+            theirs.as_ref().map(|theirs| &theirs.desk),
+            theirs.as_ref().map(|theirs| theirs.opening.as_str()),
         )
         .await?;
+    #[cfg(feature = "postgres")]
+    if let Some(theirs) = &theirs {
+        live.heard_log().begin_with(theirs.joined.clone());
+        if !crate::desk_crew::phone_said::goes_on(svc, theirs).await {
+            return Err(crate::hub_core::live_turns::TurnStopped.into());
+        }
+    }
     let started = crate::serve::chat_turn(svc.process_message_with_progress(
         &session.channel,
         &session.owner,
@@ -12255,10 +12302,16 @@ async fn resume_in_session(
     .await;
     let progress = match started {
         Ok(progress) => progress,
-        Err(_) if live.is_cancelled() => {
-            return Err(crate::hub_core::live_turns::TurnStopped.into())
+        Err(e) => {
+            #[cfg(feature = "postgres")]
+            if let Some(theirs) = &theirs {
+                crate::desk_crew::phone_said::never_ran(svc, theirs, live.is_cancelled(), &e).await;
+            }
+            return Err(match live.is_cancelled() {
+                true => crate::hub_core::live_turns::TurnStopped.into(),
+                false => e,
+            });
         }
-        Err(e) => return Err(e),
     };
     // Shown on Desk as it runs, as a boss's turn is: the person never wrote
     // it, but it is their request still working.
@@ -12272,9 +12325,14 @@ async fn resume_in_session(
         .say(&session_id, workforce_nats::chat::ChatProgress::Typing)
         .await;
     let alive = shown.alive(&session_id, crate::live_turns::Beat::default);
-    let conducted =
-        crate::live_turns::conduct(&mut live, svc, progress, shown.forward(&session_id), None)
-            .await;
+    let conducted = crate::live_turns::conduct(
+        &mut live,
+        svc,
+        progress,
+        shown.forward(&session_id, None),
+        None,
+    )
+    .await;
     drop(alive);
     let reply_id = matches!(
         conducted.ending,
@@ -12290,7 +12348,10 @@ async fn resume_in_session(
             .find(|m| m.role == workforce_common::session::MessageRole::Assistant)
             .map(|m| m.id.clone())
     });
-    shown.close(&session_id, &conducted, svc, reply_id).await;
+    let turn_ref = theirs.and_then(|theirs| theirs.desk.turn_ref);
+    shown
+        .close(&session_id, &conducted, svc, turn_ref, reply_id)
+        .await;
     match conducted.ending {
         crate::hub_core::live_turns::Ending::Finished(result) => Ok(result?.response),
         crate::hub_core::live_turns::Ending::Stopped => {
@@ -12501,9 +12562,15 @@ pub async fn resume_interrupted_tasks(
                         }
                         ResumeVerdict::Run(delivery) => delivery,
                     };
-                    let result =
-                        resume_turn(svc, &session, &turn.principal, &delivery, RESUME_PROMPT)
-                            .await;
+                    let result = resume_turn(
+                        svc,
+                        &session,
+                        &turn.principal,
+                        &delivery,
+                        turn.message_id.as_deref(),
+                        RESUME_PROMPT,
+                    )
+                    .await;
                     drop(permit);
 
                     match result {
@@ -12522,6 +12589,7 @@ pub async fn resume_interrupted_tasks(
                         // again until it is done, or its taker dies.
                         Err(e) if crate::turn_loop::carry_on::taken_elsewhere(&e) => Attempt::Held,
                         Err(e) if stopped_by_person(&e) => {
+                            crate::serve::stop_turn_record(&svc.sessions, session_id, &turn.token);
                             info!(session_id = %session_id, "Resumed turn stopped by the user");
                             Attempt::Done(())
                         }

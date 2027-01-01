@@ -3,7 +3,7 @@
 //! conversation, nobody is there as it runs, and what it says to the person
 //! is posted where their Desk shows that conversation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use uuid::Uuid;
 use workforce_common::oversight::{Cadence, Wake, COMPACT_PERCENT};
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 
@@ -96,7 +97,7 @@ impl RemoteHands {
         let config_paused = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config);
         if !super::converses(state, service) {
             if !config_paused {
-                conversation::switched_off(&self.bosses, c, false).await?;
+                conversation::switched_off_elsewhere(&self.bosses, c, false).await?;
             }
             return Ok(());
         }
@@ -165,7 +166,7 @@ impl Hands for RemoteHands {
     }
 
     fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
-        hands::claim(&self.session(c)?.0, c, slots)
+        hands::claim(&self.bosses, &self.session(c)?.0, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -203,6 +204,12 @@ impl Hands for RemoteHands {
 
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
+    }
+
+    fn came_from(&self, c: &Conversation, given: &[Notice]) -> Vec<MessageOrigin> {
+        self.session(c)
+            .map(|(service, _)| crate::boss::person::came_from(service.sessions.as_ref(), c, given))
+            .unwrap_or_default()
     }
 
     async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {
@@ -283,6 +290,16 @@ impl Hands for RemoteHands {
         })
     }
 
+    /// The sessions of a Desk elsewhere, and their mutes, are that Desk's:
+    /// none is known here.
+    fn hushed(&self, _: &Conversation, _: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn muted(&self, _: &Conversation, _: &str) -> bool {
+        false
+    }
+
     fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
         None
     }
@@ -332,6 +349,15 @@ impl Hands for RemoteHands {
 
     async fn still_needs(&self, _: &Conversation, _: &str) -> bool {
         true
+    }
+
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
+    /// No line of a Desk elsewhere is read here.
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        BTreeMap::new()
     }
 
     /// A group's conversation for a Desk elsewhere keeps no Watch or

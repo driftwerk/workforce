@@ -432,7 +432,7 @@ async fn replied_to(store: &dyn BossStore, c: &Conversation, dedupe: &str) -> bo
 
 /// When a quick reply was last sent the person of `c`'s family in its DM,
 /// or in the thread of it on the row `thread`, as `sessions` keep them.
-fn quick_replied(
+pub(super) fn quick_replied(
     sessions: &dyn SessionStore,
     c: &Conversation,
     thread: Option<&str>,
@@ -578,6 +578,29 @@ pub(crate) async fn passing(
     }
 }
 
+/// The person's requests a tell by `c`'s boss gives words to, and those it
+/// names, to close or answer: those it `named`, else, posting no answer
+/// (`answering`), the one `about` names ([`asked_about`]); those it names,
+/// the same when its turn never `heard` the person, else those it named.
+pub(crate) async fn tell_names(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: &[Uuid],
+    answering: bool,
+    about: Option<&str>,
+    heard: bool,
+) -> std::result::Result<(Vec<Uuid>, Vec<Uuid>), String> {
+    let words_of = match (named.is_empty(), answering) {
+        (true, false) => asked_about(store, c, about).await?.into_iter().collect(),
+        _ => named.to_vec(),
+    };
+    let named = match heard {
+        true => named.to_vec(),
+        false => words_of.clone(),
+    };
+    Ok((words_of, named))
+}
+
 /// The open ask of the person's words that `about`, said by `c`'s boss,
 /// names by its handle or id, when `c` holds it itself: a word about it is
 /// its answer.
@@ -598,6 +621,30 @@ pub(crate) async fn asked_about(
         .and_then(|id| items.iter().find(|i| i.id == id))
         .filter(|ask| asks::words_key(ask).is_some() && ask.held_by == c.holds())
         .map(|ask| ask.id))
+}
+
+/// The session a word of `c`'s boss about `about` is of: named by its id,
+/// or holding the work item named.
+pub(crate) async fn session_about(
+    store: &dyn BossStore,
+    c: &Conversation,
+    about: &str,
+) -> std::result::Result<Option<Uuid>, String> {
+    let about = about.trim();
+    if let Ok(id) = about.parse::<Uuid>() {
+        return Ok(Some(id));
+    }
+    let items = store
+        .items(c.root(), true)
+        .await
+        .map_err(|_| UNREAD.to_string())?;
+    Ok(work::resolved(&items, about)
+        .ok()
+        .and_then(|id| items.iter().find(|i| i.id == id))
+        .and_then(|i| match i.holder {
+            Holder::Session(id) => Some(id),
+            _ => None,
+        }))
 }
 
 /// What `about` names, as a boss says it: one of `items`, its family's
