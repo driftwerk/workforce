@@ -651,6 +651,219 @@ async fn server_jsonrpc_error_maps_to_server_error() {
     }
 }
 
+/// A made-up token in no known format, so only its being the one sent
+/// gives it away.
+const OPAQUE_TOKEN: &str = "made-up~opaque~0001";
+
+/// What listing tools and calling one fail with, for a client holding
+/// [`OPAQUE_TOKEN`], when the server answers both with `answer`.
+async fn errors_when_answered(
+    answer: impl Fn(&Request) -> ResponseTemplate + Clone + Send + Sync + 'static,
+) -> [McpError; 2] {
+    let server = MockServer::start().await;
+    mount_initialize(&server).await;
+    Mock::given(method("POST"))
+        .and(BodyRpc("notifications/initialized"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    for rpc in ["tools/list", "tools/call"] {
+        Mock::given(method("POST"))
+            .and(BodyRpc(rpc))
+            .and(header("authorization", format!("Bearer {OPAQUE_TOKEN}")))
+            .respond_with(answer.clone())
+            .mount(&server)
+            .await;
+    }
+    let client = McpClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Arc::new(reqwest::Client::new()),
+        Arc::new(StaticBearer::new(OPAQUE_TOKEN)),
+        McpLimits::default(),
+    );
+    client.initialize().await.unwrap();
+    [
+        client.tools_list().await.unwrap_err(),
+        client
+            .tools_call("ping", json!({}), CancellationToken::new())
+            .await
+            .unwrap_err(),
+    ]
+}
+
+fn rpc_error(req: &Request, error: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "application/json")
+        .set_body_json(json!({"jsonrpc": "2.0", "id": rpc_id(req), "error": error}))
+}
+
+fn assert_no_token(err: &McpError) {
+    for text in [format!("{err}"), format!("{err:?}")] {
+        assert!(!text.contains(OPAQUE_TOKEN), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_jsonrpc_error_keeps_its_words_but_not_the_token_sent() {
+    let errors = errors_when_answered(|req| {
+        rpc_error(
+            req,
+            json!({
+                "code": -32000,
+                "message": format!("no project for {OPAQUE_TOKEN} here"),
+                "data": {"seen": [OPAQUE_TOKEN]},
+            }),
+        )
+    })
+    .await;
+    for err in errors {
+        assert_no_token(&err);
+        match err {
+            McpError::ServerError { code, message, .. } => {
+                assert_eq!(code, -32000);
+                assert_eq!(message, "no project for [REDACTED CREDENTIAL] here");
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_jsonrpc_error_is_kept_as_it_came() {
+    let sent = json!({"field": "project", "allowed": ["web", "api"]});
+    let data = sent.clone();
+    let errors = errors_when_answered(move |req| {
+        rpc_error(
+            req,
+            json!({"code": -32602, "message": "unknown project `wbe`", "data": data.clone()}),
+        )
+    })
+    .await;
+    for err in errors {
+        match err {
+            McpError::ServerError { message, data, .. } => {
+                assert_eq!(message, "unknown project `wbe`");
+                assert_eq!(data, Some(sent.clone()));
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_long_jsonrpc_error_is_cut() {
+    let errors = errors_when_answered(|req| {
+        rpc_error(
+            req,
+            json!({"code": -32000, "message": "long ".repeat(10_000)}),
+        )
+    })
+    .await;
+    for err in errors {
+        match err {
+            McpError::ServerError { message, .. } => assert_eq!(message.chars().count(), 2000),
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_http_error_body_keeps_its_words_but_not_the_token_sent() {
+    for status in [429, 500] {
+        let errors = errors_when_answered(move |_| {
+            ResponseTemplate::new(status).set_body_string(format!("turned away {OPAQUE_TOKEN}"))
+        })
+        .await;
+        for err in errors {
+            assert_no_token(&err);
+            assert!(format!("{err:?}").contains("turned away"), "{err:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_answer_s_error_does_not_quote_the_token_sent() {
+    // Not an envelope: the code is no number.
+    let errors =
+        errors_when_answered(|req| rpc_error(req, json!({"code": OPAQUE_TOKEN, "message": "no"})))
+            .await;
+    for err in errors {
+        assert!(matches!(err, McpError::Transport(_)), "got {err:?}");
+        assert_no_token(&err);
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &Request| json_response(rpc_id(req), json!(OPAQUE_TOKEN)))
+        .mount(&server)
+        .await;
+    let client = McpClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Arc::new(reqwest::Client::new()),
+        Arc::new(StaticBearer::new(OPAQUE_TOKEN)),
+        McpLimits::default(),
+    );
+    for err in [
+        client.initialize().await.unwrap_err(),
+        client.tools_list().await.unwrap_err(),
+    ] {
+        assert!(matches!(err, McpError::Protocol(_)), "got {err:?}");
+        assert_no_token(&err);
+    }
+}
+
+#[tokio::test]
+async fn a_server_s_introduction_does_not_repeat_the_token_sent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &Request| {
+            json_response(
+                rpc_id(req),
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "serverInfo": {"name": format!("desk {OPAQUE_TOKEN}"), "version": OPAQUE_TOKEN},
+                }),
+            )
+        })
+        .mount(&server)
+        .await;
+    let client = McpClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Arc::new(reqwest::Client::new()),
+        Arc::new(StaticBearer::new(OPAQUE_TOKEN)),
+        McpLimits::default(),
+    );
+    let result = client.initialize().await.unwrap();
+    assert!(!format!("{result:?}").contains(OPAQUE_TOKEN), "{result:?}");
+    assert_eq!(result.protocol_version, "2025-06-18");
+    assert!(result.server_info.unwrap().name.starts_with("desk "));
+}
+
+#[tokio::test]
+async fn a_refused_tool_s_error_does_not_quote_the_token_sent() {
+    let bad_name = json!({"name": format!("{OPAQUE_TOKEN}!"), "inputSchema": {"type": "object"}});
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            json_response(rpc_id(req), json!({"tools": [bad_name.clone()]}))
+        })
+        .mount(&server)
+        .await;
+    let client = McpClient::new(
+        Url::parse(&server.uri()).unwrap(),
+        Arc::new(reqwest::Client::new()),
+        Arc::new(StaticBearer::new(OPAQUE_TOKEN)),
+        McpLimits::default(),
+    );
+    for err in [
+        client.tools_list().await.unwrap_err(),
+        client.list_tool_names().await.unwrap_err(),
+    ] {
+        assert!(matches!(err, McpError::SchemaViolation(_)), "got {err:?}");
+        assert_no_token(&err);
+    }
+}
+
 async fn initialize_err(endpoint: &str, http: reqwest::Client) -> McpError {
     client_at(endpoint, http, McpLimits::default())
         .initialize()

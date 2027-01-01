@@ -1,7 +1,7 @@
 use thiserror::Error;
 
-/// Errors a `McpClient` call can return. Mapped to [`workforce_common::redact::redact_secrets`]
-/// at the boundaries so vendor-side cleartext credentials never end up in logs.
+/// Errors a `McpClient` call can return. A server's own words in them are
+/// cleaned and cut by `said::Said` first.
 #[derive(Debug, Error)]
 pub enum McpError {
     /// The server could not be reached: the connection was refused or
@@ -18,7 +18,8 @@ pub enum McpError {
     #[error("transport error: {0}")]
     Transport(String),
 
-    /// Server returned a JSON-RPC `error` envelope.
+    /// Server returned a JSON-RPC `error` envelope. `data` is the server's
+    /// own value, cleaned, or its JSON text when that had to be cut.
     #[error("server error (code {code}): {message}")]
     ServerError {
         code: i32,
