@@ -2032,6 +2032,59 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
+/// Two starts under one id, the first held once it has found that id free:
+/// the next waits for it, so the first's failure, and the delete it leaves,
+/// take nothing of the next one's.
+#[tokio::test]
+async fn a_start_that_fails_takes_nothing_of_another_made_meanwhile_under_its_id() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        let d = desk(pool, &base).await;
+        d.change_layout(|l| l.create("g-acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let start = |new: crate::model::NewSession| {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let by = By::manager("sarah", "Sarah", "Review it.");
+                d.create_for_as(id, new, &sarah(), by).await
+            })
+        };
+
+        // Held where a review waits for another, its id found free.
+        let held = d.0.review_starts.lock().await;
+        let mut review = start_in(&repo, Some("g-acme"));
+        review.review_of = Some(review_of(&head, None));
+        let first = start(review);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // It fails once it is put in its group, its charge written.
+        d.change_layout(|l| l.delete("g-acme")).await.unwrap();
+
+        let next = start(start_in(&base, None));
+        // Time enough to start, did it not wait.
+        for _ in 0..40 {
+            if next.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(held);
+        first.await.unwrap().unwrap_err();
+        assert_eq!(next.await.unwrap().unwrap().id, id);
+
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(d.view(id).is_ok());
+        assert!(d.charge_of(id).is_some_and(|c| c.live()));
+        assert!(d.store().get(id).await.unwrap().is_some(), "its record");
+        assert!(d.store().charge(id).await.unwrap().is_some(), "its charge");
+        assert!(d.0.state.lock().named_starts[&id].upgrade().is_none());
+    })
+    .await;
+}
+
 /// A session's own merge, however it merges (squash, rebase, the API),
 /// pinned to a head or not, runs while a boss acting fully has it unless a
 /// check failed or still runs at its head, or none ran, in its repository

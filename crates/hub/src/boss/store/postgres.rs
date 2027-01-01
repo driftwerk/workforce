@@ -583,6 +583,17 @@ pub async fn record_in(
         .map(|row| row.get(0)))
 }
 
+/// Whether `notice` is recorded, as `client` reads it, taken or not.
+pub async fn recorded_in(client: &(impl GenericClient + Sync), notice: &NewNotice) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM boss.inbox WHERE conversation = $1 AND dedupe = $2",
+            &[&notice.conversation, &notice.dedupe],
+        )
+        .await?
+        .is_some())
+}
+
 /// Keeps `digest` on `client`, inside the caller's transaction when it is
 /// one, before the notices that tell of it: whether it wasn't kept already.
 pub async fn digest_in(client: &(impl GenericClient + Sync), digest: &NewDigest) -> Result<bool> {

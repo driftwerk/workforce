@@ -12,7 +12,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, SessionChange};
+use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, Untold};
 use crate::model::{Approvals, Engine, Origin, SessionRecord, SessionState, View};
 use crate::pool::DeskPool;
 use crate::reads::ReadPlace;
@@ -41,6 +41,9 @@ pub struct DeskStore {
     /// Said to by every change here to a phone or what it may do, for the
     /// phones connected through this copy of the hub.
     pub(crate) phones: tokio::sync::watch::Sender<()>,
+    /// Has the next commit that tells a boss of a change lose its answer.
+    #[cfg(test)]
+    pub(crate) lose_commit: parking_lot::Mutex<Option<LostCommit>>,
 }
 
 impl DeskStore {
@@ -54,6 +57,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         })
     }
 
@@ -72,6 +77,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         })
     }
 
@@ -92,6 +99,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         }
     }
 
@@ -138,43 +147,85 @@ impl DeskStore {
     }
 
     /// [`Self::put`], with the notices `change` makes for the bosses that
-    /// hear of it in the same transaction.
-    pub async fn put_noticed(
+    /// hear of it in the same transaction, unless an earlier try told them.
+    pub(crate) async fn put_noticed(
         &self,
         r: &SessionRecord,
-        change: Option<&SessionChange>,
+        change: Option<&Untold>,
     ) -> Result<()> {
-        match self.addressed(change.map(Noticed::Session)).await {
-            None => put_on(&**self.pool().get().await?, r).await,
-            Some(notices) => {
-                self.with_notices(&*notices, async |tx| put_on(tx, r).await)
-                    .await
+        let noticed = change.map(|untold| Noticed::Session(&untold.change));
+        let Some((untold, notices)) = change.zip(self.addressed(noticed).await) else {
+            return put_on(&**self.pool().get().await?, r).await;
+        };
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        // First: it waits for an earlier try still being committed.
+        put_on(&*tx, r).await?;
+        let notices = match told_before(&mut tx, untold).await? {
+            Some(told) => told,
+            None => {
+                record_notices(&mut tx, &*notices).await?;
+                Arc::from(notices)
             }
-        }
+        };
+        self.commit_told(tx, untold, notices).await
     }
 
     /// Records the notices `change` makes, apart from the change itself:
     /// ones that can't be written are an error here, as nothing else is, and
     /// so is a boss that can't be looked up now but may be later
-    /// ([`BossNotices::all_listening`]).
-    pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
+    /// ([`BossNotices::all_listening`]). None when an earlier try told them.
+    pub(crate) async fn notice(&self, untold: &Untold) -> Result<()> {
         let Some(bosses) = self.notices.get() else {
             return Ok(());
         };
         let Some(listening) = bosses.all_listening().await? else {
             return Ok(());
         };
-        match listening.address(Noticed::Session(change)).await {
-            None => Ok(()),
-            Some(notices) => {
-                let mut client = self.pool().get().await?;
-                let tx = client.transaction().await?;
+        let Some(notices) = listening.address(Noticed::Session(&untold.change)).await else {
+            return Ok(());
+        };
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        let notices = match told_before(&mut tx, untold).await? {
+            Some(told) => told,
+            None => {
                 notices.record(&tx).await?;
-                tx.commit().await?;
-                notices.committed().await;
-                Ok(())
+                Arc::from(notices)
             }
+        };
+        self.commit_told(tx, untold, notices).await
+    }
+
+    /// Commits `tx`, which tells `untold` by `notices`, and wakes who they
+    /// are for. A commit that fails may be written all the same: what it
+    /// told is kept with `untold`, for the next try to look for.
+    async fn commit_told(
+        &self,
+        tx: deadpool_postgres::Transaction<'_>,
+        untold: &Untold,
+        notices: Arc<dyn Addressed>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let lost = self.lose_commit.lock().take();
+        #[cfg(test)]
+        if lost == Some(LostCommit::Unwritten) {
+            tx.rollback().await?;
+            untold.may_be_told(notices);
+            return Err(LostCommit::error());
         }
+        let committed = tx.commit().await.map_err(eyre::Report::from);
+        #[cfg(test)]
+        let committed = match lost {
+            Some(_) => committed.and(Err(LostCommit::error())),
+            None => committed,
+        };
+        if let Err(e) = committed {
+            untold.may_be_told(notices);
+            return Err(e);
+        }
+        notices.committed().await;
+        Ok(())
     }
 
     /// Has the bosses that run as one conversation hear of what is
@@ -418,6 +469,53 @@ pub fn told_later(e: &eyre::Report) -> bool {
             .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
             .filter_map(tokio_postgres::Error::code)
             .any(|state| state.code().starts_with("53"))
+}
+
+/// What an earlier try told of `untold`, when one did though its commit
+/// failed: its notices were written together, so they are all there.
+async fn told_before(
+    tx: &mut Transaction<'_>,
+    untold: &Untold,
+) -> Result<Option<Arc<dyn Addressed>>> {
+    for notices in untold.may_have_told() {
+        let look = tx.savepoint("boss_told").await?;
+        match notices.recorded(&look).await {
+            Ok(told) => {
+                look.commit().await?;
+                if told {
+                    return Ok(Some(notices));
+                }
+            }
+            // The next try may see.
+            Err(e) if workforce_postgres::passes(&e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    session = %untold.change.session.id,
+                    error = format!("{e:#}"),
+                    "whether a change's notices were recorded can't be read: its bosses may be told twice"
+                );
+                look.rollback().await?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A commit whose answer a test has the store lose.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LostCommit {
+    /// What it committed is written.
+    Written,
+    /// It never reached the database.
+    Unwritten,
+}
+
+#[cfg(test)]
+impl LostCommit {
+    fn error() -> eyre::Report {
+        PostgresError::Connection("lost by the test".into()).into()
+    }
 }
 
 /// Records `notices` on `tx`, the transaction of the change they report.

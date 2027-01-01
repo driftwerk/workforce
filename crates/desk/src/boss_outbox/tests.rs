@@ -38,7 +38,13 @@ async fn a_notice_recorded_twice_is_one_row_owed_oldest_first_as_written() {
         let store = DeskStore::with_pool(pool).await.unwrap();
         let (link, other) = (Uuid::new_v4(), Uuid::new_v4());
         let first = notice(link, "first");
+        let kept = async || {
+            let client = store.pool().get().await.unwrap();
+            has(&**client, &first).await.unwrap()
+        };
+        assert!(!kept().await);
         assert!(store.outbox_put(&first).await.unwrap());
+        assert!(kept().await);
         assert!(!store.outbox_put(&first).await.unwrap(), "the same row");
         let second = notice(link, "second");
         store.outbox_put(&second).await.unwrap();

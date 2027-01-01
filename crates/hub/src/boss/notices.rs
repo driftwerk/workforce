@@ -43,7 +43,7 @@ use workforce_desk::phone::speaking;
 
 use super::bus::BossBus;
 use super::channels::{self, Event};
-use super::store::postgres::{digest_in, record_in};
+use super::store::postgres::{digest_in, record_in, recorded_in};
 use super::store::{Conversation, NewDigest, NewNotice, NoticeKind, Outcome};
 use super::{BossStore, Bosses};
 use crate::desk_crew::review::UNPASSED;
@@ -379,6 +379,20 @@ impl Addressed for Inbox {
             workforce_desk::boss_outbox::put(tx, n).await?;
         }
         Ok(())
+    }
+
+    async fn recorded(&self, tx: &Transaction<'_>) -> Result<bool> {
+        for notice in &self.notices {
+            if !recorded_in(tx, notice).await? {
+                return Ok(false);
+            }
+        }
+        for n in &self.outbox {
+            if !workforce_desk::boss_outbox::has(tx, n).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn committed(&self) {

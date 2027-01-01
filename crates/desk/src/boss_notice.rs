@@ -3,8 +3,11 @@
 //! person's own words in it or taking it back, a session's ask on its line,
 //! and a boss's message that never went in.
 //! Each notice goes into the boss's inbox in the same transaction as the
-//! change it reports, so a crash never loses one and a retry never doubles
-//! one. The hub says which bosses hear of a change, and in what words.
+//! change it reports, so a crash never loses one, and a retry looks for what
+//! an earlier try told before it tells anyone. The hub says which bosses
+//! hear of a change, and in what words.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -56,8 +59,42 @@ pub enum Happened {
 pub trait Addressed: Send + Sync {
     /// Writes them on `tx`, the transaction the change is written in.
     async fn record(&self, tx: &Transaction<'_>) -> Result<()>;
+    /// Whether every one of them is there already, as `tx` reads it. Ones
+    /// that can't say aren't: told twice is better than not told.
+    async fn recorded(&self, _tx: &Transaction<'_>) -> Result<bool> {
+        Ok(false)
+    }
     /// Once that transaction has committed: what they wake may read them.
     async fn committed(&self) {}
+}
+
+/// A session's change whose bosses are still to be told, tried until they
+/// are. A commit whose answer is lost may have told them all the same, and
+/// another boss may have the session by the next try: what that try made is
+/// kept, and looked for before the change is told to whom it is for then.
+pub(crate) struct Untold {
+    pub(crate) change: SessionChange,
+    /// What each try made whose commit didn't say it was written.
+    unsure: parking_lot::Mutex<Vec<Arc<dyn Addressed>>>,
+}
+
+impl Untold {
+    pub(crate) fn of(change: SessionChange) -> Self {
+        Self {
+            change,
+            unsure: Default::default(),
+        }
+    }
+
+    /// Keeps what a try made whose commit failed: it may be written.
+    pub(crate) fn may_be_told(&self, notices: Arc<dyn Addressed>) {
+        self.unsure.lock().push(notices);
+    }
+
+    /// The tries that may have told it, oldest first.
+    pub(crate) fn may_have_told(&self) -> Vec<Arc<dyn Addressed>> {
+        self.unsure.lock().clone()
+    }
 }
 
 /// The hub's side: who hears of what Desk records, and in what words.

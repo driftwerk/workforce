@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::end_asked::{self, EndAsked};
 use super::terminals::TerminalRecord;
 use super::{asks, lifecycle, Desk, DeskError, YOU};
-use crate::boss_notice::SessionChange;
+use crate::boss_notice::Untold;
 use crate::crew::Event;
 use crate::floor::{TurnLog, TurnOp};
 use crate::given::Given;
@@ -32,7 +32,7 @@ pub(super) enum Persist {
     DeleteTerminal(Uuid),
     /// A session's record, with what its change tells the bosses that hear
     /// of it ([`crate::boss_notice`]).
-    Put(Box<SessionRecord>, Option<Box<SessionChange>>),
+    Put(Box<SessionRecord>, Option<Box<Untold>>),
     /// A session's record its caller waits on: tried once, and its caller
     /// told how it went. Not written once nobody waits.
     Now(Box<SessionRecord>, oneshot::Sender<Result<()>>),
@@ -248,7 +248,7 @@ pub(super) struct Writer {
     /// Refused, each the latest of its kind for what it is of, oldest first.
     refused: Vec<Persist>,
     /// What refused changes tell the bosses, still to be told, in order.
-    unheard: Vec<SessionChange>,
+    unheard: Vec<Untold>,
 }
 
 impl Writer {
@@ -314,7 +314,7 @@ impl Writer {
         }
         // The bosses hear of its changes in the order they were made.
         if let Persist::Put(r, change) = &mut op {
-            if self.unheard.iter().any(|c| c.session.id == r.id) {
+            if self.unheard.iter().any(|c| c.change.session.id == r.id) {
                 self.unheard.extend(change.take().map(|c| *c));
             }
         }
@@ -381,12 +381,12 @@ impl Writer {
     /// Tells the bosses what they are still to be told, in order: all of
     /// it, or what is of one session. One that can never be told is let go.
     async fn tell(&mut self, of: Option<Uuid>) {
-        for change in std::mem::take(&mut self.unheard) {
-            let id = change.session.id;
-            let next =
-                of.is_none_or(|of| of == id) && !self.unheard.iter().any(|c| c.session.id == id);
+        for untold in std::mem::take(&mut self.unheard) {
+            let id = untold.change.session.id;
+            let next = of.is_none_or(|of| of == id)
+                && !self.unheard.iter().any(|c| c.change.session.id == id);
             if next {
-                match self.store.notice(&change).await {
+                match self.store.notice(&untold).await {
                     Ok(()) => continue,
                     Err(e) if !told_later(&e) => {
                         tracing::warn!(
@@ -399,7 +399,7 @@ impl Writer {
                     Err(_) => {}
                 }
             }
-            self.unheard.push(change);
+            self.unheard.push(untold);
         }
     }
 
