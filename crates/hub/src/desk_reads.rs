@@ -5,7 +5,7 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use workforce_common::channels::desk::{DeliveryKind, DeskMark, ReadPoint, DESK_CHANNEL};
 use workforce_common::session::SessionStore;
-use workforce_desk::{Author, ConversationRead, ConversationUnread, Cursor, Page, Speaker};
+use workforce_desk::{Author, ConversationRead, ConversationUnread, Cursor, Page, Said, Speaker};
 
 /// The most unread messages one conversation counts before it says so.
 pub(crate) const UNREAD_CAP: i64 = 100;
@@ -13,8 +13,9 @@ pub(crate) const UNREAD_CAP: i64 = 100;
 /// What is unread on `page`, a conversation's newest messages oldest
 /// first, after `point` (or `floor`, when it is later): the agent's
 /// messages, a notice only new, and a boss's asides ([`DeskMark::is_aside`])
-/// not at all, though marking it read passes them. `more` says older
-/// messages remain beyond the page.
+/// and the rows its children hang on ([`DeskMark::is_anchor`]) not at all,
+/// though marking it read passes them. `more` says older messages remain
+/// beyond the page.
 ///
 /// A point is kept to the microsecond, as Postgres keeps time, and a
 /// message in the live session is stamped to the nanosecond: it is
@@ -34,7 +35,11 @@ pub(crate) fn unread_of(
     let unread: Vec<_> = theirs
         .iter()
         .filter(|m| {
-            m.at.trunc_subsecs(6) > from && !m.mark.as_ref().is_some_and(DeskMark::is_aside)
+            m.at.trunc_subsecs(6) > from
+                && !m
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark: &DeskMark| mark.is_aside() || mark.is_anchor())
         })
         .rev()
         .take(UNREAD_CAP as usize)
@@ -57,6 +62,65 @@ pub(crate) fn unread_of(
             message_id: Some(m.id.clone()),
         }),
         capped: unread.len() as i64 >= UNREAD_CAP || (page.more && !reached_start),
+    }
+}
+
+/// `said`, a thread's messages, with those of `answers` it hasn't already,
+/// both oldest first: each before the first message said after it, so
+/// `said` keeps its order.
+pub(crate) fn with_answers(mut said: Vec<Said>, answers: &[Said]) -> Vec<Said> {
+    for answer in answers {
+        if said.iter().any(|m| m.id == answer.id) {
+            continue;
+        }
+        let at = said
+            .iter()
+            .position(|m| m.at > answer.at)
+            .unwrap_or(said.len());
+        said.insert(at, answer.clone());
+    }
+    said
+}
+
+/// What is unread in a thread whose newest messages are `page`, after
+/// `point` as [`unread_of`] has it, with `answers`, those its DM holds,
+/// oldest first. An answer is in both places, so one read in the DM
+/// (`in_dm`) is read here too; marking the thread read passes them all.
+pub(crate) fn thread_unread(
+    page: &Page,
+    answers: &[Said],
+    point: Option<&ReadPoint>,
+    in_dm: Option<&ReadPoint>,
+    floor: DateTime<Utc>,
+) -> ConversationUnread {
+    if answers.is_empty() {
+        return unread_of(page, point, floor);
+    }
+    // One older than the page is counted no more than the thread's own
+    // messages from then are: the count says it is capped.
+    let from = page.messages.first().filter(|_| page.more).map(|m| m.at);
+    let fresh: Vec<Said> = answers
+        .iter()
+        .filter(|m| from.is_none_or(|from| m.at >= from))
+        .filter(|m| in_dm.is_none_or(|p| m.at.trunc_subsecs(6) > p.at))
+        .cloned()
+        .collect();
+    let whole = Page {
+        messages: with_answers(page.messages.clone(), &fresh),
+        more: page.more,
+        ..Page::default()
+    };
+    let unread = unread_of(&whole, point, floor);
+    let newest = answers.last().map(|m| ConversationRead {
+        at: m.at,
+        message_id: Some(m.id.clone()),
+    });
+    ConversationUnread {
+        last: match (unread.last, newest) {
+            (Some(own), Some(answer)) if own.at >= answer.at => Some(own),
+            (own, answer) => answer.or(own),
+        },
+        ..unread
     }
 }
 
@@ -103,7 +167,6 @@ pub(crate) fn unread_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workforce_desk::Said;
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-10-30T10:00:00Z")
@@ -239,6 +302,15 @@ mod tests {
             delivery: Some(DeliveryKind::Notice),
             noticed: true,
             notice: Some("turn_end".into()),
+            ..DeskMark::default()
+        });
+    }
+
+    #[test]
+    fn a_row_a_child_hangs_on_is_never_new() {
+        is_never_new(DeskMark {
+            noticed: true,
+            channel: Some("a-child".into()),
             ..DeskMark::default()
         });
     }

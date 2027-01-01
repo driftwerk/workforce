@@ -725,6 +725,7 @@ pub(super) fn charge_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -781,14 +782,28 @@ fn still_starting(session: uuid::Uuid) -> String {
 /// What a boss is told when Desk takes no answer to a request because it
 /// was answered already, or because Claude Code's own dialog asks it now:
 /// what is true and what to do, never a wait to pass on to the person.
-/// `Err` gives the error back for the usual words.
-fn answer_refused(e: workforce_desk::DeskError) -> Result<String, workforce_desk::DeskError> {
+/// `boss`, relayed from its home, clears such a dialog itself. `Err` gives
+/// the error back for the usual words.
+fn answer_refused(
+    e: workforce_desk::DeskError,
+    boss: &str,
+) -> Result<String, workforce_desk::DeskError> {
     match &e {
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ALREADY_ANSWERED => Ok(
             "Already answered (by your own decision, or by the person): nothing waits on it \
              now, so there is nothing to tell the person."
                 .into(),
         ),
+        workforce_desk::DeskError::Conflict(why)
+            if why == workforce_desk::ASKED_IN_TERMINAL
+                && super::relayed_decide::relayed_party(boss) =>
+        {
+            Ok(format!(
+                "Not done: only its terminal's own dialog asks this one now, where no answer from \
+                 Desk reaches it. To decide it still, {}.",
+                super::left::CLEARS_IT
+            ))
+        }
         workforce_desk::DeskError::Conflict(why) if why == workforce_desk::ASKED_IN_TERMINAL => Ok(
             "Claude Code's own dialog in the session's terminal asks this one now, where no \
              answer from Desk reaches it. At Act fully, while the person isn't in control of the \
@@ -807,6 +822,7 @@ pub(super) fn board_plain(e: workforce_desk::DeskError) -> String {
         workforce_desk::DeskError::Conflict(why)
         | workforce_desk::DeskError::Invalid(why)
         | workforce_desk::DeskError::NotHeld(why)
+        | workforce_desk::DeskError::Running { why, .. }
         | workforce_desk::DeskError::WorktreeTaken { why, .. } => why,
         e @ (workforce_desk::DeskError::AskedAnew
         | workforce_desk::DeskError::CrossesBoss
@@ -1873,6 +1889,7 @@ impl CrewHub {
     ) -> Result<String, String> {
         Box::pin(self.perform_judged(action, by, order))
             .await
+            .map(|p| p.said)
             .map_err(String::from)
     }
 
@@ -1884,17 +1901,25 @@ impl CrewHub {
         action: &Action,
         by: By,
         order: &super::assignments::Order,
-    ) -> Result<String, Refused> {
+    ) -> Result<Performed, Refused> {
         let to = Self::lane_of(action, &by).map(|s| (by.party.id.clone(), s));
-        let done = Box::pin(self.perform_typed(action, by, order))
-            .await
-            .map(|p| p.said);
+        let done = Box::pin(self.perform_typed(action, by, order)).await;
         // What became of a boss's step for a session whose refused next
         // step its full turn has (`super::idle`).
         if let Some((boss, s)) = to {
             self.step_went(&boss, s, done.as_ref().map(|_| ()));
         }
         done
+    }
+
+    /// Sends `action`, a message of Desk's own to a session: done only when
+    /// it is on the session's line. [`Self::perform`] says one kept back
+    /// (the person drives the session, or it was just said) is no failure;
+    /// here that is why it wasn't sent.
+    pub(super) async fn sent(&self, action: &Action, by: By) -> Result<(), String> {
+        let order = super::assignments::Order::default();
+        let done = Box::pin(self.perform_judged(action, by, &order)).await?;
+        done.line.map(|_| ()).ok_or(done.said)
     }
 
     /// [`Self::perform_judged`] for a boss that runs as one conversation
@@ -2076,7 +2101,7 @@ impl CrewHub {
                 &who,
                 done.line.map(|(id, _)| id),
                 done.started,
-                performed.is_ok(),
+                performed.is_ok() || done.started.is_some(),
             ))
             .await;
         }
@@ -2142,7 +2167,10 @@ impl CrewHub {
                 if let Some(t) = told {
                     self.untell(t);
                 }
-                return Err(Refused::other(e));
+                return Err(Refused {
+                    started: done.started,
+                    ..Refused::other(e)
+                });
             }
         };
         self.after_action(action, &who, &done).await;
@@ -2172,6 +2200,7 @@ impl CrewHub {
         Ok(Performed {
             said: with_notes(said, &notes),
             line: done.line.map(|(id, _)| id),
+            steered: done.steered,
             started: done.started,
         })
     }
@@ -2423,6 +2452,13 @@ impl CrewHub {
                         .await
                         .map_err(line)?;
                         done.line = Some((told.id, told.delivery));
+                        done.steered = matches!(
+                            rushed,
+                            Some(
+                                workforce_desk::line::Rushed::Steered
+                                    | workforce_desk::line::Rushed::SaidIn
+                            )
+                        );
                         let rushed = rushed.and_then(workforce_desk::line::Rushed::said);
                         let (said, delivery) = apart(|| {
                             self.nudge_said(&name, "told", &told, rushed, order.conversing)
@@ -2440,7 +2476,12 @@ impl CrewHub {
                 draft,
             } => {
                 apart(|| self.escalate(*message, &by, why, options.clone(), draft.clone())).await?;
-                Ok("gave the question to the person".into())
+                let asked = d.store().line_message(*message).await.ok().flatten();
+                let muted = self.about_muted(asked.and_then(|q| q.from_session()));
+                Ok(match muted {
+                    true => format!("gave the question to the person. {}", super::mutes::HELD),
+                    false => "gave the question to the person".into(),
+                })
             }
             Action::Nudge {
                 to: Target::Agent(a),
@@ -2466,9 +2507,10 @@ impl CrewHub {
                     _ => Decision::Allow,
                 };
                 let judged = self.phone_judged(&by.party.id, *session, *approval)?;
+                let boss = by.party.id.clone();
                 let v = d
                     .decide_judged(*session, *approval, decision, Some(by), judged.as_ref())
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(match (order.always, offered) {
                     (true, true) => format!("allowed {} and what is like it for the rest of the session", v.label()),
                     (true, false) => format!("allowed {} this once: its engine doesn't offer allowing what is like it for the rest of the session", v.label()),
@@ -2489,9 +2531,10 @@ impl CrewHub {
                     true => Decision::Deny,
                     false => Decision::Cancel,
                 };
+                let boss = by.party.id.clone();
                 let v = d
                     .decide(*session, *approval, decision, Some(by))
-                    .map_err(|e| answer_refused(e).unwrap_or_else(plain))?;
+                    .map_err(|e| answer_refused(e, &boss).unwrap_or_else(plain))?;
                 Ok(format!("denied {}", v.label()))
             }
             Action::Stop { session } => {
@@ -2499,7 +2542,7 @@ impl CrewHub {
                 if d.view(*session).is_ok_and(|v| v.terminal_id.is_some()) {
                     return Err("That session runs in the person's own Desk terminal, so it can't be stopped; crew.interrupt ends its turn and leaves the shell theirs.".into());
                 }
-                let v = d.stop(*session, Some(by)).map_err(plain)?;
+                let v = d.stop_saved(*session, Some(by)).await.map_err(plain)?;
                 Ok(format!("stopped {}", v.label()))
             }
             Action::Close { session, asked } => {
@@ -2587,8 +2630,14 @@ impl CrewHub {
                 // conversation and folder kept: Undo brings it back.
                 match apart(|| d.remove_closed(*session)).await {
                     Ok(Some(kept)) => {
+                        let unwritten = kept.unwritten;
                         done.removed = Some(kept);
-                        Ok(format!("closed and removed {name}"))
+                        Ok(match unwritten {
+                            false => format!("closed and removed {name}"),
+                            true => format!(
+                                "closed and removed {name}; its removal isn't written yet, and is still being tried"
+                            ),
+                        })
                     }
                     Ok(None) => Ok(format!("closed {name}")),
                     Err(e) => {
@@ -3324,12 +3373,12 @@ impl CrewHub {
                 if d.view(*s).is_err() {
                     return Err("That session isn’t there any more.".into());
                 }
-                d.assign_ticket(id, Some(AssignTo::Session(*s)), &by)
+                d.hand_out_ticket(id, AssignTo::Session(*s), &by, None)
                     .await
                     .map_err(board_plain)?
             }
             Handout::Agent(a) => d
-                .assign_ticket(id, Some(AssignTo::Agent(a.clone())), &by)
+                .hand_out_ticket(id, AssignTo::Agent(a.clone()), &by, None)
                 .await
                 .map_err(board_plain)?,
             Handout::NewSession {
@@ -3367,9 +3416,14 @@ impl CrewHub {
                     engine,
                     model,
                 });
-                d.assign_ticket_for(id, Some(new), &by, Some(&charged))
+                d.hand_out_ticket(id, new, &by, Some(&charged))
                     .await
-                    .map_err(board_plain)?
+                    .map_err(|e| {
+                        if let workforce_desk::DeskError::Running { session, .. } = &e {
+                            done.started = Some(*session);
+                        }
+                        board_plain(e)
+                    })?
             }
         };
         let who = given.ticket.assignee;
@@ -3773,6 +3827,8 @@ impl CrewHub {
 pub(crate) struct Performed {
     pub said: String,
     pub line: Option<Uuid>,
+    /// As [`super::decisions::Done::steered`].
+    pub steered: bool,
     /// The session it started.
     pub started: Option<Uuid>,
 }
@@ -3782,6 +3838,7 @@ impl Performed {
         Self {
             said,
             line: None,
+            steered: false,
             started: None,
         }
     }

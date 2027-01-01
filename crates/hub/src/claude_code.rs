@@ -3821,12 +3821,21 @@ pub(crate) mod tests {
 
         use serde_json::{json, Value};
 
+        /// A shell condition only one of all the runs meets, those side by
+        /// side too: that it made `name` in the script's directory. The shell
+        /// makes the file itself, in one step (`set -C`): not every `mkdir`
+        /// says it failed when another run made the directory first (uutils
+        /// before 0.11, uutils/coreutils#13970).
+        pub(crate) fn claims(name: &str) -> String {
+            format!(r#"(set -C; : > "$dir/{name}") 2>/dev/null"#)
+        }
+
         /// A scripted CLI. Each run records its arguments, working directory
         /// and stdin, and what `records` keeps besides, then plays the reply
         /// scripted for its number, else the default one. A run whose stdin
         /// is held, as `--replay-user-messages` says, reads its first line
         /// alone and echoes it as taken, as Claude Code does; the reply may
-        /// read on.
+        /// read on. Runs side by side each claim a number of their own.
         pub(crate) struct ScriptedCli {
             dir: tempfile::TempDir,
             name: &'static str,
@@ -3838,11 +3847,12 @@ pub(crate) mod tests {
             /// replying `default` unless scripted otherwise.
             pub(crate) fn new(name: &'static str, records: &str, default: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
+                let claims = claims("run-$n");
                 let script = format!(
                     r#"#!/bin/sh
         dir='{}'
-        n=$(( $(cat "$dir/count" 2>/dev/null || echo 0) + 1 ))
-        echo "$n" > "$dir/count"
+        n=1
+        until {claims}; do n=$((n + 1)); done
         printf '%s\n' "$@" > "$dir/$n.args"
         pwd > "$dir/$n.cwd"
         {records}
@@ -3877,6 +3887,12 @@ pub(crate) mod tests {
                 std::fs::write(self.dir.path().join(name), script).unwrap();
             }
 
+            /// Leaves `text` in `name` of the script's directory, for its
+            /// runs to read.
+            pub(crate) fn put(&self, name: &str, text: &str) {
+                std::fs::write(self.dir.path().join(name), text).unwrap();
+            }
+
             /// What a run left in `name` of the script's directory.
             pub(crate) fn file(&self, name: &str) -> String {
                 std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
@@ -3889,7 +3905,7 @@ pub(crate) mod tests {
 
             /// How many times the CLI has run.
             pub(crate) fn runs(&self) -> usize {
-                self.file("count").trim().parse().unwrap_or(0)
+                begun(self.dir.path())
             }
 
             /// Until the scripted CLI has begun its `n`th run.
@@ -3897,19 +3913,24 @@ pub(crate) mod tests {
                 &self,
                 n: usize,
             ) -> impl std::future::Future<Output = ()> + Send + 'static {
-                let count = self.dir.path().join("count");
+                let dir = self.dir.path().to_path_buf();
                 async move {
-                    let runs = || {
-                        std::fs::read_to_string(&count)
-                            .ok()
-                            .and_then(|runs| runs.trim().parse::<usize>().ok())
-                            .unwrap_or(0)
-                    };
-                    while runs() < n {
+                    while begun(&dir) < n {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
             }
+        }
+
+        /// How many runs of the scripted CLI in `dir` have begun: each claims
+        /// its number by making its own `run-<n>`.
+        fn begun(dir: &std::path::Path) -> usize {
+            std::fs::read_dir(dir).map_or(0, |entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("run-"))
+                    .count()
+            })
         }
 
         /// A scripted `claude`, recording besides each run's system prompt,
@@ -4128,6 +4149,35 @@ pub(crate) mod tests {
                 }),
             ]
         }
+    }
+
+    /// The runs' `mkdir` here says it made a directory that was there already,
+    /// as uutils' can when two runs make it at once.
+    #[test]
+    fn scripted_runs_claim_numbers_of_their_own_whatever_mkdir_says() {
+        let cli = scripted::ScriptedCli::new("cli", "", "exit 0\n");
+        let bin = tempfile::tempdir().unwrap();
+        workforce_common::executable::write(
+            &bin.path().join("mkdir"),
+            "#!/bin/sh\n/bin/mkdir \"$@\" 2>/dev/null\nexit 0\n",
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        for run in ["one", "two"] {
+            let ended = std::process::Command::new(cli.program())
+                .arg(run)
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ended.success(), "run {run}: {ended}");
+        }
+        assert_eq!(
+            (cli.recorded(1, "args"), cli.recorded(2, "args")),
+            ("one\n".to_string(), "two\n".to_string()),
+            "neither wrote over the other's"
+        );
+        assert_eq!(cli.runs(), 2);
     }
 
     #[test]

@@ -89,7 +89,7 @@ async fn a_link_hears_its_persons_deliveries_and_no_one_elses() {
     let mut theirs = link(token_for(&other)).await;
     assert_eq!(
         next(&mut mine).await,
-        json!({"type": "hello", "features": ["desk.place", "desk.stream", "desk.queue", "desk.roster", "desk.edit", "desk.speech", "desk.progress", "desk.acts_on_its_own", "desk.approvals_place", "desk.approval_batches", "desk.delete", "desk.search", "desk.dm_threads", "desk.thread_starts", "boss.work_channels", "boss.channel_resume", "desk_quick_voice", "desk.channels", "desk.deliveries", "desk.notices", "desk.notices.history"]})
+        json!({"type": "hello", "features": ["desk.place", "desk.stream", "desk.queue", "desk.roster", "desk.edit", "desk.speech", "desk.progress", "desk.acts_on_its_own", "desk.approvals_place", "desk.approval_batches", "desk.delete", "desk.search", "desk.dm_threads", "desk.threads", "desk.thread_starts", "boss.work_channels", "boss.channel_resume", "boss.helpers", "boss.threads_are_helpers", "desk_quick_voice", "desk.channels", "desk.deliveries", "desk.notices", "desk.notices.history"]})
     );
     next(&mut theirs).await;
     let (mut chat, _) = tokio_tungstenite::connect_async(format!(
@@ -243,6 +243,10 @@ async fn a_read_moved_is_heard_by_every_link_of_its_person_and_no_one_elses() {
         assert_eq!(
             next(desk).await,
             json!({"type": "read_changed", "agent_id": "scout", "channel": "desk"})
+        );
+        assert_eq!(
+            next(desk).await,
+            json!({"type": "threads_changed", "agent_id": "scout", "channel": "desk"})
         );
     }
     quiet(&mut theirs).await;

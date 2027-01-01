@@ -798,6 +798,10 @@ impl CrewHub {
                 && m.from.id == boss
                 && m.to_session() == Some(s)
                 && m.at > at
+                // Told only to wait while the person has it muted, it asks
+                // still.
+                && !(workforce_desk::line::puts_off(&m.text, boss_named(m))
+                    && self.desk.hushed(s, m.at))
                 && !matches!(
                     m.delivery,
                     Delivery::Refused | Delivery::Withdrawn | Delivery::Unreceived
@@ -1123,8 +1127,16 @@ impl CrewHub {
             });
         }
         let thread = self.desk.line_thread(s, None, Some(LOOK_BACK)).await.ok()?;
+        // Asked while its session was muted, a boss's "wait" since answers
+        // nothing: the person hasn't seen it.
+        let put_off = |m: &LineMessage| {
+            self.item_hushed(i) && workforce_desk::line::puts_off(&m.text, boss_named(m))
+        };
         if let Some(m) = thread.iter().rfind(|m| {
-            bosss_word(m, &i.boss, s) && reached(m) > i.opened_at && !holds_for_answer(m)
+            bosss_word(m, &i.boss, s)
+                && reached(m) > i.opened_at
+                && !holds_for_answer(m)
+                && !put_off(m)
         }) {
             return Some((
                 ClosedBy::Boss,
@@ -1135,6 +1147,22 @@ impl CrewHub {
                     crew::words(&crew::one_line(&m.text, 200), 12)
                 ),
             ));
+        }
+        // Told to wait since, the turn it takes to read that isn't its going
+        // on: only its own word that it went on is.
+        let waits = thread
+            .iter()
+            .rfind(|m| bosss_word(m, &i.boss, s) && reached(m) > i.opened_at && put_off(m));
+        if let Some(wait) = waits {
+            return thread
+                .iter()
+                .any(|m| to_boss(m, &i.boss, s) && m.at > reached(wait) && goes_on(&m.text))
+                .then(|| {
+                    (
+                        ClosedBy::Session,
+                        format!("{name} went on without waiting; I've closed the question."),
+                    )
+                });
         }
         // A word since that waits on no answer is its going on, unless by
         // the rule that found it waiting it still waits on this item's

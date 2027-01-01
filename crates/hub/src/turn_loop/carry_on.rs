@@ -186,8 +186,8 @@ pub(crate) fn is_pass(message: &str) -> bool {
 /// The person's request the turn `user` takes on `message` in `session`
 /// works on: a fresh one the person asks at `now`, or the one in progress
 /// that a pass or a resume continues. `None` for every other turn: a
-/// heartbeat, a schedule, another agent's hand-off, a check-in, and any turn
-/// of a boss conversation.
+/// heartbeat, a schedule, another agent's hand-off, a check-in, any turn of
+/// a boss conversation, and a talk's, which never carries on after it.
 pub(crate) fn request(
     session: &Session,
     desk: Option<&DeskTurnContext>,
@@ -195,7 +195,10 @@ pub(crate) fn request(
     message: &str,
     now: DateTime<Utc>,
 ) -> Option<Carrying> {
-    if session.is_boss_conversation() || session.claims_desk_boss() {
+    if session.is_boss_conversation()
+        || session.claims_desk_boss()
+        || workforce_agent::talk::is_channel(&session.channel)
+    {
         return None;
     }
     match continues(message) {
@@ -521,9 +524,15 @@ async fn pass(
         );
         return conclude(service, &session, &request, &delivery, blocked).await;
     }
-    let ran =
-        crate::slack_manager::resume_turn(service, &session, principal, &delivery, CARRY_ON_PROMPT)
-            .await;
+    let ran = crate::slack_manager::resume_turn(
+        service,
+        &session,
+        principal,
+        &delivery,
+        None,
+        CARRY_ON_PROMPT,
+    )
+    .await;
     match ran {
         Ok(answer) => {
             deliver(service, &session, &delivery, answer).await;

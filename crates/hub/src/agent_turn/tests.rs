@@ -261,6 +261,7 @@ impl Hub {
                     rx,
                     self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                     heard: None,
+                    reply_id: None,
                 }),
                 None,
                 None,
@@ -1108,7 +1109,7 @@ async fn catch_up_skips_messages_with_no_text() {
     }
     session.add_user_message("thanks", None);
 
-    let text = conversation::catch_up(&session, None, None).unwrap();
+    let text = conversation::catch_up(&session, None, None, &Default::default()).unwrap();
 
     assert!(text.contains("user: look it up") && text.contains("you: Found it."));
     assert!(
@@ -1349,6 +1350,39 @@ async fn a_follow_up_is_written_into_the_running_claude_turn_and_answered_there(
         .messages
         .iter()
         .any(|m| m.content == "also check staging"));
+}
+
+/// A phone's words that may not go into the turn, as when no crew here knows
+/// the phone, aren't given to the CLI; what is typed beside them is.
+#[tokio::test]
+async fn a_phones_words_the_turn_may_not_have_arent_given_to_claude() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude
+        .script(Some(1), &print(&answer("Prod and staging are fine.")));
+    hub.claude.reply(Some(2), &answer("Staging too."));
+    let phone = Some(uuid::Uuid::new_v4());
+    let mark = crate::desk_crew::deliver::theirs_mark(phone, "m-1");
+    let (tx, rx) = mpsc::channel(8);
+    for (text, external_id) in [("stop", Some(mark)), ("also check staging", None)] {
+        let said = InjectedMessage::UserMessage {
+            text: text.into(),
+            user: ALICE.into(),
+            external_id,
+        };
+        tx.send(said).await.unwrap();
+    }
+
+    let (_, result) = hub.stream(ALICE, "check prod", Some(rx), None).await;
+    drop(tx);
+
+    let given: Vec<String> = result
+        .unwrap()
+        .injected_user_messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(given, ["also check staging"]);
 }
 
 #[tokio::test]
@@ -2442,7 +2476,7 @@ async fn model_coding_engine_on_claude_code_primary_runs_on_the_cli() {
 
 /// A tool that answers `output`, counting its runs, and says it posts to
 /// the `channel` it is given when `posts`.
-struct Canned {
+pub(crate) struct Canned {
     name: &'static str,
     output: Value,
     posts: bool,
@@ -2450,7 +2484,7 @@ struct Canned {
 }
 
 impl Canned {
-    fn new(name: &'static str, output: Value, posts: bool) -> Arc<Self> {
+    pub(crate) fn new(name: &'static str, output: Value, posts: bool) -> Arc<Self> {
         Arc::new(Self {
             name,
             output,
@@ -2459,7 +2493,7 @@ impl Canned {
         })
     }
 
-    fn runs(&self) -> usize {
+    pub(crate) fn runs(&self) -> usize {
         self.runs.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -2491,24 +2525,32 @@ impl workforce_agent::tools::Tool for Canned {
     }
 }
 
+/// What a CLI round's script runs first to call the hub's tools over its
+/// MCP config: where they are served, and its bearer.
+pub(crate) const MCP_CONFIG: &str = r#"cfg=$(awk 'prev=="--mcp-config"{print} {prev=$0}' "$dir/$n.args")
+url=$(sed -n 's/.*"url": *"\([^"]*\)".*/\1/p' "$cfg")
+auth=$(sed -n 's/.*"Authorization": *"\([^"]*\)".*/\1/p' "$cfg")
+"#;
+
+/// A CLI round's script line calling the hub's `tool` with `arguments`
+/// over its MCP config, its answer kept in `<n>.<kept>`.
+pub(crate) fn mcp_call(id: usize, tool: &str, arguments: &Value, kept: &str) -> String {
+    let call = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    format!(
+        "curl -s -X POST \"$url\" -H \"Authorization: $auth\" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data '{}' > \"$dir/$n.{kept}\"\n",
+        call.to_string().replace('\'', "'\\''")
+    )
+}
+
 /// A CLI round's script that calls the hub's tools `calls` in order over
 /// its MCP config, each answer kept in `<n>.mcp<i>`, then answers `said`.
 fn calling(calls: &[(&str, Value)], said: &str) -> String {
-    let mut script = String::from(
-        r#"cfg=$(awk 'prev=="--mcp-config"{print} {prev=$0}' "$dir/$n.args")
-url=$(sed -n 's/.*"url": *"\([^"]*\)".*/\1/p' "$cfg")
-auth=$(sed -n 's/.*"Authorization": *"\([^"]*\)".*/\1/p' "$cfg")
-"#,
-    );
+    let mut script = String::from(MCP_CONFIG);
     for (i, (tool, arguments)) in calls.iter().enumerate() {
-        let call = json!({
-            "jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
-        script.push_str(&format!(
-            "curl -s -X POST \"$url\" -H \"Authorization: $auth\" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data '{call}' > \"$dir/$n.mcp{}\"\n",
-            i + 1
-        ));
+        script.push_str(&mcp_call(i + 1, tool, arguments, &format!("mcp{}", i + 1)));
     }
     script.push_str(&print(&answer(said)));
     script
@@ -2544,7 +2586,10 @@ async fn a_boss_turn_on_claude_code_answers_the_person_by_its_tell_not_by_what_i
             hub.stream(ALICE, message, None, None).await.1.unwrap();
         })
     };
-    let waiting = || turn.waiting_words(ALICE, &[], chrono::Utc::now()).len();
+    let waiting = || {
+        turn.waiting_words(ALICE, None, &[], chrono::Utc::now())
+            .len()
+    };
 
     hub.claude.script(None, &print(&answer("Looking into it.")));
     round("What's the status?").await;
@@ -6228,5 +6273,55 @@ async fn a_crew_round_the_person_stopped_after_the_cli_compacted_is_given_everyt
     assert!(
         calls[3].text().contains(&standing()),
         "the stopped round's compaction left the transcript only its own summary"
+    );
+}
+
+/// DW-1231 §2.4 on Claude Code: a boss's main turn running here, its calls
+/// made over the CLI's MCP, is refused one that takes long, so it hands it
+/// to a helper, and makes a quick one; the same long call outside main's
+/// front runs.
+#[tokio::test]
+async fn a_boss_mains_long_call_over_claude_codes_mcp_is_refused_and_a_quick_one_runs() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    let long = Canned::new("investigate", json!({ "found": true }), false);
+    let quick = Canned::new("github.get_pull", json!({ "state": "open" }), false);
+    for tool in [&long, &quick] {
+        hub.service
+            .tools
+            .register(Arc::clone(tool) as Arc<dyn workforce_agent::tools::Tool>);
+    }
+    let main: uuid::Uuid = hub.session(ALICE).id.parse().unwrap();
+    hub.claude.script(
+        None,
+        &calling(
+            &[
+                (
+                    "investigate",
+                    json!({ "question": "Why is the export slow?" }),
+                ),
+                ("github_get_pull", json!({})),
+            ],
+            "Handed it over.",
+        ),
+    );
+
+    {
+        let _front = crate::boss::front::testing::hearing(main).await;
+        hub.ask(ALICE, "Why is the export slow?").await.unwrap();
+    }
+
+    let refused = hub.claude.file("1.mcp1");
+    assert_eq!(long.runs(), 0, "{refused}");
+    assert!(held(&refused), "{refused}");
+    assert!(refused.contains("crew.helper start"), "{refused}");
+    assert_eq!(quick.runs(), 1, "{}", hub.claude.file("1.mcp2"));
+
+    hub.ask(ALICE, "And now?").await.unwrap();
+    assert_eq!(
+        long.runs(),
+        1,
+        "outside main's front it runs: {}",
+        hub.claude.file("2.mcp1")
     );
 }

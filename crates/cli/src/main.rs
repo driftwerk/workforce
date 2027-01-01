@@ -16,6 +16,7 @@ use workforce_common::identity::AgentIdentity;
 use workforce_core::types::AgentId;
 use workforce_policy::engine::PolicyEngine;
 
+mod close;
 mod decide;
 mod docs;
 mod evals;
@@ -3636,16 +3637,30 @@ fn spawn_vector_backend_health_logger(
     });
 }
 
+/// Raises this process's open files limit, before anything of its own opens
+/// files: a Mac app starts with room for 256.
+#[cfg(unix)]
+fn raise_open_files(whose: &str) {
+    match workforce_common::open_files::raise(workforce_common::open_files::SERVER) {
+        Ok(limit) => tracing::info!(from = limit.from, to = limit.to, "{whose} open files limit"),
+        Err(error) => tracing::warn!(
+            %error,
+            "{whose} open files limit could not be raised; it may run out of open files"
+        ),
+    }
+}
+
 fn main() -> Result<()> {
     // First, while this is the only thread: the secrets a supervisor hands
     // over on a descriptor are read, the descriptor closed and its variable
     // removed, so nothing the hub starts inherits them (see
     // `workforce_common::inherited_secrets`).
     workforce_common::inherited_secrets::take_from_env()?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    // Whatever ends the command, its runtime closes within a fixed time.
+    close::run(runtime, close::WITHIN, run())
 }
 
 async fn run() -> Result<()> {
@@ -3761,11 +3776,15 @@ async fn run() -> Result<()> {
                 };
 
             if let Some(ref store) = memory_store {
-                tools.register(Arc::new(workforce_hub::memory_tool::MemoryTool::new(
+                let mut memory_tool = workforce_hub::memory_tool::MemoryTool::new(
                     Arc::clone(store),
                     agent_id,
                     workdir.clone(),
-                )));
+                );
+                if let Some(ref cfg) = wf_config {
+                    memory_tool = memory_tool.with_timezone(cfg.user_timezone());
+                }
+                tools.register(Arc::new(memory_tool));
             }
 
             // Set up policy engine
@@ -3891,6 +3910,9 @@ rules:
         Commands::Serve { config } => {
             use tokio::sync::broadcast;
             use workforce_common::settings::WorkforceConfig;
+
+            #[cfg(unix)]
+            raise_open_files("the hub's");
 
             let config_path = config.clone();
             let mut wf_config = if config.exists() {
@@ -4501,6 +4523,10 @@ rules:
                     workforce_hub::background::supervise_scheduler(registry, cancel).await;
                 });
             }
+            workforce_hub::media_follow::start(
+                Arc::downgrade(&registry),
+                background_cancel.clone(),
+            );
 
             // Inject agent registry into all workflow runtimes for per-step agent routing.
             // MCP tools are only served when the `[mcp]` section has `enabled = true`;
@@ -5297,9 +5323,11 @@ rules:
                     tracing::warn!(error = %format!("{e:#}"), "the boss store couldn't be opened; conversation bosses can't run")
                 })
                 .ok()
-                .map(|store| workforce_hub::boss::Bosses {
-                    store,
-                    bus: workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
+                .map(|store| {
+                    workforce_hub::boss::Bosses::new(
+                        store,
+                        workforce_hub::boss::bus::of_hub(nats_for_gateway.clone()),
+                    )
                 });
             workforce_hub::github_usage::spawn(background_cancel.clone());
             if let Some(bosses) = boss.clone() {
@@ -5688,11 +5716,10 @@ rules:
                     // missing (the harbor failure mode), instead of the
                     // opaque os-error-2 every spawn would produce.
                     cc_service.spawn_cli_health_probe().await;
-                    // Hourly refresh of every project's base clones so the
-                    // first /cc of the day doesn't pay the wallclock cost
-                    // of fetching weeks of drift. Belt-and-braces with the
-                    // on-/cc auto-refresh from PR1.
-                    cc_service.spawn_periodic_project_refresh(std::time::Duration::from_secs(3600));
+                    cc_service.spawn_periodic_project_refresh(
+                        std::time::Duration::from_secs(3600),
+                        Arc::clone(&default_service.leader_gate),
+                    );
                     // Sweep idle per-session turn locks every 5 minutes so the
                     // `turn_locks` map doesn't grow unbounded with distinct
                     // session keys over the process lifetime.
@@ -6486,6 +6513,10 @@ rules:
                 _ = shutdown => {}
             }
             background_cancel.cancel();
+            // Tried again now, beside the wait for turns: whoever stops the
+            // hub may end it before that wait is over (Desk's helper gives
+            // it 20 seconds).
+            tokio::spawn(workforce_hub::desk_driver::save_changes_so_far());
 
             // Wait for in-flight turns to finish (with configurable timeout).
             // `active_runner_count` covers claimed runner slots; the in-flight
@@ -6550,8 +6581,13 @@ rules:
             // requests complete, then hard-stop transport + dispatch.
             http_shutdown.cancel();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                let _ = (&mut admin_task).await;
-                let _ = (&mut gateway_task).await;
+                // One that ended the wait above has nothing left to give:
+                // awaited again, it panics.
+                for task in [&mut admin_task, &mut gateway_task] {
+                    if !task.is_finished() {
+                        let _ = task.await;
+                    }
+                }
             })
             .await;
             slack_manager.lock().await.stop().await;
@@ -6562,6 +6598,10 @@ rules:
                 tracing::warn!("shutting down with work still settling");
             }
             teams_manager.stop().await;
+            // Last, as little changes Desk's sessions by now: a request that
+            // outlasted the wait above still may, and what it changes after
+            // this goes with the process.
+            workforce_hub::desk_driver::save_last_changes().await;
             // Final backstop: a claim renewal already in flight when the
             // drain began can land after finish_drain's release — sweep once
             // more now that nothing can write.
@@ -6597,6 +6637,8 @@ rules:
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
                 )
                 .try_init();
+            #[cfg(unix)]
+            raise_open_files("the PTY holder's");
             // On a pipe from Desk Helper (`--secrets-fd`), else the env.
             let token = workforce_common::inherited_secrets::var(workforce_desk::holder::TOKEN_ENV)
                 .ok_or_else(|| eyre::eyre!("{} is not set", workforce_desk::holder::TOKEN_ENV))?;

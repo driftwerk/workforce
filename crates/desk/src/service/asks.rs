@@ -261,7 +261,7 @@ impl Desk {
             true => st.asks.remove(&id),
             false => st.asks.insert(id, now.clone()),
         };
-        let _ = self.0.persist.send(Persist::Asks(id, now));
+        self.persist(Persist::Asks(id, now));
     }
 
     /// What each session asks now, by its waits' keys.
@@ -393,11 +393,11 @@ impl Desk {
                     true => st.asks.remove(&id),
                     false => st.asks.insert(id, asks.clone()),
                 };
-                let _ = self.0.persist.send(Persist::Asks(id, asks));
+                self.persist(Persist::Asks(id, asks));
             }
-        }
-        for id in kept.into_keys() {
-            let _ = self.0.persist.send(Persist::Asks(id, Vec::new()));
+            for id in kept.into_keys() {
+                self.persist(Persist::Asks(id, Vec::new()));
+            }
         }
         let backed = self.ask_keys();
         let at = Utc::now();

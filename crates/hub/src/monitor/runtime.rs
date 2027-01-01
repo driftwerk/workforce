@@ -540,6 +540,9 @@ impl MonitorRuntime {
         visibility: Visibility,
         edit: EditContext<'_>,
     ) -> eyre::Result<()> {
+        if let Some(why) = workforce_agent::talk::lasting_refusal() {
+            return Err(eyre::eyre!(why));
+        }
         let def = MonitorDefinition::from_toml(toml_content).wrap_err("Invalid monitor TOML")?;
         if def.monitor.id != id {
             return Err(eyre::eyre!(
@@ -912,5 +915,37 @@ template = "x"
             MonitorStatus::Paused
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever tool asks, a talk saves no monitor: it would go on watching
+    /// after the talk.
+    #[tokio::test]
+    async fn a_talk_saves_no_monitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = MonitorRuntime::new(dir.path().to_path_buf());
+        let save = || {
+            runtime.save_definition_source(
+                "m1",
+                MONITOR_TOML,
+                None,
+                Visibility::Global,
+                EditContext::new("agent_tool", None),
+            )
+        };
+
+        let (why, saved) = workforce_agent::runner::CURRENT_SESSION_KEY
+            .scope(workforce_agent::talk::testing::new_channel("sam"), async {
+                (workforce_agent::talk::lasting_refusal(), save().await)
+            })
+            .await;
+        assert_eq!(
+            saved.err().map(|e| e.to_string()).as_deref(),
+            Some(why.unwrap())
+        );
+        assert!(runtime.get("m1", None).await.is_none());
+        assert!(!dir.path().join("m1.toml").exists());
+
+        save().await.unwrap();
+        assert!(runtime.get("m1", None).await.is_some());
     }
 }

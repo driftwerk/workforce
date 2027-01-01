@@ -134,7 +134,7 @@ impl IntoResponse for DeskError {
     fn into_response(self) -> Response {
         let status = match &self {
             DeskError::NotFound => StatusCode::NOT_FOUND,
-            DeskError::Conflict(_) => StatusCode::CONFLICT,
+            DeskError::Conflict(_) | DeskError::Running { .. } => StatusCode::CONFLICT,
             DeskError::AskedAnew => return PhoneRefused::AskedAnew.into_response(),
             DeskError::CrossesBoss => {
                 return (
@@ -1123,7 +1123,11 @@ async fn clear(
 
 async fn stop(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
     guarded!(s, h, q);
-    s.desk.stop(id, Some(By::you())).map(Json).into_response()
+    s.desk
+        .stop_saved(id, Some(By::you()))
+        .await
+        .map(Json)
+        .into_response()
 }
 
 async fn interrupt(State(s): S, h: HeaderMap, Query(q): Q, Path(id): Path<Uuid>) -> Response {
@@ -2167,6 +2171,36 @@ async fn switch_memory(
     }
 }
 
+/// What the person muted: sessions, and projects.
+async fn mutes(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
+    guarded!(s, h, q);
+    Json(s.desk.mutes()).into_response()
+}
+
+/// Mutes something, or turns it back on: `{"of": {"session": <id>},
+/// "for": "hour"}`; `project_of` a session or a `project`'s folder; for
+/// `hour`, `tomorrow`, `always`, `{"minutes": 90}` or `off`.
+#[derive(Deserialize)]
+struct MuteAsk {
+    of: crate::mutes::MuteOf,
+    #[serde(rename = "for")]
+    how: crate::mutes::MuteFor,
+}
+
+async fn put_mute(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    body: Result<Json<MuteAsk>, JsonRejection>,
+) -> Response {
+    guarded!(s, h, q);
+    let Json(ask) = match body {
+        Ok(b) => b,
+        Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
+    };
+    s.desk.mute(ask.of, ask.how).await.map(Json).into_response()
+}
+
 /// The person's memory settings, the install's limits, and what is kept.
 async fn memory_settings(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
@@ -2602,6 +2636,7 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(memory_settings).patch(change_memory_settings),
         )
         .route("/api/desk/memory/retain-preview", get(retain_preview))
+        .route("/api/desk/mutes", get(mutes).put(put_mute))
         .route("/api/desk/memory/groups/{id}", patch(change_group_memory))
         .route("/api/desk/budgets", get(budgets).post(put_budget))
         .route(
@@ -2734,7 +2769,16 @@ pub fn router(
             desk.clone(),
             Arc::clone(&auth),
         ))
-        .merge(crate::crew_api::crew_router(desk, Arc::clone(&auth), crew))
+        .merge(crate::crew_api::crew_router(
+            desk.clone(),
+            Arc::clone(&auth),
+            crew,
+        ))
+        .merge(crate::voices::router(
+            desk.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&speech),
+        ))
         .merge(voice_router(Arc::clone(&auth), realtime, speech))
         .merge(providers_router(auth, accounts))
 }
@@ -2921,10 +2965,12 @@ impl IntoResponse for SpeakError {
                 .into_response();
         }
         let status = match &self {
-            SpeakError::Invalid(_) | SpeakError::Refused(_) => StatusCode::BAD_REQUEST,
+            SpeakError::Invalid(_) | SpeakError::NothingToSay | SpeakError::Refused(_) => {
+                StatusCode::BAD_REQUEST
+            }
             SpeakError::NoKey(_) => StatusCode::SERVICE_UNAVAILABLE,
-            SpeakError::Upstream(e) => {
-                tracing::warn!(error = %e, "desk speech synthesis failed");
+            SpeakError::Upstream { said, .. } => {
+                tracing::warn!(error = %said, "desk speech synthesis failed");
                 StatusCode::BAD_GATEWAY
             }
         };

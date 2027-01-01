@@ -2129,6 +2129,7 @@ impl Setup {
         crate::agent_talks::install(config).await;
         #[cfg(feature = "postgres")]
         crate::email_journal::install(config).await;
+        crate::media_requests::install(config).await;
         workforce_agent::security::monitor::know(crate::monitor::scope::knowledge());
         let effective_memory = resolved_at_build.memory.clone();
 
@@ -2693,6 +2694,7 @@ fn register_memory_tools(
         workspace.clone(),
     )
     .with_sessions(Arc::clone(sessions))
+    .with_timezone(config.user_timezone())
     .with_decay_rate(decay_rate)
     .with_min_certainty(effective_memory.recall_min_certainty);
     if let Some(ac) = agent_config {
@@ -3543,6 +3545,7 @@ fn register_messaging_tools(
     ))));
     tools.register(Arc::new(crate::identity_tool::WhoAmIIdentityTool::new(
         Arc::clone(identity_store_handle),
+        crate::authz::capability_matrix_handle(),
     )));
     // Who the caller is on a shared Linear or Jira key, by the email their
     // sign-in verified: zero or one user, never the directory.
@@ -3570,9 +3573,10 @@ fn register_messaging_tools(
     info!("Messaging tools registered");
 
     // Transcript-search fallback (per-user scoped at the tool level).
-    tools.register(Arc::new(crate::sessions_tool::SessionsTool::new(
-        Arc::clone(sessions),
-    )));
+    tools.register(Arc::new(
+        crate::sessions_tool::SessionsTool::new(Arc::clone(sessions))
+            .with_timezone(shared_config.user_timezone()),
+    ));
 
     // tool.retrieve — recover originals of tool outputs that compaction
     // truncated/evicted.
@@ -4493,6 +4497,9 @@ fn install_policy(
             )
         }))
         .with_computer_gate(config.desk.enabled.then(|| workspace.to_path_buf()))
+        .with_agent_gates(crate::wasm_tool_invoker::gates_through(Arc::clone(
+            &approvals.registry,
+        )))
         .with_approvals(approvals),
     ));
     Ok(policy)

@@ -7,7 +7,7 @@
 //!   claims its opening and posts its first message, and every other waits
 //!   for it.
 //! - **The person's words there are `person` notices**, as in their Desk DM
-//!   ([`person::spoke`]), keyed by Slack's own ids, so a retry of Slack's or
+//!   ([`person::spoke_after`]), keyed by Slack's own ids, so a retry of Slack's or
 //!   another replica keeps them once. An edit is given as their newer words,
 //!   a delete as their taking a message back. Only the person's own Slack
 //!   account, in their own DM with the agent, is heard there.
@@ -41,12 +41,14 @@ use workforce_common::session::SessionAttachment;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::crew::{clip, Crew, ItemRefused, REWORDED};
 use workforce_desk::open_item::{OpenItem, OpenKind};
+use workforce_desk::questions;
 use workforce_desk::update_cadence::{self, Roundup, SectionKey};
 use workforce_desk::update_write::capitalised;
 
 use super::person::{self, Via, Waited, Words};
 use super::store::{
-    BossStore, Conversation, NewNotice, NewSlackLine, NoticeKind, SlackDone, SlackLine, SlackThread,
+    BossStore, Conversation, NewNotice, NewSlackLine, NoticeKind, SlackDone, SlackLine,
+    SlackThread, CLOSING_LINE,
 };
 use super::{conversation, Bosses};
 use crate::desk_crew::{goes_to_boss, CrewHub};
@@ -95,7 +97,7 @@ const ANSWERED: &str = "That was answered already.";
 /// with.
 pub(crate) const NOT_SERVING: &str =
     "Your boss isn't serving just now, so nothing was answered: answer it in Desk.";
-const DELETED: &str = "The person deleted a message they had sent you in Slack: don't act on it unless they say it again.";
+pub(crate) const DELETED: &str = "The person deleted a message they had sent you in Slack: don't act on it unless they say it again.";
 
 /// What a boss says to its person in Slack.
 #[derive(Debug, Clone, Copy)]
@@ -390,6 +392,75 @@ async fn first_line(
     })
 }
 
+/// What the Slack thread of a retired channel or thread says last
+/// ([`CLOSING_LINE`]).
+pub(crate) const CLOSING: &str = "This work moved to your main conversation with Desk.";
+
+/// How many of the children owed [`CLOSING`] are read at once.
+const CLOSING_PER_PAGE: usize = 50;
+
+/// How long after a child is retired [`CLOSING`] is tried again when Slack
+/// doesn't take it: a thread gone or a token revoked never will.
+const CLOSING_TRIED_FOR: chrono::Duration = chrono::Duration::days(1);
+
+/// Says [`CLOSING`] once in the Slack thread of each child retired with one
+/// ([`BossStore::retire`]): owed again when Slack didn't take it, for
+/// [`CLOSING_TRIED_FOR`]; let go when the thread is gone or its person no
+/// longer has their boss in Slack; kept for later while their boss's config
+/// isn't read yet. What the person writes there after it reaches main
+/// ([`bound`]).
+pub(crate) async fn close_retired(crew: &CrewHub, bosses: &Bosses) {
+    let store = bosses.store.as_ref();
+    let mut after = None;
+    loop {
+        let owed = match store.owed(CLOSING_LINE, after, CLOSING_PER_PAGE).await {
+            Ok(owed) => owed,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "the retired channels owed a last line in Slack couldn't be read");
+                return;
+            }
+        };
+        let Some(last) = owed.last().map(|c| c.id) else {
+            return;
+        };
+        for c in &owed {
+            if let Err(e) = closed(crew, store, c).await {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a retired channel's last line in Slack wasn't said: the next sweep tries again");
+            }
+        }
+        after = Some(last);
+    }
+}
+
+/// Says [`CLOSING`] in `c`'s Slack thread, as [`close_retired`] says.
+async fn closed(crew: &CrewHub, store: &dyn BossStore, c: &Conversation) -> eyre::Result<()> {
+    let service = match in_slack(crew, c) {
+        Some(service) => Some(service),
+        None if crew.oversight_read(&c.key.agent) => None,
+        None => return Ok(()),
+    };
+    let thread = store.slack_thread(c.id).await?.filter(|t| t.ts.is_some());
+    let tried_since = store.now().await? - CLOSING_TRIED_FOR;
+    if !store.claim_owed(c.id, CLOSING_LINE).await? {
+        return Ok(());
+    }
+    let (Some(service), Some(t)) = (service, thread) else {
+        return Ok(());
+    };
+    if send(&service, &t, CLOSING, Vec::new()).await.is_ok() {
+        return Ok(());
+    }
+    let retrying = c
+        .child
+        .as_ref()
+        .and_then(|k| k.retired_at)
+        .is_some_and(|at| at > tried_since);
+    if retrying {
+        store.owe_again(c.id, CLOSING_LINE).await?;
+    }
+    Ok(())
+}
+
 /// `t`'s session key, as Slack's dispatch keys a DM thread.
 fn key_of(t: &SlackThread) -> String {
     crate::slack_manager::thread_session_key(
@@ -417,6 +488,25 @@ async fn send(
         None => {
             tracing::warn!(conversation = %t.conversation, "Slack didn't answer a boss's post in time");
             Err(UNTAKEN.into())
+        }
+    }
+}
+
+/// Tells the person `text` in the Slack thread of `c`, which its boss no
+/// longer runs, when it has one: their DM says it too, so one Slack doesn't
+/// take is let go.
+pub(crate) async fn told_left(
+    service: &AgentService,
+    store: &dyn BossStore,
+    c: &Conversation,
+    text: &str,
+) {
+    match store.slack_thread(c.id).await {
+        // What Slack didn't take is warned of as it is sent.
+        Ok(Some(thread)) => drop(send(service, &thread, &plain(text), Vec::new()).await),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's Slack thread couldn't be read: its person is told in their DM alone");
         }
     }
 }
@@ -474,7 +564,13 @@ fn card(item: &OpenItem, full: bool) -> (String, Vec<Value>) {
         "text": { "type": "mrkdwn", "text": format!("*{lead}.* {headline}") },
     })];
     if let Some(detail) = item.detail() {
-        let detail = plain(&clip(&detail, DETAIL_SHOWN));
+        // A form too long to show whole shows the questions that fit.
+        let form = &item.layout.questions;
+        let detail = match questions::listed(form).chars().count() > DETAIL_SHOWN {
+            true => questions::listed_within(form, DETAIL_SHOWN),
+            false => clip(&detail, DETAIL_SHOWN),
+        };
+        let detail = plain(&detail);
         blocks.push(json!({
             "type": "context",
             "elements": [{ "type": "mrkdwn", "text": detail }],
@@ -607,6 +703,18 @@ pub(crate) async fn bound(
         let Some(c) = store.conversation(t.conversation).await? else {
             return Ok(None);
         };
+        let main = c
+            .child
+            .as_ref()
+            .filter(|k| !k.hears_the_person())
+            .map(|k| k.parent);
+        let c = match main {
+            Some(main) => match store.conversation(main).await? {
+                Some(main) => main,
+                None => return Ok(None),
+            },
+            None => c,
+        };
         let identities = service
             .as_ref()
             .and_then(|service| service.identity_store.read().clone())
@@ -709,7 +817,7 @@ impl Bound {
                 },
             ),
             Change::Edited { text, at } => {
-                let id = format!("{id}:edited:{at}");
+                let id = format!("{id}{EDITED}{at}");
                 let text = text.to_string();
                 (id.clone(), at, SlackDone::Edited { id, text })
             }
@@ -770,9 +878,24 @@ impl Bound {
     }
 }
 
+/// What the id of an edit of the person's message has after that one's,
+/// before when it was made.
+const EDITED: &str = ":edited:";
+/// What the key of its deletion has after its id.
+const GONE: &str = ":deleted";
+
 /// The key a deletion of the person's message `id` is kept and told by.
 fn deleted_key(id: &str) -> String {
-    format!("{id}:deleted")
+    format!("{id}{GONE}")
+}
+
+/// The notice key of the person's message as they first sent it, by the key
+/// of its notice or of an edit's or a deletion's of it, `dedupe`.
+pub(crate) fn first_key(dedupe: &str) -> &str {
+    dedupe
+        .strip_suffix(GONE)
+        .or_else(|| dedupe.rsplit_once(EDITED).map(|(first, _)| first))
+        .unwrap_or(dedupe)
 }
 
 /// How long a replica's claim on a conversation's Slack line holds unless
@@ -1034,6 +1157,8 @@ impl Held {
     async fn given(&self) -> eyre::Result<Came> {
         let service = match &self.giver {
             Giver::Boss(service) => service,
+            // Its conversation has it: the line is done with it.
+            Giver::Left(_) if self.recorded().await? => return Ok(Came::Given),
             Giver::Left(_) => {
                 return self
                     .refused("Your boss no longer has this conversation, so this didn't reach it")
@@ -1054,6 +1179,13 @@ impl Held {
             }
             SlackDone::Deleted { id } => self.told(&deleted_key(id), DELETED).await,
         }
+    }
+
+    /// Whether its conversation has it, and it wasn't handed back there.
+    async fn recorded(&self) -> eyre::Result<bool> {
+        let key = Via::Slack.dedupe(&self.line.line.key);
+        let given = self.store().noticed(self.c.id, &key).await?;
+        Ok(given.is_some_and(|n| n.note.as_deref() != Some(conversation::HANDED_BACK)))
     }
 
     /// Tells the person, in the thread, `why` what they did wasn't given,
@@ -1108,6 +1240,10 @@ impl Held {
                 .spoke(service, words(id.to_string(), text, false))
                 .await;
         }
+        // One it couldn't fetch may have held what they said, too.
+        let recorded = files
+            .iter()
+            .any(|file| crate::message_origin::is_recording(&file.mimetype));
         let sessions = &service.sessions;
         let kept =
             person::kept(sessions.as_ref(), &self.c, id).or_else(|| self.line.fetched.clone());
@@ -1153,6 +1289,10 @@ impl Held {
             return Ok(Came::Given);
         }
         let said = words(id.to_string(), text, false);
+        let origin = match recorded {
+            true => Some(crate::message_origin::of_recording()),
+            false => said.origin,
+        };
         self.spoke(
             service,
             Words {
@@ -1162,6 +1302,7 @@ impl Held {
                     ..said.mark
                 },
                 unseen,
+                origin,
                 ..said
             },
         )
@@ -1302,6 +1443,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         files: &[],
         unseen: None,
         spoken: false,
+        origin: Some(crate::message_origin::of_slack(std::iter::empty())),
     }
 }
 

@@ -377,7 +377,8 @@ async fn execute_task(state: &HubState, assignment: &TaskAssignment) -> Result<T
             agent_id.clone(),
             workspace.clone(),
         )
-        .with_sessions(Arc::clone(&sessions)),
+        .with_sessions(Arc::clone(&sessions))
+        .with_timezone(state.config.user_timezone()),
     ));
     // Register NotesTool with vector store so write_human indexes into memory (DW-457).
     let recall_scope = agent_config

@@ -4,6 +4,8 @@
 //! alone. So nothing a request carries can make it a phone's, and nothing
 //! a phone sends can make it anyone else's.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +15,7 @@ use axum::body::to_bytes;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use parking_lot::Mutex;
 use serde_json::json;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -54,6 +57,51 @@ const UNREAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 }
 /// The most views one connected phone has open at once: a terminal's screen,
 /// or what changes on Desk. Each begins with all there is to show.
 pub const VIEWS_MAX: usize = 6;
+
+/// The most one phone has open at once of what a speech provider is asked for,
+/// over all of its links.
+const VOICED_MAX: usize = 2;
+
+/// How many of something each phone has open, over all of its links.
+#[derive(Clone, Default)]
+pub(crate) struct Rooms(Arc<Mutex<HashMap<Uuid, usize>>>);
+
+/// One of a phone's [`Rooms`], given back when dropped.
+pub struct Room {
+    rooms: Rooms,
+    phone: Uuid,
+}
+
+impl Rooms {
+    /// One more for `phone`; None when it has `most` already.
+    pub(crate) fn take(&self, phone: Uuid, most: usize) -> Option<Room> {
+        let mut taken = self.0.lock();
+        let open = taken.entry(phone).or_default();
+        (*open < most).then(|| {
+            *open += 1;
+            Room {
+                rooms: self.clone(),
+                phone,
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut open) = self.rooms.0.lock().entry(self.phone) {
+            *open.get_mut() -= 1;
+            if *open.get() == 0 {
+                open.remove();
+            }
+        }
+    }
+}
 
 /// Why a phone is refused, as its app is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +312,18 @@ impl Phone {
     /// [`VIEWS_MAX`] already.
     pub fn view(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.views).try_acquire_owned().ok()
+    }
+
+    /// Room to ask a speech provider for something, held until it answers;
+    /// None when it has [`VOICED_MAX`] open already.
+    pub(crate) fn voiced(&self) -> Option<Room> {
+        self.desk.voiced().take(self.id, VOICED_MAX)
+    }
+
+    /// Room for one more sound of a learner's, held from before it is sent
+    /// until it is answered; None when it has as many as may be asked of.
+    pub fn sound(&self) -> Option<Room> {
+        self.desk.sounds().take(self.id, VOICED_MAX)
     }
 
     /// Waits until it is let in no longer.

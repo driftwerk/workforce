@@ -468,6 +468,12 @@ impl CrewHub {
         self.minds.holding.lock().get(boss).cloned()
     }
 
+    /// Whether anything waits for `boss`'s mind, for tests.
+    #[cfg(test)]
+    pub(super) fn mind_waited_for(&self, boss: &str) -> bool {
+        self.minds.waiting.lock().contains_key(boss)
+    }
+
     /// Shortens [`WAIT_MAX`], for tests.
     #[cfg(test)]
     pub(super) fn set_mind_wait_max(&self, wait: Duration) {

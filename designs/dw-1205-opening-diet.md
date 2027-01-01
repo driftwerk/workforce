@@ -14,7 +14,7 @@ These are the Claude Code boss path's parts, with each one's bound before this c
 | Catch-up: the latest compaction summary, then history | `agent_turn::conversation::catch_up` | summary whole, history 24K characters |
 | Owed whole on a fresh context: work list, watches, the person's words of the last day | `runner::owed_again` | 32K, unbounded, 12K |
 | Board, promises | `runner::turn` | 6K; at most 20 promises, titles at most 120 characters |
-| Round | `inbox::round` | 48K |
+| Round | `inbox::laid_out` | 48K |
 
 ## The cuts
 

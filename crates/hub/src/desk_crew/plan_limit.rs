@@ -19,6 +19,7 @@ use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Paused, Plan, PlanState};
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::EventKind;
+use workforce_desk::PlanSummary;
 
 use super::CrewHub;
 use crate::cost_governor::Admission;
@@ -437,30 +438,27 @@ impl CrewHub {
     /// boss (or, with nothing noted lately, once its window lapsed), and
     /// tells its boss's person, once a pause, while the boss still runs it;
     /// while it holds, the pause is kept current. One paused under a boss
-    /// before its own is handed over instead.
-    pub(super) async fn lift_limit(&self, p: &Plan) {
+    /// before its own is handed over instead. The plan as it stands once
+    /// resumed or handed over.
+    pub(super) async fn lift_limit(&self, p: &Plan) -> Option<PlanSummary> {
         let now = Utc::now();
         let standing = match self.limit_of(&p.boss, now) {
             Limit::Holds(held) => {
                 self.pause_for_limit(p, &held, now).await;
-                return;
+                return None;
             }
-            Limit::Unknown if p.paused_until.is_some_and(|u| u > now) => return,
-            _ if p.paused_for_another() => {
-                self.limit_handed_over(p).await;
-                return;
-            }
+            Limit::Unknown if p.paused_until.is_some_and(|u| u > now) => return None,
+            _ if p.paused_for_another() => return self.limit_handed_over(p).await,
             Limit::Unknown => None,
             Limit::Lifted(standing) => standing,
         };
-        match self.desk.resume_plan_limit(p.id).await {
-            Ok(true) => {}
-            Ok(false) => return,
+        let resumed = match self.desk.resume_plan_limit(p.id).await {
+            Ok(resumed) => resumed?.summary,
             Err(e) => {
                 tracing::info!(plan = %p.id, error = %e, "a plan the plan limit let go of wasn't resumed");
-                return;
+                return None;
             }
-        }
+        };
         if let Err(e) = self
             .desk
             .store()
@@ -473,30 +471,33 @@ impl CrewHub {
         {
             tracing::info!(plan = %p.id, error = %e, "a plan's limit asks weren't closed");
         }
-        let Some((boss, _)) = self.boss_of_plan(p) else {
-            return;
-        };
-        let text = resumed_words(
-            &p.goal,
-            standing.as_ref(),
-            boss.cost_governor.plan_threshold(),
-            p.paused_until,
-            now,
-            self.desk.timezone(),
-        );
-        self.tell_dm(&p.boss, &text, Saying::Report(EventKind::Progress))
-            .await;
+        if let Some((boss, _)) = self.boss_of_plan(p) {
+            let text = resumed_words(
+                &p.goal,
+                standing.as_ref(),
+                boss.cost_governor.plan_threshold(),
+                p.paused_until,
+                now,
+                self.desk.timezone(),
+            );
+            self.tell_dm(&p.boss, None, &text, Saying::Report(EventKind::Progress))
+                .await;
+        }
+        Some(resumed)
     }
 
     /// `p`, paused by its former boss's plan limit, once that no longer
     /// holds it: it waits for the person to say Continue, as a plan passed
-    /// on does, its limit asks closed.
-    async fn limit_handed_over(&self, p: &Plan) {
+    /// on does, its limit asks closed. The plan as it stands then.
+    async fn limit_handed_over(&self, p: &Plan) -> Option<PlanSummary> {
         let by = By::desk("The plan limit that paused it held its former boss.");
-        if let Err(e) = self.desk.pause_plan(p.id, Paused::NoBoss, &by).await {
-            tracing::info!(plan = %p.id, error = %e, "a plan passed on under the plan limit wasn't handed over");
-            return;
-        }
+        let handed = match self.desk.pause_plan(p.id, Paused::NoBoss, &by).await {
+            Ok(handed) => handed.summary,
+            Err(e) => {
+                tracing::info!(plan = %p.id, error = %e, "a plan passed on under the plan limit wasn't handed over");
+                return None;
+            }
+        };
         if let Err(e) = self
             .desk
             .store()
@@ -509,6 +510,7 @@ impl CrewHub {
         {
             tracing::info!(plan = %p.id, error = %e, "a plan's limit asks weren't closed");
         }
+        Some(handed)
     }
 
     /// Every plan the plan limit pauses, lifted where it no longer holds.

@@ -37,6 +37,7 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
         files: &[],
         unseen: None,
         spoken: false,
+        origin: None,
     }
 }
 
@@ -823,4 +824,38 @@ async fn words_written_in_a_thread_are_an_ask_answered_where_they_were_said() {
 
     asks::told_with(store, &c, "Told the person.".into(), true, Some(DM)).await;
     assert_eq!(ask(&bosses, &c, "dm:m-2").await.state, ItemState::Done);
+}
+
+/// What a boss's turn keeps came from where the person's words it was given
+/// did, in its DM or a thread of it, and from nowhere for the hub's notices.
+#[tokio::test]
+async fn the_persons_words_given_say_where_they_came_from() {
+    use workforce_core::origin::{App, Mode};
+    let typed = MessageOrigin::new(App::Desk, Mode::Text);
+    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+    let sessions = InMemorySessionStore::new();
+    let (bosses, c) = dm(&sessions).await;
+    let in_dm = Words {
+        origin: Some(typed),
+        ..words("m-1", "ship it")
+    };
+    take(&bosses, &sessions, &c, in_dm).await.unwrap();
+    let parent = Uuid::new_v4().to_string();
+    let in_thread = Words {
+        origin: Some(aloud),
+        via: Via::Thread(&parent),
+        ..words("m-2", "and the docs")
+    };
+    take(&bosses, &sessions, &c, in_thread).await.unwrap();
+    take(&bosses, &sessions, &c, words("m-3", "thanks"))
+        .await
+        .unwrap();
+
+    let mut given = bosses.store.pending(c.id, 10).await.unwrap();
+    assert_eq!(given.len(), 3);
+    assert_eq!(came_from(&sessions, &c, &given), [typed, aloud]);
+    for n in &mut given {
+        n.notice.kind = NoticeKind::CarryOn;
+    }
+    assert!(came_from(&sessions, &c, &given).is_empty());
 }

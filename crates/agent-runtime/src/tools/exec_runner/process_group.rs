@@ -19,9 +19,11 @@ pub struct GroupChild {
 
 impl GroupChild {
     /// Spawn `cmd` as the leader of a new process group. Dropping the handle
-    /// before the leader is reaped kills the group.
+    /// before the leader is reaped kills the group. The child gets the open
+    /// files limit this process started with, not one it raised for itself.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
         cmd.process_group(0);
+        workforce_common::open_files::restore_in(cmd.as_std_mut());
         let child = cmd.spawn()?;
         let pgid = child
             .id()
@@ -52,8 +54,9 @@ impl GroupChild {
 
     /// Collect both output readers once the leader has exited. A reader still
     /// open past `deadline` means a descendant inherited the pipe, so the
-    /// group is killed and the readers given one more deadline; `None` means
-    /// they must be abandoned.
+    /// group is killed and the readers given one more deadline, the output of
+    /// one already finished being kept meanwhile; `None` means they must be
+    /// abandoned.
     pub async fn drain_readers<R, T>(
         &mut self,
         deadline: Duration,
@@ -64,14 +67,16 @@ impl GroupChild {
         R: Future<Output = Result<T, JoinError>> + Unpin,
         T: Default,
     {
-        if let Ok(done) = tokio::time::timeout(deadline, join_readers(stdout, stderr)).await {
+        // One join for both waits: it holds what a finished reader gave, and a
+        // task joined again after it finished panics.
+        let both = join_readers(stdout, stderr);
+        tokio::pin!(both);
+        if let Ok(done) = tokio::time::timeout(deadline, &mut both).await {
             return Some(done);
         }
         warn!("command exited but a descendant still holds its output pipe; killing its process group");
         self.kill_group();
-        tokio::time::timeout(deadline, join_readers(stdout, stderr))
-            .await
-            .ok()
+        tokio::time::timeout(deadline, both).await.ok()
     }
 }
 
@@ -184,6 +189,48 @@ mod tests {
             .await;
         assert_eq!(drained, Some(("hi\n".to_string(), String::new())));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Drain `script`, which leaves a descendant holding one of its two pipes:
+    /// the other's reader finishes long before the group is killed.
+    async fn drained_with_one_pipe_held(script: &str) -> Option<(String, String)> {
+        async fn read(mut pipe: impl tokio::io::AsyncRead + Unpin) -> String {
+            let mut s = String::new();
+            let _ = pipe.read_to_string(&mut s).await;
+            s
+        }
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = GroupChild::spawn(&mut cmd).unwrap();
+        let mut stdout = tokio::spawn(read(child.stdout.take().unwrap()));
+        let mut stderr = tokio::spawn(read(child.stderr.take().unwrap()));
+        assert!(child.wait().await.unwrap().success());
+
+        let deadline = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let drained = child
+            .drain_readers(deadline, &mut stdout, &mut stderr)
+            .await;
+        assert!(started.elapsed() >= deadline, "no pipe was held");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drained
+    }
+
+    #[tokio::test]
+    async fn drain_readers_keeps_stderr_when_a_descendant_holds_only_stdout() {
+        let drained =
+            drained_with_one_pipe_held("sleep 30 2>/dev/null & echo hi; echo oops >&2").await;
+        assert_eq!(drained, Some(("hi\n".to_string(), "oops\n".to_string())));
+    }
+
+    #[tokio::test]
+    async fn drain_readers_keeps_stdout_when_a_descendant_holds_only_stderr() {
+        let drained =
+            drained_with_one_pipe_held("sleep 30 >/dev/null & echo hi; echo oops >&2").await;
+        assert_eq!(drained, Some(("hi\n".to_string(), "oops\n".to_string())));
     }
 
     #[tokio::test]

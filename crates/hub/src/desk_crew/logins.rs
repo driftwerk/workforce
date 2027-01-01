@@ -119,6 +119,7 @@ pub(super) fn logins_loop(
             };
             crew.tell_dm(
                 service.agent_id.as_str(),
+                None,
                 &event.text,
                 Saying::Report(EventKind::Problem),
             )

@@ -300,7 +300,7 @@ async fn heard(store: &dyn BossStore, c: Uuid, d: &NewDigest, kind: NoticeKind) 
 }
 
 #[tokio::test]
-async fn the_digester_makes_each_card_once_and_watch_tells_main_what_needs_the_person() {
+async fn the_digester_makes_each_card_once_and_watch_tells_main_nothing_of_its_own_lane() {
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let store = bosses.store.as_ref();
@@ -332,19 +332,9 @@ async fn the_digester_makes_each_card_once_and_watch_tells_main_what_needs_the_p
     let [card] = store.digests(&[d.id]).await.unwrap().try_into().unwrap();
     assert_eq!(card.state, DigestState::Ready);
     assert_eq!(card.digest, Some(made("It asks which region.")));
-    let told: Vec<String> = store
-        .pending(main.id, 50)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.notice.kind == NoticeKind::Channel)
-        .map(|n| n.notice.text)
-        .collect();
-    let [told] = told.try_into().unwrap();
-    assert!(told.contains("needs the person"), "{told}");
     assert!(
-        fenced_in(&told, "Which region, the person's call?"),
-        "told at once from its facts, fenced as the session's: {told}"
+        store.pending(main.id, 50).await.unwrap().is_empty(),
+        "what needs the person is Watch's to ask: main hears only them"
     );
 
     let shown = carded(store, store.pending(watch.id, 10).await.unwrap())
@@ -375,11 +365,17 @@ async fn what_its_facts_say_fails_reaches_main_without_waiting_on_the_light_mode
         .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
-    let watch = channels::keep_watch(&bosses, &sessions, &main)
+    let now = chrono::Utc::now();
+    let goal = store
+        .add_item(&crate::boss::store::WorkItem {
+            title: "Billing export".into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        })
         .await
         .unwrap();
+    let channel = channels::legacy(&bosses, &sessions, &main, Some(&goal), "row-goal").await;
     let d = turn(Outcome::Failed, "The build broke.");
-    heard(store.as_ref(), watch.id, &d, NoticeKind::Failed).await;
+    heard(store.as_ref(), channel.id, &d, NoticeKind::Failed).await;
     let digester = Digester::new(bosses.clone(), Arc::new(Silent), CancellationToken::new());
     let carding = tokio::spawn(async move { digester.pass().await });
     let told = async {
@@ -413,13 +409,14 @@ async fn a_card_the_light_model_cant_make_is_left_plain_after_its_attempts_and_a
     let bosses = Bosses::local(Arc::new(MemoryBossStore::default()));
     let sessions = InMemorySessionStore::new();
     let store = bosses.store.as_ref();
+    let dm = sessions
+        .get_or_create(DESK_CHANNEL, "kingsley", "desk")
+        .unwrap();
     let main = store
-        .ensure(Uuid::new_v4(), &BossKey::main("desk", "kingsley"))
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", "kingsley"))
         .await
         .unwrap();
-    let side = channels::thread(&bosses, &sessions, &main, Uuid::new_v4(), "row-1")
-        .await
-        .unwrap();
+    let side = channels::legacy(&bosses, &sessions, &main, None, "row-1").await;
     let d = turn(Outcome::Failed, "The build broke.");
     heard(store, side.id, &d, NoticeKind::Failed).await;
     let carding = Arc::new(Stub::default());
@@ -524,9 +521,9 @@ impl Carding for Reading {
 
 /// Two replicas on one Postgres: thirty sessions' three turns each reach
 /// Watch, each is carded once whichever replica claims it, and main hears
-/// only what needs it.
+/// none of them, the blocked ones Watch's own as well.
 #[tokio::test(flavor = "multi_thread")]
-async fn thirty_sessions_turns_are_carded_once_across_replicas_and_main_hears_only_what_needs_it() {
+async fn thirty_sessions_turns_are_carded_once_across_replicas_and_main_hears_none() {
     use crate::boss::store::postgres::PostgresBossStore;
     workforce_postgres::test_support::with_test_pool(
         PostgresBossStore::build_pool,
@@ -623,13 +620,10 @@ async fn thirty_sessions_turns_are_carded_once_across_replicas_and_main_hears_on
             assert!(kept.iter().all(|d| d.state == DigestState::Ready));
             assert_eq!(store.pending(watch.id, 200).await.unwrap().len(), 90);
 
-            let heard = store.pending(main.id, 200).await.unwrap();
             assert!(
-                heard.iter().all(|n| n.notice.kind == NoticeKind::Channel),
-                "no session's turn reaches main itself"
+                store.pending(main.id, 200).await.unwrap().is_empty(),
+                "no session's turn reaches main, nor Watch's word of one"
             );
-            assert_eq!(heard.len(), 3, "only the three blocked turns");
-            assert!(heard.iter().all(|n| n.notice.text.contains("is blocked")));
         },
     )
     .await;

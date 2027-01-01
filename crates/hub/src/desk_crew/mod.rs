@@ -57,10 +57,11 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) mod mutes;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
-pub(crate) use items::needs_you;
+pub(crate) use items::{needs_you, ASK};
 pub(crate) use plan_limit::at_time;
 mod handover;
 mod held;
@@ -68,7 +69,9 @@ mod hold;
 mod idle;
 mod inside;
 mod items;
-mod left;
+mod job_finished;
+pub(crate) mod left;
+pub(crate) mod left_words;
 mod line;
 mod logins;
 pub(crate) mod machine_grants;
@@ -89,6 +92,7 @@ mod notifications;
 mod observe;
 mod orchestrator;
 mod own_settings;
+pub(crate) mod phone_intake;
 pub(crate) mod phone_said;
 pub(crate) mod phone_words;
 mod picture;
@@ -96,7 +100,7 @@ mod plan;
 mod plan_conversing;
 pub(crate) mod plan_limit;
 mod plan_watch;
-mod preferences;
+pub(crate) mod preferences;
 mod read_only;
 mod reading;
 mod refusal;
@@ -105,7 +109,7 @@ pub(crate) mod relayed_decide;
 pub(crate) mod relayed_work;
 pub(crate) mod remote_asks;
 pub(crate) mod remote_decide;
-mod review;
+pub(crate) mod review;
 pub(crate) mod rich;
 mod runaway;
 mod scope;
@@ -160,6 +164,9 @@ pub struct Timing {
     pub minute: Duration,
     pub free_within: Duration,
     pub turn: Duration,
+    /// How long main's turn runs before it is told, once, to hand what is
+    /// left to a helper.
+    pub front_soft: Duration,
 }
 
 impl Default for Timing {
@@ -170,6 +177,7 @@ impl Default for Timing {
             minute: Duration::from_secs(60),
             free_within: Duration::from_secs(10 * 60),
             turn: Duration::from_secs(30 * 60),
+            front_soft: crate::boss::front::FRONT_SOFT,
         }
     }
 }
@@ -270,6 +278,9 @@ pub struct CrewHub {
     /// keys paid for, never the person's plans. Act fully holds only under
     /// its budget, and not before this is read.
     spent_today: Mutex<HashMap<String, f64>>,
+    /// Since when each boss conversation's marked words wait for their lines
+    /// ([`left_words`]).
+    words_wait: Mutex<HashMap<uuid::Uuid, std::time::Instant>>,
     /// Which read of today's spend each of [`Self::spent_today`] is from.
     spent_order: Mutex<SpentOrder>,
     /// What a test says an overseer spent today, kept over each read.
@@ -314,7 +325,8 @@ pub struct CrewHub {
     /// turn's reply then isn't also kept as a question of its own.
     asked_person: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The asks at Act fully already checked against the person's own
-    /// instructions, by boss and matter, and when.
+    /// instructions, by boss and matter, and when, while the bosses' store
+    /// can't keep them for every replica.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The boss turns, by key, that gave a session an instruction having
     /// read outside content, and what they had read: their instructions in
@@ -346,6 +358,12 @@ pub struct CrewHub {
     redecided: Mutex<picture::Redecided>,
     /// Who writes the updates' paragraphs; none: plainly.
     update_writer: Mutex<Option<Arc<dyn updates::UpdateWriter>>>,
+    /// How long the writer may take over one update
+    /// ([`updates::WRITE_WITHIN`], shorter in tests).
+    update_write_within: Mutex<Duration>,
+    /// How often an update was waited for, held ([`Self::update_waits`]).
+    #[cfg(test)]
+    update_waits: std::sync::atomic::AtomicUsize,
     /// The bosses the person asked for a roundup now ("Roundup now").
     roundup_asked: Mutex<std::collections::HashSet<String>>,
     /// When each boss's full turn was last handed a stall of a session's
@@ -353,6 +371,11 @@ pub struct CrewHub {
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// The bosses whose update waits for a check-in of its own.
+    handing: Mutex<std::collections::HashSet<String>>,
+    /// Woken as a boss's update, or its check-in, is let go
+    /// (`updates::Hold`).
+    updated: tokio::sync::Notify,
     /// The suggestions each boss's quiet check-ins made, and when, for its
     /// next update to show.
     quiet_made:
@@ -457,7 +480,12 @@ pub struct CrewHub {
     /// whether that was said.
     unread_since: Mutex<HashMap<String, (std::time::Instant, bool)>>,
     machine_read: Mutex<HashMap<String, std::time::Instant>>,
-    /// When each machine last answered a call, of any kind.
+    /// What the store holds of each relayed boss's home having said Act
+    /// fully is off ([`relayed_decide`]), once read or written; held while
+    /// either is done.
+    relayed_off_kept: tokio::sync::Mutex<HashMap<(String, String), relayed_decide::KeptOff>>,
+    /// When each machine last answered a call, of any kind, that wasn't
+    /// refused: Desk's native side refuses those it couldn't send.
     machine_reached: Mutex<HashMap<String, std::time::Instant>>,
     /// Each machine's plan reads that failed in a row.
     machine_down: Mutex<HashMap<String, u32>>,
@@ -486,7 +514,9 @@ pub struct CrewHub {
     /// What each watch's last read said as it ended, for its notice.
     watch_reads: Mutex<HashMap<uuid::Uuid, Option<serde_json::Value>>>,
     /// Notices handed back to the wake loop when their boss no longer runs
-    /// on them, and its end of that, taken once it starts.
+    /// on them, or news the person's own turn kept back
+    /// ([`CrewHub::wake_on_its_own`]), and its end of that, taken once it
+    /// starts.
     #[allow(clippy::type_complexity)]
     wake_back: (
         tokio::sync::mpsc::UnboundedSender<(String, Vec<watcher::Trigger>)>,
@@ -504,6 +534,12 @@ pub struct CrewHub {
 }
 
 static CREWS: Mutex<Vec<Weak<CrewHub>>> = Mutex::new(Vec::new());
+
+/// Whether a crew runs for the hub `state` serves: only a `[desk]` hub starts one.
+#[cfg(feature = "test-support")]
+pub fn runs_for(state: &Arc<GatewayState>) -> bool {
+    for_state(state).is_some()
+}
 
 /// `make`'s future, made and boxed in a frame of its own: a debug build
 /// gives every future built inline a stack slot of its own size in its
@@ -549,14 +585,13 @@ pub(crate) fn for_agent(service: &AgentService) -> Option<(Arc<CrewHub>, Arc<Age
 }
 
 /// What a turn of `service`'s in its Desk DM is told of how much it may do
-/// on its own, when it oversees the crew: its level now and the switches
-/// that are off. `None` for an agent that doesn't oversee.
+/// on its own ([`CrewHub::dm_oversight`]); `None` for an agent that doesn't
+/// oversee.
+#[cfg(test)]
 pub(crate) fn dm_oversight_hint(service: &AgentService) -> Option<String> {
     let crew = for_service(service)?;
     let (service, o) = crew.overseer_named(service.agent_id.as_str())?;
-    let (level, _) = crew.level_now(service.agent_id.as_str(), &o);
-    let unbound = o.level != Level::Watch && crew.unbound_given(service.agent_id.as_str(), &o);
-    Some(CrewHub::dm_hint(level, &o, unbound))
+    Some(crew.dm_oversight(service.agent_id.as_str(), &o))
 }
 
 /// Puts what `service`'s own check-in found into its Desk DM, when Desk
@@ -575,6 +610,21 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// Every crew running in this process.
+fn crews() -> Vec<Arc<CrewHub>> {
+    CREWS.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+/// The crew whose bosses keep their conversations in `store`, if the desk
+/// is on for its hub.
+pub(crate) fn for_bosses(store: &Arc<dyn crate::boss::BossStore>) -> Option<Arc<CrewHub>> {
+    CREWS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|c| c.bosses().is_some_and(|b| Arc::ptr_eq(&b.store, store)))
 }
 
 /// The crew of the hub `state` is, by reference.
@@ -923,6 +973,13 @@ impl workforce_desk::charge::FullJudge for FullJudge {
             .upgrade()
             .is_some_and(|c| c.served_grant_of(boss, session).is_some())
     }
+    fn held_back(
+        &self,
+        boss: &str,
+        session: uuid::Uuid,
+    ) -> Option<workforce_desk::charge::HeldBack> {
+        self.0.upgrade()?.held_back(boss, session)
+    }
     // No crew (gone at shutdown, or between two): no opinion, so what the
     // hub last said stands.
     fn unbound_now(&self, boss: &str) -> bool {
@@ -1097,6 +1154,7 @@ impl CrewHub {
             sent: Mutex::default(),
             reads: OversightReads::default(),
             spent_today: Mutex::default(),
+            words_wait: Mutex::default(),
             spent_order: Mutex::default(),
             #[cfg(test)]
             spent_pinned: Mutex::default(),
@@ -1126,9 +1184,14 @@ impl CrewHub {
             lanes: Mutex::default(),
             redecided: Mutex::default(),
             update_writer: Mutex::default(),
+            update_write_within: Mutex::new(updates::WRITE_WITHIN),
+            #[cfg(test)]
+            update_waits: Default::default(),
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
             updating: Mutex::default(),
+            handing: Mutex::default(),
+            updated: tokio::sync::Notify::new(),
             quiet_made: Mutex::default(),
             closing: Mutex::default(),
             github_seen: Mutex::default(),
@@ -1169,6 +1232,7 @@ impl CrewHub {
             machine_known: Mutex::default(),
             unread_since: Mutex::default(),
             machine_read: Mutex::default(),
+            relayed_off_kept: tokio::sync::Mutex::default(),
             machine_reached: Mutex::default(),
             machine_down: Mutex::default(),
             reuse_claims: Mutex::default(),
@@ -1222,6 +1286,7 @@ impl CrewHub {
         tokio::spawn(watcher::wake_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(decide::decide_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_decide::pump_loop(Arc::clone(&crew), cancel.clone()));
+        tokio::spawn(relayed_decide::word_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(relayed_work::work_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(answer::answer_loop(Arc::clone(&crew), cancel.clone()));
         tokio::spawn(idle::idle_loop(Arc::clone(&crew), cancel.clone()));
@@ -1414,6 +1479,16 @@ impl CrewHub {
             .conversing()
             .iter()
             .any(|(s, _)| s.agent_id.as_str() == agent)
+    }
+
+    /// Whether `agent` oversees, as its config says now or may say, when it
+    /// can't be read. Desk isn't told, as with [`Self::runs_classic`].
+    pub(crate) fn may_oversee(&self, agent: &str) -> bool {
+        !self.oversight_read(agent)
+            || self
+                .overseeing()
+                .iter()
+                .any(|(s, _)| s.agent_id.as_str() == agent)
     }
 
     /// The overseers that run as one conversation, and their settings, as

@@ -124,5 +124,6 @@ mod desk_floor_routes;
 #[path = "api/desk_memory_routes.rs"]
 mod desk_memory_routes;
 
+#[cfg(feature = "postgres")]
 #[path = "api/device_sockets.rs"]
 mod device_sockets;

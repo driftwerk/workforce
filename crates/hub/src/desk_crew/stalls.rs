@@ -627,30 +627,13 @@ impl CrewHub {
         about: String,
         what: &'static str,
     ) {
-        let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, what, "no boss here to hand it to");
-            return;
-        };
-        let group = self.desk.view(s).ok().and_then(|v| v.group.map(|g| g.id));
         let t = super::watcher::Trigger {
-            line,
-            approvals: Vec::new(),
-            hop: 0,
-            about: Some(about),
-            group,
-            handed: None,
             // Desk's own look at what still waits: never past the
             // person's Stop.
             routine: true,
+            ..self.news_about(boss, s, about, line)
         };
-        let crew = self.me();
-        let boss = boss.to_string();
-        // As any turn of the boss's: holding its mind, so nothing that
-        // waits for it to be free raises meanwhile.
-        tokio::spawn(async move {
-            crew.with_mind(&boss, what, crew.wake(service, o, vec![t]))
-                .await;
-        });
+        self.wake_on_its_own(boss, what, t);
     }
 
     /// Keeps `boss`'s promise to look again at session `view`, which waits

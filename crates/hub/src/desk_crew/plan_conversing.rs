@@ -18,7 +18,8 @@ use workforce_desk::plan::{Closing, Plan};
 use workforce_desk::PlanDetail;
 
 use super::conversing::in_its_words;
-use super::plan::{ended, moved_on, review_next, settled_unmet, stands, UNMET_SUMMARY};
+use super::plan::{ended, moved_on, review_next, settled_unmet, stands, Went, UNMET_SUMMARY};
+use super::plan_watch::as_left;
 use super::tools::Bound;
 use super::CrewHub;
 use crate::boss::notices::conversation_of;
@@ -87,8 +88,9 @@ impl CrewHub {
             at: Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         match bosses.store.record(&notice).await {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
+            Ok(Some(_)) => bosses.bus.kick(notice.conversation).await,
             Ok(None) => {}
             Err(e) => {
                 self.plans_left.lock().remove(&id);
@@ -123,9 +125,7 @@ impl CrewHub {
         let (Some(bosses), Some(c)) = (self.bosses(), self.conversation_of_plan(p).await) else {
             return false;
         };
-        bosses
-            .store
-            .noticed(c.id, &settled_dedupe(p))
+        crate::boss::channels::noticed(bosses.store.as_ref(), c.id, &settled_dedupe(p))
             .await
             .inspect_err(|e| tracing::warn!(plan = %p.id, error = %format!("{e:#}"), "whether a settled plan's boss was told wasn't read"))
             .map_or(true, |told| told.is_some())
@@ -135,18 +135,34 @@ impl CrewHub {
     /// told of `lines` and of its `closing`, as a notice.
     /// A plan with nothing left to do is finished by Desk, which tells the
     /// person; one settled with its goal not read met waits for the boss
-    /// to add work, ask the person, or finish it.
+    /// to add work, ask the person, or finish it. Of one the runner leaves
+    /// to its boss ([`Self::plan_left`]), it is told only what became of its
+    /// sessions' pull requests: nobody else would be.
     pub(super) async fn plan_noticed(
         &self,
         o: &Oversight,
         detail: &PlanDetail,
         closing: Option<Closing>,
         lines: &[String],
-    ) {
+    ) -> Went {
         let p = &detail.summary.plan;
         let id = p.id;
-        let (Some(bosses), Some(c)) = (self.bosses(), self.plan_conversation(p).await) else {
-            return self.closing_over(id);
+        let own = self.plan_conversation(p).await;
+        let landed: Vec<String> = match (&own, closing) {
+            (None, None) => {
+                let landed = self.lines_landed(id, lines);
+                landed.iter().map(|l| as_left(l)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let left = !landed.is_empty();
+        let (c, lines) = match left {
+            false => (own, lines),
+            true => (self.conversation_of_plan(p).await, &landed[..]),
+        };
+        let (Some(bosses), Some(c)) = (self.bosses(), c) else {
+            self.closing_over(id);
+            return Went::Dropped;
         };
         let moved = || {
             format!(
@@ -159,7 +175,7 @@ impl CrewHub {
             (Some(Closing::Now), _) => {
                 let ended = ended(p);
                 if !self.close_plan(p, None, &By::desk(&ended)).await {
-                    return;
+                    return Went::Dropped;
                 }
                 (
                     done_dedupe(id),
@@ -184,7 +200,7 @@ impl CrewHub {
                     .unwrap_or_default();
                 (
                     format!("plan:{id}:{}", Uuid::new_v4()),
-                    format!("{}\n\n{}{goals}", moved(), review_next(id, o)),
+                    format!("{}\n\n{}{goals}", moved(), review_next(id, o, !left)),
                 )
             }
         };
@@ -198,15 +214,21 @@ impl CrewHub {
             at: chrono::Utc::now(),
             digest: None,
         };
+        let notice = crate::boss::channels::routed(bosses.store.as_ref(), notice).await;
         let kept = bosses.store.record(&notice).await;
         // Nothing waits on a closing turn: the boss's own call, the goal
         // read met, or the person's answer moves a settled plan on.
         self.closing_over(id);
         match kept {
-            Ok(Some(_)) => bosses.bus.kick(c.id).await,
-            Ok(None) => {}
+            Ok(Some(_)) => {
+                bosses.bus.kick(notice.conversation).await;
+                Went::Told
+            }
+            // It had that notice before, without these lines.
+            Ok(None) => Went::Dropped,
             Err(e) => {
                 tracing::warn!(plan = %id, error = %format!("{e:#}"), "a plan's notice wasn't kept for its boss");
+                Went::Dropped
             }
         }
     }

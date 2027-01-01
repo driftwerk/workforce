@@ -12,8 +12,8 @@ use workforce_desk::update_write::EventKind;
 use crate::boss::roundup::{Line, Written};
 
 use super::super::{
-    board, closing, digests, directives, find, github, inside, items, machines, notifications,
-    plan, plan_conversing, preferences, rich, tickets, tools, watches,
+    assignments, board, closing, digests, directives, find, github, inside, items, machines,
+    notifications, plan, plan_conversing, preferences, rich, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -38,6 +38,12 @@ pub(crate) enum Call {
         /// What kind of report it is, when it isn't their answer.
         kind: Option<EventKind>,
         done: bool,
+        /// The asks it answers, by their handles: none named, those of the
+        /// turn.
+        asks: Vec<String>,
+        /// What it is about when it isn't their answer: an item's handle,
+        /// or a session's id.
+        about: Option<String>,
     },
     /// The boss's roundup, as it wrote it.
     Roundup(Written),
@@ -127,6 +133,14 @@ const WATCH: Routes = Routes {
     ],
 };
 
+const ASSIGNMENTS: Routes = Routes {
+    pick: "action",
+    calls: &[
+        ("list", assignments::LIST, Kind::Read),
+        ("close", assignments::CLOSE, Kind::Own),
+    ],
+};
+
 const PLAN: Routes = Routes {
     pick: "action",
     calls: &[
@@ -141,6 +155,7 @@ const PLAN: Routes = Routes {
 fn routes(tool: &str) -> Option<&'static Routes> {
     Some(match tool {
         plan_conversing::TOOL => &PLAN,
+        assignments::LIST => &ASSIGNMENTS,
         "crew.control" => &CONTROL,
         "crew.decide" => &DECIDE,
         "crew.ticket_edit" => &TICKET_EDIT,
@@ -173,13 +188,14 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
         ],
         "crew.send" => vec!["crew.nudge"],
         "crew.tickets" => vec![tickets::READ, find::NAME],
-        "crew.ask_person" => vec![items::ASK, items::OPEN, items::CLOSE],
-        "crew.preferences" => vec![
+        crate::boss::tools::ASK_PERSON => vec![items::ASK, items::OPEN, items::CLOSE],
+        preferences::PREFERENCES => vec![
             preferences::PREFER,
             preferences::PREFERENCES,
             directives::NAME,
             super::super::cadence_tool::NAME,
             super::super::asks_in_tool::NAME,
+            super::super::mutes::NAME,
         ],
         _ => Vec::new(),
     }
@@ -230,6 +246,12 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 out
             }
             _ => input.clone(),
+        };
+        // Letting a held order go sends it to its session: an act of the
+        // boss's, where a close Desk checks is its own bookkeeping.
+        let kind = match *call == assignments::CLOSE && text(&input, "state") == Some("release") {
+            true => Kind::Act,
+            false => *kind,
         };
         return Ok(match kind {
             Kind::Read => Call::Read(call, input),
@@ -282,7 +304,7 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
             Some(_) => Call::Read(tickets::READ, input.clone()),
             None => Call::Read(find::NAME, input.clone()),
         },
-        "crew.ask_person" => match text(input, "action") {
+        crate::boss::tools::ASK_PERSON => match text(input, "action") {
             None | Some("ask") => Call::Own(items::ASK, input.clone()),
             Some("open") => Call::Own(items::OPEN, input.clone()),
             Some("settle") => Call::Own(items::CLOSE, input.clone()),
@@ -297,6 +319,8 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 thread: text(input, "thread").map(str::to_string),
                 kind: kind.map(report_kind).transpose()?,
                 done: input["done"].as_bool().unwrap_or(false),
+                asks: named_asks(&input["ask"])?,
+                about: text(input, "about").map(str::to_string),
             },
         },
         "crew.react" => Call::React {
@@ -306,9 +330,27 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
                 .to_string(),
             thread: text(input, "thread").map(str::to_string),
         },
-        "crew.preferences" => preference_call(input)?,
+        preferences::PREFERENCES => preference_call(input)?,
         _ => return Err(format!("{tool} isn't one of your tools.")),
     })
+}
+
+/// The handles `ask` names: one, or a list of them.
+fn named_asks(ask: &Value) -> Result<Vec<String>, String> {
+    const SAY: &str =
+        "Say ask as the handle of the person's message it answers, or a list of them.";
+    let handle = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| SAY.to_string())
+    };
+    match ask {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(all) => all.iter().map(handle).collect(),
+        one => handle(one).map(|h| vec![h]),
+    }
 }
 
 /// The kinds of report a boss's word may be.
@@ -368,7 +410,7 @@ fn report_kind(kind: &str) -> Result<EventKind, String> {
 /// `crew.preferences`: what the person keeps for the boss (`of`), listed
 /// at every level, or changed only by the person. Where an agent's asks
 /// open is the boss's own call either way: it reads at every level, and
-/// changes only on the person's own word this turn.
+/// changes only on the person's own word this turn; so do their mutes.
 fn preference_call(input: &Value) -> Result<Call, String> {
     let action = text(input, "action").unwrap_or("list");
     let call = match (text(input, "of").unwrap_or("preferences"), action) {
@@ -377,11 +419,14 @@ fn preference_call(input: &Value) -> Result<Call, String> {
         ("directives", _) => directives::NAME,
         ("updates", _) => super::super::cadence_tool::NAME,
         ("approvals", _) => super::super::asks_in_tool::NAME,
-        _ => return Err("Say of: preferences, directives, updates or approvals.".into()),
+        ("mutes", _) => super::super::mutes::NAME,
+        _ => {
+            return Err("Say of: preferences, directives, updates, approvals or mutes.".into());
+        }
     };
     let lists = match call {
         super::super::cadence_tool::NAME => super::super::cadence_tool::looks_only(input),
-        super::super::asks_in_tool::NAME => true,
+        super::super::asks_in_tool::NAME | super::super::mutes::NAME => true,
         _ => action == "list",
     };
     Ok(match lists {
@@ -422,6 +467,7 @@ pub(crate) fn plainly(call: &str) -> &'static str {
         plan_conversing::FINISH => "finish a Desk plan",
         machines::MAKE_FOLDER => "make a folder on a machine",
         machines::RUN => "run a check on a machine",
+        assignments::CLOSE => "let a held job go to its new holder",
         preferences::PREFER => "add to the person's preferences",
         directives::NAME => "change the person's directives",
         super::super::cadence_tool::NAME => "change how the person's updates come",
@@ -432,8 +478,28 @@ pub(crate) fn plainly(call: &str) -> &'static str {
 /// The input `tool` takes: the word that picks its crew call, and every
 /// field the calls it picks between take.
 pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Value {
+    schema_served(tool, engines, |_| true)
+}
+
+/// [`schema`], with the fields only of the crew calls `served` serves, and
+/// of the boss's own bookkeeping: a field of any other would be one its
+/// boss can do nothing with.
+pub(crate) fn schema_served(
+    tool: &str,
+    engines: impl Fn() -> Vec<&'static str>,
+    served: impl Fn(&str) -> bool,
+) -> Value {
+    let own = |call: &str| {
+        routes(tool).is_some_and(|r| {
+            r.calls
+                .iter()
+                .any(|(_, c, k)| *c == call && *k == Kind::Own)
+        })
+    };
+    let one = crew_calls(tool).len() == 1;
     let calls: Vec<Value> = crew_calls(tool)
         .into_iter()
+        .filter(|call| own(call) || served(call))
         .map(|call| match call {
             watches::WATCH | watches::WATCHES => crate::boss::watch::schema(call),
             _ => tools::schema(call, &engines),
@@ -452,9 +518,7 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         properties.insert(k.into(), v);
     }
     let mut properties = Value::Object(properties);
-    if PLANNED.contains(&tool) {
-        all_in_its_words(&mut properties);
-    }
+    all_in_its_words(&mut properties);
     let required: Vec<Value> = match (routes(tool), calls.as_slice()) {
         (Some(r), _) => {
             let acts = r.calls.iter().all(|(_, _, k)| *k == Kind::Act);
@@ -463,8 +527,8 @@ pub(crate) fn schema(tool: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
                 .map(Value::from)
                 .collect()
         }
-        (None, [one]) if tool != "crew.sessions" => {
-            one["required"].as_array().cloned().unwrap_or_default()
+        (None, [call]) if one && tool != "crew.sessions" => {
+            call["required"].as_array().cloned().unwrap_or_default()
         }
         (None, _) => required_of(tool).iter().map(|f| Value::from(*f)).collect(),
     };
@@ -489,10 +553,15 @@ fn classic_only(tool: &str) -> &'static [&'static str] {
     }
 }
 
-/// The tools whose inputs and answers speak of Desk plans in the crew
-/// calls' names: read in the conversing boss's own ([`all_in_its_words`]).
-pub(crate) const PLANNED: [&str; 3] =
-    [plan_conversing::TOOL, "crew.ask_person", "crew.ticket_edit"];
+/// The tools whose answers speak in the crew calls' names, of Desk plans or
+/// of the boss's assignments: read in the conversing boss's own
+/// ([`all_in_its_words`]). Every tool's input and refusals are.
+pub(crate) const REWORDED: [&str; 4] = [
+    plan_conversing::TOOL,
+    "crew.ask_person",
+    "crew.ticket_edit",
+    assignments::LIST,
+];
 
 /// `text`, written with the crew calls' names, in the words of a conversing
 /// boss's tools: each call named as the tool, and the word in it, that
@@ -527,6 +596,14 @@ fn its_name(call: &str) -> Option<String> {
     if names.contains(&call) {
         return None;
     }
+    // Made by a tool that picks its call by more than one word.
+    match call {
+        tools::LOGINS => return Some("crew.sessions (logins true)".into()),
+        directives::NAME => return Some("crew.preferences (of directives)".into()),
+        "crew.ask_session" => return Some("crew.send (kind ask)".into()),
+        "crew.account" | "crew.activity" => return Some("crew.read".into()),
+        _ => {}
+    }
     names.iter().find_map(|tool| match routes(tool) {
         Some(r) => r
             .calls
@@ -542,7 +619,7 @@ fn its_name(call: &str) -> Option<String> {
 fn answered_in() -> (&'static str, Value) {
     (
         "thread",
-        json!({ "type": "string", "description": "Where to answer: a thread their words this turn came from, by the id their words name, or dm. By default, where they wrote last" }),
+        json!({ "type": "string", "description": "Where to answer: a thread their words this turn came from, by the id their words name, or dm. By default, where they asked what ask names, else where they wrote last" }),
     )
 }
 
@@ -582,6 +659,10 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             json!({ "type": "boolean", "description": "Also the person's logins (engine accounts), each with what runs on it" }),
         )],
         "crew.start" => vec![
+            (
+                "name",
+                json!({ "type": "string", "description": "A short name for the work in plain words, at most 60 characters: the session's, and the person's request it is for when that has none yet, which it then needs" }),
+            ),
             (
                 "ticket",
                 json!({ "type": "string", "description": "A ready ticket to start the session for (its key, like ACM-12): it moves to Doing" }),
@@ -627,7 +708,7 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
             answered_in(),
             (
                 "kind",
-                json!({ "type": "string", "enum": REPORT_KINDS.iter().chain([&ROUNDUP]).collect::<Vec<_>>(), "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it. roundup: the roundup a notice asked you for, text its headline" }),
+                json!({ "type": "string", "enum": REPORT_KINDS.iter().chain([&ROUNDUP]).collect::<Vec<_>>(), "description": "What it is when it isn't your answer to what they wrote: problem, finished, progress (the default) or routine. Their settings send it now, hold it for the roundup, or keep it. roundup: the roundup a notice asked you for, text its headline alone: one short sentence, no markdown, links or lists" }),
             ),
             (
                 ROUNDUP,
@@ -638,8 +719,16 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "array", "description": "kind roundup: one line a session, saying what happened in plain words", "items": { "type": "object", "properties": { "session_id": { "type": "string" }, "text": { "type": "string" }, "covers": { "type": "array", "items": { "type": "string" }, "description": "The held items (h…) and notices (a…) it covers" } }, "required": ["text"] } }),
             ),
             (
+                "about",
+                json!({ "type": "string", "description": "What it is about when it isn't your answer to what they wrote: the work item's handle, or the session's id (machine/id on a machine); one of their requests makes it your answer to it. Needed then, but for a problem, what needs them or what stopped that is about nothing to name: the hub names it to them as their work and session. Say it in their terms: never helper, Watch, notice or a handle" }),
+            ),
+            (
                 "done",
-                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered. Leave it out while the work goes on" }),
+                json!({ "type": "boolean", "description": "true when this finishes what they asked you in this turn, where it is told: their asks given in it there close as answered, those named in ask alone when it names any. Leave it out while the work goes on" }),
+            ),
+            (
+                "ask",
+                json!({ "description": "The handle of the person's message this answers, or a list of them: needed with done when several of theirs are open in this turn. A helper's tell answers its own request unless it names others; with done it names them when it holds several", "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }),
             ),
         ],
         "crew.react" => vec![
@@ -681,9 +770,9 @@ fn own_fields(tool: &str) -> Vec<(&'static str, Value)> {
                 json!({ "type": "string", "description": "The model its sessions run, only when the person named one. propose: for every ticket that doesn't say. update: for new tickets only" }),
             ),
         ],
-        "crew.preferences" => vec![(
+        preferences::PREFERENCES => vec![(
             "of",
-            json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals"], "description": "preferences (default), directives, how and when you update them, or where an agent's approval requests from its jobs and monitors open" }),
+            json!({ "type": "string", "enum": ["preferences", "directives", "updates", "approvals", "mutes"], "description": "preferences (default), directives, how and when you update them, where an agent's approval requests from its jobs and monitors open, or the sessions and projects they muted" }),
         )],
         _ => routes(tool)
             .map(|r| vec![picked(r, "what to do")])

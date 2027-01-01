@@ -1149,6 +1149,10 @@ async fn the_boss_sees_its_open_promises_a_line_each_main_all_and_a_child_its_ow
             done_at: None,
             archived_at: None,
             watch: false,
+            helper: false,
+            starts: 0,
+            retired_at: None,
+            retired_item: None,
         }),
         ..main.clone()
     };

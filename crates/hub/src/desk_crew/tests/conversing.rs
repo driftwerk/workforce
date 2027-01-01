@@ -1,4 +1,4 @@
-//! A boss that runs as one conversation acts with its eighteen tools
+//! A boss that runs as one conversation acts with its twenty tools
 //! (DW-868 §5): what it may do is said in each result, by its level and
 //! the person's switches, nothing it sends is dropped unseen, and the
 //! person's newer word holds what it would do on an old picture.
@@ -173,8 +173,30 @@ impl Boss {
     }
 
     pub(super) async fn notices(&self) -> Vec<NewNotice> {
+        self.pending_in(self.conversation).await
+    }
+
+    /// [`Self::notices`], and those pending for its Watch: what of Watch's
+    /// lane the family heard, wherever it waits. One handed to Watch between
+    /// the two reads is in both, by the one `seq` it keeps: it counts once.
+    /// Main is read before its Watch is looked for, so one handed to a Watch
+    /// made meanwhile isn't missed.
+    pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let mut heard = self.store.pending(self.conversation, 100).await.unwrap();
+        let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
+            .await
+            .unwrap();
+        if let Some(watch) = watch {
+            let handed = self.store.pending(watch.id, 100).await.unwrap();
+            heard.retain(|n| handed.iter().all(|h| h.seq != n.seq));
+            heard.extend(handed);
+        }
+        heard.into_iter().map(|n| n.notice).collect()
+    }
+
+    pub(super) async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
         self.store
-            .pending(self.conversation, 100)
+            .pending(conversation, 100)
             .await
             .unwrap()
             .into_iter()
@@ -222,7 +244,7 @@ impl Boss {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones() {
+async fn a_conversation_boss_has_its_twenty_tools_and_none_of_the_classic_ones() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
@@ -238,6 +260,33 @@ async fn a_conversation_boss_has_its_eighteen_tools_and_none_of_the_classic_ones
         ] {
             assert!(b.overseer.tools.get(gone).is_none(), "{gone}");
         }
+    })
+    .await;
+}
+
+/// What a tool says to use is there to use: told of one it doesn't have, a
+/// boss can't do what it is told to (VEL-135).
+#[tokio::test(flavor = "multi_thread")]
+async fn no_text_of_a_conversation_bosss_tools_names_one_it_doesnt_have() {
+    use crate::boss::tools::tests::{unknown_options, unknown_tools};
+    use crate::boss::tools::NAMES;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let input = |name| b.overseer.tools.get(name).unwrap().input_schema();
+        let tools = NAMES.map(|name| (name, input(name)));
+        let wrong: Vec<(&str, Vec<String>)> = tools
+            .iter()
+            .map(|(name, input)| {
+                let t = b.overseer.tools.get(name).unwrap();
+                let text = format!("{} {input}", t.description());
+                let mut unknown = unknown_tools(&text, &NAMES);
+                unknown.extend(unknown_options(&text, &tools));
+                (*name, unknown)
+            })
+            .filter(|(_, unknown)| !unknown.is_empty())
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     })
     .await;
 }
@@ -351,7 +400,7 @@ async fn at_act_each_switch_runs_what_it_allows_and_cards_the_rest_by_name() {
 async fn what_it_sends_names_the_conversation_it_was_sent_from() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
         let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
         let now = Utc::now();
         let release = b
@@ -412,6 +461,230 @@ async fn what_it_sends_names_the_conversation_it_was_sent_from() {
             let read = workforce_desk::line::render(&row, None);
             assert!(read.contains(&turn.said()), "{read}");
         }
+    })
+    .await;
+}
+
+/// DW-1308: the person's request a turn sends a session work for waits on
+/// that work from the moment the send is done, so no reply of a turn
+/// closes it while the work runs, however the session's end comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Rerun the tests.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let t = b.overseer.tools.get("crew.send").unwrap();
+        let sent = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                main.id.to_string(),
+                t.execute(json!({ "session_id": s.id, "message": "Rerun the tests.", "reason": "They asked." })),
+            )
+            .await
+            .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask)
+                && sessions == [s.id.to_string()]
+                && !crate::boss::work::asks::closed_by_reply(&main, &ask),
+            "{ask:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1308: a turn given two requests sets a session going for both, and
+/// holds the person off with a word about the first by its handle. That
+/// work is the first's alone; the second, given no words, is let go of it
+/// to come back to be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_one_of_two_requests_by_its_handle_ties_their_work_to_it() {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::work::{asks, waits};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let mut seqs = Vec::new();
+        for (dedupe, text) in [("dm:m1", "Rerun the tests."), ("dm:m2", "And the docs build.")] {
+            let seq = b
+                .store
+                .record(&NewNotice {
+                    conversation: main.id,
+                    kind: NoticeKind::Person,
+                    source: "desk".into(),
+                    about: None,
+                    dedupe: dedupe.into(),
+                    text: text.into(),
+                    at: Utc::now(),
+                    digest: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            seqs.push(seq);
+        }
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| seqs.contains(&n.seq))
+            .collect();
+        asks::track(b.store.as_ref(), &main, &given).await.unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let id = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &seqs, &id).await.unwrap();
+        let turn = BossTurn::new(id, &given);
+        let [first, second] = ["dm:m1", "dm:m2"].map(|d| asks::ask_id(main.id, d));
+        let call = |tool: &str, input: serde_json::Value| {
+            let tool = b.overseer.tools.get(tool).unwrap();
+            let calling = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(main.id.to_string(), async move { tool.execute(input).await });
+            crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), calling)
+        };
+        let sent = call(
+            "crew.send",
+            json!({ "session_id": s.id, "message": "Rerun the tests and the docs build.", "reason": "They asked." }),
+        )
+        .await
+        .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let held = call(
+            "crew.tell_person",
+            json!({
+                "text": "On it: checking the test run now.",
+                "kind": "problem",
+                "about": crate::boss::work::handle(first),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(held.success, "{held:?}");
+        waits::turn_left(b.store.as_ref(), &turn, true).await.unwrap();
+        let first = b.store.item(first).await.unwrap().unwrap();
+        let second = b.store.item(second).await.unwrap().unwrap();
+        assert!(
+            waits::work_waited(&first)
+                && first.work.len() == 1
+                && first.work.iter().all(|w| w.tied),
+            "the work is the one named's: {first:?}"
+        );
+        assert!(
+            !waits::work_waited(&second) && second.carry_at.is_some(),
+            "given no words, let go of it: {second:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1308: a held job its boss lets go goes to its new holder, so the
+/// person's request the turn letting it go was given waits on that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_job_let_go_sets_its_new_holder_to_work_for_the_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        assert!(b.d.picture_load().await, "the picture is read back");
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let in_folder = |name| super::assignments::session_in(&b.d, dir.path(), "harbor", name);
+        let (old, new) = (
+            in_folder("harbor-release-3").await,
+            in_folder("harbor-auth-reset").await,
+        );
+        let held = super::assignments::moved_and_held(&b.crew, &b.d, old.id, new.id).await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Ship release 4.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let release = json!({
+            "action": "close",
+            "id": workforce_desk::assignment::short(held.id),
+            "state": "release",
+            "note": "Its old holder never started it.",
+        });
+        let let_go = workforce_agent::runner::CURRENT_USER_ID
+            .scope(PERSON.to_string(), b.call("crew.assignments", release))
+            .await
+            .unwrap();
+        assert!(let_go.to_string().contains("let a:"), "{let_go}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask) && sessions == [new.id.to_string()],
+            "{ask:?}"
+        );
     })
     .await;
 }
@@ -909,6 +1182,138 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
     .await;
 }
 
+/// A boss's turn on words said aloud is asked for an answer that is heard, as
+/// any agent's spoken turn is, and the typed one after it isn't, though it
+/// has read the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_answers_to_be_heard_only_the_words_that_were_spoken() {
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "");
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let d = desk(pool, dir.path()).await;
+        let (overseer, crew, _d, llm) =
+            overseeing_conversing_on(dir.path(), d, &level, Arc::clone(&store), stop).await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let hands = crate::boss::hands::HubHands::new(&crew, bosses);
+        hands.ready().await;
+        let key = BossKey::main("desk", PERSON);
+        let id = store.find(&key).await.unwrap().unwrap().id;
+        let spoken = crate::boss::person::SPOKEN;
+        for (source, words) in [
+            (spoken, "Is the export out?"),
+            ("desk", "Are the docs out?"),
+        ] {
+            let said = NewNotice {
+                conversation: id,
+                kind: NoticeKind::Person,
+                source: source.into(),
+                about: None,
+                dedupe: format!("dm:{words}"),
+                text: words.into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            let seq = store.record(&said).await.unwrap().unwrap();
+            store.begin_turn(id).await.unwrap();
+            let c = store.conversation(id).await.unwrap().unwrap();
+            let batch = store.pending(id, 10).await.unwrap();
+            let round = hands.before_round(&c).await.unwrap();
+            let crate::boss::limit::Round::Run(work) = round else {
+                panic!("nothing holds it");
+            };
+            let (input, _) = crate::boss::inbox::laid_out(None, &batch, chrono_tz::UTC);
+            let turn = crate::boss::closing::BossTurn::new(c.latest_turn(), &batch);
+            store.give(id, &[seq], turn.id()).await.unwrap();
+            let ended = hands.run(&c, &input, &turn, work).await;
+            assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+            store.settle(id, turn.id()).await.unwrap();
+
+            let sent = llm.received_requests().await.unwrap();
+            let asked = sent
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .find(|b| b.contains("\"stream\":true") && b.contains(words))
+                .expect("the model asked");
+            assert_eq!(asked.contains("[VOICE MODE ACTIVE"), source == spoken);
+        }
+    })
+    .await;
+}
+
+/// A session a boss starts for a ticket it is then refused is still its
+/// conversation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_refused_its_ticket_is_charged_to_the_conversation_that_started_it() {
+    use workforce_desk::board::TicketState;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(
+            dir.path(),
+            pool.clone(),
+            Arc::clone(&store),
+            &conversing("act", "hand_out_work = true"),
+        )
+        .await;
+        let (d, conversation) = (b.d.clone(), b.conversation);
+        let board = d
+            .create_board(workforce_desk::NewBoard {
+                name: "Acme".into(),
+                group: None,
+                prefix: None,
+            })
+            .await
+            .unwrap();
+        let t = d
+            .create_ticket(
+                workforce_desk::NewTicket {
+                    board: board.id,
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    state: Some(TicketState::Todo),
+                    needs: vec![],
+                },
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        let input = json!({
+            "ticket": t.key.unwrap(), "folder": dir.path(), "reason": "It is next."
+        });
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.execute(
+            "UPDATE tickets SET state = 'done', version = version + 1 WHERE id = $1",
+            &[&t.ticket.id],
+        )
+        .await
+        .unwrap();
+        let handed = workforce_postgres::test_support::once_waited_on(tx, async move {
+            b.call("crew.start", input).await
+        })
+        .await;
+
+        let started: Vec<_> = d.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(started.len(), 1, "{handed:?}");
+        let why = handed.unwrap_err();
+        assert!(
+            why.contains(&format!("({}) did start for", started[0])),
+            "{why}"
+        );
+        let charge = store.charged_to(&started[0].to_string()).await.unwrap();
+        assert_eq!(charge.map(|c| c.conversation), Some(conversation));
+    })
+    .await;
+}
+
 /// A turn its runner runs is its conversation's: the boss's acting call in
 /// it passes the turn check and is done.
 #[tokio::test(flavor = "multi_thread")]
@@ -938,11 +1343,19 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
             .await
             .unwrap()
             .expect("made when readied");
+        let now = Utc::now();
+        let promised = crate::boss::store::WorkItem {
+            kind: crate::boss::store::ItemKind::Promise,
+            title: "The build".into(),
+            state: crate::boss::store::ItemState::Done,
+            ..crate::boss::work::blank(Uuid::new_v4(), c.id, now, now)
+        };
+        store.add_item(&promised).await.unwrap();
         calls_tool_once(
             &llm,
             "Tell them it's done.",
             "crew_tell_person",
-            json!({ "text": "The build is green." }),
+            json!({ "text": "The build is green.", "about": promised.id }),
         )
         .await;
 
@@ -971,9 +1384,9 @@ async fn a_turn_its_runner_runs_acts_as_its_conversation() {
         let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
         let told = messages
             .iter()
-            .find(|m| m.content == "The build is green.")
+            .find(|m| m.content == "The build: The build is green.")
             .and_then(|m| m.desk.clone())
-            .expect("told in its DM");
+            .expect("told in its DM, under what it promised");
         assert!(told.told, "marked as the boss's own words to the person");
         assert_eq!(told.turn, Some(c.latest_turn()), "of the turn that told it");
         let note = messages
@@ -1040,90 +1453,11 @@ pub(super) async fn heard(
     given
 }
 
-/// A turn given the person's words that answers them only in its own
-/// words leaves them unanswered: its closing words are a working note,
-/// never told, and its turn ends naming that row.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_that_answered_the_person_only_in_its_words_left_them_unanswered() {
-    use crate::boss::closing::{BossTurn, Closing};
-    use crate::boss::runner::{Ended, Hands as _};
-    with_stores(|pool, store| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, llm) = overseeing_conversing(
-            dir.path(),
-            pool,
-            &conversing("act", "nudge = true"),
-            Arc::clone(&store),
-        )
-        .await;
-        let dm = overseer
-            .sessions
-            .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        overseer.sessions.save(&dm).unwrap();
-        let hands = crate::boss::hands::HubHands::new(
-            &crew,
-            crate::boss::Bosses::local(Arc::clone(&store)),
-        );
-        hands.ready().await;
-        let c = store
-            .find(&BossKey::main("desk", PERSON))
-            .await
-            .unwrap()
-            .expect("made when readied");
-        let given = heard(&store, &c, "dm:m1", "Categorise the todo tickets.").await;
-        answers_once(
-            &llm,
-            "Categorise the todo tickets.",
-            true,
-            json!({ "role": "assistant", "content": "Grouped by theme: 3 billing, 2 auth." }),
-            "stop",
-        )
-        .await;
-        let crate::boss::limit::Round::Run(work) = hands.before_round(&c).await.unwrap() else {
-            panic!("nothing holds it");
-        };
-        let mut frames = crew.broadcast_tx().subscribe();
-        let round = format!(
-            "{} the person wrote to you:\nCategorise the todo tickets.",
-            crate::desk_surface::CHECK_IN
-        );
-        let turn = BossTurn::new(c.latest_turn(), &given);
-        let ended = hands.run(&c, &round, &turn, work).await;
-
-        let Ended::Kept { closing, .. } = ended else {
-            panic!("{ended:?}");
-        };
-        assert_eq!(closing, Closing::Unanswered(vec!["dm:m1".into()]));
-        let sid = c.id.to_string();
-        let messages = overseer.sessions.get(&sid).unwrap().unwrap().messages;
-        let kept: Vec<_> = messages
-            .iter()
-            .filter(|m| m.content == "Grouped by theme: 3 billing, 2 auth.")
-            .collect();
-        assert_eq!(kept.len(), 1, "one row");
-        let mark = kept[0].desk.clone().expect("marked");
-        assert!(
-            mark.note && !mark.told,
-            "a working note, never told: {mark:?}"
-        );
-        assert_eq!(mark.turn, Some(c.latest_turn()));
-        let end = std::iter::from_fn(|| frames.try_recv().ok())
-            .filter(|f| f.session_id == sid)
-            .last()
-            .expect("its frames");
-        assert_eq!(
-            (end.msg_type.as_str(), end.id.as_deref()),
-            ("turn_end", Some(kept[0].id.as_str()))
-        );
-    })
-    .await;
-}
-
 /// The 19 Dec shape: the person asks for a diagram and the turn goes on
 /// after it has it. Its tell reaches them the moment it is called, while
 /// its turn goes on, and is kept as its reply to their ask; what it closes
-/// on is a working note.
+/// on, saying more than the tell did, reaches them too, once: its closing
+/// note is taken out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
     use crate::boss::closing::{BossTurn, Closing};
@@ -1154,6 +1488,7 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .await
             .unwrap()
             .expect("made when readied");
+        const MORE: &str = "PR #12 is merged too, and its ticket is Done.";
         let given = heard(&store, &c, "dm:m1", "Draw me the work by status.").await;
         calls_tool_once(
             &llm,
@@ -1167,11 +1502,8 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .and(wiremock::matchers::path("/v1/chat/completions"))
             .and(wiremock::matchers::body_string_contains("Told the person."))
             .respond_with(
-                streamed_message(
-                    json!({ "role": "assistant", "content": "Working note: PR #12 merged; its ticket is Done." }),
-                    "stop",
-                )
-                .set_delay(working),
+                streamed_message(json!({ "role": "assistant", "content": MORE }), "stop")
+                    .set_delay(working),
             )
             .up_to_n_times(1)
             .with_priority(1)
@@ -1204,14 +1536,30 @@ async fn a_reply_told_while_its_turn_goes_on_reaches_the_person_at_once() {
             .find(|m| m.content == DIAGRAM)
             .expect("told in its DM");
         assert!(told.desk.as_ref().is_some_and(|mark| mark.told));
-        let note = messages.last().unwrap();
-        let mark = note.desk.clone().unwrap();
-        assert!(mark.note && !mark.told, "{mark:?}");
+        let toldall: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.desk.as_ref().is_some_and(|mark| mark.told))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            toldall,
+            [DIAGRAM, MORE],
+            "closing words the tell didn't say are its reply too"
+        );
+        assert_eq!(
+            messages.iter().filter(|m| m.content == MORE).count(),
+            1,
+            "its closing note is taken out once its words are told"
+        );
+        let reply = messages
+            .iter()
+            .find(|m| m.content == MORE)
+            .expect("its reply");
         assert!(
-            note.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
+            reply.timestamp - told.timestamp >= chrono::Duration::from_std(working).unwrap(),
             "told the moment it was called, while its turn went on: {} then {}",
             told.timestamp,
-            note.timestamp
+            reply.timestamp
         );
     })
     .await;
@@ -1228,7 +1576,7 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
     use workforce_common::channels::desk::dm_thread_channel;
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _d, llm) = overseeing_conversing(
+        let (overseer, crew, _d, llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),
@@ -1326,12 +1674,12 @@ async fn a_threads_turn_tells_the_person_in_the_thread_as_its_reply() {
     .await;
 }
 
-/// The person's reply in a thread of the boss's DM is the thread's own
-/// conversation's, beside the main one: the turn it wakes acts as the boss,
-/// starting the session they asked for, and its answer goes into their
-/// thread.
+/// The person's reply in a thread of the boss's DM starts a helper on that
+/// thread (DW-1231 §3.1): its turn acts as the boss, starting the session
+/// they asked for once it names the work, and its answer is a row of main's
+/// DM replying to the message their thread is on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there() {
+async fn a_reply_in_a_thread_of_the_dm_starts_its_helper_that_acts_and_answers_under_it() {
     use crate::boss::runner::Hands as _;
     use workforce_common::channels::desk::{
         dm_thread_channel, DeskPlace, DeskTarget, DeskTurn, DeskTurnContext,
@@ -1381,7 +1729,7 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             "crew_start",
             json!({
                 "folder": folder, "goal": "Fix the flaky login test",
-                "reason": "They asked for it."
+                "name": "Flaky login test", "reason": "They asked for it."
             }),
         )
         .await;
@@ -1409,22 +1757,45 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given =
             crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
                 .await;
-        assert_eq!(given, Some(Ok(())), "the conversation's to take");
+        assert_eq!(given, Some(Ok(())), "the helper's to take");
 
+        let helper = store
+            .conversation(thread.id.parse().unwrap())
+            .await
+            .unwrap();
+        let ask = crate::boss::work::asks::ask_id(
+            thread.id.parse().unwrap(),
+            &format!("thread:{parent}:{message}"),
+        );
+        assert_eq!(
+            helper
+                .as_ref()
+                .and_then(|h| h.child.as_ref())
+                .and_then(|k| k.helps()),
+            Some(ask),
+            "the thread is the helper on the ask of their reply: {helper:?}"
+        );
         eventually("the session it started", async || {
             d.list()
                 .into_iter()
                 .find(|v| v.goal == "Fix the flaky login test")
         })
         .await;
-        let in_thread = eventually("its answer in the thread", async || {
+        let named = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(
+            (named.name.as_deref(), named.title.as_str()),
+            (Some("Flaky login test"), asked),
+            "named as the session started, their words its title still"
+        );
+        let in_dm = eventually("its answer in main's DM", async || {
             overseer
                 .sessions
-                .find(&channel, PERSON)
+                .get(&c.id.to_string())
                 .unwrap()
                 .map(|s| s.messages)
                 .filter(|m| {
@@ -1433,52 +1804,90 @@ async fn a_reply_in_a_thread_of_the_dm_wakes_a_turn_that_acts_and_answers_there(
                 })
         })
         .await;
-        assert!(
-            in_thread
-                .iter()
-                .any(|m| m.external_id.as_deref() == Some(message.to_string().as_str())),
-            "their reply is shown in the thread: {in_thread:?}"
-        );
-        let told = in_thread
+        let told = in_dm
             .iter()
             .find(|m| m.content == "On it: a session is fixing it.")
             .and_then(|m| m.desk.clone())
             .unwrap();
         assert!(told.told);
-        assert_eq!(told.thread_of, Some(parent.to_string()));
-        let in_dm = overseer.sessions.get(&c.id.to_string()).unwrap().unwrap();
-        assert!(!in_dm
-            .messages
-            .iter()
-            .any(|m| m.content == "On it: a session is fixing it."
-                || m.external_id.as_deref() == Some(message.to_string().as_str())));
-        let sent = eventually("its call's result", async || {
-            let sent: Vec<String> = llm
-                .received_requests()
-                .await
-                .unwrap()
+        assert_eq!(
+            told.in_reply_to,
+            Some(parent),
+            "under the message their thread is on"
+        );
+        assert!(
+            !in_dm
                 .iter()
-                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-                .collect();
-            sent.iter()
-                .any(|b| b.contains("Told the person, in their thread."))
-                .then_some(sent)
-        })
-        .await;
+                .any(|m| m.external_id.as_deref() == Some(message.to_string().as_str())),
+            "their reply stays in its thread"
+        );
+        let sent: Vec<String> = llm
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
         assert!(!sent
             .iter()
-            .any(|b| b.contains("isn't one of your conversation's")));
+            .any(|b| b.contains("isn't one of your conversation's")
+                || b.contains(crate::boss::work::asks::UNNAMED)));
+    })
+    .await;
+}
+
+/// A helper starts only with a short name for the work, which its request
+/// is named by, the person's words its title still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_starts_only_named_and_its_request_keeps_the_persons_words() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, Arc::clone(&store), &conversing("act", "")).await;
+        let c = store.conversation(b.conversation).await.unwrap().unwrap();
+        let asked = "Find why the export is slow.";
+        heard(&store, &c, "dm:m1", asked).await;
+        let ask = crate::boss::work::asks::ask_id(c.id, "dm:m1");
+        let start = |name: Value| {
+            b.call(
+                crate::boss::helpers::NAME,
+                json!({ "action": "start", "ask": ask.to_string(), "name": name }),
+            )
+        };
+        for (name, why) in [
+            (Value::Null, "Not started: name it in a few words (name)."),
+            (json!(" "), "Not started: name it in a few words (name)."),
+            (
+                json!("x".repeat(61)),
+                "Not started: name is at most 60 characters.",
+            ),
+        ] {
+            assert_eq!(start(name.clone()).await.unwrap_err(), why, "{name}");
+        }
+        assert!(
+            store.children(c.id, true).await.unwrap().is_empty(),
+            "none started"
+        );
+        assert_eq!(store.item(ask).await.unwrap().unwrap().name, None);
+
+        start(json!("Slow export")).await.unwrap();
+        let named = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(
+            (named.name.as_deref(), named.title.as_str()),
+            (Some("Slow export"), asked)
+        );
+        let helpers = store.children(c.id, true).await.unwrap();
+        assert_eq!(helpers.len(), 1, "{helpers:?}");
+        assert_eq!(helpers[0].child.as_ref().and_then(|k| k.helps()), Some(ask));
     })
     .await;
 }
 
 /// With "Always reply in a thread", the person's message starts the thread
 /// on itself: kept in the DM as its parent, out of the model's history, it
-/// is the thread's own conversation's once, beside main, answered in its
-/// thread; a reply in a thread on a message no longer in the DM is refused,
-/// never run on its own.
+/// is main's once, answered in its thread; a reply in a thread on a message
+/// no longer in the DM is refused, never run on its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_there() {
+async fn a_message_starting_its_thread_is_mains_once_and_answered_there() {
     use crate::boss::runner::Hands as _;
     use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
     with_stores(|pool, store| async move {
@@ -1556,6 +1965,7 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     files: attached,
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1609,18 +2019,13 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
                     .unwrap()
             }
         };
-        assert!(
-            words_of(c.id).await.is_empty(),
-            "main goes on, never given the thread's words"
-        );
-        let thread = store.conversation(own).await.unwrap().unwrap();
         assert_eq!(
-            thread.root(),
-            c.id,
-            "the thread is a conversation of its own"
+            store.conversation(own).await.unwrap(),
+            None,
+            "the thread is no conversation of its own"
         );
-        let notices = words_of(own).await;
-        assert_eq!(notices.len(), 1, "given once: {notices:?}");
+        let notices = words_of(c.id).await;
+        assert_eq!(notices.len(), 1, "main given it once: {notices:?}");
         assert!(
             notices[0].notice.text.contains(&format!(
                 r#""shot.png" (image/png, id {:?})"#,
@@ -1654,8 +2059,293 @@ async fn a_message_starting_its_thread_is_the_conversations_once_and_answered_th
             Some(Err(crate::boss::person::NO_PARENT.to_string())),
             "a thread on no message of the DM"
         );
-        assert_eq!(words_of(own).await.len(), 1);
-        assert!(words_of(c.id).await.is_empty());
+        assert_eq!(words_of(c.id).await.len(), 1);
+    })
+    .await;
+}
+
+/// The person's words in the thread of a retired channel make it the
+/// helper on the ask of their words (DW-1231 §3.1): it is given them, and
+/// main none.
+#[tokio::test(flavor = "multi_thread")]
+async fn words_in_a_retired_channels_thread_make_it_their_helper() {
+    use workforce_common::channels::desk::{DeskTurn, DeskTurnContext};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, _llm) = overseeing_conversing_unswept(
+            dir.path(),
+            pool,
+            &conversing("act", ""),
+            Arc::clone(&store),
+        )
+        .await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crew.bosses().unwrap().clone();
+        let main = store
+            .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let goal = store
+            .add_item(&crate::boss::store::WorkItem {
+                title: "Release 4.2".into(),
+                ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+            })
+            .await
+            .unwrap();
+        let parent = Uuid::new_v4().to_string();
+        let channel = crate::boss::channels::legacy(
+            &bosses,
+            overseer.sessions.as_ref(),
+            &main,
+            Some(&goal),
+            &parent,
+        )
+        .await;
+        crate::boss::channels::retire(&bosses, main.id)
+            .await
+            .unwrap();
+        let until = Utc::now() + chrono::Duration::hours(1);
+        store
+            .pause(
+                channel.id,
+                crate::boss::store::PauseWhy::Failing,
+                Some(until),
+            )
+            .await
+            .unwrap();
+
+        let thread = workforce_common::channels::desk::dm_thread_channel(&parent);
+        let message = Uuid::new_v4();
+        let turn = DeskTurn {
+            message: Some(message),
+            ..DeskTurn::legacy(&thread).unwrap()
+        };
+        let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+        let asked = "Is the release out?";
+        let words = crate::boss::person::Words {
+            id: message.to_string(),
+            text: asked,
+            shown: asked,
+            mark: context.turn.mark(),
+            trust: None,
+            via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
+            unseen: None,
+            spoken: false,
+            origin: None,
+        };
+        let given = crate::boss::person::given(
+            &crew.state,
+            &overseer,
+            &channel.id.to_string(),
+            PERSON,
+            &context,
+            words,
+        )
+        .await;
+        assert_eq!(given, Some(Ok(())), "the helper's to take");
+        let adopted = store.conversation(channel.id).await.unwrap().unwrap();
+        assert_eq!(
+            adopted.child.as_ref().and_then(|k| k.helps()),
+            Some(crate::boss::work::asks::ask_id(
+                channel.id,
+                &format!("thread:{parent}:{message}")
+            )),
+            "{adopted:?}"
+        );
+        assert!(
+            adopted.pause.is_none(),
+            "given their words as it started, as a new reply lifts its pause: {adopted:?}"
+        );
+        let since = Utc::now() - chrono::Duration::days(1);
+        let heard = store.person_words(channel.id, since).await.unwrap();
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].notice.text.contains(asked), "{heard:?}");
+        assert!(
+            store.person_words(main.id, since).await.unwrap().is_empty(),
+            "main hears none of them"
+        );
+    })
+    .await;
+}
+
+/// A retired channel's thread is left out of the DM's threads, on every
+/// page of one, while a Needs you card on its row waits on the person too,
+/// until they write in it again, main taking their words with no helper to
+/// start.
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+    pool: PostgresPool,
+    store: Arc<dyn BossStore>,
+) {
+    use workforce_common::channels::desk::{dm_thread_channel, DeskTurn, DeskTurnContext};
+    use workforce_desk::needs_you::NeedsKind;
+    use workforce_desk::open_item::{NewItem, OpenKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (overseer, crew, d, _llm) =
+        overseeing_conversing_unswept(dir.path(), pool, &conversing("act", ""), Arc::clone(&store))
+            .await;
+    let mut dm = overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, PERSON, "desk")
+        .unwrap();
+    let other = dm.add_user_message("Anything else for today?", None);
+    overseer.sessions.save(&dm).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&dm.id, dm.messages.last().unwrap())
+        .unwrap();
+    let mut beside = overseer
+        .sessions
+        .get_or_create(&dm_thread_channel(&other), PERSON, "desk")
+        .unwrap();
+    beside.add_assistant_message("Nothing else.", 1);
+    overseer.sessions.save(&beside).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&beside.id, beside.messages.last().unwrap())
+        .unwrap();
+    let bosses = crew.bosses().unwrap().clone();
+    let main = store
+        .ensure(dm.id.parse().unwrap(), &BossKey::main("desk", PERSON))
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let goal = store
+        .add_item(&crate::boss::store::WorkItem {
+            title: "Release 4.2".into(),
+            ..crate::boss::work::blank(Uuid::new_v4(), main.id, now, now)
+        })
+        .await
+        .unwrap();
+    let parent = Uuid::new_v4().to_string();
+    let channel = crate::boss::channels::legacy(
+        &bosses,
+        overseer.sessions.as_ref(),
+        &main,
+        Some(&goal),
+        &parent,
+    )
+    .await;
+    let thread = dm_thread_channel(&parent);
+    let mut head = overseer.sessions.find(&thread, PERSON).unwrap().unwrap();
+    head.add_assistant_message("Shipping it now.", 1);
+    overseer.sessions.save(&head).unwrap();
+    overseer
+        .sessions
+        .append_to_archive(&head.id, head.messages.last().unwrap())
+        .unwrap();
+    crate::boss::channels::retire(&bosses, main.id)
+        .await
+        .unwrap();
+    let conversations = crate::desk_conversations::HubConversations::new(Arc::clone(&crew.state));
+    let listed = async || {
+        let mut before = None;
+        let mut parents = Vec::new();
+        loop {
+            let page = conversations
+                .listed(
+                    PERSON,
+                    "desk",
+                    workforce_desk::ThreadsPage { before, limit: 1 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.threads.len(), 1, "every page full");
+            assert_eq!(page.more, page.next.is_some());
+            parents.extend(page.threads.into_iter().map(|t| t.parent));
+            match page.next {
+                Some(next) => before = Some(next.parse().unwrap()),
+                None => break,
+            }
+        }
+        assert!(parents.contains(&other));
+        parents.contains(&parent)
+    };
+    assert!(!listed().await, "retired");
+
+    let card = d
+        .store()
+        .item_open(&NewItem {
+            needs: Some(NeedsKind::Decision),
+            ..NewItem::ask("desk", OpenKind::Ask, None, "Ship the release?")
+        })
+        .await
+        .unwrap()
+        .item()
+        .clone();
+    d.store().item_anchor(card.id, &parent).await.unwrap();
+    assert!(
+        !listed().await,
+        "its card waits on the person, its answer reaching main"
+    );
+    for _ in 0..crate::boss::channels::MAX_OPEN {
+        store
+            .ensure_helper(
+                Uuid::new_v4(),
+                &main,
+                Uuid::new_v4(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        !crate::boss::channels::room(store.as_ref(), &main)
+            .await
+            .unwrap(),
+        "no helper can start"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let message = Uuid::new_v4();
+    let turn = DeskTurn {
+        message: Some(message),
+        ..DeskTurn::legacy(&thread).unwrap()
+    };
+    let context = DeskTurnContext::new(turn, &thread, None, false, None, "r-1".into());
+    let asked = "Is the release out?";
+    let words = crate::boss::person::Words {
+        id: message.to_string(),
+        text: asked,
+        shown: asked,
+        mark: context.turn.mark(),
+        trust: None,
+        via: crate::boss::person::Via::desk(&context.turn.place),
+        files: &[],
+        unseen: None,
+        spoken: false,
+        origin: None,
+    };
+    let given = crate::boss::person::given(
+        &crew.state,
+        &overseer,
+        &channel.id.to_string(),
+        PERSON,
+        &context,
+        words,
+    )
+    .await;
+    assert_eq!(given, Some(Ok(())), "main's to take");
+    assert!(listed().await, "the person wrote in it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_postgres() {
+    with_stores(a_retired_channels_thread_is_listed_once_the_person_writes_in_it).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it_memory() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| {
+        a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
+            pool,
+            Arc::new(crate::boss::store::MemoryBossStore::default()),
+        )
     })
     .await;
 }
@@ -1780,6 +2470,152 @@ async fn the_persons_answer_drop_and_done_come_back_to_the_conversation_as_notic
     .await;
 }
 
+/// A form of five questions is one card, with every question's options at
+/// Act fully, and one item of Needs you; the person's answers to it come
+/// back as one notice naming every question (DW-1302 §5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_of_five_questions_is_one_card_and_its_answers_come_back_as_one_notice() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let keys = ["region", "name", "owner", "extras", "start"];
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({
+                    "text": "A few details before I set up the export.",
+                    "question": "Five details for the new export.",
+                    "questions": [
+                        { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                        { "key": "name", "question": "What is it called?" },
+                        { "key": "owner", "question": "Who owns it?" },
+                        { "key": "extras", "question": "Which extras?", "options": ["Backups", "Alerts"], "multi": true },
+                        { "key": "start", "question": "When does it start?", "options": ["Now", "Monday"] },
+                    ],
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let listed = b.crew.needs_listed().await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].id, asked);
+        let listed_keys: Vec<&str> = listed[0].questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(listed_keys, keys);
+        assert_eq!(listed[0].questions[0].options, ["EU", "US"]);
+        let card = eventually("the form's card", async || {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            let extras = b.d.store().extras(&ids).await.unwrap();
+            let cards: Vec<_> = extras
+                .into_values()
+                .filter_map(|e| e.item)
+                .filter(|i| i.item_id == asked.to_string())
+                .collect();
+            (!cards.is_empty()).then_some(cards)
+        })
+        .await;
+        assert_eq!(card.len(), 1, "one card: {card:?}");
+        assert_eq!(card[0].questions, listed[0].questions);
+        assert!(card[0].questions[3].multi);
+
+        // Long answers, together past what a notice's key could hold.
+        let given: Vec<workforce_desk::questions::Given> = serde_json::from_value(json!([
+            { "key": "region", "answer": "EU" },
+            { "key": "name", "answer": "Nightly export of every ledger. ".repeat(30) },
+            { "key": "owner", "answer": "The data team, with finance. ".repeat(30) },
+            { "key": "extras", "answer": ["Backups", "Alerts"] },
+            { "key": "start", "answer": "Monday" },
+        ]))
+        .unwrap();
+        let item = b.d.store().open_item(asked).await.unwrap().unwrap();
+        let said = workforce_desk::questions::answered(&item.layout.questions, &given).unwrap();
+        assert_eq!(b.crew.answer_item(asked, &said).await.unwrap(), "Answered.");
+
+        let notices = b.notices().await;
+        let answered: Vec<_> = notices
+            .iter()
+            .filter(|n| n.dedupe.starts_with(&format!("item:{asked}:answered")))
+            .collect();
+        assert_eq!(answered.len(), 1, "{notices:?}");
+        for line in [
+            "region: EU",
+            "name: Nightly export of every ledger.",
+            "owner: The data team, with finance.",
+            "extras: Backups, Alerts",
+            "start: Monday",
+        ] {
+            assert!(answered[0].text.contains(line), "{line}: {}", answered[0].text);
+        }
+        let read = b.d.store().open_item(asked).await.unwrap().unwrap().form();
+        assert_eq!(read[0].answer.as_deref(), Some("EU"));
+        assert_eq!(read[4].answer.as_deref(), Some("Monday"));
+    })
+    .await;
+}
+
+/// A plain ask asked again as a form is the same item, and its card in the
+/// DM, posted plain, is the form now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_ask_asked_again_as_a_form_shows_the_form_on_its_card() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let dm = b
+            .overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        b.overseer.sessions.save(&dm).unwrap();
+        let text = "Where should the new export run?";
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": text, "options": ["EU", "US"] }),
+            )
+            .await
+            .unwrap(),
+        );
+        let card = || async {
+            let rows = b.overseer.sessions.get(&dm.id).unwrap()?.messages;
+            let ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+            b.d.store()
+                .extras(&ids)
+                .await
+                .unwrap()
+                .into_values()
+                .filter_map(|e| e.item)
+                .find(|i| i.item_id == asked.to_string())
+        };
+        let plain = eventually("the plain card", async || card().await).await;
+        assert!(plain.questions.is_empty());
+
+        let again = b
+            .call(
+                "crew.ask_person",
+                json!({ "text": text, "questions": [
+                    { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                    { "key": "when", "question": "From when?" },
+                ] }),
+            )
+            .await
+            .unwrap();
+        assert!(again.to_string().contains("already asked"), "{again}");
+        let formed = card().await.expect("its card");
+        let keys: Vec<&str> = formed.questions.iter().map(|q| q.key.as_str()).collect();
+        assert_eq!(keys, ["region", "when"]);
+        assert_eq!(b.crew.needs_listed().await.unwrap()[0].questions.len(), 2);
+    })
+    .await;
+}
+
 /// With two people's conversations with the boss on this hub, Desk can't
 /// tell whose an answer on its buttons is: it is told to neither, and the
 /// item stays open to say it in the DM.
@@ -1819,7 +2655,7 @@ async fn an_answer_goes_to_no_conversation_when_two_people_have_one_with_the_bos
 async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
         let asked = item_of(
             &b.call(
                 "crew.ask_person",
@@ -1845,6 +2681,112 @@ async fn an_answer_goes_to_main_while_a_thread_runs_beside_it() {
                 .any(|n| n.dedupe.starts_with(&format!("item:{asked}:answered"))),
             "{notices:?}"
         );
+    })
+    .await;
+}
+
+/// DW-1302: an answer, a drop or a Done on Desk's buttons goes to Watch
+/// only when Watch asked it; main's ask about a session Watch drives is
+/// main's to hear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_to_watch_only_when_watch_asked_it() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let ask = |text: &'static str, kind: &'static str| {
+            b.call(
+                "crew.ask_person",
+                json!({ "text": text, "kind": kind, "session_id": s.id }),
+            )
+        };
+        let mains = item_of(&ask("Ship the billing fix today?", "ask").await.unwrap());
+        let watchs = item_of(&ask("Restart the docs session?", "ask").await.unwrap());
+        let todo = item_of(&ask("Plug in the YubiKey.", "todo").await.unwrap());
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        b.store
+            .charge(&s.id.to_string(), watch.id, main.id)
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, watchs)
+            .await
+            .unwrap();
+
+        b.crew.answer_item(mains, "Yes, ship it").await.unwrap();
+        b.crew.answer_item(watchs, "Yes, restart it").await.unwrap();
+        b.crew.done_item(todo).await.unwrap();
+
+        let of = |notices: &[NewNotice], id: Uuid| {
+            notices
+                .iter()
+                .any(|n| n.dedupe.starts_with(&format!("item:{id}:")))
+        };
+        let in_main = b.notices().await;
+        let in_watch = b.pending_in(watch.id).await;
+        assert!(of(&in_main, mains) && of(&in_main, todo), "{in_main:?}");
+        assert!(of(&in_watch, watchs), "{in_watch:?}");
+        assert!(
+            !of(&in_watch, mains) && !of(&in_watch, todo),
+            "{in_watch:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1302: Watch's words in the turn given the person's answer on its own
+/// card answer them, as their words in the DM are: they go at once, never
+/// held for the roundup.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_s_reply_to_an_answer_on_its_own_card_goes_at_once() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("full", "nudge = true")).await;
+        b.open_dm();
+        let asked = item_of(
+            &b.call(
+                "crew.ask_person",
+                json!({ "text": "Restart the docs session?", "kind": "ask" }),
+            )
+            .await
+            .unwrap(),
+        );
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let watch = b
+            .store
+            .ensure_watch(Uuid::new_v4(), &main, "watch-row")
+            .await
+            .unwrap();
+        crate::boss::channels::asked(b.store.as_ref(), &watch, asked)
+            .await
+            .unwrap();
+        b.crew.answer_item(asked, "Yes, restart it").await.unwrap();
+        b.store.begin_turn(watch.id).await.unwrap();
+        let watch = b.store.conversation(watch.id).await.unwrap().unwrap();
+        let answer = b.store.pending(watch.id, 10).await.unwrap();
+        let seqs: Vec<i64> = answer.iter().map(|n| n.seq).collect();
+        assert_eq!(seqs.len(), 1, "{answer:?}");
+        b.store
+            .give(watch.id, &seqs, &watch.latest_turn())
+            .await
+            .unwrap();
+
+        let tell = b.overseer.tools.get("crew.tell_person").unwrap();
+        let told = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                watch.id.to_string(),
+                tell.execute(json!({ "text": "Restarting it now.", "kind": "progress" })),
+            )
+            .await
+            .unwrap();
+        assert!(told.success, "{:?}", told.error);
+        let said = told.output["told"].as_str().unwrap_or_default().to_string();
+        assert!(said.starts_with("Told the person"), "{said}");
+        assert!(b.store.held(watch.id).await.unwrap().is_empty());
     })
     .await;
 }
@@ -1896,6 +2838,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     files: &[],
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 },
             )
         };
@@ -1954,7 +2897,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
 
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let (overseer, crew, _, _llm) = overseeing_conversing(
+        let (overseer, crew, _, _llm) = overseeing_conversing_unswept(
             dir.path(),
             pool,
             &conversing("act", "nudge = true"),
@@ -2077,17 +3020,7 @@ async fn the_banner_and_the_floor_read_only_the_callers_own_conversations() {
         assert_eq!(status, StatusCode::OK, "{read}");
         assert_eq!(read["store"], "config");
         assert_eq!(read["settings"]["needs_you"], "right_away");
-        assert_eq!(
-            read["options"],
-            json!([
-                "needs_you_off",
-                "stopped",
-                "working_notes",
-                "very_quiet",
-                "channels",
-                "needs_you_roundup"
-            ])
-        );
+        assert_eq!(read["options"], json!(crate::boss::updates::OPTIONS));
         for key in ["preset", "nextRoundup", "held", "quietNow"] {
             assert!(read.get(key).is_some(), "{key} in {read}");
         }

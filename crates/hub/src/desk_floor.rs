@@ -129,7 +129,8 @@ pub(crate) fn asked_by_person(desk: Option<&DeskTurnContext>, user: &str, messag
 
 /// Whether `identity` holds this hub: on a hub running Desk, its sessions
 /// are the person's who administers it, however they connect (the Desk app
-/// reads its own hub with its device).
+/// reads its own hub with its device). In a [talk](workforce_agent::talk)
+/// nobody does: it has a member's powers at most.
 pub(crate) fn holds_the_hub(
     identities: Option<&Arc<dyn IdentityStore>>,
     has_desk: bool,
@@ -144,6 +145,9 @@ pub(crate) fn holder_read(
     identities: Option<&Arc<dyn IdentityStore>>,
     identity: Option<&str>,
 ) -> eyre::Result<bool> {
+    if workforce_agent::talk::in_talk() {
+        return Ok(false);
+    }
     let Some((id, store)) = identity
         .and_then(|id| Uuid::parse_str(id).ok())
         .zip(identities)
@@ -1412,7 +1416,9 @@ fn signed_in(keys: impl IntoIterator<Item = String>, caller: &FloorCaller) -> Ha
 }
 
 /// What `caller` is shown of their plans: their logins here, this Mac's
-/// sign-ins (`mac`, on their own hub), and each reading of theirs.
+/// sign-ins (`mac`, on their own hub), and each reading of theirs as it was
+/// kept: the app tells a window reset since and compares readings across
+/// hubs by what each said.
 fn usage_of(
     readings: Vec<Reading>,
     held: &HashSet<PlanKind>,
@@ -1682,6 +1688,39 @@ async fn work_usage(State(r): S, headers: HeaderMap, Query(q): Query<TokenQuery>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The person who holds the hub is no holder in a talk, and stays one
+    /// everywhere else while it runs: in their Desk's own conversations, and
+    /// on its routes, which run in no conversation at all.
+    #[tokio::test]
+    async fn a_talk_never_holds_the_hub_and_its_person_still_does() {
+        use workforce_agent::runner::{CURRENT_SESSION_KEY, CURRENT_USER_ID};
+        let store = Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
+        let sam = workforce_identity::types::Identity::new(
+            "Sam",
+            workforce_identity::types::IdentityRole::SystemAdmin,
+        );
+        store.create(&sam).unwrap();
+        let id = sam.id.to_string();
+        let store: Arc<dyn IdentityStore> = store;
+        let holds = || holds_the_hub(Some(&store), true, Some(&id));
+        let talking = CURRENT_USER_ID.scope(
+            id.clone(),
+            CURRENT_SESSION_KEY.scope(workforce_agent::talk::testing::new_channel(&id), async {
+                let first = holds();
+                tokio::task::yield_now().await;
+                (first, holds())
+            }),
+        );
+        let in_desk = CURRENT_USER_ID.scope(
+            id.clone(),
+            CURRENT_SESSION_KEY.scope("desk".to_string(), async { holds() }),
+        );
+        let on_a_route = async { holds() };
+        let (talking, in_desk, on_a_route) = tokio::join!(talking, in_desk, on_a_route);
+        assert_eq!(talking, (false, false));
+        assert!(in_desk && on_a_route);
+    }
 
     #[test]
     fn each_works_day_and_week_are_said_the_most_used_first() {
@@ -2217,12 +2256,19 @@ mod tests {
         let mac = Reading {
             account: Some("3f1c".into()),
             plan: Some("max".into()),
-            windows: vec![Window {
-                used_percent: 62.0,
-                resets_at: Some(at),
-                minutes: 300,
-            }],
-            observed_at: at,
+            windows: vec![
+                Window {
+                    used_percent: 62.0,
+                    resets_at: Some(at + Duration::hours(3)),
+                    minutes: 300,
+                },
+                Window {
+                    used_percent: 90.0,
+                    resets_at: Some(at - Duration::hours(1)),
+                    minutes: 10_080,
+                },
+            ],
+            observed_at: at - Duration::days(1),
             ..reading(LoginRef::Mac)
         };
         let hub = Reading {
@@ -2263,8 +2309,11 @@ mod tests {
                 ],
                 "readings": [{
                     "kind": "claude", "where": "mac", "account": "3f1c", "login": null, "plan": "max",
-                    "windows": [{"usedPercent": 62.0, "resetsAt": "2026-10-29T16:42:00Z", "minutes": 300}],
-                    "observedAt": "2026-10-29T16:42:00Z"
+                    "windows": [
+                        {"usedPercent": 62.0, "resetsAt": "2026-10-29T19:42:00Z", "minutes": 300},
+                        {"usedPercent": 90.0, "resetsAt": "2026-10-29T15:42:00Z", "minutes": 10_080}
+                    ],
+                    "observedAt": "2026-10-28T16:42:00Z"
                 }, {
                     // The hub's own login, by its key: one card a login.
                     "kind": "claude", "where": "hub", "account": null, "login": "a659", "plan": null,

@@ -311,6 +311,9 @@ impl MemoryStore for ShadowedMemory {
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
         self.noted(id, self.serving.update_tags(id, tags).await)
     }
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.noted(id, self.serving.join_tags(id, tags).await)
+    }
     /// Every memory tagged is noted for vellev's replica.
     async fn add_tag(
         &self,

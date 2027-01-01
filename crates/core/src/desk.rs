@@ -527,6 +527,14 @@ impl DeskTurn {
         };
         Some(Self {
             place,
+            ..Self::in_dm()
+        })
+    }
+
+    /// The person's, in the DM.
+    pub fn in_dm() -> Self {
+        Self {
+            place: DeskPlace::Dm { thread: None },
             speaker: DeskSpeaker::Person,
             hop: 0,
             context: Vec::new(),
@@ -536,7 +544,7 @@ impl DeskTurn {
             members: Vec::new(),
             edit: None,
             starts_thread: false,
-        })
+        }
     }
 
     /// What the message this turn carries is in its conversation: its room
@@ -758,6 +766,20 @@ pub struct DeskMark {
     /// (`crew.tell_person`): a message for them, which notifies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told: bool,
+    /// A boss's working note whose words its turn's reply told the person
+    /// in the same conversation: the conversation shows the reply alone,
+    /// and the note keeps the turn's files and steps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retold: bool,
+    /// What the turn that said a boss's reply heard: a key of its
+    /// conversation, that conversation's start and the asks of the person's
+    /// words it was given. It tells a turn given them again, after one lost
+    /// before it ended, that they were answered already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<String>,
+    /// Whether a boss's reply finished the ask it answers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finishes: bool,
     /// A notice a boss's conversation was given, by its kind (`turn_end`,
     /// `watch_end`, …): one row of the DM, with the notice's whole text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -959,6 +981,26 @@ impl DeskMark {
     /// boss's conversation is given as a notice, or a boss's reaction.
     pub fn is_shown_only(&self) -> bool {
         self.noticed || self.reacts_to.is_some()
+    }
+
+    /// A row of a boss's main DM a child of its conversation hangs on: a
+    /// copy it shows, naming the child's conversation, which says only
+    /// what the thread on it is for.
+    pub fn is_anchor(&self) -> bool {
+        self.noticed && self.channel.is_some()
+    }
+
+    /// A boss's working note: its own workings, said to no one, never its
+    /// words to the person, a card or a question.
+    pub fn is_working_note(&self) -> bool {
+        self.note && !self.told && self.card.is_none() && self.request_id.is_none()
+    }
+
+    /// The message of a DM that a row of the agent's there answers: a
+    /// helper's words to the person, told in the DM as the reply to the row
+    /// its thread is on, so one of that thread's replies too.
+    pub fn answers(&self) -> Option<Uuid> {
+        self.in_reply_to.filter(|_| self.told)
     }
 }
 
@@ -1237,6 +1279,9 @@ pub enum DeskSignal {
     /// The theme the person's Desk is drawn in changed: their phones read it
     /// again.
     Appearance,
+    /// How the person's agents sound, or a voice key, changed: their phones
+    /// read it again.
+    Voices,
 }
 
 impl DeskSignal {
@@ -1254,6 +1299,7 @@ impl DeskSignal {
             Self::Talks => "talks_changed",
             Self::Drafts => "drafts_changed",
             Self::Appearance => "appearance_changed",
+            Self::Voices => "voices_changed",
         }
     }
 
@@ -1271,6 +1317,7 @@ impl DeskSignal {
             Self::Talks => "desk.talks",
             Self::Drafts => "desk.slack_drafts",
             Self::Appearance => "desk.appearance",
+            Self::Voices => "desk.phone_voices",
         }
     }
 
@@ -1309,6 +1356,7 @@ impl DeskSignal {
             Self::Talks,
             Self::Drafts,
             Self::Appearance,
+            Self::Voices,
         ]
         .into_iter()
         .find(|s| s.frame() == frame)
@@ -1378,10 +1426,19 @@ pub struct TurnSnapshot {
     pub since: chrono::DateTime<chrono::Utc>,
     pub status: TurnPhase,
     pub text: String,
+    /// The ids of the messages that joined the turn since it began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
     /// What the turn has done and is doing, for its card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TurnProgress>,
 }
+
+/// The feature a hub declares whose agents' talks with agents on other hubs
+/// go through `talk.send` alone, so the other hub holds them to its limits. A
+/// hub with only [`DeskSignal::Talks`]' feature sends them as `agent.chat`,
+/// with all the powers of the key it was given: no limit can be promised.
+pub const TALKS_HELD_FEATURE: &str = "desk.talks_held";
 
 /// The feature a hub that sends a live Desk turn's [`TurnProgress`] declares.
 pub const PROGRESS_FEATURE: &str = "desk.progress";

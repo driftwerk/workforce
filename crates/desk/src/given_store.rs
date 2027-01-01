@@ -18,7 +18,7 @@ impl DeskStore {
             .execute(
                 "INSERT INTO session_prompts \
                  (id, session, at, digest, giver, lead, tail) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
                 &[
                     &given.id,
                     &session,
@@ -42,14 +42,17 @@ impl DeskStore {
         Ok(())
     }
 
-    /// `session` was seen at `at` to have the prompt `digest`.
+    /// `session` was seen at `at` to have the prompt `digest`: said twice of
+    /// the same moment, it is still one prompt.
     pub async fn given_heard(&self, session: Uuid, digest: &[u8], at: DateTime<Utc>) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
                 "UPDATE session_prompts SET heard_at = $3 WHERE id = \
                  (SELECT id FROM session_prompts WHERE session = $1 AND digest = $2 \
-                  AND heard_at IS NULL AND at <= $3 ORDER BY at LIMIT 1)",
+                  AND heard_at IS NULL AND at <= $3 ORDER BY at LIMIT 1) \
+                 AND NOT EXISTS (SELECT 1 FROM session_prompts \
+                  WHERE session = $1 AND digest = $2 AND heard_at = $3)",
                 &[&session, &digest, &at],
             )
             .await?;

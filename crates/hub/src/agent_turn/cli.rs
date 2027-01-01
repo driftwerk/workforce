@@ -2,6 +2,7 @@
 //! the agent's own tools over MCP, answering as the agent on the payer's
 //! plan.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -27,7 +28,7 @@ use super::conversation::{
 };
 use super::kept::{transcript_file, Kept, TranscriptKeeper};
 use super::pulse::{Pulse, Tap};
-use super::round::{continued, drain, Round, RoundEnd, RoundInput};
+use super::round::{continued, drain, let_in, Round, RoundEnd, RoundInput};
 use super::{model_id, spec, tools_model, CliKind, Oversight, RouteMiss, ANSWER_RESERVE};
 use crate::claude_code::{ClaudeCodeResult, Completion};
 use crate::cli_session::RotationPolicy;
@@ -252,6 +253,8 @@ impl CliServed {
             model_switches: Vec::new(),
             budget_capped: self.capped,
             hit_round_cap: self.cut_short,
+            refused: false,
+            footer: String::new(),
             injected_user_messages: self.injected,
             gate_notice: None,
             // The turn's guard, as its round's calls armed it.
@@ -523,10 +526,15 @@ impl AgentTurnRig {
         };
         let started = Instant::now();
         let deadline = started + turn.timeout;
+        let pools = service.subscriptions().pools();
+        let pool = match conversation.is_some_and(|c| crate::boss::front::is_front(&c.session.id)) {
+            true => pools.fronts(),
+            false => pools.turns(),
+        };
         let slot = match tokio::time::timeout_at(
             deadline,
             TurnSlot::acquire(
-                service.subscriptions().pools().turns(),
+                pool,
                 &turn.cancel,
                 waiting(turn.cli, turn.progress.as_ref(), "waiting for a free slot"),
             ),
@@ -716,15 +724,26 @@ impl AgentTurnRig {
         let mut tally = Tally::default();
         let mut pending = Vec::new();
         let (follow_ups, mut stopping) = drain(inbox.as_mut(), &mut pending);
+        let follow_ups = let_in(follow_ups).await;
         took(turn.progress.as_ref(), &follow_ups).await;
         tally.injected.extend(follow_ups);
+        let owed_of = |transcript: &Transcript| afresh.as_ref().filter(|_| !transcript.resume);
+        let opened_of = |transcript: &Transcript| {
+            let regiven: BTreeMap<String, String> = owed_of(transcript)
+                .iter()
+                .flat_map(|owed| owed.words.clone())
+                .chain(crate::boss::hands::boss_turn().map_or_else(BTreeMap::new, |t| t.regiven()))
+                .collect();
+            opening(&turn.task, transcript, conversation, &regiven)
+        };
         let opening_of =
             |transcript: &Transcript, opened: Vec<ContentBlock>, tally: &Tally, stopping: bool| {
                 RoundInput::of(
-                    afresh
-                        .iter()
-                        .filter(|_| !transcript.resume)
-                        .map(|text| ContentBlock::Text { text: text.clone() })
+                    owed_of(transcript)
+                        .map(|owed| ContentBlock::Text {
+                            text: owed.text.clone(),
+                        })
+                        .into_iter()
                         .chain(opened)
                         .collect(),
                     &tally.injected,
@@ -732,11 +751,11 @@ impl AgentTurnRig {
                     turn.max_turns,
                 )
             };
-        let opened = opening(&turn.task, &transcript, conversation);
+        let opened = opened_of(&transcript);
         if let Some(c) = conversation.filter(|c| c.session.is_boss_conversation()) {
             read_out(
                 &instructions.text,
-                afresh.as_deref(),
+                afresh.as_ref().map(|owed| owed.text.as_str()),
                 &turn.task,
                 &opened,
                 transcript.resume,
@@ -793,7 +812,7 @@ impl AgentTurnRig {
                     recovered = true;
                     tracing::warn!(agent = %service.agent_id, route = %route, "the turn's transcript is gone or past its model's window; starting a fresh one");
                     transcript = Transcript::fresh();
-                    let opened = opening(&turn.task, &transcript, conversation);
+                    let opened = opened_of(&transcript);
                     input = opening_of(&transcript, opened, &tally, stopping);
                     continue;
                 }
@@ -814,6 +833,7 @@ impl AgentTurnRig {
             tally.add(&result);
             transcript.resume |= transcript.keeps();
             let (follow_ups, stop) = drain(inbox.as_mut(), &mut pending);
+            let follow_ups = let_in(follow_ups).await;
             if stopping || (follow_ups.is_empty() && !stop) {
                 break result;
             }

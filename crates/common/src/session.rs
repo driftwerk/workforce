@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use workforce_core::origin::MessageOrigin;
 
 use crate::subscription::Payer;
 
@@ -480,6 +481,9 @@ pub struct TranscriptEntry {
     /// where the store keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// Where the message came from ([`SessionMessage::origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
     /// Where the message is in the archive's order: higher was archived
     /// later, across every session of a thread. A store that keeps no such
     /// order, or an entry read from the live transcript, has none.
@@ -621,6 +625,16 @@ pub const TURN_CONTENT_SCOPE: &str = "turn_content_scope";
 /// read a person's private connector (their bank), and its successors with
 /// it: none of it is remembered, learned from or read elsewhere.
 pub const PERSONAL_READ_KEY: &str = "personal_read";
+
+/// The metadata key of a Desk thread's summary (DW-1333): the few words
+/// naming it, or that they couldn't be written, or when they are tried
+/// again, or the instance writing them ([`SessionStore::claim_store_owned`]).
+pub const THREAD_SUMMARY_KEY: &str = "desk_thread_summary";
+
+/// The metadata keys only the store writes, by claim and settlement
+/// ([`SessionStore::claim_store_owned`]): a whole session saved keeps what
+/// is stored of them, whatever it was read with, and a new one holds none.
+pub const STORE_OWNED: &[&str] = &[THREAD_SUMMARY_KEY];
 
 /// A conversation session between a user and an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -942,6 +956,11 @@ pub struct SessionMessage {
     /// belongs to, who said it, and why it was delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<crate::channels::desk::DeskMark>,
+    /// The app a person's message came from and whether it was spoken or
+    /// typed; on an answer, those of the message it answers. `None` on what
+    /// no person sent (a job's, a notice), and on rows kept before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
@@ -951,7 +970,7 @@ const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
 pub const BOARD_HEAD: &str = "[The situation now";
 /// Session metadata key holding the rows that carry a situation board
 /// ([`Session::hold_board`]).
-const BOARDS_KEY: &str = "boards";
+pub const BOARDS_KEY: &str = "boards";
 /// What a superseded board is cut to.
 pub const EARLIER_BOARD: &str = "[earlier board]";
 /// The key of a summary's data naming the CLI transcripts that start afresh
@@ -962,7 +981,46 @@ const RESTARTS: &str = "restarts";
 const DESK_ORIGIN_KEY: &str = "desk_origin";
 /// Session metadata key holding the ids of the rows that carry the
 /// person's own words ([`Session::hold_person_words`]).
-const PERSON_WORDS_KEY: &str = "person_words";
+pub const PERSON_WORDS_KEY: &str = "person_words";
+/// Session metadata key holding where in each row that carries the
+/// person's own words they sit ([`Session::words_at`]).
+pub const WORDS_AT_KEY: &str = "words_at";
+
+/// The person's words a row carries, by the key of the notice that gave
+/// them: where they sit, counted back from the row's end so a cut before
+/// them ([`SessionMessage::cut_board`]) leaves it right, and their hash, so
+/// a row changed since is never read as holding them where it no longer
+/// does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordsAt {
+    pub key: String,
+    len: usize,
+    after: usize,
+    hash: u64,
+}
+
+impl WordsAt {
+    /// `words`, given by the notice keyed `key`, with `after` bytes of
+    /// their row after them.
+    pub fn new(key: String, words: &str, after: usize) -> Self {
+        Self {
+            key,
+            len: words.len(),
+            after,
+            hash: crate::text::text_hash(words),
+        }
+    }
+
+    /// Where in `content` they sit, when it holds them there still.
+    pub fn within(&self, content: &str) -> Option<std::ops::Range<usize>> {
+        let end = content.len().checked_sub(self.after)?;
+        let at = end.checked_sub(self.len)?..end;
+        content
+            .get(at.clone())
+            .filter(|words| crate::text::text_hash(words) == self.hash)
+            .map(|_| at)
+    }
+}
 
 /// Session metadata a Desk room's conversation is stamped with once the room
 /// is gone: `{"at", "name", "copied": [message ids]}`.
@@ -974,7 +1032,63 @@ pub const DESK_CLOSED_KEY: &str = "desk_closed";
 /// can equal, which keeps it admin-only on the owner-scoped read path.
 pub const SHARED_OWNER_PREFIX: &str = "shared:";
 
+/// Whether `rows` (each one's role, Desk mark and client id, oldest first)
+/// hold the person's message sent as `id`, a phone's mark before it or not,
+/// for a turn to answer; and whether one answered it. A reply says which
+/// message it answers, and one that says none answers what the person said
+/// last. Rows only shown count for nothing, and a turn's failure, a working
+/// note or anything delivered but a resumed turn's answer is no answer.
+pub fn asked_and_answered<'a>(
+    rows: impl Iterator<
+        Item = (
+            &'a MessageRole,
+            Option<&'a crate::channels::desk::DeskMark>,
+            Option<&'a str>,
+        ),
+    >,
+    id: &str,
+) -> Option<bool> {
+    use crate::channels::desk::DeliveryKind;
+    let own = id.rsplit(':').next().unwrap_or(id).parse::<Uuid>().ok();
+    let (mut answered, mut last) = (None, false);
+    for (role, desk, sent_as) in rows {
+        if desk.is_some_and(|d| d.is_shown_only()) {
+            continue;
+        }
+        match role {
+            MessageRole::User if sent_as == Some(id) => (answered, last) = (Some(false), true),
+            MessageRole::User => last = false,
+            MessageRole::Assistant if answered == Some(false) => {
+                let to = desk.and_then(|d| d.in_reply_to);
+                let delivered = desk.and_then(|d| d.delivery);
+                let reply = !desk.is_some_and(|d| d.failed || d.note)
+                    && delivered.is_none_or(|kind| kind == DeliveryKind::Resumed);
+                if reply && to.map_or(last, |to| Some(to) == own) {
+                    answered = Some(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    answered
+}
+
 impl SessionMessage {
+    /// Whether it is the person's message the client sent as `id`, for a turn
+    /// to answer: not a row that only shows it, as a boss's DM keeps one
+    /// before its conversation is given it.
+    pub fn asks(&self, id: &str) -> bool {
+        self.role == MessageRole::User
+            && self.external_id.as_deref() == Some(id)
+            && self.is_replayed()
+    }
+
+    /// Whether it is a reply: the agent's, and not one only shown, such as a
+    /// notice.
+    pub fn answers(&self) -> bool {
+        self.role == MessageRole::Assistant && self.is_replayed()
+    }
+
     /// A person's message, new now, under the client's own id when it has
     /// one.
     pub fn user(
@@ -995,6 +1109,7 @@ impl SessionMessage {
             trust_level,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -1052,6 +1167,7 @@ impl SessionMessage {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -1633,18 +1749,34 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// Marks the row `id` as carrying the person's own words, which no cut
-    /// to fit a prompt ([`Self::fit_within`]) ever shortens. Marks of rows
-    /// the session no longer holds are dropped.
-    pub fn hold_person_words(&mut self, id: &str) {
+    /// Where the person's own words sit in each row marked as carrying
+    /// them where that was said, by row id.
+    pub fn words_at(&self) -> BTreeMap<String, Vec<WordsAt>> {
+        self.metadata
+            .get(WORDS_AT_KEY)
+            .and_then(|at| serde_json::from_value(at.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Marks the row `id` as carrying the person's own words, `at` where
+    /// they sit, which no cut to fit a prompt ([`Self::fit_within`]) ever
+    /// shortens. Marks of rows the session no longer holds are dropped.
+    pub fn hold_person_words(&mut self, id: &str, at: Vec<WordsAt>) {
         let held: BTreeSet<String> = self
             .person_words()
             .into_iter()
             .chain([id.to_string()])
             .filter(|held| self.messages.iter().any(|m| &m.id == held))
             .collect();
-        self.metadata_object_mut()
-            .insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+        let placed: BTreeMap<String, Vec<WordsAt>> = self
+            .words_at()
+            .into_iter()
+            .chain((!at.is_empty()).then(|| (id.to_string(), at)))
+            .filter(|(row, _)| held.contains(row))
+            .collect();
+        let metadata = self.metadata_object_mut();
+        metadata.insert(PERSON_WORDS_KEY.to_string(), serde_json::json!(held));
+        metadata.insert(WORDS_AT_KEY.to_string(), serde_json::json!(placed));
     }
 
     /// The rows that carry a situation board ([`BOARD_HEAD`]), by id, with
@@ -2091,6 +2223,13 @@ impl Session {
         id
     }
 
+    /// Keeps the message last added as come from `origin`.
+    pub fn came_from(&mut self, origin: Option<workforce_core::origin::MessageOrigin>) {
+        if let Some(message) = self.messages.last_mut() {
+            message.origin = origin;
+        }
+    }
+
     /// Add an assistant message.
     pub fn add_assistant_message(&mut self, content: &str, tokens: u32) -> String {
         self.add_assistant_message_with_id(Uuid::new_v4().to_string(), content, tokens)
@@ -2116,6 +2255,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let id = msg.id.clone();
         self.total_tokens += tokens as u64;
@@ -2138,6 +2278,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         self.total_tokens += msg.tokens as u64;
         self.messages.push(msg);
@@ -2175,6 +2316,7 @@ impl Session {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             self.total_tokens += new_tokens as u64;
             self.messages.insert(0, msg);
@@ -2988,6 +3130,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         new_messages.push(summary_msg);
 
@@ -3210,6 +3353,184 @@ pub struct SessionSearchResult {
     pub excerpt: String,
     /// When the message was recorded.
     pub timestamp: DateTime<Utc>,
+    /// Where it came from, when that is known ([`recorded_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
+}
+
+/// What [`SessionStore::find_messages`] finds of one owner's messages, each
+/// of these leaving fewer.
+#[derive(Debug, Clone, Default)]
+pub struct MessageFind {
+    pub owner: String,
+    /// Those with every one of these words; the person's own when none.
+    pub words: Option<String>,
+    /// Those from any of these; empty for any.
+    pub origins: Vec<MessageOrigin>,
+    /// What nothing says the origin of and may be the person's, whether or
+    /// not it is known to be: with `origins`, beside those; with none, that
+    /// alone which isn't known to be.
+    pub unrecorded: bool,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    /// Sessions to find nothing in.
+    pub left_out: Vec<String>,
+    pub limit: usize,
+}
+
+impl MessageFind {
+    fn finds(&self, entry: &TranscriptEntry, terms: &[String]) -> bool {
+        let asked = persons(entry);
+        let origin = recorded_origin(entry);
+        let unlabelled = self.unrecorded
+            && origin.is_none()
+            && entry.role == MessageRole::User
+            && !anothers(entry);
+        let from_there = match origin {
+            _ if self.origins.is_empty() && !self.unrecorded => true,
+            Some(origin) => self.origins.contains(&origin),
+            None => unlabelled && (!self.origins.is_empty() || !asked),
+        };
+        let text = entry.content.to_lowercase();
+        !entry.is_failure()
+            && from_there
+            && self.from.is_none_or(|from| entry.timestamp >= from)
+            && self.to.is_none_or(|to| entry.timestamp <= to)
+            && match self.words {
+                Some(_) => terms.iter().all(|term| text.contains(term)),
+                None => asked || unlabelled,
+            }
+    }
+}
+
+/// Where `entry` came from: what was kept with it, else as far as the id
+/// the client gave a person's message proves ([`MessageOrigin::of_record`]).
+pub fn recorded_origin(entry: &TranscriptEntry) -> Option<MessageOrigin> {
+    entry.origin.or_else(|| {
+        (entry.role == MessageRole::User)
+            .then(|| MessageOrigin::of_record(entry.external_id.as_deref()?))
+            .flatten()
+    })
+}
+
+/// Whether `entry` is known to be a person's message: it has an origin, or
+/// the id their app gave it. What the hub or another agent wrote into the
+/// conversation (a job, a notice, a hand-off) is kept under the same role,
+/// with neither or marked as theirs.
+fn persons(entry: &TranscriptEntry) -> bool {
+    let sent = entry
+        .external_id
+        .as_deref()
+        .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok());
+    entry.role == MessageRole::User
+        && (recorded_origin(entry).is_some() || (sent && !anothers(entry)))
+}
+
+/// Whether `entry` is marked as a notice, or as another agent's.
+fn anothers(entry: &TranscriptEntry) -> bool {
+    use crate::channels::desk::DeskSpeaker;
+    entry.desk.as_ref().is_some_and(|mark| {
+        mark.notice.is_some()
+            || mark
+                .speaker
+                .as_ref()
+                .is_some_and(|s| *s != DeskSpeaker::Person)
+    })
+}
+
+/// Who said a message a search of Desk threads asks for: the person, or the
+/// agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaidBy {
+    Person,
+    Agent,
+}
+
+impl SaidBy {
+    /// The role a message of theirs is kept under.
+    pub fn role(self) -> MessageRole {
+        match self {
+            Self::Person => MessageRole::User,
+            Self::Agent => MessageRole::Assistant,
+        }
+    }
+}
+
+/// Where a page of a search of Desk threads starts: just past the thread
+/// whose best match ranked `rank`, said at `at`, archived `seq`th. Written
+/// as `<rank's bits, hex>.<at, µs since the epoch>.<seq>`, so it reads back
+/// exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreadHitCursor {
+    pub rank: f32,
+    pub at: DateTime<Utc>,
+    pub seq: i64,
+}
+
+impl std::fmt::Display for ThreadHitCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:08x}.{}.{}",
+            self.rank.to_bits(),
+            self.at.timestamp_micros(),
+            self.seq
+        )
+    }
+}
+
+impl std::str::FromStr for ThreadHitCursor {
+    type Err = eyre::Report;
+
+    fn from_str(s: &str) -> eyre::Result<Self> {
+        let mut parts = s.split('.');
+        let (Some(rank), Some(at), Some(seq), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            eyre::bail!("{s:?} is no place in a search of threads");
+        };
+        Ok(Self {
+            rank: f32::from_bits(u32::from_str_radix(rank, 16)?),
+            at: DateTime::from_timestamp_micros(at.parse()?)
+                .ok_or_else(|| eyre::eyre!("{at:?} is no time"))?,
+            seq: seq.parse()?,
+        })
+    }
+}
+
+/// The most matches of one thread a search of Desk threads gives.
+pub const THREAD_HITS_MAX: usize = 5;
+
+/// What a search of a person's Desk DM threads, of the messages they are on
+/// and of the answers to those in the DM, asks for: messages matching
+/// `query` (web search syntax), said by `by`, in the thread on `thread`,
+/// before `before` and after `after`, in no thread on a parent `left_out`
+/// names, asides (notes, notices, reactions) only with `notes` and a boss's
+/// working note never; at most `threads` threads, from `from`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSearch {
+    pub query: String,
+    pub by: Option<SaidBy>,
+    pub thread: Option<String>,
+    pub before: Option<DateTime<Utc>>,
+    pub after: Option<DateTime<Utc>>,
+    pub left_out: Vec<String>,
+    pub notes: bool,
+    pub threads: usize,
+    pub from: Option<ThreadHitCursor>,
+}
+
+/// A message a search of Desk threads found: of the thread on `parent`, the
+/// parent itself (`anchor`), an answer to it kept in the DM (`answer`) or
+/// one of the thread's own; `best` is where its thread's best match places
+/// the thread.
+#[derive(Debug, Clone)]
+pub struct ThreadHit {
+    pub parent: String,
+    pub anchor: bool,
+    pub answer: bool,
+    pub entry: TranscriptEntry,
+    pub best: ThreadHitCursor,
 }
 
 /// Outcome of scrubbing one session's stored messages at rest.
@@ -3484,8 +3805,6 @@ fn first_of_each(entries: impl IntoIterator<Item = JournalEntry>) -> Vec<Journal
         .collect()
 }
 
-/// Apply a metadata patch in place, promoting a non-object value (a fresh
-/// session's metadata is `Null`) to an object first.
 /// Take, for `me`, the due pass numbered `passes` kept in `metadata`, as
 /// [`SessionStore::take_pass`] does in a store no other process shares: a
 /// taker other than this process is one before a restart.
@@ -3508,6 +3827,84 @@ fn take_local_pass(metadata: &mut serde_json::Value, passes: u32, me: &str) -> b
     due
 }
 
+/// Asserts `key` is one only the store writes ([`STORE_OWNED`]).
+pub(crate) fn assert_store_owned(key: &str) {
+    debug_assert!(STORE_OWNED.contains(&key), "{key} is no store-owned key");
+}
+
+/// Claim `key` of `metadata` for `me`, as
+/// [`SessionStore::claim_store_owned`] does in a store no other process
+/// shares: a taker other than this process is one before a restart.
+fn claim_local(metadata: &mut serde_json::Value, key: &str, me: &str) -> Option<serde_json::Value> {
+    assert_store_owned(key);
+    let held = metadata.get(key).filter(|held| held.is_object());
+    let free = held.is_none_or(|held| {
+        held.get("taker").is_some()
+            || held
+                .get("retry_after")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+                .is_some_and(|at| at <= Utc::now())
+    });
+    let claim = free.then(|| {
+        let mut claim = held.cloned().unwrap_or_else(|| serde_json::json!({}));
+        claim["taker"] = serde_json::json!(me);
+        claim
+    })?;
+    apply_metadata_patch(
+        metadata,
+        serde_json::Map::from_iter([(key.to_string(), claim.clone())]),
+        &[],
+    );
+    Some(claim)
+}
+
+/// Settle `me`'s claim on `key` of `metadata` as `value`, or give it up
+/// when none ([`SessionStore::settle_store_owned`]): whether it was `me`'s.
+fn settle_local(
+    metadata: &mut serde_json::Value,
+    key: &str,
+    me: &str,
+    value: Option<serde_json::Value>,
+) -> bool {
+    assert_store_owned(key);
+    let ours = metadata
+        .get(key)
+        .and_then(|held| held.get("taker"))
+        .and_then(serde_json::Value::as_str)
+        == Some(me);
+    if ours {
+        match value {
+            Some(value) => apply_metadata_patch(
+                metadata,
+                serde_json::Map::from_iter([(key.to_string(), value)]),
+                &[],
+            ),
+            None => apply_metadata_patch(metadata, serde_json::Map::new(), &[key]),
+        }
+    }
+    ours
+}
+
+/// `incoming` metadata, a whole session's being saved, with the
+/// [`STORE_OWNED`] keys as `stored` holds them: none, for a session not
+/// stored yet (`Null`). Where they already are, it is `incoming` as it
+/// stands, `Null` included.
+pub(crate) fn store_owned(
+    incoming: serde_json::Value,
+    stored: &serde_json::Value,
+) -> serde_json::Value {
+    match STORE_OWNED
+        .iter()
+        .any(|key| incoming.get(*key) != stored.get(*key))
+    {
+        true => owning(incoming, stored, STORE_OWNED),
+        false => incoming,
+    }
+}
+
+/// Apply a metadata patch in place, promoting a non-object value (a fresh
+/// session's metadata is `Null`) to an object first.
 pub(crate) fn apply_metadata_patch(
     metadata: &mut serde_json::Value,
     patch: serde_json::Map<String, serde_json::Value>,
@@ -3533,6 +3930,9 @@ fn count_owners<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> BTreeMap
             owners
         })
 }
+
+/// More messages than a session holds, and sessions than a person has.
+const WHOLE: usize = 1_000_000;
 
 pub trait SessionStore: Send + Sync {
     /// Snapshot the in-memory cache for memory observability. The default
@@ -3572,6 +3972,13 @@ pub trait SessionStore: Send + Sync {
     fn save_refreshing_owning(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
         let _ = owned;
         self.save_refreshing(session)
+    }
+
+    /// [`Self::save_refreshing_owning`] of a turn's end, which keeps what the
+    /// turn did: a store whose saves give up on a busy connection pool waits
+    /// longer for this one. The default is plain `save_refreshing_owning`.
+    fn save_turn_end(&self, session: &mut Session, owned: &[&str]) -> eyre::Result<()> {
+        self.save_refreshing_owning(session, owned)
     }
 
     /// Saves `session` only when nothing was written to it since it was read
@@ -3758,6 +4165,29 @@ pub trait SessionStore: Send + Sync {
     /// revision, and the pass it takes is the next turn's to save.
     fn take_pass(&self, session_id: &str, passes: u32) -> eyre::Result<bool>;
 
+    /// Claim the store-owned `key` ([`STORE_OWNED`]) of `session_id` for
+    /// this instance, setting its `taker` to the instance: the value
+    /// claimed, for exactly one claimer, while the key is unset, holds a
+    /// claim of this instance or of one no longer live, or holds no claim
+    /// and a `retry_after` (an RFC 3339 time) that has passed. Like
+    /// [`Self::take_pass`], it never bumps the revision, and no save writes
+    /// over it.
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>>;
+
+    /// Settle this instance's claim on the store-owned `key` of `session_id`
+    /// as `value`, or give it up when none: `false`, changing nothing, when
+    /// the key holds no claim of this instance's.
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool>;
+
     /// Turns left unfinished by an instance other than this one — a crashed
     /// process, or one drained mid-turn by a rolling deploy. Our own records
     /// are never returned: they belong to turns running right now, or to stop
@@ -3904,6 +4334,64 @@ pub trait SessionStore: Send + Sync {
     /// Full-text search across all session transcripts.
     fn search_sessions(&self, query: &str, limit: usize) -> eyre::Result<Vec<SessionSearchResult>>;
 
+    /// The messages `find` describes, newest first, read from the sessions'
+    /// archives. Everything it asks is met before its limit is. Each comes
+    /// with no excerpt: [`SessionStore::excerpt`] has one.
+    fn find_messages(&self, find: &MessageFind) -> eyre::Result<Vec<SessionSearchResult>> {
+        let terms = find.words.as_deref().map(search_terms).unwrap_or_default();
+        if find.words.is_some() && terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for session in self.list_for_owner(&find.owner, WHOLE)? {
+            if find.left_out.contains(&session.id) {
+                continue;
+            }
+            let entries = self.read_archive_page(&session.id, None, WHOLE)?.messages;
+            for entry in &entries {
+                if !find.finds(entry, &terms) {
+                    continue;
+                }
+                found.push(SessionSearchResult {
+                    session_id: session.id.clone(),
+                    label: session.label.clone(),
+                    message_id: entry.id.clone(),
+                    role: entry.role.clone(),
+                    excerpt: String::new(),
+                    timestamp: entry.timestamp,
+                    origin: recorded_origin(entry),
+                });
+            }
+        }
+        found.sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
+        found.truncate(find.limit);
+        Ok(found)
+    }
+
+    /// The message `message_id` of a session with those around it, as a
+    /// search shows it; nothing when it isn't there.
+    fn excerpt(&self, session_id: &str, message_id: &str) -> eyre::Result<String> {
+        let mut entries = self.read_archive_page(session_id, None, WHOLE)?.messages;
+        entries.retain(|entry| !entry.is_failure());
+        let Some(hit) = entries.iter().position(|entry| entry.id == message_id) else {
+            return Ok(String::new());
+        };
+        let around = hit.saturating_sub(2)..(hit + 3).min(entries.len());
+        Ok(format_excerpt_rows(around.map(|i| {
+            let role = format!("{:?}", entries[i].role).to_lowercase();
+            (i == hit, role, entries[i].content.clone())
+        })))
+    }
+
+    /// Where the messages of the session `session_id` came from, each origin
+    /// once, as its archive says.
+    fn session_origins(&self, session_id: &str) -> eyre::Result<Vec<MessageOrigin>> {
+        let entries = self.read_archive_page(session_id, None, WHOLE)?.messages;
+        let origins: std::collections::BTreeSet<_> =
+            entries.iter().filter_map(recorded_origin).collect();
+        Ok(origins.into_iter().collect())
+    }
+
     /// Truncate a session from `message_id` (inclusive) — deletes that message and every
     /// message that follows it. Used by the retry endpoint to rewind history before
     /// re-processing. Returns an error if the session or message is not found.
@@ -3965,6 +4453,20 @@ pub trait SessionStore: Send + Sync {
 
     // ── Archive layer (WhatsApp-style display history) ──────────────────────
 
+    /// Changes the Desk mark of session `session_id`'s archived message
+    /// `message_id` as `remark` says, the message kept whole otherwise (its
+    /// files and steps): what a change to its live copy is, for whoever
+    /// reads the archive. A store with no archive apart from its live
+    /// messages, or an archive without the message, changes nothing.
+    fn remark_archived(
+        &self,
+        _session_id: &str,
+        _message_id: &str,
+        _remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
+
     /// Append a message to the append-only archive. The archive preserves all
     /// messages for display even after the LLM context is compacted.
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()>;
@@ -3996,6 +4498,33 @@ pub trait SessionStore: Send + Sync {
             .messages
             .iter()
             .any(|m| m.external_id.as_deref() == Some(external_id)))
+    }
+
+    /// Whether an archive of `agent_id`'s with `owner` on `channel` holds the
+    /// person's message sent as `id`, for a turn to answer, sealed sessions'
+    /// too, and whether that is answered ([`asked_and_answered`]). An error
+    /// when one of them can't be read.
+    fn archive_asks(
+        &self,
+        agent_id: &str,
+        owner: &str,
+        channel: &str,
+        id: &str,
+    ) -> eyre::Result<Option<bool>> {
+        for session in self.list_for_owner_on(owner, channel, 10_000)? {
+            if session.agent_id != agent_id || session.channel != channel {
+                continue;
+            }
+            let kept = self.read_archive_page(&session.id, None, usize::MAX)?;
+            let rows = kept
+                .messages
+                .iter()
+                .map(|m| (&m.role, m.desk.as_ref(), m.external_id.as_deref()));
+            if let Some(answered) = asked_and_answered(rows, id) {
+                return Ok(Some(answered));
+            }
+        }
+        Ok(None)
     }
 
     /// Read a page of a *thread's* transcript, walking `prev_session_id` seams
@@ -4058,6 +4587,71 @@ pub trait SessionStore: Send + Sync {
             messages.extend(slice);
         }
         Ok(ArchivePage { messages, has_more })
+    }
+
+    /// The answers in `owner`'s Desk DM with this store's agent, whatever
+    /// session of it holds them, each once, oldest first: the agent's
+    /// messages that answer a message there
+    /// ([`DeskMark::answers`](crate::channels::desk::DeskMark::answers)).
+    /// One read of the DM, for every thread on it at once.
+    ///
+    /// This one reads the DM's whole transcript; a store that can pick them
+    /// out overrides it.
+    fn desk_answers(&self, owner: &str) -> eyre::Result<Vec<TranscriptEntry>> {
+        const MAX_DEPTH: usize = 50;
+        let mut next = self.find(crate::channels::desk::DESK_CHANNEL, owner)?;
+        let mut answers: HashMap<String, TranscriptEntry> = HashMap::new();
+        for _ in 0..MAX_DEPTH {
+            let Some(session) = next.take() else { break };
+            let page = self.read_archive_page(&session.id, None, usize::MAX)?;
+            // A successor's live copy gives way to the row first said.
+            answers.extend(
+                page.messages
+                    .into_iter()
+                    .filter(|e| {
+                        e.role == MessageRole::Assistant
+                            && e.tool_metadata.is_none()
+                            && e.desk.as_ref().is_some_and(|mark| mark.answers().is_some())
+                    })
+                    .map(|e| (e.id.clone(), e)),
+            );
+            next = match session.prev_session_id() {
+                Some(prev) => self.get(prev)?,
+                None => None,
+            };
+        }
+        let mut answers: Vec<TranscriptEntry> = answers.into_values().collect();
+        answers.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
+        Ok(answers)
+    }
+
+    /// The matches of `search` in `owner`'s Desk DM threads with this
+    /// store's agent, in the messages of their DM those threads are on and
+    /// in the answers to those there ([`Self::desk_answers`]), grouped by
+    /// thread: at most [`THREAD_HITS_MAX`] of each of at most
+    /// `search.threads + 1` threads, the thread with the best match first,
+    /// each thread's best first. A match is what a person or the agent
+    /// said, never a tool row or a turn's failure, in a thread whose parent
+    /// the DM still holds. Only a store with a full-text index searches
+    /// them.
+    fn search_desk_threads(
+        &self,
+        _owner: &str,
+        _search: &ThreadSearch,
+    ) -> eyre::Result<Vec<ThreadHit>> {
+        eyre::bail!("this hub searches Desk threads only when its sessions are in Postgres")
+    }
+
+    /// Each of `texts` as the full-text `query` (web search syntax) reads
+    /// it, as the archive's index does: every word it matches between
+    /// `marks`, or `None` when it matches nothing there.
+    fn full_text_marked(
+        &self,
+        _query: &str,
+        _texts: &[String],
+        _marks: (char, char),
+    ) -> eyre::Result<Vec<Option<String>>> {
+        eyre::bail!("this hub reads full-text matches only when its sessions are in Postgres")
     }
 
     /// The messages of `session_ids` that match `query`, newest first, at
@@ -4416,7 +5010,14 @@ impl SessionStore for InMemorySessionStore {
             .sessions
             .lock()
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
-        sessions.insert(session.id.clone(), session.clone());
+        let stored = sessions
+            .get(&session.id)
+            .map_or(serde_json::Value::Null, |s| s.metadata.clone());
+        let saved = Session {
+            metadata: store_owned(session.metadata.clone(), &stored),
+            ..session.clone()
+        };
+        sessions.insert(saved.id.clone(), saved);
         Ok(())
     }
 
@@ -4526,6 +5127,35 @@ impl SessionStore for InMemorySessionStore {
             .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
         Ok(sessions.get_mut(session_id).is_some_and(|session| {
             take_local_pass(&mut session.metadata, passes, &self.instance_id)
+        }))
+    }
+
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(sessions
+            .get_mut(session_id)
+            .and_then(|session| claim_local(&mut session.metadata, key, &self.instance_id)))
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| eyre::eyre!("Lock poisoned: {}", e))?;
+        Ok(sessions.get_mut(session_id).is_some_and(|session| {
+            settle_local(&mut session.metadata, key, &self.instance_id, value)
         }))
     }
 
@@ -4765,6 +5395,7 @@ impl SessionStore for InMemorySessionStore {
                             role: msg.role.clone(),
                             excerpt: format_search_excerpt(&session.messages, i),
                             timestamp: msg.timestamp,
+                            origin: recorded_origin(&message_to_transcript_entry("", msg)),
                         },
                     ));
                 }
@@ -5133,7 +5764,8 @@ pub(crate) fn appended(
 }
 
 /// The metadata keys a save resolved against the stored session doesn't
-/// apply: added, changed or removed in `incoming`.
+/// apply: added, changed or removed in `incoming`, but for the
+/// [`STORE_OWNED`] ones no save applies.
 pub(crate) fn discarded_metadata_keys(
     incoming: &serde_json::Value,
     stored: &serde_json::Value,
@@ -5144,6 +5776,7 @@ pub(crate) fn discarded_metadata_keys(
     incoming
         .keys()
         .chain(stored.keys())
+        .filter(|key| !STORE_OWNED.contains(&key.as_str()))
         .filter(|key| incoming.get(*key) != stored.get(*key))
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -5353,6 +5986,9 @@ impl JsonlSessionStore {
             let stored = self.cached(&session.id)?;
             let revision = next_revision(stored.as_ref().and_then(|s| s.loaded_revision));
             let shell = session.cached_message_count.is_some();
+            let stored_metadata = stored
+                .as_ref()
+                .map_or(serde_json::Value::Null, |s| s.metadata.clone());
             let (mut saved, was_merged) = match stored {
                 Some(stored) if shell || session.loaded_revision != stored.loaded_revision => {
                     (merged(stored, session, owned), !shell)
@@ -5360,6 +5996,7 @@ impl JsonlSessionStore {
                 _ => (session.clone(), false),
             };
             saved.loaded_revision = Some(revision);
+            saved.metadata = store_owned(std::mem::take(&mut saved.metadata), &stored_metadata);
             self.write_to_disk(&saved)?;
             let kept = was_merged.then(|| saved.clone());
             self.keep_cached(saved)?;
@@ -5996,6 +6633,36 @@ impl SessionStore for JsonlSessionStore {
             .unwrap_or(false))
     }
 
+    fn claim_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> eyre::Result<Option<serde_json::Value>> {
+        self.hydrate_in_cache(session_id)?;
+        Ok(self
+            .rewrite(session_id, false, |session| {
+                let claimed = claim_local(&mut session.metadata, key, &self.instance_id);
+                let changed = claimed.is_some();
+                Ok((claimed, changed))
+            })?
+            .flatten())
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> eyre::Result<bool> {
+        self.hydrate_in_cache(session_id)?;
+        Ok(self
+            .rewrite(session_id, false, |session| {
+                let settled = settle_local(&mut session.metadata, key, &self.instance_id, value);
+                Ok((settled, settled))
+            })?
+            .unwrap_or(false))
+    }
+
     fn interrupted_turns(&self) -> eyre::Result<Vec<InterruptedTurn>> {
         Ok(self
             .read_turn_records()?
@@ -6131,7 +6798,7 @@ impl SessionStore for JsonlSessionStore {
     fn seal_and_insert_successor(&self, sealed: &Session, successor: &Session) -> eyre::Result<()> {
         self.hydrate_in_cache(&sealed.id)?;
         self.change_stored(&sealed.id, |stored| {
-            stored.metadata = sealed.metadata.clone();
+            stored.metadata = store_owned(sealed.metadata.clone(), &stored.metadata);
             stored.updated_at = sealed.updated_at;
         })?;
         self.save(successor)
@@ -6272,6 +6939,7 @@ impl SessionStore for JsonlSessionStore {
                             role: msg.role.clone(),
                             excerpt: format_search_excerpt(&messages, i),
                             timestamp: msg.timestamp,
+                            origin: recorded_origin(&message_to_transcript_entry("", msg)),
                         },
                     ));
                 }
@@ -6331,6 +6999,43 @@ impl SessionStore for JsonlSessionStore {
         })
     }
 
+    fn remark_archived(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        remark: &dyn Fn(&mut crate::channels::desk::DeskMark),
+    ) -> eyre::Result<()> {
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(());
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let mut changed = false;
+            let mut kept = String::new();
+            // Every line as it was, but the message's: one that doesn't read
+            // as a message is kept whole, as `scrub_archive` keeps it.
+            for line in content.lines().filter(|line| !line.trim().is_empty()) {
+                match serde_json::from_str::<SessionMessage>(line.trim()) {
+                    Ok(mut message) if message.id == message_id => {
+                        remark(message.desk.get_or_insert_with(Default::default));
+                        kept.push_str(&serde_json::to_string(&message).map_err(|e| {
+                            eyre::eyre!("Failed to serialize archive message: {e}")
+                        })?);
+                        changed = true;
+                    }
+                    _ => kept.push_str(line),
+                }
+                kept.push('\n');
+            }
+            if changed {
+                atomic_write(&path, kept.as_bytes())?;
+            }
+            Ok(())
+        })
+    }
+
     fn set_aside_from(&self, session_id: &str, aside: &SetAside<'_>) -> eyre::Result<SetAsideRows> {
         self.hydrate_in_cache(session_id)?;
         self.rewrite_existing(session_id, |session| {
@@ -6374,31 +7079,38 @@ impl SessionStore for JsonlSessionStore {
     }
 
     fn append_to_archive(&self, session_id: &str, message: &SessionMessage) -> eyre::Result<()> {
-        let path = self.archive_path(session_id);
-        let mut file = crate::private_fs::private_file_options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
         let line = serde_json::to_string(message)
             .map_err(|e| eyre::eyre!("Failed to serialize archive message: {e}"))?;
-        writeln!(file, "{line}")
-            .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
-        Ok(())
+        // Under the session's lock, so no rewrite of the archive
+        // (`remark_archived`) replaces the file with this line lost.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            let mut file = crate::private_fs::private_file_options()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| eyre::eyre!("Failed to open archive {}: {e}", path.display()))?;
+            writeln!(file, "{line}")
+                .map_err(|e| eyre::eyre!("Failed to write to archive {}: {e}", path.display()))?;
+            Ok(())
+        })
     }
 
     fn scrub_archive(&self, session_id: &str, dry_run: bool) -> eyre::Result<usize> {
-        let path = self.archive_path(session_id);
-        if !path.exists() {
-            return Ok(0);
-        }
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
-        let (out, redacted) = scrub_jsonl(&content);
-        if redacted > 0 && !dry_run {
-            atomic_write(&path, out.as_bytes())?;
-        }
-        Ok(redacted)
+        // Under the session's lock, as every write of the archive is.
+        self.exclusively(session_id, || {
+            let path = self.archive_path(session_id);
+            if !path.exists() {
+                return Ok(0);
+            }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| eyre::eyre!("Failed to read archive {}: {e}", path.display()))?;
+            let (out, redacted) = scrub_jsonl(&content);
+            if redacted > 0 && !dry_run {
+                atomic_write(&path, out.as_bytes())?;
+            }
+            Ok(redacted)
+        })
     }
 
     fn read_archive_page(
@@ -6573,6 +7285,7 @@ pub fn message_to_transcript_entry(session_id: &str, msg: &SessionMessage) -> Tr
         token_usage,
         desk: msg.desk.clone(),
         external_id: msg.external_id.clone(),
+        origin: msg.origin,
         seq: None,
     }
 }
@@ -7114,6 +7827,7 @@ pub(crate) fn assert_delete_person_message_contract(store: &dyn SessionStore, ar
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     };
     let asked = Uuid::new_v4();
     let mut first = say(MessageRole::User, "pineapple plans");
@@ -7276,6 +7990,7 @@ pub(crate) fn assert_set_aside_contract(store: &dyn SessionStore, archived: bool
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     };
     let contents = |store: &dyn SessionStore, id: &str| {
         let archive: Vec<String> = store
@@ -7398,6 +8113,196 @@ pub(crate) fn assert_set_aside_contract(store: &dyn SessionStore, archived: bool
             strings(&["first", "hello", "second, edited"]),
             strings(&["[Compaction Summary] all of it", "a reminder"])
         )
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn assert_origin_contract(store: &dyn SessionStore) {
+    use workforce_core::origin::{App, MessageOrigin, Mode};
+    let from = |text: &str, origin: Option<MessageOrigin>| SessionMessage {
+        origin,
+        ..SessionMessage::user(text, None, None, None)
+    };
+    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+    let typed = MessageOrigin::new(App::Desk, Mode::Text);
+    let mut session = store.get_or_create("desk", "origins", "agent-a").unwrap();
+    let said = [
+        from("spoken into a phone", Some(aloud)),
+        from("typed on a Mac", Some(typed)),
+        from("the nightly report is due", None),
+    ];
+    for message in &said {
+        store.append_to_archive(&session.id, message).unwrap();
+        session.messages.push(message.clone());
+    }
+    store.save(&session).unwrap();
+
+    let origins = |id: &str| -> Vec<Option<MessageOrigin>> {
+        let page = store.read_archive_page(id, None, 50).unwrap();
+        page.messages.iter().map(|m| m.origin).collect()
+    };
+    assert_eq!(origins(&session.id), [Some(aloud), Some(typed), None]);
+    let live = store.get(&session.id).unwrap().unwrap();
+    assert_eq!(live.messages[0].origin, Some(aloud));
+    let one = store
+        .read_archive_message(&session.id, &said[1].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.origin, Some(typed));
+
+    // An edit from another device is that device's.
+    let edited = from(
+        "dictated instead",
+        Some(MessageOrigin::new(App::Desk, Mode::Dictated)),
+    );
+    let set_aside = store
+        .set_aside_from(
+            &session.id,
+            &SetAside {
+                from: &said[1].id,
+                newest: &said[2].id,
+                replacement: Some(&edited),
+            },
+        )
+        .unwrap();
+    assert_eq!(set_aside.entries[0].origin, Some(typed));
+    assert_eq!(origins(&session.id), [Some(aloud), edited.origin]);
+}
+
+/// Messages are found by where they came from, how they were put in and
+/// when, of their owner's alone, whatever else there is more of than the
+/// limit.
+#[cfg(test)]
+pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
+    use workforce_core::origin::{App, Mode, OriginFilter};
+    let now = Utc::now();
+    let keep = |session: &mut Session, text: &str, origin, id: Option<&str>, hours_ago| {
+        let message = SessionMessage {
+            origin,
+            timestamp: now - chrono::Duration::hours(hours_ago),
+            ..SessionMessage::user(text, id, None, None)
+        };
+        store.append_to_archive(&session.id, &message).unwrap();
+        session.messages.push(message);
+    };
+    let of = |app, mode| Some(MessageOrigin::new(app, mode));
+    let mut mine = store.get_or_create("desk", "finder", "agent-a").unwrap();
+    keep(
+        &mut mine,
+        "old plan",
+        of(App::Desk, Mode::Voice),
+        None,
+        24 * 30,
+    );
+    keep(&mut mine, "mac plan", of(App::Desk, Mode::Voice), None, 30);
+    keep(
+        &mut mine,
+        "phone plan",
+        of(App::Iphone, Mode::Voice),
+        None,
+        29,
+    );
+    let relayed = format!("desk-relay:phone:{}:m-1", Uuid::new_v4());
+    keep(&mut mine, "relayed plan", None, Some(&relayed), 28);
+    let sent = Uuid::new_v4().to_string();
+    keep(&mut mine, "unlabelled plan", None, Some(&sent), 27);
+    keep(&mut mine, "the plan is due: no one's words", None, None, 26);
+    keep(&mut mine, "no one's old words", None, None, 24 * 31);
+    for i in 0..8 {
+        let typed = of(App::Desk, Mode::Text);
+        keep(&mut mine, &format!("typed plan {i}"), typed, None, 20 - i);
+    }
+    store.save(&mine).unwrap();
+    let mut theirs = store.get_or_create("desk", "another", "agent-a").unwrap();
+    keep(
+        &mut theirs,
+        "their plan",
+        of(App::Iphone, Mode::Voice),
+        None,
+        1,
+    );
+    store.save(&theirs).unwrap();
+
+    let voice = OriginFilter {
+        mode: Some(Mode::Voice),
+        ..OriginFilter::default()
+    };
+    let week = MessageFind {
+        owner: "finder".into(),
+        origins: voice.asked(),
+        from: Some(now - chrono::Duration::days(7)),
+        limit: 3,
+        ..MessageFind::default()
+    };
+    let found = |find: &MessageFind| -> Vec<String> {
+        let hits = store.find_messages(find).unwrap();
+        hits.iter()
+            .map(|hit| {
+                let entry = store
+                    .read_archive_message(&hit.session_id, &hit.message_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.origin, recorded_origin(&entry));
+                let excerpt = store.excerpt(&hit.session_id, &hit.message_id).unwrap();
+                assert!(excerpt.contains(&format!("» [user] {}", entry.content)));
+                entry.content
+            })
+            .collect()
+    };
+    assert_eq!(found(&week), ["phone plan", "mac plan"]);
+    let words = |words: &str| MessageFind {
+        words: Some(words.into()),
+        ..week.clone()
+    };
+    assert_eq!(found(&words("mac plan")), ["mac plan"]);
+    assert!(found(&words("typed")).is_empty());
+    let unproven = MessageFind {
+        origins: voice.may_be(),
+        unrecorded: true,
+        ..week.clone()
+    };
+    assert_eq!(
+        found(&unproven),
+        [
+            "the plan is due: no one's words",
+            "unlabelled plan",
+            "relayed plan"
+        ]
+    );
+    let on_iphone = MessageFind {
+        origins: OriginFilter {
+            app: Some(App::Iphone),
+            mode: None,
+        }
+        .asked(),
+        ..week.clone()
+    };
+    assert_eq!(found(&on_iphone), ["relayed plan", "phone plan"]);
+    let by_date = MessageFind {
+        origins: Vec::new(),
+        from: None,
+        to: Some(now - chrono::Duration::days(7)),
+        ..week.clone()
+    };
+    assert_eq!(found(&by_date), ["old plan"]);
+    let no_ones = MessageFind {
+        unrecorded: true,
+        ..by_date
+    };
+    assert_eq!(found(&no_ones), ["no one's old words"]);
+    let elsewhere = MessageFind {
+        left_out: vec![mine.id.clone()],
+        ..week
+    };
+    assert!(found(&elsewhere).is_empty());
+    assert_eq!(
+        store.session_origins(&mine.id).unwrap(),
+        [
+            MessageOrigin::new(App::Desk, Mode::Voice),
+            MessageOrigin::new(App::Desk, Mode::Text),
+            MessageOrigin::new(App::Iphone, Mode::Voice),
+            MessageOrigin::new(App::Iphone, Mode::Unknown),
+        ]
     );
 }
 
@@ -7698,6 +8603,174 @@ mod tests {
         assert_eq!(reopened.find("c", "o").unwrap().unwrap().id, successor.id);
     }
 
+    /// A whole save keeps the metadata it was given as it is where no
+    /// store-owned key is to be kept, none or `Null` alike, as Postgres
+    /// does; one there is gets back the stored key alone.
+    #[test]
+    fn a_save_with_no_store_owned_key_to_keep_keeps_its_metadata_as_given() {
+        let kept = serde_json::json!({ "text": "A few words" });
+        let stored = serde_json::json!({ "a": 1, THREAD_SUMMARY_KEY: kept.clone() });
+        for metadata in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "b": 2 }),
+        ] {
+            assert_eq!(
+                store_owned(metadata.clone(), &serde_json::Value::Null),
+                metadata
+            );
+            assert_eq!(
+                store_owned(metadata.clone(), &serde_json::json!({ "a": 1 })),
+                metadata
+            );
+        }
+        assert_eq!(
+            store_owned(serde_json::json!({ "b": 2 }), &stored),
+            serde_json::json!({ "b": 2, THREAD_SUMMARY_KEY: kept })
+        );
+        assert_eq!(
+            store_owned(
+                serde_json::json!({ THREAD_SUMMARY_KEY: { "taker": "x" } }),
+                &serde_json::Value::Null
+            ),
+            serde_json::json!({})
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlSessionStore::new(dir.path()).unwrap();
+        let memory = InMemorySessionStore::new();
+        for store in [&file as &dyn SessionStore, &memory] {
+            let mut session = store.get_or_create("c", "o", "a").unwrap();
+            session.metadata = serde_json::Value::Null;
+            store.save(&session).unwrap();
+            store.save(&session).unwrap();
+            assert_eq!(
+                store.get(&session.id).unwrap().unwrap().metadata,
+                serde_json::Value::Null
+            );
+        }
+    }
+
+    /// A store-owned key is claimed until it is settled, settled only by its
+    /// taker, claimed again once its wait has passed, given up for another
+    /// claim, and kept by every whole save, however stale the copy saved,
+    /// sealing included; a new session holds none of it.
+    #[test]
+    fn a_store_owned_key_is_claimed_until_settled_and_kept_by_every_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlSessionStore::new_as(dir.path(), "here").unwrap();
+        let memory = InMemorySessionStore::new_as("here");
+        let key = THREAD_SUMMARY_KEY;
+        for store in [&file as &dyn SessionStore, &memory] {
+            let mut stale = store.get_or_create("desk:thread:p", "o", "a").unwrap();
+            store.save(&stale).unwrap();
+            assert!(
+                !store.settle_store_owned(&stale.id, key, None).unwrap(),
+                "no claim"
+            );
+            assert!(store.claim_store_owned(&stale.id, key).unwrap().is_some());
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
+                "its own claim, retaken"
+            );
+            let after =
+                |minutes: i64| (Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339();
+            assert!(store
+                .settle_store_owned(
+                    &stale.id,
+                    key,
+                    Some(serde_json::json!({ "retry_after": after(5), "tries": 1 }))
+                )
+                .unwrap());
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_none(),
+                "waiting"
+            );
+            assert!(
+                !store.settle_store_owned(&stale.id, key, None).unwrap(),
+                "no claim"
+            );
+            let waited = serde_json::json!({ "retry_after": after(-1), "tries": 1 });
+            store
+                .merge_metadata(
+                    &stale.id,
+                    serde_json::Map::from_iter([(key.to_string(), waited)]),
+                    &[],
+                )
+                .unwrap();
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
+                "waited"
+            );
+            let claimed = &store.get(&stale.id).unwrap().unwrap().metadata[key];
+            assert_eq!(
+                (claimed["tries"].clone(), claimed["taker"].clone()),
+                (serde_json::json!(1), serde_json::json!("here")),
+                "a claim keeps its tries"
+            );
+            assert!(
+                store.settle_store_owned(&stale.id, key, None).unwrap(),
+                "given up"
+            );
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_some(),
+                "claimed again"
+            );
+            let written = serde_json::json!({ "text": "A few words" });
+            assert!(store
+                .settle_store_owned(&stale.id, key, Some(written.clone()))
+                .unwrap());
+            assert!(
+                store.claim_store_owned(&stale.id, key).unwrap().is_none(),
+                "settled"
+            );
+            assert!(!store.settle_store_owned(&stale.id, key, None).unwrap());
+
+            stale.add_user_message("later", None);
+            stale.metadata = serde_json::json!({ "desk_thread_summary": { "taker": "someone" } });
+            store.save(&stale).unwrap();
+            assert_eq!(
+                store.get(&stale.id).unwrap().unwrap().metadata[key],
+                written,
+                "a stale copy's save keeps it"
+            );
+            let mut fresh = store.get(&stale.id).unwrap().unwrap();
+            fresh.metadata = serde_json::json!({ "kept": true });
+            store.save(&fresh).unwrap();
+            let saved = store.get(&stale.id).unwrap().unwrap();
+            assert_eq!(saved.metadata[key], written, "so does a fresh one's");
+            assert_eq!(saved.metadata["kept"], true, "with the rest as it saved it");
+
+            let mut sealed = saved.clone();
+            sealed.metadata = serde_json::json!({});
+            let mut successor = sealed.successor();
+            successor.metadata = serde_json::json!({ "desk_thread_summary": { "text": "copied" } });
+            sealed.seal();
+            store
+                .seal_and_insert_successor(&sealed, &successor)
+                .unwrap();
+            assert_eq!(
+                store.get(&sealed.id).unwrap().unwrap().metadata[key],
+                written,
+                "sealing keeps it"
+            );
+            assert!(store
+                .get(&successor.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .get(key)
+                .is_none());
+            assert!(store.claim_store_owned("missing", key).unwrap().is_none());
+        }
+        let claimed = file.get_or_create("desk:thread:q", "o", "a").unwrap();
+        assert!(file.claim_store_owned(&claimed.id, key).unwrap().is_some());
+        let after = JsonlSessionStore::new_as(dir.path(), "after").unwrap();
+        assert!(
+            after.claim_store_owned(&claimed.id, key).unwrap().is_some(),
+            "a taker before a restart gave it up"
+        );
+    }
+
     #[test]
     fn a_due_pass_is_taken_once_and_again_only_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -7983,6 +9056,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let asked = say(MessageRole::User, "q");
         let (tool, a, next, b) = (
@@ -8022,6 +9096,35 @@ mod tests {
         };
         let later = [a, named.clone()];
         assert_eq!(replies_to(&asked, &later), vec![named.id]);
+    }
+
+    #[test]
+    fn a_message_keeps_where_it_came_from() {
+        assert_origin_contract(&InMemorySessionStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        assert_origin_contract(&JsonlSessionStore::new(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn messages_are_found_by_where_they_came_from() {
+        assert_find_messages_contract(&InMemorySessionStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        assert_find_messages_contract(&JsonlSessionStore::new(dir.path()).unwrap());
+    }
+
+    /// A message kept before origins were, or by a newer hub with an app
+    /// this one doesn't know, still loads.
+    #[test]
+    fn a_message_of_no_known_origin_loads() {
+        use workforce_core::origin::{App, Mode};
+        let mut kept = serde_json::to_value(SessionMessage::user("hi", None, None, None)).unwrap();
+        assert!(kept.get("origin").is_none());
+        let old: SessionMessage = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(old.origin, None);
+        kept["origin"] = serde_json::json!({ "app": "watch", "mode": "voice" });
+        let newer: SessionMessage = serde_json::from_value(kept).unwrap();
+        let origin = newer.origin.unwrap();
+        assert_eq!((origin.app, origin.mode), (App::Unknown, Mode::Voice));
     }
 
     #[test]
@@ -9710,6 +10813,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -9843,9 +10947,72 @@ mod tests {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             store.append_to_archive(sid, &m).expect("archive");
         }
+    }
+
+    /// An archived message's mark changes in place, every other line kept
+    /// as it was, one that doesn't read as a message too, and no message
+    /// archived meanwhile lost.
+    #[test]
+    fn an_archived_mark_changes_in_place_keeping_every_other_line() {
+        use crate::channels::desk::DeskMark;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = std::sync::Arc::new(JsonlSessionStore::new(dir.path()).expect("store"));
+        let session = chain_member(&store, 0, None);
+        archive_msgs(&store, &session.id, "a", 2);
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(store.archive_path(&session.id))
+                .expect("archive");
+            writeln!(file, "{{not a message").expect("write");
+        }
+        // An append made while the mark is rewritten, between its read and
+        // its write: it waits for the rewrite, and lands after it.
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (appended, landed) = std::sync::mpsc::channel::<()>();
+        let appending = std::thread::spawn({
+            let (store, sid) = (std::sync::Arc::clone(&store), session.id.clone());
+            move || {
+                gone.recv().expect("go");
+                archive_msgs(&store, &sid, "b", 1);
+                appended.send(()).expect("appended");
+            }
+        });
+        store
+            .remark_archived(&session.id, "a0", &|mark| {
+                mark.retold = true;
+                go.send(()).expect("go");
+                assert!(
+                    landed
+                        .recv_timeout(std::time::Duration::from_millis(200))
+                        .is_err(),
+                    "an append waits for the rewrite"
+                );
+            })
+            .expect("remark");
+        appending.join().expect("appended");
+        landed.recv().expect("landed after the rewrite");
+
+        let content = std::fs::read_to_string(store.archive_path(&session.id)).expect("read");
+        assert!(
+            content.lines().any(|line| line == "{not a message"),
+            "{content}"
+        );
+        let rows = store.read_archive_messages(&session.id).expect("rows");
+        assert_eq!(rows.len(), 3, "none archived meanwhile lost");
+        assert_eq!(
+            rows[0].desk,
+            Some(DeskMark {
+                retold: true,
+                ..DeskMark::default()
+            })
+        );
+        assert_eq!(rows[0].content, "a msg 0");
+        assert_eq!(rows[1].desk, None);
     }
 
     #[test]
@@ -9935,6 +11102,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         session.messages.push(msg);
         store.save(&session).expect("save failed");
@@ -11143,6 +12311,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11167,6 +12336,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11191,6 +12361,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11215,6 +12386,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11247,6 +12419,7 @@ mod tests {
             trust_level: Some(TrustLevel::Paired),
             actor: None,
             desk: None,
+            origin: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""trust_level":"paired""#));
@@ -11755,6 +12928,32 @@ mod tests {
     }
 
     #[test]
+    fn where_the_persons_words_sit_holds_past_a_cut_before_them_and_never_past_a_change() {
+        let words = "«ship the export first»";
+        let row =
+            format!("{BOARD_HEAD} of things]\nboard\n\n1. 14:02 · wrote:\n{words}\n(ask a1.)");
+        let at = WordsAt::new("dm:m1".into(), words, "\n(ask a1.)".len());
+        assert_eq!(at.within(&row).map(|r| &row[r]), Some(words));
+
+        let mut message = SessionMessage::user(&row, None, None, None);
+        assert!(message.cut_board(BOARD_HEAD.len() + " of things]\nboard".len()));
+        let cut = &message.content;
+        assert_eq!(
+            at.within(cut).map(|r| &cut[r]),
+            Some(words),
+            "the board cut before them"
+        );
+
+        assert_eq!(
+            at.within(&row.replace("export", "import")),
+            None,
+            "changed since"
+        );
+        assert_eq!(at.within("short"), None, "no longer as long");
+        assert_eq!(at.within(&format!("{row}!")), None, "moved");
+    }
+
+    #[test]
     fn a_row_holding_the_persons_words_is_never_cut_however_old() {
         let mut session = Session::new("desk", "u", "boss");
         let spoken = session.add_user_message(&"w".repeat(120_000), None);
@@ -11762,9 +12961,10 @@ mod tests {
         let notices = session.add_user_message(&"t".repeat(120_000), None);
         session.add_assistant_message("noted", 1);
         session.add_user_message("and now?", None);
-        session.hold_person_words(&spoken);
-        session.hold_person_words("gone");
+        session.hold_person_words(&spoken, Vec::new());
+        session.hold_person_words("gone", vec![WordsAt::new("dm:m1".into(), "w", 0)]);
         assert_eq!(session.person_words(), HashSet::from([spoken.clone()]));
+        assert!(session.words_at().is_empty(), "nor where in a row gone");
         let words = session.messages[0].clone();
 
         assert_eq!(session.fit_within(40_000, ReservedContext::default()), 1);

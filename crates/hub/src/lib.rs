@@ -162,6 +162,8 @@ pub(crate) mod desk_speech;
 pub(crate) mod desk_surface;
 pub mod desk_themes;
 #[cfg(feature = "postgres")]
+pub(crate) mod desk_threads;
+#[cfg(feature = "postgres")]
 pub mod desk_ticket_comments;
 #[cfg(feature = "postgres")]
 pub mod desk_ticket_files;
@@ -170,6 +172,8 @@ pub mod desk_tools;
 #[cfg(feature = "postgres")]
 pub mod desk_uplink;
 pub mod desk_voice;
+#[cfg(feature = "postgres")]
+pub(crate) mod desk_voices;
 pub(crate) mod device_link;
 pub mod games_driver;
 pub mod gateway;
@@ -235,10 +239,18 @@ pub mod mcp_turn;
 pub use hub_core::memory;
 #[cfg(any(test, feature = "test-support"))]
 pub mod meanwhile;
+#[cfg(feature = "postgres")]
+pub mod media_follow;
+#[cfg(feature = "postgres")]
+pub mod media_jobs;
+pub mod media_requests;
+#[cfg(feature = "postgres")]
+pub mod media_store;
 pub mod memory_cc;
 pub mod memory_consolidation;
 pub mod memory_metrics;
 pub mod memory_tool;
+pub(crate) mod message_origin;
 pub mod message_router;
 pub mod metabase_sync;
 pub mod monitor;
@@ -293,6 +305,8 @@ pub mod scheduler_tool;
 pub mod sealed;
 pub use workforce_hub_core::scope_gate;
 #[cfg(test)]
+mod role_reads_tests;
+#[cfg(test)]
 mod secondary_model_specs;
 pub mod secret_cache;
 pub mod secret_nudge;
@@ -306,6 +320,8 @@ pub mod session_push;
 pub(crate) mod signed_in_by;
 pub mod slack_blocks;
 pub mod slack_dispatch;
+#[cfg(test)]
+mod source_scan;
 pub mod stop_broadcast;
 pub mod store;
 pub mod store_api;
@@ -313,6 +329,8 @@ pub mod store_bridge;
 pub mod store_tool;
 #[cfg(feature = "postgres")]
 pub mod surface_allows;
+#[cfg(test)]
+mod talk_tools_sorted_tests;
 
 /// Re-export parse_relative_time for CLI use.
 pub use scheduler_tool::parse_relative_time as scheduler_tool_parse_relative_time;

@@ -255,16 +255,7 @@ async fn run_start(start: &std::path::Path, name: &str, starts: &Starts) -> Resu
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    if let Some(original) = ORIGINAL_NOFILE.get().copied() {
-        // SAFETY: setrlimit is async-signal-safe and touches only the
-        // child's own limit.
-        unsafe {
-            command.pre_exec(move || {
-                libc::setrlimit(libc::RLIMIT_NOFILE, &original);
-                Ok(())
-            });
-        }
-    }
+    workforce_common::open_files::restore_in(command.as_std_mut());
     // Spawned under the lock a stop takes, so a stop either sees the group
     // or this sees the stop.
     let (child, mut group) = {
@@ -354,33 +345,6 @@ fn kill_group(group: i32) {
     // SAFETY: killpg only sends a signal; a group already gone is ESRCH.
     unsafe {
         libc::killpg(group, libc::SIGKILL);
-    }
-}
-
-/// The descriptor limit the activator was started with, which the starts it
-/// runs get back.
-static ORIGINAL_NOFILE: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
-
-/// Let the activator hold as many connections as the hard limit allows: a
-/// test suite opens hundreds, each two descriptors here.
-fn raise_descriptor_limit() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit and setrlimit read and write the struct passed.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max
-        {
-            let _ = ORIGINAL_NOFILE.set(limit);
-            let raised = libc::rlimit {
-                rlim_cur: limit.rlim_max,
-                rlim_max: limit.rlim_max,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) != 0 {
-                warn!("could not raise the descriptor limit");
-            }
-        }
     }
 }
 
@@ -509,7 +473,12 @@ pub async fn activate(
             bail!("{} is named twice", activation.name);
         }
     }
-    raise_descriptor_limit();
+    // As many connections as the hard limit allows: a test suite opens
+    // hundreds, each two descriptors here. The starts it runs get the
+    // original limit back.
+    if let Err(error) = workforce_common::open_files::raise(u64::MAX) {
+        warn!(%error, "could not raise the descriptor limit");
+    }
     let starts: Starts = Arc::default();
     let mut held = Vec::with_capacity(activations.len());
     for activation in activations {

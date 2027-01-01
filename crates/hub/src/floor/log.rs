@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::settings::WorkforceConfig;
 use workforce_desk::floor::{Scope, Turn, TurnLog, TurnOp};
-use workforce_postgres::{PostgresConfig, PostgresError};
+use workforce_postgres::PostgresConfig;
 
 use super::gists::Gists;
 use super::plans::Plans;
@@ -194,7 +194,7 @@ where
     let mut tried = 1;
     loop {
         match apply().await {
-            Err(e) if tried < TRIES && passing(&e) => {
+            Err(e) if tried < TRIES && workforce_postgres::passes(&e) => {
                 tokio::time::sleep(wait).await;
                 wait *= 2;
                 tried += 1;
@@ -202,32 +202,6 @@ where
             answered => return answered,
         }
     }
-}
-
-/// Whether `e` is one a moment can clear: no connection to be had or kept,
-/// or Postgres giving up on a lock, a serialization, a deadlock or its own
-/// load.
-fn passing(e: &eyre::Report) -> bool {
-    e.chain().any(|cause| {
-        cause.is::<std::io::Error>()
-            || cause.downcast_ref::<PostgresError>().is_some_and(|pg| {
-                matches!(
-                    pg,
-                    PostgresError::Pool(_) | PostgresError::LockNotAvailable(_)
-                )
-            })
-            || cause
-                .downcast_ref::<tokio_postgres::Error>()
-                .is_some_and(|pg| {
-                    pg.is_closed()
-                        || pg.code().is_some_and(|state| {
-                            let code = state.code();
-                            ["08", "40001", "40P01", "53300", "55P03", "57P01", "57P03"]
-                                .iter()
-                                .any(|passing| code.starts_with(passing))
-                        })
-                })
-    })
 }
 
 #[async_trait]
@@ -268,6 +242,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use workforce_postgres::PostgresError;
 
     #[tokio::test(start_paused = true)]
     async fn a_store_that_wont_open_is_tried_again_waiting_longer_each_time_up_to_a_minute() {
@@ -320,7 +295,7 @@ mod tests {
     }
 
     fn pool_timeout() -> eyre::Result<u8> {
-        Err(PostgresError::Pool("timed out waiting for a connection".into()).into())
+        Err(PostgresError::Starved("timed out waiting for a connection".into()).into())
     }
 
     #[tokio::test(start_paused = true)]
@@ -331,7 +306,7 @@ mod tests {
 
         let (answered, tries, took) =
             tried(vec![pool_timeout(), pool_timeout(), pool_timeout()]).await;
-        assert!(passing(&answered.unwrap_err()));
+        assert!(workforce_postgres::passes(&answered.unwrap_err()));
         assert_eq!(
             (tries, took),
             (TRIES as usize, RETRY_FIRST * 3),
@@ -343,11 +318,11 @@ mod tests {
         )
         .into())])
         .await;
-        assert!(!passing(&answered.unwrap_err()));
+        assert!(!workforce_postgres::passes(&answered.unwrap_err()));
         assert_eq!((tries, took), (1, Duration::ZERO), "dropped at once");
 
         let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        assert!(passing(
+        assert!(workforce_postgres::passes(
             &eyre::Report::new(lost).wrap_err("writing the turn")
         ));
     }

@@ -269,6 +269,11 @@ pub async fn run(
                     store
                         .record_recurrence(&keeper.id, cand.memory.source_message_ids.clone())
                         .await?;
+                    // Where one person's messages came from is never another's.
+                    if cand.memory.identity_id == keeper.identity_id {
+                        let tags = &cand.memory.tags;
+                        workforce_memory::origin::join(store.as_ref(), &keeper.id, tags).await?;
+                    }
                     store.forget(&cand.memory.id).await
                 }
                 .await;

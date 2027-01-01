@@ -506,6 +506,31 @@ fn render_loadable_skills_badges_come_from_credentials_only() {
 }
 
 #[test]
+fn the_connectors_that_make_media_share_a_line_for_each_badge() {
+    let catalog = crate::skill_loader::builtin_skill_catalog();
+    let lines = |ready: &[&str]| -> Vec<String> {
+        let ready = ready.iter().map(|name| (name.to_string(), true)).collect();
+        render_loadable_skills(&catalog, &ready)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("fish_audio") || line.contains("seedream"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        lines(&[]),
+        ["- **elevenlabs, fish_audio**: audio, **seedance**: video, **seedream**: images [not configured]"]
+    );
+    assert_eq!(
+        lines(&["fish_audio"]),
+        [
+            "- **fish_audio**: audio [ready]",
+            "- **elevenlabs**: audio, **seedance**: video, **seedream**: images [not configured]",
+        ]
+    );
+}
+
+#[test]
 fn render_loaded_skills_lists_catalog_skills_in_name_order_with_shared_hints_only() {
     use crate::skill_loader::{builtin_skill_catalog, CredManaged, CredScope};
 
@@ -2535,6 +2560,47 @@ async fn payer_is_run_as_not_billing_identity() {
     );
 }
 
+/// A run of its own would leave the talk's session, and its hold, behind.
+#[tokio::test]
+async fn a_talk_starts_no_isolated_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = service_on_mock_llm(tmp.path()).await;
+    let run = IsolatedRun::from(TurnPrincipal {
+        run_as: Some(PRINCIPAL.into()),
+        bill_to: None,
+    });
+    let refused = CURRENT_USER_ID
+        .scope(
+            PRINCIPAL.to_string(),
+            workforce_agent::runner::CURRENT_SESSION_KEY.scope(
+                workforce_agent::talk::testing::new_channel(PRINCIPAL),
+                service.run_isolated(
+                    "subagent:iso",
+                    "summarise the quarter",
+                    None,
+                    None,
+                    &run,
+                    crate::hub_core::jobs::AgentProfile::Full,
+                    None,
+                    None,
+                ),
+            ),
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        refused.to_string().contains("can't start another run"),
+        "{refused:#}"
+    );
+    let asked = server.received_requests().await.unwrap();
+    assert!(
+        !asked
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("summarise the quarter")),
+        "no model was asked to do it"
+    );
+}
+
 #[tokio::test]
 async fn isolated_run_scopes_bill_to_and_records_it_after_the_run() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2643,6 +2709,7 @@ async fn interrupted_resume_runs_as_recorded_principal() {
             &session,
             &turn.principal,
             delivery,
+            None,
             crate::slack_manager::RESUME_PROMPT,
         )
         .await

@@ -11,11 +11,12 @@ use workforce_agent::attachments::build_task_content;
 use workforce_agent::llm::provider::{with_reasoning_suppressed, with_thinking_budget_override};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage};
 use workforce_agent::runner::{
-    spawn_in_session_context, with_served_log, ProgressEvent, RunResult, RunnerConfig, ServedLog,
-    SessionContext, ToolInvocation, ACTIVE_ENVIRONMENT, ACTIVE_MCP_ENVS, ACTIVE_SKILL_INSTANCES,
-    CURRENT_AGENT_ID, CURRENT_BILLING_IDENTITY, CURRENT_CHANNEL_ID, CURRENT_PLATFORM_USER_ID,
-    CURRENT_SESSION_ID, CURRENT_SESSION_KEY, CURRENT_THREAD_ID, CURRENT_USER_ID,
-    CURRENT_VOICE_CHANNEL, CURRENT_WORKSPACE_ID, PRECURATED_TOOLSET, SESSION_TOOLS,
+    spawn_in_session_context, with_intake, with_served_log, ProgressEvent, RunResult, RunnerConfig,
+    ServedLog, SessionContext, ToolInvocation, ACTIVE_ENVIRONMENT, ACTIVE_MCP_ENVS,
+    ACTIVE_SKILL_INSTANCES, CURRENT_AGENT_ID, CURRENT_BILLING_IDENTITY, CURRENT_CHANNEL_ID,
+    CURRENT_PLATFORM_USER_ID, CURRENT_SESSION_ID, CURRENT_SESSION_KEY, CURRENT_THREAD_ID,
+    CURRENT_USER_ID, CURRENT_VOICE_CHANNEL, CURRENT_WORKSPACE_ID, PRECURATED_TOOLSET,
+    SESSION_TOOLS,
 };
 use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::session::{estimate_tokens, Session, SessionAttachment, TurnPrincipal};
@@ -27,6 +28,7 @@ pub(crate) mod citations;
 pub(crate) mod extraction;
 pub(crate) mod grounding;
 pub(crate) mod held;
+pub(crate) mod kept_if;
 pub(crate) mod next_turn;
 pub(crate) mod prompt;
 pub(crate) mod recall;
@@ -67,16 +69,18 @@ pub(crate) use worker::{
 
 use workforce_agent::runner::AgentRunner;
 
+use crate::desk_crew::phone_intake::PhoneIntake;
 use crate::hosts::TurnHost;
 use crate::serve::{
-    answer_is_code_shaped, build_prior_messages_reading, data_claim_grounding_skip,
-    end_turn_record, infer_task_type, is_person, is_workflow_step_session, prompt_privacy,
-    prompt_visibility, record_round_cap_continuation, render_shared_visibility_block,
-    render_slack_identity_block, reply_only, save_refreshing_archiving, save_turn,
-    select_visible_other_sessions, session_owner_for_turn, stop_turn_record, worker_tool_patterns,
-    AgentService, IsolatedRoute, IsolatedRun, MessageProgress, PromptPrivacy, RunAuthor,
-    SharedReplay, Skip, TurnInbox, TurnOutcome, CLAIM_GROUNDING_MIN_RESPONSE,
-    COMMITMENT_CHECK_TIMEOUT_SECS, CURATION_DATABASE_READ_TOOLS, REPLY_REVIEW_BACKSTOP_SLACK,
+    answer_is_code_shaped, archive_answered, build_prior_messages_reading,
+    data_claim_grounding_skip, end_turn_record, infer_task_type, is_person,
+    is_workflow_step_session, notice_only, prompt_privacy, prompt_visibility,
+    record_round_cap_continuation, render_shared_visibility_block, render_slack_identity_block,
+    reply_only, save_refreshing_archiving, save_turn, select_visible_other_sessions,
+    session_owner_for_turn, stop_turn_record, worker_tool_patterns, AgentService, IsolatedRoute,
+    IsolatedRun, MessageProgress, PromptPrivacy, RunAuthor, SharedReplay, Skip, TurnInbox,
+    TurnOutcome, CLAIM_GROUNDING_MIN_RESPONSE, COMMITMENT_CHECK_TIMEOUT_SECS,
+    CURATION_DATABASE_READ_TOOLS, REPLY_REVIEW_BACKSTOP_SLACK,
 };
 
 /// Per-session runner-slot lifecycle (single write-lock acquisition each, no
@@ -97,6 +101,8 @@ pub(crate) struct AdmittedTurn<'a> {
     task_id: Option<&'a str>,
     trust_level: Option<workforce_common::trust::TrustLevel>,
     author: RunAuthor,
+    /// Where the person's message it starts on came from.
+    origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 /// A turn [`AgentService::process_message_with_progress`] admitted, as its
@@ -126,6 +132,8 @@ pub(crate) struct StreamedTurn<'a> {
     cancel_token: tokio_util::sync::CancellationToken,
     voice_channel: Option<&'a str>,
     desk: Option<&'a workforce_common::channels::desk::DeskTurnContext>,
+    /// Where the person's message it starts on came from.
+    origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 /// The hub's turn loop, as [`TurnHost`].
@@ -819,14 +827,28 @@ pub(crate) async fn assemble_code_context(
 /// Where in `session` the person's message kept under the client's id `id`
 /// is, when nothing has answered it yet.
 pub(crate) fn unanswered_question(session: &Session, id: &str) -> Option<usize> {
-    let at = session.messages.iter().rposition(|m| {
-        m.role == workforce_common::session::MessageRole::User
-            && m.external_id.as_deref() == Some(id)
-    })?;
+    let at = session.messages.iter().rposition(|m| m.asks(id))?;
     session.messages[at + 1..]
         .iter()
-        .all(|m| m.role != workforce_common::session::MessageRole::Assistant)
+        .all(|m| !m.answers())
         .then_some(at)
+}
+
+/// `session` as it stands now that this turn alone adds to it, for a message
+/// sent again (`crate::boss::is_again`) to be kept as `id`: an error once it
+/// is answered there, or kept and not `held` for this turn to answer.
+pub(crate) fn sent_again_in(
+    service: &AgentService,
+    session: Session,
+    id: &str,
+    held: bool,
+) -> Result<Session> {
+    let now = service.sessions.get(&session.id)?.unwrap_or(session);
+    let kept = now.messages.iter().any(|m| m.asks(id));
+    if kept && !(held && unanswered_question(&now, id).is_some()) {
+        eyre::bail!("this message was taken already");
+    }
+    Ok(now)
 }
 
 /// Where the turn's question `asked` is in `session`, which may have been
@@ -840,7 +862,8 @@ pub(crate) fn asked_at(session: &Session, asked: Option<&str>, added: usize) -> 
 
 /// Saves a turn answered by a notice. Its messages from `archive_base` are
 /// attributed to `user` in a shared session, and those from `archive_from`
-/// archived (a streamed turn archived its question already).
+/// archived (a streamed turn archived its question already). It answers the
+/// message from `origin`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_notice_turn(
     service: &AgentService,
@@ -850,16 +873,15 @@ pub(crate) fn save_notice_turn(
     user: &str,
     notice: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> Result<()> {
-    add_redacted_assistant_message(session, notice, desk);
+    records::add_answer(session, notice, desk, reply_id, origin);
     if session.is_shared_conversation() {
         session.attribute_messages_from(archive_base, user);
     }
-    for msg in save_turn(&service.sessions, session, archive_from..)? {
-        if let Err(e) = service.sessions.append_to_archive(&session.id, &msg) {
-            warn!(error = %e, "Failed to append to session archive");
-        }
-    }
+    let answered = save_turn(&service.sessions, session, archive_from..)?;
+    archive_answered(service.sessions.as_ref(), &session.id, &answered);
     Ok(())
 }
 
@@ -1736,68 +1758,76 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     // the duration of the (network) store reads so concurrent turns for
     // the same agent don't serialise behind our round-trips; re-acquire to
     // render the rest of the dynamic context.
-    let mut identity = service.identity.write().await;
-    let recent_daily_notes = if let Some(ref store) = service.memory_store {
-        let slots = identity.daily_note_window(is_new_session);
-        let workspace = identity.workspace.clone();
-        drop(identity);
-
-        let mut contents: Vec<Option<String>> = Vec::with_capacity(slots.len());
-        for slot in &slots {
-            let from_store = crate::notes_tool::read_episodic_day(
-                store.as_ref(),
-                &slot.date,
-                recall_identity_id.clone(),
-                &service.agent_id,
-                recall_scope,
-            )
-            .await;
-            // Fall back to the strict per-user markdown file — never the
-            // shared workspace-global file when a user is in scope — and
-            // ONLY when the store has nothing for the day. A `Suppressed`
-            // day has store content that the agent scope hid; reading the
-            // unscoped legacy file instead would reintroduce the leak.
-            contents.push(match from_store {
-                crate::notes_tool::EpisodicDay::Notes(joined) => Some(joined),
-                crate::notes_tool::EpisodicDay::Suppressed => None,
-                crate::notes_tool::EpisodicDay::Absent
-                    if crate::memory_fence::in_boss_conversation() =>
-                {
-                    None
-                }
-                crate::notes_tool::EpisodicDay::Absent => {
-                    workforce_common::identity::load_daily_note(
-                        &workspace,
-                        &slot.date,
-                        recall_identity_id.as_deref(),
-                    )
-                }
-            });
-        }
-
-        let held_days = boss_round && offered(held::NOTES_TOOL);
-        let contents: Vec<Option<String>> = match held_days {
-            true => contents
-                .into_iter()
-                .map(|day| day.map(|day| held::newest(&day, held::DAY_SHOWN, held::DAY_MORE)))
-                .collect(),
-            false => contents,
-        };
-        identity = service.identity.write().await;
-        workforce_common::identity::RecentDailyNotes::Resolved(
-            workforce_common::identity::render_recent_daily_notes(&slots, &contents),
+    //
+    // A talk is told the time alone: the notes and the task in hand are of
+    // the person's other conversations, and another hub's agent hears it.
+    let dynamic = if workforce_agent::talk::in_talk() {
+        workforce_common::timezone::system_prompt_section(
+            service.identity.read().await.user_timezone,
         )
     } else {
-        workforce_common::identity::RecentDailyNotes::FromMarkdown
-    };
+        let mut identity = service.identity.write().await;
+        let recent_daily_notes = if let Some(ref store) = service.memory_store {
+            let slots = identity.daily_note_window(is_new_session);
+            let workspace = identity.workspace.clone();
+            drop(identity);
 
-    let dynamic = identity.dynamic_context(
-        session_id,
-        is_new_session,
-        recall_identity_id.as_deref(),
-        recent_daily_notes,
-    );
-    drop(identity);
+            let mut contents: Vec<Option<String>> = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                let from_store = crate::notes_tool::read_episodic_day(
+                    store.as_ref(),
+                    &slot.date,
+                    recall_identity_id.clone(),
+                    &service.agent_id,
+                    recall_scope,
+                )
+                .await;
+                // Fall back to the strict per-user markdown file — never the
+                // shared workspace-global file when a user is in scope — and
+                // ONLY when the store has nothing for the day. A `Suppressed`
+                // day has store content that the agent scope hid; reading the
+                // unscoped legacy file instead would reintroduce the leak.
+                contents.push(match from_store {
+                    crate::notes_tool::EpisodicDay::Notes(joined) => Some(joined),
+                    crate::notes_tool::EpisodicDay::Suppressed => None,
+                    crate::notes_tool::EpisodicDay::Absent
+                        if crate::memory_fence::in_boss_conversation() =>
+                    {
+                        None
+                    }
+                    crate::notes_tool::EpisodicDay::Absent => {
+                        workforce_common::identity::load_daily_note(
+                            &workspace,
+                            &slot.date,
+                            recall_identity_id.as_deref(),
+                        )
+                    }
+                });
+            }
+
+            let held_days = boss_round && offered(held::NOTES_TOOL);
+            let contents: Vec<Option<String>> = match held_days {
+                true => contents
+                    .into_iter()
+                    .map(|day| day.map(|day| held::newest(&day, held::DAY_SHOWN, held::DAY_MORE)))
+                    .collect(),
+                false => contents,
+            };
+            identity = service.identity.write().await;
+            workforce_common::identity::RecentDailyNotes::Resolved(
+                workforce_common::identity::render_recent_daily_notes(&slots, &contents),
+            )
+        } else {
+            workforce_common::identity::RecentDailyNotes::FromMarkdown
+        };
+
+        identity.dynamic_context(
+            session_id,
+            is_new_session,
+            recall_identity_id.as_deref(),
+            recent_daily_notes,
+        )
+    };
 
     turn_context.push_str(&dynamic);
     turn_context.extend(sign_ins);
@@ -2327,14 +2357,20 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     {
         meta_lines.push(line);
     }
-    // An overseer asked in its Desk DM acts within its switches from the
-    // first request, not after a suggestion comes back.
+    // Every turn of a boss, in its DM and on a session's line (where its
+    // line and work turns run), is given the same block of what Desk keeps
+    // of its crew and what it told the person lately; one asked in its Desk
+    // DM, how much it may do on its own, so it acts within its switches from
+    // the first request. Read within a bound, never holding the turn.
     #[cfg(feature = "postgres")]
-    if let Some(hint) = session_id
-        .and_then(|sid| service.sessions.get(sid).ok().flatten())
-        .filter(|s| s.channel == workforce_common::channels::DESK_CHANNEL)
-        .and_then(|_| crate::desk_crew::dm_oversight_hint(service))
-    {
+    let told = match session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
+        Some(turn) => {
+            crate::desk_crew::context::crew_within(service, &turn.channel, &turn.owner).await
+        }
+        None => Default::default(),
+    };
+    #[cfg(feature = "postgres")]
+    if let Some(hint) = &told.hint {
         meta_lines.push(format!("- Oversight: {hint}"));
     }
 
@@ -2343,17 +2379,10 @@ pub(crate) async fn build_enhanced_prompt_with_context(
 
     part(&mut parts, "runtime", turn_context.len());
 
-    // Every turn of a boss, in its DM and on a session's line (where its
-    // line and work turns run), is given the same block of what Desk keeps
-    // of its crew and what it told the person lately.
     #[cfg(feature = "postgres")]
-    if let Some(turn) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if let Some(block) =
-            crate::desk_crew::context::block(service, &turn.channel, &turn.owner).await
-        {
-            turn_context.push_str("\n\n");
-            turn_context.push_str(&block);
-        }
+    if let Some(block) = &told.block {
+        turn_context.push_str("\n\n");
+        turn_context.push_str(block);
     }
 
     part(&mut parts, "crew", turn_context.len());
@@ -2370,19 +2399,25 @@ pub(crate) async fn build_enhanced_prompt_with_context(
     //
     // A dictated turn (Desk: spoken in, the answer read) gets a short note
     // instead, and is otherwise a typed one.
+    //
+    // A boss's own turn is one when the person spoke the words it starts on;
+    // on its model and budget as ever, as it is the boss's work too.
     if let Some(session) = session_id.and_then(|sid| service.sessions.get(sid).ok().flatten()) {
-        if session.is_voice_turn() {
+        let voice = if session.is_voice_turn() {
             let provider = session
                 .metadata
                 .get("tts_provider")
                 .and_then(|v| v.as_str())
                 .unwrap_or("system");
+            Some((provider, session.tts_model()))
+        } else {
+            crate::boss::hands::boss_turn()
+                .filter(|turn| turn.spoken_in(None))
+                .map(|_| (crate::spoken_text::PLAIN_VOICE, None))
+        };
+        if let Some((provider, model)) = voice {
             turn_context.push_str("\n\n");
-            turn_context.push_str(&voice_mode_directive(
-                provider,
-                session.tts_model(),
-                &session.channel,
-            ));
+            turn_context.push_str(&voice_mode_directive(provider, model, &session.channel));
             let exercises = service
                 .resolved_snapshot()
                 .rich
@@ -2487,7 +2522,8 @@ pub(crate) fn build_fused_recall_query(
 /// Scope is the current session's owner — sessions belonging to other users are
 /// never surfaced. If the current session can't be loaded the section is suppressed.
 /// So is an automated run's: its session is owned by its source, as is every
-/// other run's, whoever each one ran as.
+/// other run's, whoever each one ran as. And so is a talk's: an agent on
+/// another hub hears its answers.
 pub(crate) fn build_cross_session_summary(
     service: &AgentService,
     current_session_id: &str,
@@ -2495,7 +2531,7 @@ pub(crate) fn build_cross_session_summary(
     let Ok(Some(current)) = service.sessions.get(current_session_id) else {
         return String::new();
     };
-    if !is_person(&current.owner) {
+    if !is_person(&current.owner) || workforce_agent::talk::is_channel(&current.channel) {
         return String::new();
     }
 
@@ -3023,7 +3059,7 @@ pub(crate) async fn know_how_block(
     let access = crate::know_how::agent::access(service, Some(session), &person).await;
     let agent = service.agent_id.as_str();
     let shared = !own;
-    match crate::turn_extraction::is_eval_channel(&session.channel) {
+    match crate::turn_extraction::speaks_for_no_one(&session.channel) {
         true => {
             kh.for_eval(agent, &cfg, &person, question, &access, shared)
                 .await
@@ -3036,10 +3072,10 @@ pub(crate) async fn know_how_block(
 }
 
 /// Whether the turn's session is one know-how and turn extraction learn
-/// from: never an eval's, nor one that read the person's bank (which
-/// lessons skip too).
+/// from: never an eval's or a talk's, nor one that read the person's bank
+/// (which lessons skip too).
 pub(crate) fn learns_from(session: &workforce_common::session::Session) -> bool {
-    !crate::turn_extraction::is_eval_channel(&session.channel) && !session.read_personal()
+    !crate::turn_extraction::speaks_for_no_one(&session.channel) && !session.read_personal()
 }
 
 /// Learn from a finished turn in the background (see [`crate::know_how`]).
@@ -3130,14 +3166,15 @@ pub(crate) async fn spawn_know_how(
 
 /// Keep what a turn's prompt surfaced of the agent's lessons: the ids on
 /// the session for the post-turn reinforcement, and one event each for
-/// the lesson statistics. An eval's turn keeps neither: its lessons were
-/// surfaced by a set's question, not by a request anyone made.
+/// the lesson statistics. An eval's turn keeps neither, nor does a talk's:
+/// its lessons were surfaced by a set's question or another agent's, not by
+/// a request the person made.
 pub(crate) fn note_surfaced_lessons(
     service: &AgentService,
     session: &mut workforce_common::session::Session,
     prompt: &TurnPrompt,
 ) {
-    if crate::turn_extraction::is_eval_channel(&session.channel) {
+    if crate::turn_extraction::speaks_for_no_one(&session.channel) {
         return;
     }
     stash_injected_lessons(session, &prompt.injected_lessons);
@@ -3718,6 +3755,7 @@ pub(crate) async fn process_turn(
     run_as: Option<&str>,
     author: RunAuthor,
 ) -> Result<TurnOutcome> {
+    let origin = crate::message_origin::taken();
     // Check for voice transcript messages and handle them specially
     if message.starts_with("[VOICE_TRANSCRIPT]")
         || message.starts_with("[VOICE_SESSION_START]")
@@ -3834,7 +3872,9 @@ pub(crate) async fn process_turn(
     // Counted while it runs, and remembering under the scope its agent
     // oversees as it begins (boss-gaps W8), whatever surface started it.
     let _in_flight = crate::memory_fence::TurnInFlight::begin(&service.workspace);
+    let began = SessionContext::capture();
     SessionContext {
+        key: workforce_agent::talk::key_for_turn(channel, began.key.clone()),
         user_id: Some(principal.to_string()),
         agent_id: Some(service.agent_id.as_str().to_string()),
         memory_fence: Some(crate::memory_fence::fence_for_turn(
@@ -3845,11 +3885,11 @@ pub(crate) async fn process_turn(
         )),
         // This turn's own: a turn a chat turn's tools start isn't one.
         chat: crate::serve::in_chat_turn(),
-        ..SessionContext::capture()
+        ..began
     }
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
-    .scope(Box::pin(workforce_agent::personal::scoped(false, process_admitted(
+    .scope(Box::pin(workforce_agent::personal::scoped(false, workforce_agent::origins::within(crate::message_origin::kept_from(origin, None), process_admitted(
         service,
         AdmittedTurn {
             channel,
@@ -3866,8 +3906,9 @@ pub(crate) async fn process_turn(
             task_id,
             trust_level,
             author,
+            origin,
         },
-    ))))
+    )))))
     .await
 }
 
@@ -3891,6 +3932,7 @@ pub(crate) async fn process_admitted(
         task_id,
         trust_level,
         author,
+        origin,
     } = turn;
 
     // Defence-in-depth tokenization. No-op when the surface layer
@@ -4059,6 +4101,11 @@ pub(crate) async fn process_admitted(
 
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    session.came_from(origin);
+    // A turn that carries on a person's request is from where that was.
+    if let Some(origins) = workforce_agent::origins::current() {
+        origins.take_in(crate::message_origin::answered(&session, None));
+    }
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
@@ -4089,7 +4136,7 @@ pub(crate) async fn process_admitted(
         privacy == PromptPrivacy::Private,
     )
     .await;
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(principal),
@@ -4101,6 +4148,7 @@ pub(crate) async fn process_admitted(
         PromptSurface::of(&turn_tools),
     )
     .await;
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     // Always set/update the system message so the agent has latest context
@@ -4112,13 +4160,7 @@ pub(crate) async fn process_admitted(
     // interaction"; writing `now` *before* the build would zero the gap
     // (and the builder suppresses gaps < 60s), so the block would never
     // appear and the agent would confabulate how long it's been.
-    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
-        &service.workspace,
-        user,
-        chrono::Utc::now(),
-    ) {
-        tracing::warn!(error = %e, "Failed to update temporal sidecar");
-    }
+    note_interaction(service, channel, user);
 
     // Resolve model: explicit override > session > preference > agent > default.
     // The override is used by scheduled jobs that pin a specific model
@@ -4256,6 +4298,7 @@ pub(crate) async fn process_admitted(
                         trust_level: None,
                         actor: None,
                         desk: None,
+                        origin: None,
                     });
                 session.total_tokens = session.estimated_total_tokens() as u64;
 
@@ -4400,6 +4443,7 @@ pub(crate) async fn process_admitted(
     let (mut result, route) = match outcome {
         crate::agent_turn::ChainOutcome::Served { result, route } => (*result, route),
         crate::agent_turn::ChainOutcome::Notice { text } => {
+            let answers = crate::message_origin::answered(&session, None);
             save_notice_turn(
                 service,
                 &mut session,
@@ -4408,6 +4452,8 @@ pub(crate) async fn process_admitted(
                 user,
                 &text,
                 None,
+                None,
+                answers,
             )?;
             turn_journal.clear();
             return Ok(TurnOutcome::Answered(text));
@@ -4466,8 +4512,9 @@ pub(crate) async fn process_admitted(
         // budget + drop-notice semantics preserved by joining the OUTPUT.
         let segments = footer_segments(labelled);
         if !segments.is_empty() {
-            result.response.push_str("\n\n");
-            result.response.push_str(&segments.join("\n\n"));
+            let footer = format!("\n\n{}", segments.join("\n\n"));
+            result.response.push_str(&footer);
+            result.footer.push_str(&footer);
         }
     } else {
         tracing::info!(target: "claim_grounding", agent = %service.agent_id, "skipped: spoken turn — review footers are never spoken");
@@ -4482,7 +4529,9 @@ pub(crate) async fn process_admitted(
         record.as_ref().map_or("", carry_on::Record::token),
         &mut result,
     );
-    let telemetry_provider = settle_served(&mut session, &result, route, reserved, None);
+    let answers = crate::message_origin::answered(&session, None);
+    let telemetry_provider =
+        settle_served(&mut session, &result, route, reserved, None, None, answers);
 
     // Record cost in the cost tracker — use the actual model from the run
     // (may differ from resolved_model if failover occurred)
@@ -4530,6 +4579,8 @@ pub(crate) async fn process_admitted(
     extraction::note_personal_read(&service.sessions, &mut session, &result.tool_invocations);
     let answered = save_turn(&service.sessions, &mut session, archive_base..)?;
     turn_journal.clear();
+    #[cfg(feature = "postgres")]
+    crate::desk_threads::summary::after_turn(service, &session);
     if let (Some(record), carry_on::Settled::CarriesOn) = (record, carried) {
         record.keep();
     }
@@ -4543,11 +4594,7 @@ pub(crate) async fn process_admitted(
         TurnPrincipal::run_as(Some(principal.to_string())),
     );
 
-    for msg in &answered {
-        if let Err(e) = service.sessions.append_to_archive(&session.id, msg) {
-            warn!(error = %e, "Failed to append to session archive");
-        }
-    }
+    let store_there = archive_answered(service.sessions.as_ref(), &session.id, &answered);
 
     // Fire-and-forget post-turn extraction (passive memory + DM-only
     // relationship capture). Shared with `process_message_with_progress` via
@@ -4594,7 +4641,7 @@ pub(crate) async fn process_admitted(
                 extract_model: lesson_extract_model(service),
                 extract_prompt: service.effective_memory().lesson_extract_prompt.clone(),
                 cost_tracker: &service.cost_tracker,
-                sessions: &service.sessions,
+                sessions: store_there.then_some(&service.sessions),
             },
             &mut session,
             &answered,
@@ -4675,6 +4722,10 @@ pub(crate) async fn run_isolated(
     use crate::user_config::as_principal;
     use workforce_common::session::SessionKind;
 
+    // Its own session would hold nothing of the talk it began in.
+    if workforce_agent::talk::in_talk() {
+        eyre::bail!("a talk with an agent on another hub can't start another run");
+    }
     let principal = &run.principal;
     // Mandatory budget admission — mirrors `process_message` so isolated
     // work (subagents, curation) cannot spend past a denied scope.
@@ -4961,7 +5012,7 @@ pub(crate) async fn run_isolated(
     }
 
     // Save response (secrets masked at rest)
-    add_redacted_assistant_message(&mut session, &result.response, None);
+    add_redacted_assistant_message(&mut session, &result.response, None, None);
     service.sessions.save(&session)?;
 
     // Record cost for sub-agent run — use actual model after failover.
@@ -5171,6 +5222,7 @@ pub(crate) async fn process_message_with_progress(
     voice_channel: Option<&str>,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
 ) -> Result<MessageProgress> {
+    let origin = crate::message_origin::taken();
     // One token per run, end-to-end: a caller that claimed the runner slot
     // before setup passes its token so stop/hard-stop reaches the runner
     // even while setup is still in flight.
@@ -5278,7 +5330,7 @@ pub(crate) async fn process_message_with_progress(
                     tool_count: 0,
                 })
                 .await;
-            Ok(reply_only(denied))
+            Ok(notice_only(denied))
         });
         return Ok(MessageProgress {
             progress_rx,
@@ -5296,12 +5348,14 @@ pub(crate) async fn process_message_with_progress(
     // Everything after admission runs as the principal, as in
     // `process_message`: urgent compaction, attachments and context
     // assembly before the spawn see who the turn is for.
+    let began = SessionContext::capture();
     SessionContext {
+        key: workforce_agent::talk::key_for_turn(channel, began.key.clone()),
         user_id: Some(principal.to_string()),
         agent_id: Some(service.agent_id.as_str().to_string()),
         // This turn's own: a turn a chat turn's tools start isn't one.
         chat: crate::serve::in_chat_turn(),
-        ..SessionContext::capture()
+        ..began
     }
     .scope(Box::pin(stream_admitted(
         service,
@@ -5330,9 +5384,25 @@ pub(crate) async fn process_message_with_progress(
             cancel_token,
             voice_channel,
             desk,
+            origin,
         },
     )))
     .await
+}
+
+/// Notes when `user` last spoke with the agent, which a talk's turn, asked by
+/// another agent, is not.
+fn note_interaction(service: &AgentService, channel: &str, user: &str) {
+    if workforce_agent::talk::is_channel(channel) {
+        return;
+    }
+    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
+        &service.workspace,
+        user,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(error = %e, "Failed to update temporal sidecar");
+    }
 }
 
 /// The body of [`Self::process_message_with_progress`] once the turn is
@@ -5366,10 +5436,23 @@ pub(crate) async fn stream_admitted(
         cancel_token,
         voice_channel,
         desk,
+        origin,
     } = turn;
-    let (inject_rx, self_serve, heard) = inbox.map_or((None, Default::default(), None), |inbox| {
-        (Some(inbox.rx), inbox.self_serve, inbox.heard)
+    // Of what is offered to the turn from a phone, what it has.
+    let intake = inbox.as_ref().map(|inbox| {
+        let heard = inbox.heard.clone().unwrap_or_default();
+        PhoneIntake::of(service, heard)
     });
+    let (inject_rx, self_serve, heard, reply_id) =
+        inbox.map_or((None, Default::default(), None, None), |inbox| {
+            (
+                Some(inbox.rx),
+                inbox.self_serve,
+                inbox.heard,
+                inbox.reply_id,
+            )
+        });
+    let origins_for_task = crate::message_origin::kept_from(origin, heard.as_ref());
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
     if let Some(left_usd) = desk.and_then(|_| {
         service.cost_governor.left_today(
@@ -5403,6 +5486,11 @@ pub(crate) async fn stream_admitted(
                 .sessions
                 .get_or_create(channel, &owner, service.agent_id.as_str())?
         }
+        Some(Some(s)) if s.channel != channel && workforce_agent::talk::is_channel(&s.channel) => {
+            eyre::bail!(
+                "this conversation is a talk with an agent on another hub; start one of your own"
+            )
+        }
         Some(Some(s)) => s,
         Some(None) => {
             let mut s =
@@ -5414,7 +5502,7 @@ pub(crate) async fn stream_admitted(
             .sessions
             .get_or_create(channel, &owner, service.agent_id.as_str())?,
     };
-    let mut session = service.roll_stale_for_resume(channel, session)?;
+    let session = service.roll_stale_for_resume(channel, session)?;
     let current_session_id = session.id.clone();
 
     // One live turn per session across the fleet: the claim is held (and
@@ -5426,6 +5514,24 @@ pub(crate) async fn stream_admitted(
         &service.sessions,
         &current_session_id,
     )?;
+    // A talk's message is taken once: looked for in the session as it stands
+    // now that no other turn can add to it.
+    let mut session = match external_id.filter(|_| workforce_agent::talk::is_channel(channel)) {
+        Some(id) => crate::remote_mcp::talk_said::unsaid(service.sessions.as_ref(), session, id)?,
+        None => session,
+    };
+    let sent_as = desk.and_then(|d| d.turn.message).map(|id| id.to_string());
+    let sent_again = external_id
+        .or(sent_as.as_deref())
+        .filter(|id| crate::boss::is_again(id));
+    if let Some(id) = sent_again {
+        session = sent_again_in(service, session, id, sent_as.as_deref() == Some(id))?;
+        // One the DM holds is a turn's already, whoever its boss runs as now.
+        #[cfg(feature = "postgres")]
+        if !session.messages.iter().any(|m| m.asks(id)) {
+            crate::boss::resent::for_a_classic_turn(service, &session.owner, id).await?;
+        }
+    }
     crate::boss::hands::reached("claimed");
     // A Desk edit of the person's latest message: under the claim, so no
     // turn adds to the conversation meanwhile, the reply to the old version
@@ -5453,6 +5559,7 @@ pub(crate) async fn stream_admitted(
                 files,
                 ..desk.turn.mark()
             });
+            asked.origin = origin;
             let edited = crate::desk_surface::edit::set_aside(
                 service.sessions.as_ref(),
                 &current_session_id,
@@ -5693,6 +5800,7 @@ pub(crate) async fn stream_admitted(
             attachments.clone(),
             trust_level,
         );
+        session.came_from(origin);
         crate::boss::closing::mark_round(&mut session, &asked, None);
     }
     let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
@@ -5716,6 +5824,8 @@ pub(crate) async fn stream_admitted(
             });
         }
     }
+    // One the conversation held already came from where it was kept as from.
+    let origin = session.messages.get(archive_base).and_then(|m| m.origin);
     // The message this turn answers, for the resume sweep.
     let turn_message_id = session.messages.get(archive_base).map(|m| m.id.clone());
     let request = carry_on::taken(
@@ -5738,6 +5848,7 @@ pub(crate) async fn stream_admitted(
             &parent,
             store_content,
             files,
+            origin,
         )?;
     }
     stamp_tool_whitelist(&mut session);
@@ -5755,7 +5866,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("tools");
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(user),
@@ -5768,6 +5879,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("prompt");
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     session.set_system_message(&turn_prompt.stable);
@@ -5778,13 +5890,7 @@ pub(crate) async fn stream_admitted(
     // interaction"; writing `now` *before* the build would zero the gap
     // (and the builder suppresses gaps < 60s), so the block would never
     // appear and the agent would confabulate how long it's been.
-    if let Err(e) = workforce_common::temporal::TemporalSidecar::write(
-        &service.workspace,
-        user,
-        chrono::Utc::now(),
-    ) {
-        tracing::warn!(error = %e, "Failed to update temporal sidecar");
-    }
+    note_interaction(service, channel, user);
 
     // Resolve model: step model override > 4-tier priority (session > preference > agent > default)
     let resolved_model = if let Some(model) = step_model {
@@ -5953,6 +6059,20 @@ pub(crate) async fn stream_admitted(
     if session.is_shared_conversation() {
         session.attribute_messages_from(archive_base, user);
     }
+    // The last look, just before the save.
+    if let Err(refused) = kept_if::looked().await {
+        turn_claim.release().await;
+        return Err(refused);
+    }
+    // Its boss may have been switched while this was set up.
+    #[cfg(feature = "postgres")]
+    if let Some(id) = sent_again.filter(|_| held.is_none()) {
+        let owner = &session.owner;
+        if let Err(refused) = crate::boss::resent::for_a_classic_turn(service, owner, id).await {
+            turn_claim.release().await;
+            return Err(refused);
+        }
+    }
     // Refresh the CAS baseline so the spawned task's post-turn save of this
     // same value is not demoted to an append-merge, which would strand the
     // turn's own metadata (lessons, round-cap continuation) at the stored
@@ -5968,6 +6088,11 @@ pub(crate) async fn stream_admitted(
     if held.is_none() {
         for msg in &asked {
             if let Err(e) = service.sessions.append_to_archive(&session.id, msg) {
+                // What tells a talk's message sent again, once the live
+                // transcript is compacted: without it, nothing runs.
+                if workforce_agent::talk::is_channel(channel) {
+                    return Err(e.wrap_err("keeping the talk's message"));
+                }
                 warn!(error = %e, "Failed to archive the turn's question");
             }
         }
@@ -5990,23 +6115,23 @@ pub(crate) async fn stream_admitted(
         &turn_principal_for_task,
     );
     let turn_token_for_task = turn_token.clone();
+    let mut unhanded =
+        records::Unhanded::opened(&service.sessions, &session.id, &turn_token, turn_claim);
 
     // Last checkpoint sits before the scheduler messaging context is set:
     // everything after this either completes or is cleaned up by the
     // spawned task. The record opened above must be closed here —
     // otherwise the restart-resume sweep would re-run a turn the user
     // explicitly stopped. (The user message stays saved — the interrupting
-    // turn should see it.)
+    // turn should see it.) A setup dropped before the spawn closes it too.
     if cancel_token.is_cancelled() {
-        if !crate::shutdown::in_progress() {
-            stop_turn_record(&service.sessions, &session.id, &turn_token);
-        }
-        turn_claim.release().await;
+        unhanded.close().await;
         eyre::bail!("turn cancelled during setup");
     }
 
     // Set messaging context on scheduler so the scheduler tool can auto-capture it
     if let (Some(ref sched), Some(cid)) = (&service.scheduler, channel_id) {
+        unhanded.set_context(sched, channel);
         sched
             .set_messaging_context(channel, cid.to_string(), thread_id.map(|t| t.to_string()))
             .await;
@@ -6141,16 +6266,17 @@ pub(crate) async fn stream_admitted(
     let continuity_for_task = crate::agent_turn::Continuity::of(&session);
     let turn_served = ServedLog::default();
     let served = turn_served.clone();
-    let turn_claim_id = turn_claim.claim_id().to_string();
+    let turn_claim_id = unhanded.claim_id().to_string();
     // Whatever the turn leaves of the follow-ups it took in when its task
     // ends (a stop aborts it before either end path runs) is still the
     // person's: kept, as said, once it is over.
     let turn_over = tokio_util::sync::CancellationToken::new();
-    if let Some(log) = heard_for_task.clone() {
-        log.arm();
+    let intake_for_task = intake.clone();
+    if let Some(left) = intake.filter(|_| heard_for_task.is_some()) {
+        left.heard().arm();
         tokio::spawn(records::keep_heard_left(
             turn_over.clone(),
-            log,
+            left,
             Arc::clone(&service.sessions),
             current_session_id.clone(),
             trust_level,
@@ -6170,6 +6296,15 @@ pub(crate) async fn stream_admitted(
         || Some(session.clone()),
     );
     let in_flight_for_task = crate::memory_fence::TurnInFlight::begin(&service.workspace);
+    // A question the conversation holds already, as an unread follow-up's.
+    origins_for_task.take_in(crate::message_origin::answered(
+        &session,
+        desk.and_then(|desk| desk.turn.message),
+    ));
+    if next_turn::held_only() {
+        // With those left unread before it.
+        origins_for_task.take_in(crate::message_origin::unanswered(&session));
+    }
     // Whether a person's message started it, for what its runner asks.
     let chat_for_task = workforce_agent::runner::chat_origin();
     // The caller's guard (a workflow step's, a monitor's) crosses the spawn.
@@ -6178,7 +6313,10 @@ pub(crate) async fn stream_admitted(
     let keepers_for_task = workforce_agent::runner::guard_keepers();
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
-    let handle = tokio::spawn(crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
+    let turn_claim = unhanded.handed();
+    // When whoever waits for the turn cuts it off, for its calls to know.
+    let ends_at_for_task = workforce_agent::turn_journal::ends_at();
+    let turn_for_task = crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::origins::within(origins_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(
         voice_channel_for_task,
@@ -6221,7 +6359,7 @@ pub(crate) async fn stream_admitted(
                             turn_thinking_budget,
                             PRECURATED_TOOLSET.scope(
                                 precurated_for_task,
-                                turn_served.clone().scope(Box::pin(chain.run(
+                                turn_served.clone().scope(Box::pin(with_intake(intake_for_task.as_ref().map(PhoneIntake::hook), chain.run(
                                     &me,
                                     crate::agent_turn::TurnRun {
                                         config,
@@ -6239,7 +6377,7 @@ pub(crate) async fn stream_admitted(
                                                         ),
                                         continuity: continuity_for_task,
                                     },
-                                ))),
+                                )))),
                             ),
                         ),
                     )
@@ -6274,13 +6412,17 @@ pub(crate) async fn stream_admitted(
                         }
                         tracing::error!(error = %e, "Agent run failed");
                         let shared = session.is_shared_conversation();
+                        let left = match &intake_for_task {
+                            Some(intake) => intake.left().await,
+                            None => Vec::new(),
+                        };
                         records::keep_failed_turn(
                             &sessions,
                             &mut session,
                             records::FailedTurn {
                                 archive_base: archive_base_for_task,
                                 archived_upto,
-                                heard: heard_for_task.as_ref().map(crate::hub_core::live_turns::HeardLog::take).unwrap_or_default(),
+                                heard: left,
                                 trust_level,
                                 desk: desk_for_task.as_ref(),
                                 asker: shared.then_some(user_id_for_attr.as_str()),
@@ -6314,14 +6456,18 @@ pub(crate) async fn stream_admitted(
                 let (mut result, route) = match outcome {
                     crate::agent_turn::ChainOutcome::Served { result, route } => (*result, route),
                     crate::agent_turn::ChainOutcome::Notice { text } => {
-                        if let Some(log) = heard_for_task.as_ref() {
-                            records::keep_heard(&mut session, log.take(), trust_level, desk_for_task.as_ref());
+                        let answers = crate::message_origin::answered(
+                            &session,
+                            desk_for_task.as_ref().and_then(|desk| desk.turn.message),
+                        );
+                        if let Some(intake) = &intake_for_task {
+                            records::keep_heard(&mut session, intake.left().await, trust_level, desk_for_task.as_ref());
                         }
-                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref());
+                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref(), reply_id.as_deref(), answers);
                         turn_journal.clear();
                         end_turn_record(&sessions, &session.id, &turn_token_for_task);
                         saved?;
-                        return Ok(reply_only(text));
+                        return Ok(notice_only(text));
                     }
                 };
                 if let Some(kept) = crate::spoken_text::kept_answer(&session, &result.response) {
@@ -6347,6 +6493,7 @@ pub(crate) async fn stream_admitted(
                     if interactive_turn && !citations_for_answer.is_empty() {
                         let line = crate::code_context::grounding_line(&citations_for_answer);
                         result.response.push_str(&line);
+                        result.footer.push_str(&line);
                         let _ = grounding_progress.send(ProgressEvent::StreamStart).await;
                         let _ = grounding_progress
                             .send(ProgressEvent::StreamDelta { text: line.clone() })
@@ -6410,6 +6557,7 @@ pub(crate) async fn stream_admitted(
                         if !segments.is_empty() {
                             let segment = format!("\n\n{}", segments.join("\n\n"));
                             result.response.push_str(&segment);
+                            result.footer.push_str(&segment);
                             let _ =
                                 grounding_progress.send(ProgressEvent::StreamStart).await;
                             let _ = grounding_progress
@@ -6432,6 +6580,12 @@ pub(crate) async fn stream_admitted(
                 // not answered: in the person's DM it is kept after the
                 // answer and is the conversation's next turn, which the hub
                 // runs; anywhere else it is kept as it always was.
+                // Read before they are: the answer is to the message the turn
+                // began on.
+                let answers = crate::message_origin::answered(
+                    &session,
+                    desk_for_task.as_ref().and_then(|desk| desk.turn.message),
+                );
                 let mut next_up = Vec::new();
                 let (heard_in, heard_trust) = next_turn::heard_in(desk_for_task.as_ref(), &session_key_for_next, trust_level);
                 match heard_for_task.as_ref() {
@@ -6455,6 +6609,17 @@ pub(crate) async fn stream_admitted(
                                 None,
                                 heard_trust,
                             );
+                            // No registry feeds such an inbox: Slack alone
+                            // does, and each of its messages has an id, where
+                            // a button that began the turn has none.
+                            let from = match follow_up.external_id {
+                                Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
+                                None => origin,
+                            };
+                            session.came_from(from);
+                            if let Some(origins) = workforce_agent::origins::current() {
+                                origins.take_in(from);
+                            }
                         }
                     }
                 }
@@ -6467,7 +6632,7 @@ pub(crate) async fn stream_admitted(
                     &turn_token_for_task,
                     &mut result,
                 );
-                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref())
+                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref(), reply_id.as_deref(), answers)
                     .map_or(telemetry_provider, str::to_string);
                 records::keep_heard(&mut session, next_up.clone(), heard_trust, heard_in.as_ref());
                 // Attribute this turn's tool messages to the asker so a shared
@@ -6499,11 +6664,7 @@ pub(crate) async fn stream_admitted(
                 );
 
                 // Everything after the question, which went before the run.
-                for msg in &answered {
-                    if let Err(e) = sessions.append_to_archive(&session.id, msg) {
-                        warn!(error = %e, "Failed to append to session archive");
-                    }
-                }
+                let store_there = archive_answered(sessions.as_ref(), &session.id, &answered);
                 if let Some((desk, prompt)) = heard_in
                     .as_ref()
                     .and_then(|desk| next_turn::next_of(desk, &next_up))
@@ -6518,6 +6679,7 @@ pub(crate) async fn stream_admitted(
                             trust_level: heard_trust,
                             desk,
                             prompt,
+                            kept: next_turn::ids_of(&next_up),
                         },
                     ));
                 }
@@ -6583,6 +6745,8 @@ pub(crate) async fn stream_admitted(
                     &mut session,
                     &result.tool_invocations,
                 );
+                #[cfg(feature = "postgres")]
+                crate::desk_threads::summary::after_turn(&me, &session);
                 // Fire-and-forget post-turn extraction (passive memory +
                 // DM-only relationship capture), shared with
                 // `process_message` via `spawn_turn_extraction`.
@@ -6615,7 +6779,7 @@ pub(crate) async fn stream_admitted(
                             extract_model: ls_extract_model,
                             extract_prompt: ls_extract_prompt,
                             cost_tracker: &ls_cost_tracker,
-                            sessions: &ls_sessions,
+                            sessions: store_there.then_some(&ls_sessions),
                         },
                         &mut session,
                         &turn,
@@ -6663,6 +6827,10 @@ pub(crate) async fn stream_admitted(
     ),
     ),
     )))))))));
+    let handle = tokio::spawn(workforce_agent::turn_journal::ends_by(
+        ends_at_for_task,
+        turn_for_task,
+    ));
 
     // Everything downstream reads the reply without voice directions; they
     // travel beside it.

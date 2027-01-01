@@ -1,6 +1,8 @@
 //! DW-964: a boss's rounds in the person's own Desk (its DM, a thread of
 //! it, a work channel) are the person's to use their Chrome in, though no
-//! card can be put to them there.
+//! card can be put to them there. Main's own rounds use it when they
+//! aren't answering the person's words, whose front hands such work to a
+//! helper (DW-1302 §4).
 
 use std::sync::Mutex as StdMutex;
 
@@ -50,7 +52,7 @@ impl Tool for Opens {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_channels() {
+async fn a_boss_acting_fully_uses_the_persons_chrome_in_main_its_watch_and_helpers() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let oversight =
@@ -78,23 +80,9 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
             .register(Arc::clone(&opens) as Arc<dyn Tool>);
         let sessions = hub.overseer.sessions.as_ref();
         let main = hub.conversation().await;
-        crate::boss::channels::shows(sessions, &main.id.to_string()).unwrap();
-        let row = sessions
-            .get_or_create(
-                &workforce_common::channels::desk::dm_thread_channel("row-1"),
-                PERSON,
-                BOSS,
-            )
+        let watch = crate::boss::channels::keep_watch(&hub.bosses, sessions, &main)
+            .await
             .unwrap();
-        let thread = crate::boss::channels::thread(
-            &hub.bosses,
-            sessions,
-            &main,
-            row.id.parse().unwrap(),
-            "row-1",
-        )
-        .await
-        .unwrap();
         let now = Utc::now();
         let item = kept
             .store
@@ -105,6 +93,7 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
                 position: 0,
                 kind: ItemKind::Task,
                 title: "The mockup".into(),
+                name: None,
                 detail: String::new(),
                 state: ItemState::Doing,
                 holder: Holder::Boss,
@@ -119,6 +108,8 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
                 carries: 0,
                 carry_at: None,
                 replied_at: None,
+                work: Vec::new(),
+                work_rev: 0,
                 created_at: now,
                 updated_at: now,
                 done_at: None,
@@ -126,17 +117,33 @@ async fn a_boss_acting_fully_uses_the_persons_chrome_in_its_dm_threads_and_chann
             })
             .await
             .unwrap();
-        let channel = crate::boss::channels::open(&hub.bosses, sessions, &main, &item)
-            .await
-            .unwrap();
+        let (helper, _) = crate::boss::helpers::start(
+            &hub.bosses,
+            sessions,
+            &main,
+            &item,
+            "",
+            None,
+            chrono_tz::Tz::UTC,
+        )
+        .await
+        .unwrap();
 
-        for (c, marker) in [
-            (&main, "Open the mockup from main"),
-            (&thread, "Open the mockup from the thread"),
-            (&channel, "Open the mockup from the channel"),
+        for (c, kind, marker) in [
+            (&main, NoticeKind::CarryOn, "Open the mockup from main"),
+            (
+                &watch,
+                NoticeKind::TurnEnd,
+                "Open the mockup from the Watch",
+            ),
+            (
+                &helper,
+                NoticeKind::TurnEnd,
+                "Open the mockup from the helper",
+            ),
         ] {
             hub.calls(marker, "chrome.opens", json!({})).await;
-            hub.tell(c, NoticeKind::TurnEnd, marker).await;
+            hub.tell(c, kind, marker).await;
             let (cardless, verdict) =
                 eventually(marker, async || opens.decided.lock().unwrap().pop()).await;
             assert!(

@@ -13,19 +13,19 @@ use workforce_common::oversight::{Oversight, Runtime};
 use workforce_common::session::{Session, SessionStore, BOSS_KEY};
 use workforce_nats::chat::TurnControl;
 
-use super::store::{Conversation, PauseWhy, Pausing};
+use super::store::{Conversation, PauseWhy};
+use super::turns_claim::TurnsClaim;
 use super::work::import::{self, Classic};
 use super::{BossKey, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::steer;
 use crate::serve::AgentService;
-use crate::session_turn_claim::SessionTurnClaim;
 
 /// How long after a conversation was first brought its classic boss's work
 /// it is brought what more a classic turn running at the switch left.
 const CLASSIC_SETTLES: Duration = Duration::from_secs(60);
 /// What a notice handed back to the classic boss says.
-const HANDED_BACK: &str = "handed back: its boss no longer runs this conversation";
+pub(crate) const HANDED_BACK: &str = "handed back: its boss no longer runs this conversation";
 /// What the scope of a conversation set aside is marked with.
 pub(crate) const SET_ASIDE: &str = "#left-";
 
@@ -104,8 +104,7 @@ async fn dm_for(
         Some(c) if c.key != *key || dm.is_sealed() => c,
         _ => return Ok(Some(dm)),
     };
-    let Some(_claim) = SessionTurnClaim::try_acquire(&service.sessions, &claim_key(left.id))?
-    else {
+    let Some(_claim) = TurnsClaim::take(bosses, &service.sessions, left.id)? else {
         return Ok(None);
     };
     switched_off(bosses, &left, true).await?;
@@ -141,52 +140,62 @@ pub(crate) fn compaction_key(conversation: Uuid) -> String {
 /// switch to classic left is lifted, its children's too, and what its
 /// classic boss held is
 /// brought to it until [`CLASSIC_SETTLES`] after it first was, for what a
-/// classic turn still running at the switch leaves.
-pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<()> {
+/// classic turn still running at the switch leaves. Whether it was: one
+/// another sweep handed back since `c` was read is left as that left it.
+pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<bool> {
     let store = bosses.store.as_ref();
-    for c in std::iter::once(c.clone()).chain(store.children(c.id, false).await?) {
-        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
-            store.resume(c.id, &[PauseWhy::Config]).await?;
-        }
+    if store.switch_on(c).await?.is_none() {
+        return Ok(false);
     }
     let settling = match c.imported_at {
         None => true,
         Some(at) => (store.now().await? - at).to_std().unwrap_or_default() < CLASSIC_SETTLES,
     };
-    match settling {
-        true => bring_classic(crew, bosses, c).await,
-        false => Ok(()),
+    if settling {
+        bring_classic(crew, bosses, c).await?;
     }
+    Ok(true)
 }
 
 /// Hands `c` back, its boss no longer running it as one conversation: what
-/// waits for it is left done, it pauses, and what its classic boss holds is
-/// owed to it again should it run so once more, and its children with it.
+/// waits for it is left done, but for the person's words, which are marked
+/// ([`BossStore::leave`](super::store::BossStore::leave)) for
+/// [`CrewHub::words_left`];
+/// it pauses, and what its classic boss holds is owed to it again should it
+/// run so once more, and its children with it.
 /// One of a scope its boss left is set aside, out of its key's way for the
 /// scope's next one, its children moving with it.
 pub(crate) async fn switched_off(bosses: &Bosses, c: &Conversation, left: bool) -> Result<()> {
     let store = bosses.store.as_ref();
+    // Archived children too.
+    for child in store.children(c.id, true).await? {
+        store.leave(child.id, HANDED_BACK).await?;
+    }
+    store.leave(c.id, HANDED_BACK).await?;
+    off(bosses, c, left).await
+}
+
+/// [`switched_off`], for one of a group's here for a Desk elsewhere, whose
+/// person has no lines from here: all that waits for it is left done.
+pub(crate) async fn switched_off_elsewhere(
+    bosses: &Bosses,
+    c: &Conversation,
+    left: bool,
+) -> Result<()> {
+    let store = bosses.store.as_ref();
     for child in store.children(c.id, false).await? {
         store.hand_back(child.id, HANDED_BACK).await?;
-        if PauseWhy::Config.over(child.pause.as_ref().map(|p| p.why)) == Pausing::Paused {
-            store.pause(child.id, PauseWhy::Config, None).await?;
-        }
     }
     store.hand_back(c.id, HANDED_BACK).await?;
-    let paused = PauseWhy::Config.over(c.pause.as_ref().map(|p| p.why)) != Pausing::Paused;
-    if !paused || c.imported_at.is_some() {
-        store.pause(c.id, PauseWhy::Config, None).await?;
-        store.owe_import(c.id).await?;
-    }
-    if left && !set_aside(c) {
-        store
-            .rescope(
-                c.id,
-                &format!("{}{SET_ASIDE}{}", c.key.scope, c.id.simple()),
-            )
-            .await?;
-    }
-    Ok(())
+    off(bosses, c, left).await
+}
+
+/// Pauses `c` and its children and owes it its classic state again, setting
+/// it aside when its boss `left` its scope, all in one step of the store.
+async fn off(bosses: &Bosses, c: &Conversation, left: bool) -> Result<()> {
+    let aside =
+        (left && !set_aside(c)).then(|| format!("{}{SET_ASIDE}{}", c.key.scope, c.id.simple()));
+    bosses.store.switch_off(c, aside.as_deref()).await
 }
 
 /// Brings what the classic boss still holds into `c`: its open watches and
@@ -266,11 +275,41 @@ pub(crate) async fn person_spoke_at(
     }
 }
 
-/// Lifts `c`'s pauses for `whys`, and wakes it.
+/// Lifts `c`'s pauses for `whys`, and wakes it, and its Watch with it.
 async fn lifted(bosses: &Bosses, c: &Conversation, whys: &[PauseWhy]) -> Result<()> {
-    bosses.store.resume(c.id, whys).await?;
+    let lifted = bosses.store.resume(c.id, whys).await?;
     bosses.bus.kick(c.id).await;
+    if c.child.is_none() {
+        watch_follows(bosses, c.id, lifted.is_some_and(|p| p.why.stops())).await;
+    }
     Ok(())
+}
+
+/// `main`'s Watch as main goes on: woken when main's stop, which held it,
+/// was lifted (`stopped`), and any Stop an earlier build put on it lifted,
+/// as Watch follows main's Stop with none of its own (DW-1302 §3.3). Main
+/// goes on all the same when Watch can't be had, the sweep that keeps
+/// Watch up lifting it.
+pub(crate) async fn watch_follows(bosses: &Bosses, main: Uuid, stopped: bool) {
+    let followed = async {
+        let Some(watch) = super::channels::watching(bosses.store.as_ref(), main).await? else {
+            return eyre::Ok(());
+        };
+        let its_own = [&watch.pause, &watch.beneath]
+            .into_iter()
+            .flatten()
+            .any(|p| p.why == PauseWhy::Stop);
+        if its_own {
+            bosses.store.resume(watch.id, &[PauseWhy::Stop]).await?;
+        }
+        if its_own || stopped {
+            bosses.bus.kick(watch.id).await;
+        }
+        eyre::Ok(())
+    };
+    if let Err(e) = followed.await {
+        tracing::warn!(conversation = %main, error = %format!("{e:#}"), "main's Watch wasn't woken as main went on: the sweep wakes it");
+    }
 }
 
 /// Stops all of `person`'s bosses' conversations, cutting each turn that

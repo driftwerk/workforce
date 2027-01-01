@@ -118,6 +118,8 @@ async fn admitted(
         .and_then(|tz| tz.parse::<Tz>().ok())
         .unwrap_or(tz);
     let (key, holds) = key_of(sending.key.as_deref(), &title, &body, sending.open.as_ref());
+    // Of a session the person muted: kept in their History, never shown.
+    let muted = matches!(&sending.open, Some(NoticeOpen::Session(id)) if crate::desk_crew::mutes::session_muted(id));
     let notice = NewNotice {
         owner: owner.to_string(),
         agent_id: agent_id.to_string(),
@@ -127,7 +129,8 @@ async fn admitted(
         body,
         open: sending.open,
         importance: sending.importance,
-        held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time()),
+        held: held_by(&prefs, sending.importance, at.with_timezone(&tz).time())
+            .or(muted.then_some(Held::Muted)),
         exempt: sending.exempt,
         item: sending.item.map(|i| i.id),
         at,

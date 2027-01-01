@@ -1,13 +1,14 @@
 //! The conversation a CLI turn answers in: the transcript it continues, and
 //! what of the conversation that transcript has not seen.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use workforce_agent::llm::types::{ContentBlock, LlmMessage, Role};
 use workforce_common::channels::{is_crew_channel, DESK_CHANNEL};
-use workforce_common::session::{EngineSlot, Session};
-use workforce_common::text::truncate_with_ellipsis;
+use workforce_common::session::{EngineSlot, Session, SessionMessage, WordsAt};
+use workforce_common::text::{text_hash, truncate_with_ellipsis};
 
 use super::{CliKind, Continuity};
 use crate::claude_code::ClaudeCodeResult;
@@ -21,12 +22,19 @@ use crate::turn_prompt::TURN_CONTEXT_HEADER;
 const CATCH_UP_BUDGET: usize = 24_000;
 /// The most bytes a boss conversation in its Desk DM carries in the
 /// catch-up of a fresh transcript: its work list, the person's own words
-/// of the last day and the board are given it again besides, and
+/// of the last day and the board are given it again besides, the rounds
+/// it replays saying so in place of those words, and
 /// [`BOSS_HISTORY_READ`] says where the rest is read.
 pub(crate) const BOSS_CATCH_UP: usize = 12_000;
 /// Said in a boss conversation's catch-up when its older lines are left out.
 const BOSS_HISTORY_READ: &str = "[Older lines of this conversation are left out: crew.read with \
      agent_id set to your own and limit up to 100 reads your Desk DM with the person further back]";
+
+/// What stands for the person's words a past round gave, in its catch-up,
+/// when the turn gives them whole again: before the time they are given
+/// under there.
+const GIVEN_AGAIN: &str =
+    "their words: given whole again with what the person said to you in the last day, under";
 
 /// The shortest passage of a turn's input left out when its transcript
 /// already holds it: shorter ones (headings, one-line notes) cost less than
@@ -114,17 +122,19 @@ impl Transcript {
 }
 
 /// What a turn's first round starts from: the conversation the transcript
-/// has not seen, then the task, less the passages of it the transcript
+/// has not seen, less the person's words the turn gives whole again
+/// (`regiven`), then the task, less the passages of it the transcript
 /// already holds.
 pub(super) fn opening(
     task: &[ContentBlock],
     transcript: &Transcript,
     conversation: Option<&Conversation<'_>>,
+    regiven: &BTreeMap<String, String>,
 ) -> Vec<ContentBlock> {
     let resumed = transcript.resumed();
     let holds = resumed.map(|slot| &slot.holds);
     conversation
-        .and_then(|c| catch_up(c.session, resumed, c.replay))
+        .and_then(|c| catch_up(c.session, resumed, c.replay, regiven))
         .map(|text| ContentBlock::Text { text })
         .into_iter()
         .chain(task.iter().map(readable).map(|block| match (block, holds) {
@@ -300,7 +310,7 @@ fn passages_of(block: &ContentBlock) -> Vec<u64> {
     match block {
         ContentBlock::Text { text } => passages(text)
             .filter(|p| p.chars().count() >= HELD_PASSAGE_CHARS)
-            .map(passage_hash)
+            .map(text_hash)
             .collect(),
         _ => Vec::new(),
     }
@@ -311,11 +321,6 @@ fn passages(text: &str) -> impl Iterator<Item = &str> {
     text.split("\n\n")
 }
 
-fn passage_hash(passage: &str) -> u64 {
-    let digest = blake3::hash(passage.as_bytes());
-    u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("8 of 32 bytes"))
-}
-
 /// `text` with each long passage `holds` names standing as a line that says
 /// it is unchanged, opening with its own first words. A boss's goals are
 /// given whole every time.
@@ -323,7 +328,7 @@ fn unheld(text: &str, holds: &BTreeSet<u64>) -> String {
     passages(text)
         .map(|p| {
             let held = p.chars().count() >= HELD_PASSAGE_CHARS
-                && holds.contains(&passage_hash(p))
+                && holds.contains(&text_hash(p))
                 && !p.contains(workforce_core::desk::GOALS_MARKER);
             match held {
                 true => format!(
@@ -354,7 +359,10 @@ fn readable(block: &ContentBlock) -> ContentBlock {
 /// [`BOSS_CATCH_UP`] for a fresh transcript of a boss conversation in its
 /// Desk DM, a boss's saying where the rest is read: from the last message
 /// it saw, or the ones saved after it once a compaction removed it; for a
-/// fresh transcript, from the last compaction summary. "After" is
+/// fresh transcript, from the last compaction summary. The person's words
+/// a row carries that the turn gives whole again (`regiven`, by their
+/// notice's key) stand as a line saying so ([`given_once`]), and only what
+/// is left counts toward the budget. "After" is
 /// by each message's own saved time: a session's messages are stamped by the
 /// one hub that serves it, so the order holds without a clock shared across
 /// hubs; the store keeps no sequence that a compaction doesn't renumber.
@@ -362,6 +370,7 @@ pub(crate) fn catch_up(
     session: &Session,
     resumed: Option<&EngineSlot>,
     replay: Option<&SharedReplay>,
+    regiven: &BTreeMap<String, String>,
 ) -> Option<String> {
     let messages = &session.messages;
     let boss = session.is_boss_conversation() && session.channel == DESK_CHANNEL;
@@ -389,7 +398,23 @@ pub(crate) fn catch_up(
         (_, Some(summary), _) => (summary + 1, Some(messages[summary].content.as_str())),
         (None, None, _) => (0, None),
     };
-    let rendered: Vec<String> = build_prior_messages(&messages[from..], replay)
+    let rows: Cow<[SessionMessage]> = match regiven.is_empty() {
+        true => Cow::Borrowed(&messages[from..]),
+        false => {
+            let placed = session.words_at();
+            messages[from..]
+                .iter()
+                .map(|m| {
+                    given_once(
+                        m,
+                        placed.get(&m.id).map(Vec::as_slice).unwrap_or_default(),
+                        regiven,
+                    )
+                })
+                .collect()
+        }
+    };
+    let rendered: Vec<String> = build_prior_messages(&rows, replay)
         .iter()
         .rev()
         .filter_map(render_line)
@@ -426,6 +451,41 @@ pub(crate) fn catch_up(
     )
 }
 
+/// `message` with each of the person's words it carries, `at` where they
+/// sit, that `regiven` gives whole again and that are longer than the line
+/// saying where, standing as that line.
+fn given_once(
+    message: &SessionMessage,
+    at: &[WordsAt],
+    regiven: &BTreeMap<String, String>,
+) -> SessionMessage {
+    let mut placed: Vec<(std::ops::Range<usize>, String)> = at
+        .iter()
+        .filter_map(|w| {
+            let said = format!("[{GIVEN_AGAIN} {}]", regiven.get(&w.key)?);
+            w.within(&message.content)
+                .filter(|words| words.len() > said.len())
+                .map(|words| (words, said))
+        })
+        .collect();
+    placed.sort_by_key(|(words, _)| std::cmp::Reverse(words.start));
+    let (content, _) = placed.into_iter().fold(
+        (message.content.clone(), message.content.len()),
+        |(mut content, before), (words, said)| match words.end <= before {
+            true => {
+                let start = words.start;
+                content.replace_range(words, &said);
+                (content, start)
+            }
+            false => (content, before),
+        },
+    );
+    SessionMessage {
+        content,
+        ..message.clone()
+    }
+}
+
 /// `message` as a line of the catch-up; `None` when it has nothing to read.
 fn render_line(message: &LlmMessage) -> Option<String> {
     let speaker = match message.role {
@@ -450,7 +510,7 @@ fn render_line(message: &LlmMessage) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
-    use workforce_common::session::CompactionKind;
+    use workforce_common::session::{CompactionKind, BOARD_HEAD, EARLIER_BOARD};
 
     use super::*;
 
@@ -528,7 +588,12 @@ mod tests {
         );
 
         let next = task(&["## Heading", &directives, &long("changed"), "wake two"]);
-        let opened = said(&opening(&next, &resumed(slot.clone()), None));
+        let opened = said(&opening(
+            &next,
+            &resumed(slot.clone()),
+            None,
+            &BTreeMap::new(),
+        ));
 
         assert!(!opened.contains(&directives), "{opened}");
         assert!(opened.contains(
@@ -546,7 +611,7 @@ mod tests {
             resume: false,
         };
         assert!(
-            said(&opening(&next, &fresh, None)).contains(&directives),
+            said(&opening(&next, &fresh, None, &BTreeMap::new())).contains(&directives),
             "a fresh transcript is given everything"
         );
     }
@@ -620,10 +685,10 @@ mod tests {
             session
         };
         let boss = long(DESK_CHANNEL, true);
-        let fresh = catch_up(&boss, None, None).unwrap();
-        let resumed = catch_up(&boss, Some(&EngineSlot::fresh()), None).unwrap();
-        let other = catch_up(&long(DESK_CHANNEL, false), None, None).unwrap();
-        let elsewhere = catch_up(&long(CREW, true), None, None).unwrap();
+        let fresh = catch_up(&boss, None, None, &BTreeMap::new()).unwrap();
+        let resumed = catch_up(&boss, Some(&EngineSlot::fresh()), None, &BTreeMap::new()).unwrap();
+        let other = catch_up(&long(DESK_CHANNEL, false), None, None, &BTreeMap::new()).unwrap();
+        let elsewhere = catch_up(&long(CREW, true), None, None, &BTreeMap::new()).unwrap();
         assert!(fresh.len() <= BOSS_CATCH_UP + 400, "{}", fresh.len());
         assert!(other.len() > CATCH_UP_BUDGET - 1_000 && other.len() <= CATCH_UP_BUDGET + 400);
         assert!(fresh.contains("39: "), "the newest first");
@@ -637,6 +702,129 @@ mod tests {
         assert!(
             resumed.contains("20: ") && resumed.contains(BOSS_HISTORY_READ),
             "a resumed transcript isn't given its work list again, so it keeps the whole budget"
+        );
+    }
+
+    /// `session` once a boss turn was given `given` in a round after
+    /// `regiven`, at its start or as the follow-up `follow_up`, its row
+    /// marked as the turn marks it, and replied to.
+    async fn given_in(
+        mut session: Session,
+        regiven: Option<String>,
+        given: Vec<crate::boss::store::Notice>,
+        follow_up: Option<&'static str>,
+    ) -> Session {
+        use crate::boss::closing::{mark_round, BossTurn};
+        let (text, laid) = crate::boss::inbox::laid_out(regiven.as_deref(), &given, chrono_tz::UTC);
+        let turn = BossTurn::new(
+            "c:1".into(),
+            match follow_up {
+                None => &given[..],
+                Some(_) => &[],
+            },
+        );
+        if let Some(follow_up) = follow_up {
+            turn.followed_up(follow_up, &given);
+        }
+        turn.lays_out(follow_up, laid);
+        if let Some(board) = regiven.filter(|r| r.starts_with(BOARD_HEAD)) {
+            turn.carries_board(board.len());
+        }
+        crate::boss::hands::within_boss_turn(Some(turn), async move {
+            let row = session.add_user_message(&text, follow_up);
+            mark_round(&mut session, &row, follow_up);
+            session.add_assistant_message("Reply.", 1);
+            session
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_catch_up_gives_the_person_s_words_once_where_the_turn_gives_them_whole_again() {
+        let words = |key: &str, text: &str| {
+            let said = crate::boss::closing::tests::said_in(key);
+            crate::boss::store::Notice {
+                notice: crate::boss::store::NewNotice {
+                    text: text.into(),
+                    ..said.notice.clone()
+                },
+                ..said
+            }
+        };
+        let long = |name: &str| {
+            format!(
+                "«{name} words: {}»",
+                "ship the export first — then the PRs ".repeat(4)
+            )
+        };
+        let board = |n: usize| format!("{BOARD_HEAD} {n}]\n{}", "b".repeat(300));
+        let session = Session::new(DESK_CHANNEL, "person", "boss");
+        let session = given_in(
+            session,
+            Some(board(1)),
+            vec![words("dm:a", &long("alpha")), words("dm:b", &long("bravo"))],
+            None,
+        )
+        .await;
+        let session = given_in(
+            session,
+            Some(board(2)),
+            vec![words("dm:a", &long("alpha"))],
+            None,
+        )
+        .await;
+        let mut session = given_in(
+            session,
+            None,
+            vec![words("dm:c", &long("charlie")), words("dm:d", "«yes»")],
+            Some("boss:c:1:1"),
+        )
+        .await;
+        session.add_user_message("and now?", None);
+        assert_eq!(
+            session.cut_superseded_boards(),
+            1,
+            "the first board, after its row was marked"
+        );
+
+        let regiven = BTreeMap::from([
+            ("dm:a".to_string(), "Thu 14:02".to_string()),
+            ("dm:c".to_string(), "Thu 14:03".to_string()),
+            ("dm:d".to_string(), "Thu 14:03".to_string()),
+        ]);
+        let caught = catch_up(&session, None, None, &regiven).unwrap();
+        assert!(!caught.contains("alpha words"), "{caught}");
+        assert_eq!(
+            caught
+                .matches(&format!("[{GIVEN_AGAIN} Thu 14:02]"))
+                .count(),
+            2,
+            "in each round that gave them: {caught}"
+        );
+        assert!(
+            caught.contains("bravo words"),
+            "not given whole again, they stay"
+        );
+        assert!(
+            !caught.contains("charlie words")
+                && caught.contains(&format!("[{GIVEN_AGAIN} Thu 14:03]")),
+            "a follow-up's too: {caught}"
+        );
+        assert!(
+            caught.contains("«yes»"),
+            "words no longer than the line saying where stay: {caught}"
+        );
+        assert!(caught.contains(EARLIER_BOARD) && caught.contains(&board(2)));
+        assert!(
+            caught.contains("the person wrote to you"),
+            "each entry's head stays"
+        );
+        assert_eq!(caught.matches("Reply.").count(), 3, "every reply stays");
+
+        let unsaid = catch_up(&session, None, None, &BTreeMap::new()).unwrap();
+        assert!(
+            unsaid.contains("alpha words") && unsaid.contains("charlie words"),
+            "a turn given none of them whole again is given them all"
         );
     }
 
@@ -850,7 +1038,7 @@ mod tests {
         let fresh = of(&session);
         assert!(!fresh.resume, "started afresh from the summary made for it");
         assert_ne!(fresh.slot.map(|s| s.id), Some(slot.id));
-        assert!(catch_up(&session, None, None)
+        assert!(catch_up(&session, None, None, &BTreeMap::new())
             .unwrap()
             .contains("All of it."));
     }
@@ -858,7 +1046,7 @@ mod tests {
     #[test]
     fn a_resumed_transcript_is_never_given_the_summary_of_what_it_holds() {
         let (session, slot) = compacted_away();
-        let caught = catch_up(&session, Some(&slot), None).unwrap();
+        let caught = catch_up(&session, Some(&slot), None, &BTreeMap::new()).unwrap();
         assert!(caught.contains("asked meanwhile"), "{caught}");
         assert!(!caught.contains("What was said before."), "{caught}");
         assert!(!caught.contains("old answer"), "{caught}");
@@ -867,14 +1055,14 @@ mod tests {
     #[test]
     fn a_fresh_transcript_or_one_kept_before_its_message_s_time_was_gets_the_summary() {
         let (session, slot) = compacted_away();
-        assert!(catch_up(&session, None, None)
+        assert!(catch_up(&session, None, None, &BTreeMap::new())
             .unwrap()
             .contains("What was said before."));
         let older = EngineSlot {
             synced_at: None,
             ..slot
         };
-        assert!(catch_up(&session, Some(&older), None)
+        assert!(catch_up(&session, Some(&older), None, &BTreeMap::new())
             .unwrap()
             .contains("What was said before."));
     }

@@ -42,7 +42,7 @@ fn current_identity_id() -> Option<String> {
 use workforce_memory::types::{Memory, MemoryLayer, MemorySearchResult, MemorySource};
 
 use crate::turn_extraction::{
-    first_bracketed_array, gate, is_eval_channel, remember_with_dedup, strip_code_fence,
+    first_bracketed_array, gate, remember_with_dedup, speaks_for_no_one, strip_code_fence,
     DedupConfig, ExtractionGate, WriteOutcome, LESSON_DEDUP_WINDOW,
     LESSON_NEAR_DUPLICATE_SIMILARITY,
 };
@@ -1730,7 +1730,9 @@ pub struct LessonPipelineConfig<'a> {
     pub extract_model: Option<String>,
     pub extract_prompt: Option<String>,
     pub cost_tracker: &'a Arc<CostTracker>,
-    pub sessions: &'a Arc<dyn SessionStore>,
+    /// Where the turn's cleared injected lessons are saved: none when the
+    /// turn found its store away, so its end waits on it no longer.
+    pub sessions: Option<&'a Arc<dyn SessionStore>>,
 }
 
 /// Run the post-turn lesson pipeline: extraction (Phase A) and reinforcement
@@ -1753,7 +1755,7 @@ pub fn run_post_turn(
     // Read once; feeds both extraction (item-6 hit / recall-miss attribution)
     // and reinforcement. Mutates session metadata in place; saved below.
     let surfaced = take_injected_lessons(session);
-    let reinforces = !is_eval_channel(&channel);
+    let reinforces = !speaks_for_no_one(&channel);
     let reinforceable: Vec<InjectedLesson> = surfaced
         .iter()
         .filter(|l| reinforces && !l.suppressed)
@@ -1805,10 +1807,9 @@ pub fn run_post_turn(
                 );
             }
         }
-        if let Err(e) = cfg
-            .sessions
-            .save_refreshing_owning(session, &["injected_lessons"])
-        {
+        if let Err(e) = cfg.sessions.map_or(Ok(()), |sessions| {
+            sessions.save_refreshing_owning(session, &["injected_lessons"])
+        }) {
             warn!(error = %e, "Failed to clear injected_lessons metadata");
         }
     }
@@ -2182,6 +2183,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

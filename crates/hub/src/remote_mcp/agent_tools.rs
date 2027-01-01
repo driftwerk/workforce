@@ -3,7 +3,7 @@
 //! agent's own registry. The caller is always the identity in
 //! `CURRENT_USER_ID`, which the remote route scopes before dispatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use super::server::session_channel;
 use super::stream;
 
 const HISTORY_DEFAULT: usize = 20;
-const HISTORY_MAX: usize = 200;
+pub(super) const HISTORY_MAX: usize = 200;
 const TURNS_PER_IDENTITY: usize = 8;
 const TURN_TTL: Duration = Duration::from_secs(60 * 60);
 const INJECT_BUFFER: usize = 32;
@@ -176,10 +176,29 @@ impl TurnState {
     }
 }
 
+/// Which tools a turn was started through, and answers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `agent.chat`, the person's own.
+    Chat,
+    /// `talk.send`, another hub's agent speaking for them.
+    Talk,
+}
+
+impl Kind {
+    fn poll_tool(self) -> &'static str {
+        match self {
+            Kind::Chat => "agent.poll",
+            Kind::Talk => super::talk_tools::POLL,
+        }
+    }
+}
+
 /// One `agent.chat` turn that outlived its caller's wait: the collector keeps
 /// draining progress into it until the run settles, whether or not anyone
 /// polls.
 pub struct ChatTurn {
+    pub kind: Kind,
     pub owner: String,
     pub session_id: String,
     pub agent_id: String,
@@ -200,8 +219,10 @@ impl ChatTurn {
     /// cancelled and the slot freed, whether or not anyone kept the turn for
     /// polling, so a turn that never ends can't hold one of its owner's
     /// slots for good.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         ctx: &AgentToolsContext,
+        kind: Kind,
         owner: String,
         agent_id: String,
         progress: MessageProgress,
@@ -210,6 +231,7 @@ impl ChatTurn {
         slot: TurnSlot,
     ) -> Arc<Self> {
         let turn = Arc::new(Self {
+            kind,
             owner,
             session_id: progress.session_id.clone(),
             agent_id,
@@ -300,6 +322,7 @@ impl ChatTurn {
     #[cfg(test)]
     fn settled(owner: &str, started: Instant, outcome: Option<TurnOutcome>) -> Arc<Self> {
         Arc::new(Self {
+            kind: Kind::Chat,
             owner: owner.to_string(),
             session_id: "s".into(),
             agent_id: "a".into(),
@@ -318,7 +341,7 @@ impl ChatTurn {
     }
 
     /// Answer for `key` across the fleet from now on.
-    async fn hold(&self, key: Key) {
+    pub(super) async fn hold(&self, key: Key) {
         self.held.hold(&self.fleet, key).await;
     }
 
@@ -447,6 +470,29 @@ pub struct TurnSlot {
     owner: String,
     /// The longest its turn may hold it.
     ttl: Duration,
+    /// Its talk, while it is a talk's.
+    talk: Option<TalkTurn>,
+}
+
+impl TurnSlot {
+    /// Held for `talk`'s turn, which lets go of it with this.
+    pub(super) fn of(self, talk: TalkTurn) -> Self {
+        let mut slot = self;
+        slot.talk = Some(talk);
+        slot
+    }
+}
+
+/// A talk's place to run a turn here, one at a time ([`ChatTurns::talking`]).
+pub struct TalkTurn {
+    talking: Arc<Mutex<HashSet<String>>>,
+    channel: String,
+}
+
+impl Drop for TalkTurn {
+    fn drop(&mut self) {
+        self.talking.lock().remove(&self.channel);
+    }
 }
 
 impl Drop for TurnSlot {
@@ -466,6 +512,8 @@ impl Drop for TurnSlot {
 pub struct ChatTurns {
     held: EphemeralRegistry<ChatTurn>,
     running: Arc<Mutex<HashMap<String, usize>>>,
+    /// The channels of the talks with a turn starting or running here.
+    talking: Arc<Mutex<HashSet<String>>>,
     per_identity: usize,
     ttl: Duration,
 }
@@ -481,9 +529,28 @@ impl ChatTurns {
         Self {
             held: EphemeralRegistry::bounded(per_identity, ttl),
             running: Arc::default(),
+            talking: Arc::default(),
             per_identity,
             ttl,
         }
+    }
+
+    /// The place to run a turn of the talk on `channel`, unless one starts or
+    /// runs here already. Across replicas the session's turn claim holds the
+    /// same; within one, that claim is given to whoever asks last.
+    pub(super) fn talking(&self, channel: &str) -> Option<TalkTurn> {
+        self.talking
+            .lock()
+            .insert(channel.to_string())
+            .then(|| TalkTurn {
+                talking: Arc::clone(&self.talking),
+                channel: channel.to_string(),
+            })
+    }
+
+    /// Whether a turn of the talk on `channel` starts or runs here.
+    pub(super) fn talks(&self, channel: &str) -> bool {
+        self.talking.lock().contains(channel)
     }
 
     /// A slot for one more of `owner`'s turns, taken before the turn starts.
@@ -495,8 +562,8 @@ impl ChatTurns {
         if *count >= self.per_identity {
             return Err(ToolResult::failure(
                 format!(
-                    "too many turns running: you already have {} agent.chat turns running here. \
-                     Wait for one to finish (agent.poll reports on each) and try again.",
+                    "too many turns running: you already have {} turns running here. Wait for one \
+                     to finish (agent.poll and talk.poll report on them) and try again.",
                     self.per_identity
                 ),
                 0,
@@ -507,6 +574,7 @@ impl ChatTurns {
             running: Arc::clone(&self.running),
             owner: owner.to_string(),
             ttl: self.ttl,
+            talk: None,
         })
     }
 
@@ -515,6 +583,12 @@ impl ChatTurns {
     /// bounded by [`ChatTurns::admit`].
     pub(super) fn insert(&self, turn: Arc<ChatTurn>) -> String {
         self.held.insert(turn)
+    }
+
+    /// [`ChatTurns::insert`] under `id`, for a turn whose caller can work out
+    /// its id again.
+    pub(super) fn insert_as(&self, id: String, turn: Arc<ChatTurn>) {
+        self.held.insert_as(id, turn);
     }
 
     pub(super) fn get(&self, id: &str, owner: &str) -> Option<Arc<ChatTurn>> {
@@ -575,7 +649,8 @@ pub(super) async fn turn_result(
             });
             if state.pending.is_empty() {
                 payload["status"] = "running".into();
-                payload["next"] = "call agent.poll with this turn_id".into();
+                payload["next"] =
+                    format!("call {} with this turn_id", turn.kind.poll_tool()).into();
             } else {
                 payload["status"] = "approval_required".into();
                 payload["approvals"] = state.pending.iter().map(ApprovalPrompt::to_json).collect();
@@ -678,24 +753,120 @@ struct ChatTool {
     ctx: Arc<AgentToolsContext>,
 }
 
-impl ChatTool {
-    fn trust_for(&self, identity_id: &str) -> workforce_common::trust::TrustLevel {
-        let role = self
-            .ctx
+/// How far what `identity_id` sends is trusted: a talk's as a member's.
+fn trust_for(
+    ctx: &AgentToolsContext,
+    kind: Kind,
+    identity_id: &str,
+) -> workforce_common::trust::TrustLevel {
+    let role = match kind {
+        Kind::Talk => Some("member"),
+        Kind::Chat => ctx
             .identity_store
             .as_ref()
             .zip(uuid::Uuid::parse_str(identity_id).ok())
             .and_then(|(store, uid)| store.get_by_id(uid).ok().flatten())
-            .map(|identity| identity.role.as_str());
-        classify_trust_with_role(
-            &ContentSource::Gateway { device_id: None },
-            None,
-            &self.ctx.sentinel,
-            true,
-            role,
-        )
-    }
+            .map(|identity| identity.role.as_str()),
+    };
+    classify_trust_with_role(
+        &ContentSource::Gateway { device_id: None },
+        None,
+        &ctx.sentinel,
+        true,
+        role,
+    )
+}
 
+/// A turn to start for a remote caller.
+pub(super) struct Start {
+    pub kind: Kind,
+    pub uid: String,
+    pub channel: String,
+    pub message: String,
+    /// The caller's own id for the message, where it has one.
+    pub external_id: Option<String>,
+    /// The session it continues: the channel's current one when none.
+    pub resume: Option<String>,
+    /// Whether the caller can answer the turn's prompts.
+    pub self_serve: workforce_agent::tools::approval::SelfServe,
+    pub wait_seconds: Option<u64>,
+    pub slot: TurnSlot,
+}
+
+/// Start a turn on `service` and report where it stands once it settles or
+/// the caller's wait is over.
+pub(super) async fn start_turn(
+    ctx: &AgentToolsContext,
+    service: &Arc<AgentService>,
+    start: Start,
+) -> Result<ToolResult, ToolResult> {
+    let wait_seconds = start.wait_seconds;
+    let turn = begin_turn(ctx, service, start)
+        .await
+        .map_err(|e| ToolResult::failure(format!("could not start the turn: {e:#}"), 0))?;
+    turn.wait(ctx.turn_wait(wait_seconds)).await;
+    Ok(turn_result(ctx, &turn, None).await)
+}
+
+/// Start a turn on `service` and follow it, whoever waits for it: its slot is
+/// held until it settles.
+pub(super) async fn begin_turn(
+    ctx: &AgentToolsContext,
+    service: &Arc<AgentService>,
+    start: Start,
+) -> eyre::Result<Arc<ChatTurn>> {
+    let cancel = CancellationToken::new();
+    let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
+    // The person's message, sent through their own client: a chat turn.
+    let progress = crate::serve::chat_turn(crate::message_origin::came_from(
+        // Another hub's agent speaking is no person's message.
+        (start.kind == Kind::Chat).then(crate::message_origin::of_mcp),
+        service.process_message_with_progress(
+            &start.channel,
+            &start.uid,
+            None,
+            &start.message,
+            start.external_id.as_deref(),
+            start.resume.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            Some(crate::serve::TurnInbox {
+                rx: inject_rx,
+                self_serve: start.self_serve,
+                heard: None,
+                reply_id: None,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(trust_for(ctx, start.kind, &start.uid)),
+            Some(cancel.clone()),
+            None,
+            None,
+        ),
+    ))
+    .await?;
+    Ok(ChatTurn::spawn(
+        ctx,
+        start.kind,
+        start.uid,
+        service.agent_id.to_string(),
+        progress,
+        cancel,
+        inject_tx,
+        start.slot,
+    ))
+}
+
+impl ChatTool {
     async fn run(&self, args: ChatArgs) -> Result<ToolResult, ToolResult> {
         let uid = caller()?;
         let service = reach_agent(&self.ctx, &uid, args.agent_id.as_deref())?;
@@ -714,91 +885,41 @@ impl ChatTool {
                 None
             }
             SessionChoice::Resume(id) => {
-                own_session(&service, id, &uid, &channel)?;
+                own_session(&service, id, &uid, |on| on == channel)?;
                 Some(id.to_string())
             }
         };
-        let cancel = CancellationToken::new();
-        let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
-        // The person's message, sent through their own MCP client: a chat
-        // turn.
-        let progress = crate::serve::chat_turn(service.process_message_with_progress(
-            &channel,
-            &uid,
-            None,
-            &args.message,
-            None,
-            resume.as_deref(),
-            None,
-            None,
-            None,
-            None,
-            Some(crate::serve::TurnInbox {
-                rx: inject_rx,
-                self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
-                heard: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(self.trust_for(&uid)),
-            Some(cancel.clone()),
-            None,
-            None,
-        ))
-        .await
-        .map_err(|e| ToolResult::failure(format!("could not start the turn: {e:#}"), 0))?;
-        Ok(open_turn(
+        start_turn(
             &self.ctx,
-            uid,
-            service.agent_id.to_string(),
-            progress,
-            cancel,
-            inject_tx,
-            args.wait_seconds,
-            slot,
+            &service,
+            Start {
+                kind: Kind::Chat,
+                uid,
+                channel,
+                message: args.message,
+                external_id: None,
+                resume,
+                self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
+                wait_seconds: args.wait_seconds,
+                slot,
+            },
         )
-        .await)
+        .await
     }
 }
 
-/// Follow a started turn for its caller: collect its progress, wait up to the
-/// caller's patience, and report where it stands. `slot` is the turn's place
-/// among the caller's running turns, held until it settles.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn open_turn(
-    ctx: &AgentToolsContext,
-    owner: String,
-    agent_id: String,
-    progress: MessageProgress,
-    cancel: CancellationToken,
-    inject: mpsc::Sender<InjectedMessage>,
-    wait_seconds: Option<u64>,
-    slot: TurnSlot,
-) -> ToolResult {
-    let turn = ChatTurn::spawn(ctx, owner, agent_id, progress, cancel, inject, slot);
-    turn.wait(ctx.turn_wait(wait_seconds)).await;
-    turn_result(ctx, &turn, None).await
-}
-
-fn own_session(
+pub(super) fn own_session(
     service: &AgentService,
     session_id: &str,
     uid: &str,
-    channel: &str,
+    on: impl Fn(&str) -> bool,
 ) -> Result<workforce_common::session::Session, ToolResult> {
     service
         .sessions
         .get(session_id)
         .ok()
         .flatten()
-        .filter(|s| s.owner == uid && s.channel == channel)
+        .filter(|s| s.owner == uid && on(&s.channel))
         .ok_or_else(|| ToolResult::failure("unknown session", 0))
 }
 
@@ -907,14 +1028,18 @@ impl Tool for PollTool {
     }
 }
 
-/// `uid`'s turn `turn_id` as `agent.poll` reports it, when this replica
-/// holds it.
+/// `uid`'s turn `turn_id` as the poll tool of its `kind` reports it, when
+/// this replica holds it: the other kind's is no turn of theirs here.
 pub(super) async fn poll_here(
     ctx: &AgentToolsContext,
+    kind: Kind,
     uid: &str,
     turn_id: &str,
 ) -> Option<ToolResult> {
-    let turn = ctx.turns.get(turn_id, uid)?;
+    let turn = ctx
+        .turns
+        .get(turn_id, uid)
+        .filter(|turn| turn.kind == kind)?;
     Some(match reach_agent(ctx, uid, Some(&turn.agent_id)) {
         Ok(_) => turn_result(ctx, &turn, Some(turn_id.to_string())).await,
         Err(refused) => refused,
@@ -943,22 +1068,30 @@ impl HistoryTool {
         let service = reach_agent(&self.ctx, &uid, args.agent_id.as_deref())?;
         let channel = session_channel(&uid);
         let session = match args.session_id.as_deref() {
-            Some(id) => own_session(&service, id, &uid, &channel)?,
+            Some(id) => own_session(&service, id, &uid, |on| on == channel)?,
             None => service
                 .sessions
                 .get_or_create(&channel, &uid, service.agent_id.as_str())
                 .map_err(|e| ToolResult::failure(format!("session error: {e:#}"), 0))?,
         };
-        let last_n = args.last_n.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX);
-        Ok(ToolResult::success(
-            serde_json::json!({
-                "session_id": session.id,
-                "agent_id": session.agent_id,
-                "messages": history_messages(&session.messages, last_n),
-            }),
-            0,
-        ))
+        Ok(history_of(&session, args.last_n))
     }
+}
+
+/// `session` as a history tool reports it.
+pub(super) fn history_of(
+    session: &workforce_common::session::Session,
+    last_n: Option<usize>,
+) -> ToolResult {
+    let last_n = last_n.unwrap_or(HISTORY_DEFAULT).clamp(1, HISTORY_MAX);
+    ToolResult::success(
+        serde_json::json!({
+            "session_id": session.id,
+            "agent_id": session.agent_id,
+            "messages": history_messages(&session.messages, last_n),
+        }),
+        0,
+    )
 }
 
 /// The last `last_n` conversational messages, oldest first. System entries
@@ -1071,11 +1204,13 @@ pub(super) mod tests {
             .get_or_create(&channel, "alice", service.agent_id.as_str())
             .unwrap();
 
-        assert!(own_session(&service, &session.id, "alice", &channel).is_ok());
+        assert!(own_session(&service, &session.id, "alice", |on| on == channel).is_ok());
         for other in ["admin", "bob"] {
-            assert!(own_session(&service, &session.id, other, &channel).is_err());
+            assert!(own_session(&service, &session.id, other, |on| on == channel).is_err());
             assert!(
-                own_session(&service, &session.id, other, &session_channel(other)).is_err(),
+                own_session(&service, &session.id, other, |on| on
+                    == session_channel(other))
+                .is_err(),
                 "{other}"
             );
         }
@@ -1088,6 +1223,36 @@ pub(super) mod tests {
         assert!(turns.get(&id, "alice").is_some());
         assert!(turns.get(&id, "bob").is_none());
         assert!(turns.get("nope", "alice").is_none());
+    }
+
+    /// A talk's turn answers `talk.poll` alone and the person's own chat
+    /// `agent.poll` alone, whoever's replica asks: one from before there were
+    /// talks asks only the latter.
+    #[tokio::test]
+    async fn a_turn_answers_only_the_poll_of_its_kind() {
+        let data = tempfile::tempdir().unwrap();
+        let fx = crate::remote_mcp::testing::fixture(true);
+        crate::remote_mcp::testing::with_agents(&fx, data.path(), &["a"]).await;
+        let ctx = ctx_on(&fx);
+        let kept = |kind: Kind| {
+            let turn = ChatTurn::settled("alice", Instant::now(), None);
+            let turn = Arc::new(ChatTurn {
+                kind,
+                ..Arc::into_inner(turn).expect("the only handle")
+            });
+            ctx.turns.insert(turn)
+        };
+        let (chat, talk) = (kept(Kind::Chat), kept(Kind::Talk));
+        for (kind, own, other) in [(Kind::Chat, &chat, &talk), (Kind::Talk, &talk, &chat)] {
+            let polled = poll_here(&ctx, kind, "alice", own).await.unwrap();
+            assert_eq!(polled.output["status"], "running", "{polled:?}");
+            assert_eq!(
+                polled.output["next"],
+                format!("call {} with this turn_id", kind.poll_tool())
+            );
+            assert!(poll_here(&ctx, kind, "alice", other).await.is_none());
+            assert!(poll_here(&ctx, kind, "bob", own).await.is_none());
+        }
     }
 
     /// Room for a turn kept for `agent.poll` is made from its owner's
@@ -1300,6 +1465,7 @@ pub(super) mod tests {
         let (inject_tx, inject_rx) = mpsc::channel(4);
         let turn = ChatTurn::spawn(
             ctx,
+            Kind::Chat,
             "alice".into(),
             "agent".into(),
             MessageProgress {
@@ -1575,6 +1741,7 @@ pub(super) mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let messages = [
             msg(MessageRole::System, "prompt"),
@@ -1656,17 +1823,18 @@ pub(super) mod tests {
                 code_citations: Vec::new(),
                 served: Default::default(),
             };
-            open_turn(
+            let turn = ChatTurn::spawn(
                 ctx,
+                Kind::Chat,
                 MEMBER.into(),
                 "agent".into(),
                 progress,
                 cancel,
                 inject_tx,
-                Some(PATIENCE),
                 ctx.turns.admit(MEMBER).unwrap(),
-            )
-            .await
+            );
+            turn.wait(ctx.turn_wait(Some(PATIENCE))).await;
+            turn_result(ctx, &turn, None).await
         }
 
         fn turn_id(result: &ToolResult) -> &str {

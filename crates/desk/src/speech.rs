@@ -2,7 +2,7 @@
 //! hub with a key from its vault. The app never holds the key.
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The most characters one request speaks.
 pub const MAX_SPEAK_CHARS: usize = 2000;
@@ -47,6 +47,11 @@ impl SpeechProvider {
             Self::Soniox => "Soniox",
         }
     }
+
+    /// The provider [`Self::name`]d so.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
 }
 
 /// A voice key Desk keeps: a speech provider's, or the Gemini key Gemini
@@ -60,9 +65,7 @@ pub enum VoiceKey {
 impl VoiceKey {
     /// The key named as its vault path spells it (`speech/<name>/api_key`).
     pub fn parse(name: &str) -> Option<Self> {
-        SpeechProvider::ALL
-            .into_iter()
-            .find(|p| p.name() == name)
+        SpeechProvider::parse(name)
             .map(Self::Speech)
             .or((name == "gemini").then_some(Self::Gemini))
     }
@@ -91,6 +94,9 @@ pub struct Speak {
     pub voice: Option<String>,
     pub text: String,
     pub speed: Option<f32>,
+    /// For a conversation, whose next sentence is waited for.
+    #[serde(skip)]
+    pub live: bool,
 }
 
 impl Speak {
@@ -122,18 +128,108 @@ pub struct Audio {
     pub media_type: String,
 }
 
+/// Why a provider didn't speak, as the person can act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unspoken {
+    /// It has no such voice, or no longer.
+    VoiceGone,
+    /// It refuses the key, or the key may not use the voice.
+    NoAccess,
+    /// The account has no credit for the model.
+    NoCredit,
+    /// It has too much to do for this key just now.
+    Busy,
+    /// It isn't there, or answered something else.
+    Unavailable,
+}
+
+/// A language someone can be learning with an agent, by the code Desk keeps
+/// it under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[serde(rename = "pt-BR")]
+    BrazilianPortuguese,
+    #[serde(rename = "pt-PT")]
+    EuropeanPortuguese,
+    #[serde(rename = "es")]
+    Spanish,
+    #[serde(rename = "fr")]
+    French,
+    #[serde(rename = "it")]
+    Italian,
+    #[serde(rename = "de")]
+    German,
+    #[serde(rename = "nl")]
+    Dutch,
+    #[serde(rename = "ja")]
+    Japanese,
+    #[serde(rename = "zh")]
+    Mandarin,
+    #[serde(rename = "ko")]
+    Korean,
+}
+
+impl Language {
+    /// Its name in English.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BrazilianPortuguese => "Brazilian Portuguese",
+            Self::EuropeanPortuguese => "European Portuguese",
+            Self::Spanish => "Spanish",
+            Self::French => "French",
+            Self::Italian => "Italian",
+            Self::German => "German",
+            Self::Dutch => "Dutch",
+            Self::Japanese => "Japanese",
+            Self::Mandarin => "Mandarin Chinese",
+            Self::Korean => "Korean",
+        }
+    }
+}
+
+/// What someone learning a language said.
+#[derive(Clone)]
+pub struct Hear {
+    pub wav: Vec<u8>,
+    pub learning: Language,
+}
+
+/// What a provider says about a voice id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum Lookup {
+    Found {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// The provider has no voice with that id, or none this key may see.
+    NotFound,
+    NoKey,
+    /// The provider refused the key, or the key may not read voices.
+    KeyRefused {
+        message: String,
+    },
+    /// The provider couldn't be reached, or answered something else.
+    Failed {
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum SpeakError {
     #[error("{0}")]
     Invalid(String),
+    #[error("nothing speakable is left once formatting is stripped")]
+    NothingToSay,
     #[error(
         "Desk has no {} key yet: add a {} key under Voices in Desk Settings",
         .0.label(),
         .0.label()
     )]
     NoKey(SpeechProvider),
-    #[error("{0}")]
-    Upstream(String),
+    #[error("{said}")]
+    Upstream { why: Unspoken, said: String },
     /// The provider refused a voice key when it was tried: why, in the
     /// person's words, with the fix.
     #[error("{0}")]
@@ -145,6 +241,29 @@ pub enum SpeakError {
 #[async_trait]
 pub trait Speech: Send + Sync {
     async fn speak(&self, request: &Speak) -> Result<Audio, SpeakError>;
+
+    /// Whether there is a key for `provider`.
+    fn has_key(&self, _provider: SpeechProvider) -> bool {
+        false
+    }
+
+    /// Asks `provider` for the voice `id`. What it says never holds the key.
+    async fn look_up(&self, _provider: SpeechProvider, _id: &str) -> Lookup {
+        Lookup::NoKey
+    }
+
+    /// Whether a learner can be heard: with the OpenAI key kept for voices
+    /// alone, as in Desk, never with one that only agents think with.
+    fn hears(&self) -> bool {
+        false
+    }
+
+    /// The words OpenAI hears in `sound`, asked with the key [`Self::hears`]
+    /// looks for. An error never holds them, nor what OpenAI says. How long to
+    /// wait is the caller's to say.
+    async fn hear(&self, _sound: Hear) -> Result<String, SpeakError> {
+        Err(SpeakError::NoKey(SpeechProvider::OpenAi))
+    }
 
     /// Tries `key` with the smallest call its provider takes, then keeps
     /// it where Desk reads it. A key the provider refuses is not kept, and
@@ -269,6 +388,7 @@ mod tests {
                 voice: None,
                 text: "Hello there".into(),
                 speed: Some(1.25),
+                live: false,
             }]
         );
     }
@@ -448,9 +568,10 @@ mod tests {
     #[tokio::test]
     async fn a_provider_failure_is_a_bad_gateway_with_its_message() {
         let fake = Arc::new(Fake {
-            fails: Some(SpeakError::Upstream(
-                "soniox speech API error 429: slow down".into(),
-            )),
+            fails: Some(SpeakError::Upstream {
+                why: Unspoken::Busy,
+                said: "soniox speech API error 429: slow down".into(),
+            }),
             ..Fake::default()
         });
         let (status, _, body) = speak(
