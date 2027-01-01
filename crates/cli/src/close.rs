@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 /// How long the runtime may take to close once `run` is over. By then the
-/// hub has released its claims and written what it saves; what is left is
-/// blocking work already started, which normally ends in milliseconds.
+/// hub has released its claims, or stopped waiting to, and written what it
+/// saves; what is left is blocking work already started, which normally ends
+/// in milliseconds.
 ///
 /// Desk ends its own hub 20 s after asking it to stop, and the drain's time
 /// counts towards that:
@@ -15,6 +16,8 @@ use tokio::runtime::Runtime;
 ///   which leaves about 14 s.
 /// - One whose open connections take all of the HTTP close's 10 s leaves
 ///   about 5 s.
+/// - A database that doesn't answer the release of claims adds 4 s at most
+///   (`workforce_hub::shutdown`, two waits of 2 s).
 /// - A slow one, which waits for turns (60 s by default) or a slow database,
 ///   may have used up the 20 s before it gets here. Anywhere else has to
 ///   allow for these 5 s too: `deploy/workforce.service` waits 150 s.
