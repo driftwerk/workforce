@@ -253,17 +253,12 @@ async fn a_wait_settled_in_its_session_is_closed_and_said_in_one_line() {
             "{ack}"
         );
         assert!(!ack.contains("Needs you"), "a line, never a card: {ack}");
-        // Past the first reminder's 10 minutes (1 s): none comes. One may
-        // have, on time, if this machine was slow to settle it.
+        // Past the first reminder's 10 minutes (1 s): none comes.
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        let settled_at = done.closed_at.expect("closed");
-        for (at, reminder) in dm_posted(&overseer, "**Still waiting on you**") {
-            assert!(
-                at - wait.opened_at >= first_reminder_after(),
-                "before its time: {reminder}"
-            );
-            assert!(at <= settled_at, "reminded once settled: {reminder}");
-        }
+        assert!(
+            dm(&overseer, "**Still waiting on you**").is_empty(),
+            "never reminded once settled"
+        );
         assert_eq!(dm(&overseer, "You settled it").len(), 1, "said once");
     })
     .await;
