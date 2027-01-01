@@ -700,8 +700,13 @@ impl ModelHeld {
 
     /// Once it is asked.
     pub(crate) async fn begun(&mut self) {
+        assert!(self.asked().await, "it is asked in time");
+    }
+
+    /// [`Self::begun`], saying whether it was, for a caller that says more.
+    pub(crate) async fn asked(&mut self) -> bool {
         let asked = tokio::time::timeout(Duration::from_secs(60), self.asked.recv()).await;
-        asked.expect("it is asked in time").unwrap();
+        asked.is_ok_and(|asked| asked.is_some())
     }
 
     pub(crate) fn go_on(&self) {
