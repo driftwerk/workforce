@@ -3,12 +3,15 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::sync::Arc;
 
+use workforce_agent::origins::TurnOrigins;
 use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
 use workforce_common::session::{MessageRole, Session};
 use workforce_core::origin::{App, MessageOrigin, Mode};
 
 use crate::gateway::GatewayState;
+use crate::hub_core::live_turns::HeardLog;
 
 tokio::task_local! {
     /// Set around the turn a person's message starts: where it came from,
@@ -27,6 +30,21 @@ pub(crate) async fn came_from<F: Future>(origin: Option<MessageOrigin>, turn: F)
 /// alone to take.
 pub(crate) fn taken() -> Option<MessageOrigin> {
     CAME_FROM.try_with(Cell::take).ok().flatten()
+}
+
+/// Where what a turn keeps came from: the message it began on, from
+/// `origin`, and the follow-ups it takes in, which `heard` logs. A boss's
+/// turn begins on notices, so its are those of the person's words in them.
+pub(crate) fn kept_from(
+    origin: Option<MessageOrigin>,
+    heard: Option<&HeardLog>,
+) -> Arc<TurnOrigins> {
+    let origins = match crate::boss::hands::boss_turn() {
+        Some(turn) => turn.origins(),
+        None => heard.map(HeardLog::origins).unwrap_or_default(),
+    };
+    origins.take_in(origin);
+    origins
 }
 
 /// The app a connection's messages come from: what its device `device_id`
@@ -183,6 +201,17 @@ pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<M
         })
     };
     named.or_else(last).and_then(|m| m.origin)
+}
+
+/// Where the person's messages came from that `session` ends on, with no
+/// answer after them.
+pub(crate) fn unanswered(session: &Session) -> Vec<MessageOrigin> {
+    let after = session.messages.iter().rev();
+    after
+        .take_while(|m| m.role != MessageRole::Assistant)
+        .filter(|m| m.role == MessageRole::User)
+        .filter_map(|m| m.origin)
+        .collect()
 }
 
 /// What compaction and the runner open the notes with that they leave in a

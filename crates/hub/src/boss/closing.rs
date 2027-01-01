@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+use workforce_agent::origins::TurnOrigins;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
@@ -23,6 +24,7 @@ use workforce_common::marks::Marks;
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore, WordsAt,
 };
+use workforce_core::origin::MessageOrigin;
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind, WorkItem};
@@ -53,6 +55,8 @@ pub(crate) struct BossTurn {
     heard_at: Mutex<Option<DateTime<Utc>>>,
     /// The phones whose words it was given.
     phones: Mutex<HashSet<Uuid>>,
+    /// Where the person's words it was given came from.
+    origins: Arc<TurnOrigins>,
     /// What the person says into its live turn, once it is live.
     log: OnceLock<HeardLog>,
     /// Whether it was given a notice that matters ([`super::dm::weight`]).
@@ -221,6 +225,7 @@ impl BossTurn {
             thread: Mutex::default(),
             heard_at: Mutex::default(),
             phones: Mutex::default(),
+            origins: Arc::default(),
             log: OnceLock::new(),
             given_important: AtomicBool::default(),
             briefed: AtomicBool::default(),
@@ -258,6 +263,7 @@ impl BossTurn {
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
             phones: Mutex::new(unanswered.phones()),
+            origins: TurnOrigins::of(unanswered.origins.so_far()),
             log: OnceLock::new(),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
@@ -419,6 +425,24 @@ impl BossTurn {
     /// Notes the phones `words`, given to the turn, came from.
     pub(crate) fn spoken_from(&self, words: &[Notice]) {
         self.phones.lock().extend(super::inbox::phones(words));
+    }
+
+    /// Where the person's words it was given came from, as it is given them.
+    pub(crate) fn origins(&self) -> Arc<TurnOrigins> {
+        Arc::clone(&self.origins)
+    }
+
+    /// Notes that the follow-up given as `give`, handed to its run, holds
+    /// words of the person's from `origins`: its own once the run has it,
+    /// where the run says.
+    pub(crate) fn followed_from(&self, give: &str, origins: Vec<MessageOrigin>) {
+        let id = super::inbox::given_as(give);
+        match self.work(|w| w.untaken()) {
+            Some(untaken) => self
+                .origins
+                .take_in_once(origins, move || !untaken.waits(&id)),
+            None => self.origins.take_in(origins),
+        }
     }
 
     /// The phones whose words it was given.

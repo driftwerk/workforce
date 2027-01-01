@@ -3875,7 +3875,7 @@ pub(crate) async fn process_turn(
     }
     // The turn's own bank flag: its runs mark it, and what keeps the turn
     // after them asks it.
-    .scope(Box::pin(workforce_agent::personal::scoped(false, process_admitted(
+    .scope(Box::pin(workforce_agent::personal::scoped(false, workforce_agent::origins::within(crate::message_origin::kept_from(origin, None), process_admitted(
         service,
         AdmittedTurn {
             channel,
@@ -3894,7 +3894,7 @@ pub(crate) async fn process_turn(
             author,
             origin,
         },
-    ))))
+    )))))
     .await
 }
 
@@ -4088,6 +4088,10 @@ pub(crate) async fn process_admitted(
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
     session.came_from(origin);
+    // A turn that carries on a person's request is from where that was.
+    if let Some(origins) = workforce_agent::origins::current() {
+        origins.take_in(crate::message_origin::answered(&session, None));
+    }
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
@@ -5434,6 +5438,7 @@ pub(crate) async fn stream_admitted(
                 inbox.reply_id,
             )
         });
+    let origins_for_task = crate::message_origin::kept_from(origin, heard.as_ref());
     let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(64);
     if let Some(left_usd) = desk.and_then(|_| {
         service.cost_governor.left_today(
@@ -6256,6 +6261,15 @@ pub(crate) async fn stream_admitted(
         || Some(session.clone()),
     );
     let in_flight_for_task = crate::memory_fence::TurnInFlight::begin(&service.workspace);
+    // A question the conversation holds already, as an unread follow-up's.
+    origins_for_task.take_in(crate::message_origin::answered(
+        &session,
+        desk.and_then(|desk| desk.turn.message),
+    ));
+    if next_turn::held_only() {
+        // With those left unread before it.
+        origins_for_task.take_in(crate::message_origin::unanswered(&session));
+    }
     // Whether a person's message started it, for what its runner asks.
     let chat_for_task = workforce_agent::runner::chat_origin();
     // The caller's guard (a workflow step's, a monitor's) crosses the spawn.
@@ -6267,7 +6281,7 @@ pub(crate) async fn stream_admitted(
     let turn_claim = unhanded.handed();
     // When whoever waits for the turn cuts it off, for its calls to know.
     let ends_at_for_task = workforce_agent::turn_journal::ends_at();
-    let turn_for_task = crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
+    let turn_for_task = crate::boss::hands::within_boss_turn(round_for_task, workforce_agent::origins::within(origins_for_task, workforce_agent::personal::scoped(false, workforce_agent::runner::with_guard_keepers(keepers_for_task, workforce_agent::runner::with_content_guard(guard_for_task, workforce_agent::runner::CURRENT_CHAT_ORIGIN.scope(chat_for_task, workforce_agent::runner::CURRENT_MEMORY_FENCE.scope(memory_fence_for_task, workforce_agent::runner::with_desk(desk_scope_for_task, CURRENT_BILLING_IDENTITY.scope(
         billing_identity_for_task.unwrap_or_default(),
         CURRENT_VOICE_CHANNEL.scope(
         voice_channel_for_task,
@@ -6563,10 +6577,14 @@ pub(crate) async fn stream_admitted(
                             // No registry feeds such an inbox: Slack alone
                             // does, and each of its messages has an id, where
                             // a button that began the turn has none.
-                            session.came_from(match follow_up.external_id {
+                            let from = match follow_up.external_id {
                                 Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
                                 None => origin,
-                            });
+                            };
+                            session.came_from(from);
+                            if let Some(origins) = workforce_agent::origins::current() {
+                                origins.take_in(from);
+                            }
                         }
                     }
                 }
@@ -6772,7 +6790,7 @@ pub(crate) async fn stream_admitted(
     ),
     ),
     ),
-    ))))))));
+    )))))))));
     let handle = tokio::spawn(workforce_agent::turn_journal::ends_by(
         ends_at_for_task,
         turn_for_task,

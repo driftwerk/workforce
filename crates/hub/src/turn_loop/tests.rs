@@ -2517,6 +2517,17 @@ fn a_follow_up_keeps_its_own_origin() {
     add_redacted_assistant_message(&mut session, "Both are.", Some(&desk), None);
     let origins: Vec<_> = session.messages.iter().map(|m| m.origin).collect();
     assert_eq!(origins, [typed, aloud, typed]);
+
+    // Two left unread are both the next turn's.
+    for from in [aloud, typed] {
+        session.add_user_message("and then?", None);
+        session.came_from(from);
+    }
+    let next = crate::message_origin::unanswered(&session);
+    assert_eq!(
+        next.into_iter().map(Some).collect::<Vec<_>>(),
+        [typed, aloud]
+    );
 }
 
 fn heard_now(text: &str, id: Option<&str>) -> crate::hub_core::live_turns::Heard {

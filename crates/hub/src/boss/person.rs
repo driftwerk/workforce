@@ -19,10 +19,11 @@ use workforce_common::session::{
     MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
 };
 use workforce_common::trust::TrustLevel;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::phone::{speaker, PhoneRefused};
 
-use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
+use super::store::{Conversation, NewNotice, Notice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -178,7 +179,7 @@ pub(crate) struct Words<'a> {
     /// Said aloud, its answer heard.
     pub spoken: bool,
     /// Where it came from.
-    pub origin: Option<workforce_core::origin::MessageOrigin>,
+    pub origin: Option<MessageOrigin>,
 }
 
 impl Words<'_> {
@@ -636,6 +637,20 @@ pub(crate) fn kept(
         .into_iter()
         .find(|m| m.id == row)
         .map(|m| m.attachments.unwrap_or_default())
+}
+
+/// Where the person's words among `given` came from, as the DM of `c` or
+/// the thread of it they were said in keeps them.
+pub(crate) fn came_from(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    given: &[Notice],
+) -> Vec<MessageOrigin> {
+    given
+        .iter()
+        .filter(|n| n.notice.kind == NoticeKind::Person)
+        .filter_map(|n| super::dm::said_from(sessions, c, &n.notice.dedupe))
+        .collect()
 }
 
 /// The thread of the DM the person's words whose notice is keyed `dedupe`

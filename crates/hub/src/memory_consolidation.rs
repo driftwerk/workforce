@@ -20,9 +20,11 @@ use tracing::{info, warn};
 
 use serde::{Deserialize, Serialize};
 
+use workforce_agent::origins::TurnOrigins;
 use workforce_agent::runner::ToolWhitelist;
 use workforce_common::session::{estimate_tokens, MessageRole, TurnPrincipal};
 use workforce_common::subscription::{Payer, AUTOMATED_SOURCES, CONSOLIDATION_CHANNEL_PREFIX};
+use workforce_core::origin::MessageOrigin;
 
 use crate::scheduler::{isolated_run_channel, JobPayload, Schedule};
 use crate::serve::{Route, Skip, TurnOutcome};
@@ -95,11 +97,12 @@ Steps:
 4. For each cluster:
    a. Use `memory(action=\"remember\")` to create a consolidated semantic memory \
       (layer: semantic, importance: 0.6-0.9 based on significance). \
-      Tag it with 'source:consolidation'.
+      Tag it with 'source:consolidation', and name every memory it replaces in `merges`.
    b. Use `memory(action=\"forget\")` to soft-delete the individual episodic fragments \
       that were merged into the new semantic memory.
 
-5. Check for duplicate or near-duplicate memories and forget the redundant ones.
+5. Check for duplicate or near-duplicate memories and forget the redundant ones, \
+   each with the id of the one you keep as `into`.
 
 6. Briefly report: how many memories were consolidated, how many forgotten, \
    and the current memory counts by layer.
@@ -853,7 +856,8 @@ async fn scan_one_session(
         }
         outcome.turns_processed += 1;
 
-        let result = crate::passive_memory::extract_and_store(
+        let said = TurnOrigins::of(pair.origin);
+        let extracted = crate::passive_memory::extract_and_store(
             Arc::clone(&service.llm),
             Arc::clone(&extraction.store),
             crate::passive_memory::Assistant::of(service),
@@ -866,8 +870,8 @@ async fn scan_one_session(
             extraction.model.clone(),
             extraction.prompt.clone(),
             Some(Arc::clone(&service.cost_tracker)),
-        )
-        .await;
+        );
+        let result = workforce_agent::origins::within(said, extracted).await;
 
         match result {
             Ok(count) => {
@@ -935,6 +939,8 @@ struct TurnPair {
     /// memories backfilled from old sessions are dated when the conversation
     /// happened, not when the scanner ran.
     event_time: DateTime<Utc>,
+    /// Where the person's message came from.
+    origin: Option<MessageOrigin>,
 }
 
 impl TurnPair {
@@ -963,6 +969,7 @@ fn extract_turn_pairs(transcript: &[workforce_common::session::TranscriptEntry])
                 assistant_id: assistant.id.clone(),
                 assistant_content: assistant.content.clone(),
                 event_time: assistant.timestamp,
+                origin: user_entry.origin,
             })
         })
         .collect()

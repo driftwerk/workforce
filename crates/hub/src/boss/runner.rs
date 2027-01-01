@@ -20,6 +20,7 @@ use uuid::Uuid;
 use workforce_common::marks::Marks;
 use workforce_common::oversight::Cadence;
 use workforce_common::session::BOARD_HEAD;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_cadence::Saying;
 use workforce_desk::update_write::SessionLink;
@@ -124,6 +125,11 @@ pub(crate) trait Hands: Send + Sync {
     async fn limited(&self, phones: HashSet<Uuid>) -> HashSet<Uuid>;
     /// Shows `given`, notices of `c` a round gave it, in its DM.
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()>;
+    /// Where the person's words among `given` came from
+    /// ([`super::person::came_from`]).
+    fn came_from(&self, _c: &Conversation, _given: &[Notice]) -> Vec<MessageOrigin> {
+        Vec::new()
+    }
     /// The Watch of `c`, open, made at its first need, when `c` is a main
     /// conversation that keeps one ([`super::channels::keeps_watch`]): what
     /// of main's notices is Watch's lane goes to it ([`super::inbox::lane`]).
@@ -919,6 +925,7 @@ impl Runner {
         let regiven = (!regiven.is_empty()).then(|| regiven.join("\n\n"));
         let (input, words) = laid_out(regiven.as_deref(), &batch, self.hands.timezone());
         let turn = BossTurn::new(turn, &batch);
+        turn.origins().take_in(self.hands.came_from(c, &batch));
         turn.began_at(store.now().await?);
         self.release(c, &turn, &batch, turn.id()).await;
         let (turned, kept) = Box::pin(async {
@@ -1606,6 +1613,7 @@ impl Runner {
         );
         match taken {
             true => {
+                turn.followed_from(&give, self.hands.came_from(&c, &batch));
                 turn.work(|w| w.handed(&give));
                 gives.follow_ups.push(give);
             }
