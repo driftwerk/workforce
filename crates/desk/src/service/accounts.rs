@@ -990,7 +990,6 @@ impl Desk {
     /// Whether Claude Code, run as a session on `token` is (the session's
     /// environment, the token on descriptor 3), signs in by it.
     async fn check_claude_token(&self, token: &AccountToken) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
         let program = self
             .program_of(Engine::Claude)
             .map_err(|e| e.to_string())?
@@ -1005,30 +1004,14 @@ impl Desk {
             crate::token_pipe::FD.into(),
         );
         let (sh, args) = crate::token_pipe::one_off(&program, &["auth", "status", "--json"]);
-        let run = async {
-            let mut child = tokio::process::Command::new(sh)
-                .args(args)
-                .env_clear()
-                .envs(env)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| "Claude Code couldn't be run".to_string())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let mut line = token.expose().as_bytes().to_vec();
-                line.push(b'\n');
-                let _ = stdin.write_all(&line).await;
-            }
-            child
-                .wait_with_output()
-                .await
-                .map_err(|_| "Claude Code couldn't be run".to_string())
-        };
-        let out = tokio::time::timeout(SIGN_IN_WAIT, run)
+        let mut run = tokio::process::Command::new(sh);
+        run.args(args).env_clear().envs(env);
+        let mut line = token.expose().as_bytes().to_vec();
+        line.push(b'\n');
+        let out = workforce_common::own_session::output(run, Some(&line), SIGN_IN_WAIT)
             .await
-            .map_err(|_| "Claude Code didn't answer in time".to_string())??;
+            .map_err(|_| "Claude Code couldn't be run".to_string())?
+            .ok_or_else(|| "Claude Code didn't answer in time".to_string())?;
         accounts::claude_token_works(&String::from_utf8_lossy(&out.stdout))
     }
 
