@@ -863,14 +863,14 @@ async fn how_long_a_sentence_took_is_logged_and_whether_the_phone_gave_it_up() {
         let home = home(pool, held).await;
         home.moved().await;
         let say = json!({ "place": HUB, "agent": "nova", "text": "Purple giraffes." });
-        let starts = async || {
+        let says = || {
             let (app, say) = (home.app.clone(), say.clone());
-            let said =
-                tokio::spawn(async move { ask(&app, "POST", "/api/desk/voices/say", say).await });
+            tokio::spawn(async move { ask(&app, "POST", "/api/desk/voices/say", say).await })
+        };
+        let begun = async || {
             while home.provider.speaking.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            said
         };
         let logged = || {
             let text = log.text();
@@ -879,10 +879,12 @@ async fn how_long_a_sentence_took_is_logged_and_whether_the_phone_gave_it_up() {
                 .filter(|l| l.contains("a sentence for a phone"));
             lines.map(str::to_owned).collect::<Vec<_>>()
         };
-        let said = starts().await;
+        let said = says();
+        begun().await;
         home.provider.holds.as_ref().unwrap().notify_one();
         assert_eq!(said.await.unwrap().0, StatusCode::OK);
-        let given_up = starts().await;
+        let given_up = says();
+        begun().await;
         given_up.abort();
         assert!(given_up.await.unwrap_err().is_cancelled());
 

@@ -138,9 +138,18 @@ impl DeskPhones {
 /// Lets a request through to its route only as [`routes`] says, by what the
 /// phone may do now, without any credential it carries, and as that phone
 /// speaking; and its answer back only as the phone reads it.
-async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -> Response {
+async fn checked(State(phone): State<Phone>, request: Request, next: Next) -> Response {
     let may = routes::may(request.method(), request.uri().path());
-    if let Err(why) = lets(&phone, may).await {
+    let answers = answered(&phone, may, request, next);
+    match may {
+        May::Hears => workforce_desk::voices::timed(phone.id(), answers).await,
+        _ => answers.await,
+    }
+}
+
+/// The answer to `request` of `phone`'s, which is marked `may`.
+async fn answered(phone: &Phone, may: May, mut request: Request, next: Next) -> Response {
+    if let Err(why) = lets(phone, may).await {
         return why.into_response();
     }
     for credential in [header::AUTHORIZATION, header::COOKIE] {
@@ -159,7 +168,7 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
         Err(why) => return why,
     };
     // That may have changed while its body came.
-    if let Err(why) = lets(&phone, may).await {
+    if let Err(why) = lets(phone, may).await {
         return why.into_response();
     }
     let path = request.uri().path().to_owned();
@@ -169,13 +178,14 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
 
 /// Whether `phone` may ask now for what is marked `may`.
 async fn lets(phone: &Phone, may: May) -> Result<(), PhoneRefused> {
-    if may == May::Never {
-        return Err(PhoneRefused::NotAllowed);
-    }
-    let allowed = phone.standing().await?;
-    match may == May::MayRun && !allowed.may_run {
-        true => Err(PhoneRefused::MayNotRun),
-        false => Ok(()),
+    match may {
+        May::Never => Err(PhoneRefused::NotAllowed),
+        May::Hears => workforce_desk::voices::lets_hear(phone).await,
+        May::Always => phone.standing().await.map(drop),
+        May::MayRun => match phone.standing().await?.may_run {
+            true => Ok(()),
+            false => Err(PhoneRefused::MayNotRun),
+        },
     }
 }
 
