@@ -32,6 +32,8 @@ use super::super::github_seen::Pull;
 use super::act_fully::{git, repo};
 use super::*;
 use workforce_common::channels::desk::DeliveryKind;
+use workforce_desk::account::{self, Account, Ref, RefKind, Written};
+use workforce_desk::account_store::Put;
 use workforce_desk::charge::How;
 use workforce_desk::crew::Party;
 use workforce_desk::decision::{Undo, UndoPlan};
@@ -1375,11 +1377,189 @@ async fn a_pull_request_github_has_nothing_of_keeps_a_finished_session_open() {
         *crew.close_settle.lock() = chrono::Duration::zero();
         let v = d.view(elsewhere.id).unwrap();
         eventually("why it stays said", async || {
-            crew.kept_said(v.id, "GitHub couldn't say how its PR #21 stands")
+            crew.kept_said(v.id, "GitHub couldn't say how its PR acme/web#21 stands")
                 .then_some(())
         })
         .await;
         assert_ne!(state(&d, elsewhere.id), SessionState::Closed);
+    })
+    .await;
+}
+
+/// `s`'s account names a pull request as `id` too, merged onto the one
+/// kept, as its next writing would be.
+async fn names_as(d: &Desk, s: uuid::Uuid, id: &str) {
+    let written = Written {
+        done: vec![(
+            format!("Opened {id}"),
+            vec![Ref {
+                kind: RefKind::Pr,
+                id: id.to_string(),
+                url: None,
+            }],
+        )],
+        ..Default::default()
+    };
+    eventually("its account kept", async || {
+        let now = chrono::Utc::now();
+        let kept = d.store().session_account(s).await.unwrap();
+        let kept = kept.unwrap_or_else(|| Account::new(s, "", now));
+        let a = account::merge(&kept, &written, now);
+        let put = d.store().session_account_put(&a).await.unwrap();
+        matches!(put, Put::Kept(_)).then_some(())
+    })
+    .await;
+}
+
+/// VEL-215: a session stays open while a pull request its account names may
+/// be open: one Desk can't read or can't place in a repository, whatever
+/// else merged, and one past the fifth. A bare number only its folder
+/// places is such a one, unless Desk's link or its branch confirms it. Why
+/// is said, naming it. Closed by the sweep or asked of its boss alike; one
+/// with everything merged, seven of them, still closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_desk_cant_read_or_place_keeps_a_session_open_however_many_it_names() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let since = chrono::Utc::now();
+        let web = base.join("web");
+        repo(&web, "git@github.com:acme/web.git");
+        let plain = base.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let sha = "a".repeat(40);
+
+        // One merged, one in another repository GitHub has nothing of.
+        let unread = finished(&d, &crew, &base, &web, "unread", &boss, How::Started).await;
+        names_as(&d, unread.id, "acme/web#30").await;
+        seen(&crew, 30, &sha, false, true);
+        names_as(&d, unread.id, "acme/api#31").await;
+        crew.pull_missing("acme/api", 31);
+
+        // The same, of one started to merge a pull request that merged.
+        let merging = finished(&d, &crew, &base, &web, "merge-web-40", &boss, How::Started).await;
+        works_on(&d, &merging, 40).await;
+        seen(&crew, 40, &sha, false, true);
+        // Its own by number alone: Desk's link confirms it.
+        names_as(&d, merging.id, "#40").await;
+        names_as(&d, merging.id, "acme/api#41").await;
+        crew.pull_missing("acme/api", 41);
+
+        // Five merged, and a sixth still open.
+        let six = finished(&d, &crew, &base, &web, "six", &boss, How::Started).await;
+        for n in 101..=106 {
+            names_as(&d, six.id, &format!("acme/web#{n}")).await;
+            seen(&crew, n, &sha, n == 106, n != 106);
+        }
+
+        // A bare number, in a folder that is no repository.
+        let nowhere = finished(&d, &crew, &base, &plain, "nowhere", &boss, How::Started).await;
+        names_as(&d, nowhere.id, "#938").await;
+
+        // A bare number that is another repository's: the folder's has none.
+        let bare = finished(&d, &crew, &base, &web, "bare", &boss, How::Started).await;
+        names_as(&d, bare.id, "acme/web#50").await;
+        seen(&crew, 50, &sha, false, true);
+        names_as(&d, bare.id, "#745").await;
+        crew.pull_missing("acme/web", 745);
+
+        // A bare number the folder's repository has merged: it may be
+        // another repository's, which is open.
+        let guess = finished(&d, &crew, &base, &web, "guess", &boss, How::Started).await;
+        names_as(&d, guess.id, "#60").await;
+        seen(&crew, 60, &sha, false, true);
+
+        // A bare number confirmed by the branch the folder is on.
+        let branched = base.join("web-branched");
+        repo(&branched, "git@github.com:acme/web.git");
+        git(&branched, &["checkout", "-q", "-b", "fix-62"]);
+        let own = finished(
+            &d,
+            &crew,
+            &base,
+            &branched,
+            "own-branch",
+            &boss,
+            How::Started,
+        )
+        .await;
+        names_as(&d, own.id, "#62").await;
+        crew.pull_seen(
+            "acme/web",
+            62,
+            Pull {
+                number: 62,
+                merged: true,
+                head: Some(sha.clone()),
+                branch: Some("fix-62".into()),
+                ..Default::default()
+            },
+        );
+
+        // Every one of seven merged.
+        let all = finished(&d, &crew, &base, &web, "all-merged", &boss, How::Started).await;
+        for n in 201..=207 {
+            names_as(&d, all.id, &format!("acme/web#{n}")).await;
+            seen(&crew, n, &sha, false, true);
+        }
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let kept = [
+            (&unread, "GitHub couldn't say how its PR acme/api#31 stands"),
+            (
+                &merging,
+                "GitHub couldn't say how its PR acme/api#41 stands",
+            ),
+            (&six, "its PR #106 is still open"),
+            (
+                &nowhere,
+                "Desk can't tell which repository the PR it names as \"#938\" is in",
+            ),
+            (&bare, "GitHub couldn't say how its PR acme/web#745 stands"),
+            (
+                &guess,
+                "it names a PR by number alone, and nothing confirms that is acme/web#60",
+            ),
+        ];
+        for (s, why) in kept {
+            let v = d.view(s.id).unwrap();
+            eventually(why, async || crew.kept_said(v.id, why).then_some(())).await;
+        }
+        eventually("those with everything merged closed", async || {
+            [&all, &own]
+                .iter()
+                .all(|s| state(&d, s.id) == SessionState::Closed)
+                .then_some(())
+        })
+        .await;
+        let mut want = vec![
+            (all.id, "Its PR #201 merged.".to_string()),
+            (own.id, "Its PR #62 merged.".to_string()),
+        ];
+        want.sort();
+        eventually("each close kept with its why", async || {
+            (closed_why(&d, since).await == want).then_some(())
+        })
+        .await;
+        for (s, why) in kept {
+            assert_ne!(state(&d, s.id), SessionState::Closed, "{}: {why}", s.name);
+            let v = d.view(s.id).unwrap();
+            let held = crew.close_held(&v, "desk").await;
+            assert!(
+                held.as_deref()
+                    .is_some_and(|h| h.starts_with("It stays open")
+                        || h.starts_with("Its PR #106 is still open")),
+                "{}: {held:?}",
+                s.name
+            );
+        }
+        assert_eq!(closed_why(&d, since).await.len(), 2, "nothing else closed");
     })
     .await;
 }

@@ -244,6 +244,16 @@ async fn a_merged_pr_with_its_ticket_still_in_doing_tells_the_boss_once_and_done
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
+        // Its work committed on a branch it has left since, as sessions do
+        // when theirs merges: named by number alone, only the folder's
+        // reflog says #175 is this repository's.
+        let at = Path::new(&s.cwd);
+        git(at, &["checkout", "-q", "-b", "m1"]);
+        std::fs::write(at.join("m1.ts"), "export const m1 = 1;\n").unwrap();
+        git(at, &["add", "m1.ts"]);
+        git(at, &["commit", "-q", "-m", "M1"]);
+        let head = super::ships::head_of(at);
+        git(at, &["checkout", "-q", "--detach", "HEAD~1"]);
         // VEL-6 at 14:47: merged, its last words a wait nothing ends.
         crew.pull_seen(
             REPO,
@@ -251,7 +261,7 @@ async fn a_merged_pr_with_its_ticket_still_in_doing_tells_the_boss_once_and_done
             Pull {
                 merged: true,
                 merged_at: Some("2026-11-19T14:45:32Z".into()),
-                head: Some("9bfed64c258dbf4275e156041c9d35378b5a5c57".into()),
+                head: Some(head),
                 ..Default::default()
             },
         );

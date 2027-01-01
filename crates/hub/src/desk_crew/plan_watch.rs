@@ -299,7 +299,7 @@ pub(crate) fn landed(pulls: &[(u64, Option<Pull>)]) -> Option<Landed> {
 }
 
 /// Pull request `n` of `repo` (`owner/name`), as Desk keeps one.
-fn pr_ref(repo: &str, n: u64) -> Option<PrRef> {
+pub(super) fn pr_ref(repo: &str, n: u64) -> Option<PrRef> {
     let (owner, name) = repo.split_once('/')?;
     Some(PrRef::new(owner, name, i64::try_from(n).ok()?))
 }
@@ -1089,7 +1089,7 @@ impl CrewHub {
             pull: pull.clone(),
         };
         let (mut pulls, mut repos, mut merged) = (Vec::new(), Vec::new(), Vec::new());
-        for (repo, n, mut pull) in self.pulls_named(service, v).await {
+        for (repo, n, mut pull) in self.pulls_of(service, v).await.pulls {
             if let Some(p) = pull.as_mut().filter(|p| p.open) {
                 // One not shown to be its own: its checks aren't told it,
                 // and being open it still keeps "every one merged" back.
