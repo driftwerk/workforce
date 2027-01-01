@@ -248,6 +248,27 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The word on `ask` a call waiting on it takes: its answer, or with
+    /// none yet the first message to who asked it in reply to it, which
+    /// leaves it open (a boss's "wait" on what waits for the person).
+    pub async fn line_word_on(&self, ask: Uuid) -> Result<Option<LineMessage>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM line_messages \
+                     WHERE in_reply_to = $1 AND kind IN ('answer', 'tell') \
+                     AND delivery <> 'withdrawn' \
+                     ORDER BY (kind = 'answer') DESC, at LIMIT 1"
+                ),
+                &[&ask],
+            )
+            .await?
+            .as_ref()
+            .map(message)
+            .transpose()
+    }
+
     /// The message to `recipient` (a party's id) whose marker is `mark`
     /// (the first characters of its id), newest first.
     pub async fn line_marked(&self, recipient: &str, mark: &str) -> Result<Option<LineMessage>> {
@@ -295,6 +316,21 @@ impl DeskStore {
                  AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
             ),
             &[&recipient],
+        )
+        .await
+    }
+
+    /// Withdraws what a boss said in reply to the question `ask` that
+    /// answered nothing and hasn't gone in: its answer is there, so it
+    /// never will.
+    pub async fn line_withdraw_waits(&self, ask: Uuid) -> Result<Vec<LineMessage>> {
+        self.lines_changed(
+            &format!(
+                "UPDATE line_messages SET delivery = 'withdrawn', updated_at = now() \
+                 WHERE in_reply_to = $1 AND sender ->> 'kind' = 'manager' \
+                 AND kind = 'tell' AND delivery IN ('queued', 'held') RETURNING {COLUMNS}"
+            ),
+            &[&ask],
         )
         .await
     }
@@ -1161,6 +1197,33 @@ impl DeskStore {
             .collect()
     }
 
+    /// Whether boss `from` (any boss, with none) ever sent `session` (any
+    /// session, closed ones too, with none) a message on its line that says
+    /// `words`, those that never went in aside (refused, withdrawn or
+    /// unreceived): what it was told once stays told, whatever restarted
+    /// since.
+    pub async fn line_told(
+        &self,
+        from: Option<&str>,
+        session: Option<Uuid>,
+        words: &str,
+    ) -> Result<bool> {
+        let client = self.pool().get().await?;
+        Ok(client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM line_messages \
+                 WHERE sender ->> 'kind' = 'manager' \
+                   AND ($1::text IS NULL OR sender ->> 'id' = $1) \
+                   AND recipient ->> 'kind' = 'session' \
+                   AND ($2::text IS NULL OR recipient ->> 'id' = $2) \
+                   AND delivery NOT IN ('refused', 'withdrawn', 'unreceived') \
+                   AND strpos(text, $3) > 0)",
+                &[&from, &session.map(|s| s.to_string()), &words],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     /// When boss `from` last sent each of `sessions` a message on its line
     /// after `since`: those it sent none have no row.
     pub async fn line_sent_by(
@@ -1354,6 +1417,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_is_taken_over_an_earlier_word_that_answers_nothing() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let s = DeskStore::with_pool(pool).await.unwrap();
+            let asker = session_party(Uuid::new_v4());
+            let boss = Party::manager("sarah", "Sarah");
+            let q = ask(asker.clone(), boss.clone());
+            s.put_line(&q).await.unwrap();
+            let said = |kind, text: &str, after: i64| {
+                let mut m = LineMessage::new(boss.clone(), asker.clone(), kind, text.into(), 1);
+                m.in_reply_to = Some(q.id);
+                m.at = q.at + chrono::Duration::seconds(after);
+                m
+            };
+            let wait = said(LineKind::Tell, "Wait.", 1);
+            s.put_line(&wait).await.unwrap();
+            let word = s.line_word_on(q.id).await.unwrap().unwrap();
+            assert_eq!(word.id, wait.id, "with no answer yet");
+            let answer = said(LineKind::Answer, "5433", 2);
+            s.line_answer(q.id, &answer).await.unwrap().unwrap();
+            let word = s.line_word_on(q.id).await.unwrap().unwrap();
+            assert_eq!(word.id, answer.id);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn the_person_edits_or_removes_only_their_own_rows_and_only_until_they_go() {
         with_test_pool(crate::store::build_pool, |pool| async move {
             let s = DeskStore::with_pool(pool).await.unwrap();
@@ -1494,6 +1583,59 @@ mod tests {
                 [unreceived.id, withdrawn.id],
                 "delivered, older, another session's and another boss's aren't"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_a_boss_told_a_session_is_found_by_its_words() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let boss = Party::manager("sarah", "Sarah");
+            let session = |id: Uuid| Party {
+                kind: crate::crew::PartyKind::Session,
+                id: id.to_string(),
+                ..boss.clone()
+            };
+            let (s, other) = (Uuid::new_v4(), Uuid::new_v4());
+            let green = "CI on #7's head 1a2b3c4 is green";
+            let mut m = LineMessage::new(
+                boss.clone(),
+                session(s),
+                LineKind::Tell,
+                format!("Desk checked GitHub: {green}. Carry on."),
+                1,
+            );
+            for never in [Delivery::Refused, Delivery::Withdrawn, Delivery::Unreceived] {
+                m.delivery = never;
+                store.put_line(&m).await.unwrap();
+                assert!(
+                    !store
+                        .line_told(Some("sarah"), Some(s), green)
+                        .await
+                        .unwrap(),
+                    "never reached it: {never:?}"
+                );
+                assert!(!store.line_told(Some("sarah"), None, green).await.unwrap());
+            }
+            m.delivery = Delivery::Delivered;
+            store.put_line(&m).await.unwrap();
+            assert!(store
+                .line_told(Some("sarah"), Some(s), green)
+                .await
+                .unwrap());
+            assert!(store.line_told(Some("sarah"), None, green).await.unwrap());
+            assert!(!store.line_told(Some("ada"), None, green).await.unwrap());
+            assert!(store.line_told(None, None, green).await.unwrap());
+            assert!(!store
+                .line_told(Some("sarah"), Some(s), "CI on #7's head 1a2b3c4 is red")
+                .await
+                .unwrap());
+            assert!(!store
+                .line_told(Some("sarah"), Some(other), green)
+                .await
+                .unwrap());
+            assert!(!store.line_told(Some("ada"), Some(s), green).await.unwrap());
         })
         .await;
     }

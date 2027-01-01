@@ -337,10 +337,12 @@ async fn a_desk_connection_sends_turns_the_agent_reads_in_their_place() {
             "desk.delete",
             "desk.search",
             "desk.dm_threads",
+            "desk.threads",
             "desk.thread_starts",
             "boss.work_channels",
             "boss.channel_resume",
             "boss.helpers",
+            "boss.threads_are_helpers",
             "desk_quick_voice",
             "desk.channels",
             "desk.deliveries",
@@ -764,6 +766,141 @@ async fn a_spoken_desk_message_is_a_voice_turn_without_latching_voice_mode() {
     assert!(session.is_voice_turn());
     assert!(!session.is_voice());
     assert!(session.metadata.get("voice_mode").is_none());
+}
+
+/// What `/ws` keeps of where a message came from: the app as its device
+/// paired, whatever the frame or the channel says, and how it was put in as
+/// each app sends it. Its answer has the same.
+#[tokio::test]
+async fn a_message_is_kept_with_the_app_it_came_from_and_how_it_was_put_in() {
+    let data = tempfile::tempdir().unwrap();
+    let (service, _llm) = crate::support::agent_on_mock_llm(data.path()).await;
+    let identities: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    let state = GatewayParts {
+        device_pairing: Some(Arc::new(DevicePairingService::new(
+            Arc::new(SqlitePairingStore::in_memory().unwrap()),
+            PairingConfig {
+                device_pairing_enabled: true,
+                ..Default::default()
+            },
+        ))),
+        ..GatewayParts::new(
+            AgentRegistry::from_parts(
+                [("default".to_string(), service.clone())]
+                    .into_iter()
+                    .collect(),
+                "default".into(),
+            ),
+            identities,
+            data.path().join("skills"),
+        )
+    }
+    .state();
+    let addr = serve(state).await;
+    let person = call(
+        addr,
+        GATEWAY_TOKEN,
+        reqwest::Method::POST,
+        "/api/identities",
+        Some(json!({"display_name": "Sam", "email": "sam@example.com", "role": "system_admin"})),
+    )
+    .await;
+
+    let typed = json!({"spoken": false});
+    let aloud = json!({"spoken": true, "voice": {"reply": "spoken"}});
+    let dictated = json!({"spoken": false, "voice": {"reply": "written"}});
+    let heard_only = json!({"spoken": true});
+    let mut expected = Vec::new();
+    let mut session_id = String::new();
+    for (device, kind, said) in [
+        (
+            "Mac",
+            Some("desktop_device"),
+            vec![
+                (&typed, "desk:text"),
+                (&aloud, "desk:voice"),
+                (&dictated, "desk:dictated"),
+                (&heard_only, "desk:voice"),
+            ],
+        ),
+        (
+            "Phone",
+            Some("ios_device"),
+            vec![
+                (&typed, "iphone:text"),
+                (&aloud, "iphone:voice"),
+                (&heard_only, "iphone:text"),
+            ],
+        ),
+        (
+            "Something else",
+            None,
+            vec![(&typed, "unknown:text"), (&heard_only, "unknown:unknown")],
+        ),
+    ] {
+        let pending = call(
+            addr,
+            GATEWAY_TOKEN,
+            reqwest::Method::POST,
+            "/api/pair/device",
+            Some(
+                json!({"device_name": device, "identity_hint": person["id"], "device_kind": kind}),
+            ),
+        )
+        .await;
+        let approved = call(
+            addr,
+            GATEWAY_TOKEN,
+            reqwest::Method::POST,
+            &format!("/api/pair/approve/{}", pending["code"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        let token = approved["token"].as_str().unwrap();
+        let (mut socket, connected) =
+            connect(addr, &format!("token={token}&channel=desk&desk=1")).await;
+        session_id = connected["session_id"].as_str().unwrap().to_string();
+        for (how, origin) in said {
+            let id = uuid::Uuid::new_v4();
+            let mut desk = json!({"place": {"kind": "dm"}, "speaker": {"kind": "person"},
+                                  "message": id});
+            desk.as_object_mut()
+                .unwrap()
+                .extend(how.as_object().unwrap().clone());
+            send(
+                &mut socket,
+                json!({"type": "chat", "content": format!("message {}", expected.len()),
+                       "turn_ref": id.to_string(), "desk": desk}),
+            )
+            .await;
+            frames_until(&mut socket, "turn_end").await;
+            expected.push((id.to_string(), origin));
+        }
+    }
+
+    let kept = service
+        .sessions
+        .read_archive_page(&session_id, None, 100)
+        .unwrap()
+        .messages;
+    for (id, origin) in expected {
+        let at = kept
+            .iter()
+            .position(|m| m.external_id.as_deref() == Some(id.as_str()))
+            .expect("the message is archived");
+        let answer = kept[at..]
+            .iter()
+            .find(|m| m.role == workforce_common::session::MessageRole::Assistant)
+            .expect("its answer is archived");
+        for message in [&kept[at], answer] {
+            assert_eq!(
+                message.origin.map(|from| from.to_string()).as_deref(),
+                Some(origin),
+                "{}",
+                message.content
+            );
+        }
+    }
 }
 
 const MARKED_REPLY: &[&str] = &[

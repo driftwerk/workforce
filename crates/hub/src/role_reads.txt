@@ -113,12 +113,15 @@ cli/src/tui/chat_view.rs (a message's speaker)
   render_message_content: match msg.role {
 
 common/src/session.rs (a message's speaker)
+  archive_asks: .map(|m| (&m.role, m.desk.as_ref(), m.external_id.as_deref()));
   attribute_messages_from: if matches!(msg.role, MessageRole::User | MessageRole::Tool) {
   compute_stats: *messages_by_role.entry(role_key.clone()).or_insert(0) += 1;
   compute_stats: *tokens_by_role.entry(role_key).or_insert(0) +=
   compute_stats: let role_key = role_str.trim_matches('"').to_string();
   compute_stats: let role_str = serde_json::to_string(&entry.role).unwrap_or_default();
   conversational_message_count: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+  excerpt: let role = format!("{:?}", entries[i].role).to_lowercase();
+  find_messages: role: entry.role.clone(),
   fit_within: && matches!(m.role, MessageRole::User | MessageRole::Assistant)
   format_search_excerpt: format!("{:?}", m.role).to_lowercase(),
   is_searched: matches!(entry.role, MessageRole::User | MessageRole::Assistant)
@@ -132,12 +135,26 @@ common/src/session_migrate.rs (a message's speaker)
 
 common/src/session_postgres.rs (a message's speaker)
   append_to_archive: &role_to_str(&message.role),
+  archive_row_to_message: WHEN a.role <> 'user' THEN NULL
+  archive_row_to_message: const PERSONS: &str = "(a.role = 'user' AND (a.origin IS NOT NULL
+  archive_row_to_message: const UNLABELLED: &str = "(a.role = 'user' AND a.origin IS NULL
   build_excerpt: SELECT o.seq, o.role, o.content
+  desk_answers: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts,
+  desk_answers: AND s.channel = $4 AND a.role = 'assistant'
+  find_messages: "SELECT a.session_id, a.seq, a.message_id, a.role, a.ts, s.label,
   read_archive_message: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, a.desk,
   search_archive: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens,
   search_archive: AND a.role IN ('user', 'assistant') AND a.tool_data IS NULL
-  search_sessions: "SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
+  search_desk_threads: let by = search.by.map(|by| role_to_str(&by.role()));
+  search_sessions: &format!("SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
   set_aside_from: &role_to_str(&replacement.role),
+  thread_search_sql: AND (a.role <> 'user' OR a.external_id IS DISTINCT FROM t.parent)
+  thread_search_sql: AND a.role = 'assistant'
+  thread_search_sql: AND a.role = 'user' AND a.external_id = $5
+  thread_search_sql: AND b.role = 'user'
+  thread_search_sql: AND r.role = 'assistant'
+  thread_search_sql: SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
+  thread_search_sql: const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
 
 desk/src/sight/transcript.rs (a message's speaker)
   messages: role: saying.role,
@@ -255,6 +272,9 @@ hub/src/boss/channels.rs (a message's speaker)
 hub/src/boss/quick.rs (a message's speaker)
   exchanged: match m.role {
 
+hub/src/boss/resent.rs (a message's speaker)
+  turn_has: let rows = rows.map(|m| (&m.role, m.desk.as_ref(), m.external_id.as_deref()));
+
 hub/src/boss/state/channels.rs (a message's speaker)
   shown_channel: .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
 
@@ -353,8 +373,8 @@ hub/src/self_learning/experiential.rs (a message's speaker)
   pair_turns: match entry.role {
 
 hub/src/sessions_tool.rs (a message's speaker)
-  handle_search: "role": r.role,
   read_result: "role": entry.role,
+  shown: "role": r.role,
 
 hub/src/slack_manager.rs (who a Slack message is from)
   resolve_slack_identity: role: existing.role.as_str().to_string(),

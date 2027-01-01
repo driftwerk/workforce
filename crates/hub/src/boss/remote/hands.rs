@@ -3,7 +3,7 @@
 //! conversation, nobody is there as it runs, and what it says to the person
 //! is posted where their Desk shows that conversation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use uuid::Uuid;
 use workforce_common::oversight::{Cadence, Wake, COMPACT_PERCENT};
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 
@@ -96,7 +97,7 @@ impl RemoteHands {
         let config_paused = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config);
         if !super::converses(state, service) {
             if !config_paused {
-                conversation::switched_off(&self.bosses, c, false).await?;
+                conversation::switched_off_elsewhere(&self.bosses, c, false).await?;
             }
             return Ok(());
         }
@@ -165,7 +166,7 @@ impl Hands for RemoteHands {
     }
 
     fn claim(&self, c: &Conversation, slots: u32) -> Result<Option<Box<dyn Send + Sync>>> {
-        hands::claim(&self.session(c)?.0, c, slots)
+        hands::claim(&self.bosses, &self.session(c)?.0, c, slots)
     }
 
     async fn context(&self, c: &Conversation) -> Result<Value> {
@@ -205,6 +206,16 @@ impl Hands for RemoteHands {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
     }
 
+    fn came_from(&self, c: &Conversation, given: &[Notice]) -> Vec<MessageOrigin> {
+        self.session(c)
+            .map(|(service, _)| crate::boss::person::came_from(service.sessions.as_ref(), c, given))
+            .unwrap_or_default()
+    }
+
+    async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {
+        Ok(None)
+    }
+
     async fn run(&self, c: &Conversation, input: &str, turn: &Arc<BossTurn>, work: Work) -> Ended {
         let Some((state, service, session)) = self.boss(c) else {
             return Ended::Failed(format!("the group's boss conversation {} is gone", c.id));
@@ -220,6 +231,7 @@ impl Hands for RemoteHands {
             free_within: FREE_WITHIN,
             front_soft: None,
             crew: None,
+            teller: crate::boss::reply::Teller::Remote(Arc::downgrade(&state)),
         };
         self.turns.run(&service, c, input, turn, work, seat).await
     }
@@ -235,11 +247,26 @@ impl Hands for RemoteHands {
         let Some((state, service, _)) = self.boss(c) else {
             return;
         };
-        if let Err(e) =
-            super::told(&state, self.bosses.store.as_ref(), &service, c, &word, None).await
+        if let Err(e) = super::told(
+            &state,
+            self.bosses.store.as_ref(),
+            &service,
+            c,
+            (&word, false),
+            None,
+            None,
+        )
+        .await
         {
             tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the boss's word to the person couldn't be posted");
         }
+    }
+
+    async fn say_once(&self, c: &Conversation, word: &Word) -> Result<()> {
+        let (state, service, _) = self
+            .boss(c)
+            .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
+        super::told_once(&state, self.bosses.store.as_ref(), &service, c, word).await
     }
 
     async fn compact(&self, c: &Conversation) {
@@ -263,6 +290,16 @@ impl Hands for RemoteHands {
         })
     }
 
+    /// The sessions of a Desk elsewhere, and their mutes, are that Desk's:
+    /// none is known here.
+    fn hushed(&self, _: &Conversation, _: &str, _: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn muted(&self, _: &Conversation, _: &str) -> bool {
+        false
+    }
+
     fn session_link(&self, _: &Conversation, _: &str) -> Option<SessionLink> {
         None
     }
@@ -282,7 +319,7 @@ impl Hands for RemoteHands {
             &target.channel,
             &c.key.person,
             row,
-        ) {
+        )? {
             return Ok(());
         }
         crate::desk_surface::deliver_as(
@@ -314,16 +351,25 @@ impl Hands for RemoteHands {
         true
     }
 
+    async fn at_work(&self, _: Vec<String>) -> Option<bool> {
+        None
+    }
+
+    /// No line of a Desk elsewhere is read here.
+    async fn went_in(&self, _: Vec<Uuid>) -> crate::boss::work::waits::WentIn {
+        BTreeMap::new()
+    }
+
     /// A group's conversation for a Desk elsewhere keeps no Watch or
     /// helpers of its own here: nothing to keep up after its turns.
     async fn keep_up(&self, _: &Conversation) {}
 
-    async fn stop_retired(&self, retired: &[Conversation]) {
-        let service = retired
+    async fn stop_turns(&self, children: &[Conversation]) {
+        let service = children
             .first()
             .zip(self.state.upgrade())
             .and_then(|(c, state)| state.registry.get(&c.key.agent));
-        hands::stopped_retired(service.as_deref(), retired).await;
+        hands::stopped_turns(service.as_deref(), children).await;
     }
 
     fn timezone(&self) -> Tz {

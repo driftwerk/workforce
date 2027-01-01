@@ -140,6 +140,10 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             "the tool keeps a change to the person's own word: {input}"
         );
     }
+    assert!(matches!(
+        route("crew.preferences", &json!({ "of": "mutes", "for": "hour" })),
+        Ok(Call::Own(super::super::super::mutes::NAME, _))
+    ));
     assert_eq!(
         route("crew.sessions", &json!({ "logins": true })),
         Ok(Call::Sessions { logins: true })
@@ -151,20 +155,22 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: false,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: None
         })
     );
     assert_eq!(
         route(
             "crew.tell_person",
-            &json!({ "text": "Lint fails.", "kind": " problem " })
+            &json!({ "text": "Lint fails.", "kind": " problem ", "about": " 0a1b2c3d " })
         ),
         Ok(Call::Tell {
             text: "Lint fails.".into(),
             thread: None,
             kind: Some(EventKind::Problem),
             done: false,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: Some("0a1b2c3d".into())
         })
     );
     assert!(route(
@@ -222,7 +228,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: Some("t-1".into()),
             kind: None,
             done: true,
-            asks: Vec::new()
+            asks: Vec::new(),
+            about: None
         })
     );
     assert_eq!(
@@ -235,7 +242,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: true,
-            asks: vec!["a1b2c3".into(), "d4e5f6".into()]
+            asks: vec!["a1b2c3".into(), "d4e5f6".into()],
+            about: None
         })
     );
     assert_eq!(
@@ -248,7 +256,8 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             thread: None,
             kind: None,
             done: false,
-            asks: vec!["a1b2c3".into()]
+            asks: vec!["a1b2c3".into()],
+            about: None
         })
     );
     assert!(route("crew.tell_person", &json!({ "text": "x", "ask": 3 })).is_err());
@@ -423,6 +432,7 @@ fn every_acting_call_is_said_in_plain_words() {
         .chain(crew_calls("crew.send"))
         .chain([
             "crew.ask_session",
+            assignments::CLOSE,
             preferences::PREFER,
             directives::NAME,
             super::super::super::cadence_tool::NAME,
@@ -445,4 +455,44 @@ fn a_crew_calls_name_is_said_as_the_tool_and_word_that_make_it_once() {
     );
     assert_eq!(in_its_words(&said), said, "said once");
     assert_eq!(in_its_words("crew.no_such_call"), "crew.no_such_call");
+    assert_eq!(
+        in_its_words("close it with crew.assignment, from crew.assignments or crew.logins"),
+        "close it with crew.assignments (action close), from crew.assignments or crew.sessions (logins true)"
+    );
+    assert_eq!(
+        in_its_words("its id, from crew.directives"),
+        "its id, from crew.preferences (of directives)"
+    );
+}
+
+/// A close Desk checks is the boss's own bookkeeping; a held order let go
+/// is sent to its session, so its level and switches weigh it.
+#[test]
+fn an_assignments_close_is_its_own_bookkeeping_and_letting_one_go_an_act() {
+    let tool = assignments::LIST;
+    let list = json!({ "action": "list" });
+    assert_eq!(
+        route(tool, &list),
+        Ok(Call::Read(assignments::LIST, list.clone()))
+    );
+    let close = json!({ "action": "close", "id": "a:1234abcd", "state": "done" });
+    assert_eq!(
+        route(tool, &close),
+        Ok(Call::Own(assignments::CLOSE, close.clone()))
+    );
+    let release = json!({ "action": "close", "id": "a:1234abcd", "state": " release " });
+    assert_eq!(
+        route(tool, &release),
+        Ok(Call::Act(assignments::CLOSE, release.clone()))
+    );
+    let s = schema(tool, || vec!["claude"]);
+    assert_eq!(s["required"], json!(["action"]));
+    for f in ["action", "id", "state", "note", "all"] {
+        assert!(s["properties"].get(f).is_some(), "{f}");
+    }
+    assert_eq!(
+        s["properties"]["state"]["enum"],
+        json!(["done", "release"]),
+        "never cancelled on its word"
+    );
 }

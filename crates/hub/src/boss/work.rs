@@ -29,6 +29,7 @@ pub(crate) mod import;
 mod stale;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waits;
 
 #[cfg(feature = "postgres")]
 pub use import::{import, work_of, Classic};
@@ -54,12 +55,17 @@ const INDEX_FRAME: usize = 1_000;
 const INDEX_TITLE: usize = 80;
 const INDEX_WHO: usize = 40;
 /// How many of an id's first characters are its handle.
-const HANDLE: usize = 8;
+pub(super) const HANDLE: usize = 8;
 /// How many of the items a handle shared by several names are said.
 const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
 const TASKS_MAX: usize = 50;
 pub(super) const TITLE_MAX: usize = 200;
+/// The most characters a piece of work's name takes.
+pub(crate) const NAME_MAX: usize = 60;
+/// How many characters of its title a piece of work with no name is shown
+/// by.
+const UNNAMED_SHOWN: usize = 48;
 /// A ticket's key, a PR, an id or a time.
 const REF_MAX: usize = 100;
 const WAITS_MAX: usize = 500;
@@ -98,6 +104,7 @@ struct Change {
 struct Fields {
     kind: Option<ItemKind>,
     title: Option<String>,
+    name: Option<Option<String>>,
     detail: Option<String>,
     parent: Option<Option<Uuid>>,
     position: Option<i32>,
@@ -114,6 +121,7 @@ impl Fields {
     fn is_empty(&self) -> bool {
         self.kind.is_none()
             && self.title.is_none()
+            && self.name.is_none()
             && self.detail.is_none()
             && self.parent.is_none()
             && self.position.is_none()
@@ -136,9 +144,12 @@ impl Fields {
                 .transpose()?,
             title: text(input, "title", TITLE_MAX)?
                 .map(|t| {
-                    t.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                    t.map(|t| one_line(&t))
                         .ok_or_else(|| "A title can't be empty.".to_string())
                 })
+                .transpose()?,
+            name: text(input, "name", TEXT_MAX)?
+                .map(|n| n.as_deref().map(work_name).transpose())
                 .transpose()?,
             detail: text(input, "detail", TEXT_MAX)?.map(Option::unwrap_or_default),
             parent: item_id(input, "parent", items)?,
@@ -176,6 +187,7 @@ impl Fields {
         WorkItem {
             kind: self.kind.unwrap_or(item.kind),
             title: self.title.unwrap_or(item.title),
+            name: self.name.unwrap_or(item.name),
             detail: self.detail.unwrap_or(item.detail),
             parent: self.parent.unwrap_or(item.parent),
             position: self.position.unwrap_or(item.position),
@@ -191,6 +203,30 @@ impl Fields {
             ..item
         }
     }
+}
+
+/// `text` on one line, its runs of white space one space each.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name `said` gives a piece of work, on one line, or why it can't be
+/// one: it is empty or longer than [`NAME_MAX`] characters.
+pub(crate) fn work_name(said: &str) -> Result<String, String> {
+    let name = one_line(said);
+    match name.chars().count() {
+        0 => Err("name it in a few words (name).".into()),
+        n if n > NAME_MAX => Err(format!("name is at most {NAME_MAX} characters.")),
+        _ => Ok(name),
+    }
+}
+
+/// How a piece of work is shown by name: its name, else the start of its
+/// title.
+pub(crate) fn name_of(item: &WorkItem) -> String {
+    item.name
+        .clone()
+        .unwrap_or_else(|| clip(&item.title, UNNAMED_SHOWN))
 }
 
 /// The string at `key`, trimmed: absent, or said, to nothing when empty.
@@ -266,7 +302,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-pub(super) fn handle(id: Uuid) -> String {
+pub(crate) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
@@ -343,6 +379,7 @@ pub(crate) fn blank(
         position: 0,
         kind: ItemKind::Task,
         title: String::new(),
+        name: None,
         detail: String::new(),
         state: ItemState::Open,
         holder: Holder::Boss,
@@ -357,6 +394,8 @@ pub(crate) fn blank(
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
+        work_rev: 0,
         created_at,
         updated_at: now,
         done_at: None,
@@ -426,6 +465,7 @@ fn line_within(item: &WorkItem, max: usize) -> String {
             item.kind.as_str(),
             handle(item.id)
         )),
+        item.name.as_ref().map(|n| format!("named {n}")),
         Some(format!("held by {}", holder_words(&item.holder))),
         item.ticket.as_ref().map(|t| format!("ticket {t}")),
         item.pr.as_ref().map(|p| format!("PR {p}")),
@@ -484,15 +524,8 @@ fn render(items: &[WorkItem], max: usize) -> Vec<String> {
         .into_iter()
         .map(|(depth, item)| {
             let indent = "  ".repeat(depth);
-            let detail = (!item.detail.is_empty()).then(|| {
-                format!(
-                    "\n{indent}  {}",
-                    clip(
-                        &item.detail.split_whitespace().collect::<Vec<_>>().join(" "),
-                        max
-                    )
-                )
-            });
+            let detail = (!item.detail.is_empty())
+                .then(|| format!("\n{indent}  {}", clip(&one_line(&item.detail), max)));
             format!(
                 "{indent}- {}{}",
                 line_within(item, max),
@@ -676,6 +709,11 @@ fn fenced(text: &str) -> String {
 /// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
 /// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
+    regiven_as(INDEX, items)
+}
+
+/// [`regiven`]'s index of `items` headed `head`.
+pub(crate) fn regiven_as(head: &str, items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
     let closed_under = items
@@ -729,7 +767,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .chain(space(own_open(items)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+    format!("{head}\n{INDEX_READS}\n{}", fenced(&body))
 }
 
 /// How soon `item` is to be seen again, the least first: the person's
@@ -757,10 +795,7 @@ fn indexed(depth: usize, item: &WorkItem, closed: Option<usize>) -> String {
         Holder::Outside(who) => clip(who, INDEX_WHO),
         holder => holder_words(holder),
     };
-    let title = clip(
-        &item.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        INDEX_TITLE,
-    );
+    let title = clip(&one_line(&item.title), INDEX_TITLE);
     let closed = closed.map(|n| format!(" · {n} closed")).unwrap_or_default();
     format!(
         "{}- {} [{}] {title} · {holder}{closed}",
@@ -789,21 +824,32 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
 }
 
 /// What a sweep of due items did: the conversations it recorded a `due`
-/// notice for, with its `seq`, to wake; and the items it couldn't.
+/// notice for, with its `seq`, to wake; the items it couldn't; and the asks
+/// given up on whose person is still to be told, each with the conversation
+/// to wake for it.
 #[derive(Debug, Default)]
 pub struct Told {
     pub told: Vec<(Uuid, i64)>,
     pub failed: Vec<Uuid>,
+    pub given_up: Vec<(Uuid, Uuid)>,
 }
 
 /// Records the `due` notice of up to `limit` items whose time has come,
 /// each once however many replicas sweep, past the items in `skipping`
-/// (ones that failed of late), so they never hold up the rest.
-pub async fn tell_due(
+/// (ones that failed of late), so they never hold up the rest. An ask whose
+/// work was never heard to end has no notice: it is due again while
+/// `at_work` finds one of its sessions still at work, else it comes back
+/// to the boss now ([`waits::come_due`]).
+pub async fn tell_due<F, Fut>(
     store: &dyn BossStore,
     limit: usize,
     skipping: &HashSet<Uuid>,
-) -> Result<Told> {
+    at_work: F,
+) -> Result<Told>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
     let mut told = Told::default();
     let due = store.due_items(limit + skipping.len()).await?;
     for item in due
@@ -812,10 +858,15 @@ pub async fn tell_due(
         .take(limit)
     {
         let Some(due_at) = item.due_at else { continue };
-        match store
-            .fire_due(item.id, due_at, &due_notice(&item, due_at))
-            .await
-        {
+        let fired = match waits::work_waited(&item) {
+            true => waits::come_due(store, &item, &at_work).await.map(|()| None),
+            false => {
+                store
+                    .fire_due(item.id, due_at, &due_notice(&item, due_at))
+                    .await
+            }
+        };
+        match fired {
             Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {
@@ -1254,6 +1305,7 @@ impl Tool for WorkTool {
         let item = json!({
             "kind": { "type": "string", "enum": ["goal", "task", "ask", "promise"], "description": "add: task unless said; an ask is one of the person's to you, or yours of them" },
             "title": { "type": "string", "description": "What it is, in a few words" },
+            "name": { "type": ["string", "null"], "description": "Its short name in plain words, at most 60 characters, shown wherever the piece of work is listed; an ask's title stays the person's words" },
             "detail": { "type": "string" },
             "parent": { "type": ["string", "null"], "description": "The item it is under, by handle or id: a goal's task" },
             "position": { "type": "integer", "minimum": 0, "description": "Its place among its parent's items; after them unless said" },

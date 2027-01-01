@@ -117,6 +117,7 @@ fn remind(scout: &AgentService, owner: &str, text: &str) -> String {
             delivery: Some(DeliveryKind::Reminder),
             ..DeskMark::default()
         }),
+        origin: None,
     };
     session.push_message(message.clone());
     sessions.save(&session).unwrap();

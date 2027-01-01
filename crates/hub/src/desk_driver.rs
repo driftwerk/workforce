@@ -28,9 +28,9 @@ use workforce_desk::engine::Engine;
 use workforce_desk::local::{self, Server};
 use workforce_desk::providers::Group;
 use workforce_desk::{
-    AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, HolderOptions, HubInternal,
-    KeySource, Lookup, Options, Provider, Realtime, RestorePolicy, Serving, Signed, Speak,
-    SpeakError, Spec, Speech, SpeechProvider, Standing, VoiceKey,
+    AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, Hear, HolderOptions,
+    HubInternal, KeySource, Lookup, Options, Provider, Realtime, RestorePolicy, Serving, Signed,
+    Speak, SpeakError, Spec, Speech, SpeechProvider, Standing, VoiceKey,
 };
 
 use crate::agent_llm::vault_provider_name;
@@ -304,13 +304,22 @@ impl VaultKeys {
     /// The key for `provider`: Desk's voice key, else the provider's
     /// `llm/accounts/*` key (the Gemini key agents think with also talks).
     pub(crate) fn speech_key(&self, provider: &str) -> Option<String> {
+        self.voice_key(provider).or_else(|| {
+            Legacy::default()
+                .account(None, self.vault.clone(), provider)
+                .key()
+        })
+    }
+
+    /// Desk's voice key for `provider`, and no other.
+    fn voice_key(&self, provider: &str) -> Option<String> {
         Caller::new(None, None, self.vault.clone())
             .resolve(&speech_key_path(provider), CredScope::Either)
-            .or_else(|| {
-                Legacy::default()
-                    .account(None, self.vault.clone(), provider)
-                    .key()
-            })
+    }
+
+    /// The key a learner is heard with: the one the person gave for voices.
+    pub(crate) fn hearing_key(&self) -> Option<String> {
+        self.voice_key(SpeechProvider::OpenAi.name())
     }
 }
 
@@ -375,6 +384,17 @@ impl Speech for VaultKeys {
             Some(key) => crate::desk_voices::look_up(provider, id, &key).await,
             None => Lookup::NoKey,
         }
+    }
+
+    fn hears(&self) -> bool {
+        self.hearing_key().is_some()
+    }
+
+    async fn hear(&self, sound: Hear) -> Result<String, SpeakError> {
+        let key = self
+            .hearing_key()
+            .ok_or(SpeakError::NoKey(SpeechProvider::OpenAi))?;
+        crate::desk_voices::hear(sound, &key).await
     }
 
     async fn save_key(&self, key: VoiceKey, value: &str) -> Result<(), SpeakError> {
@@ -1235,6 +1255,30 @@ fn holder_options(desk: &workforce_common::settings::DeskConfig) -> Option<Holde
     })
 }
 
+/// How long the hub's stop waits for Desk's last changes to be written.
+const LAST_SAVES: Duration = Duration::from_secs(10);
+
+/// Has what Desk's sessions changed so far written as the hub's stop
+/// begins, what was refused tried once more. What isn't in time is tried
+/// again by [`save_last_changes`], which says what is lost.
+pub async fn save_changes_so_far() {
+    if let Some(desk) = desk() {
+        desk.flush(LAST_SAVES).await;
+    }
+}
+
+/// Waits for what Desk's sessions changed to be written, what was refused
+/// tried once more, as the hub's last step. What is still to be written
+/// then goes with the process.
+pub async fn save_last_changes() {
+    let Some(desk) = desk() else { return };
+    if !desk.flush(LAST_SAVES).await {
+        tracing::error!(
+            "the hub is stopping with changes to Desk's sessions unwritten: after the restart they may show as they were before"
+        );
+    }
+}
+
 /// Merges the desk routes into `app` when `[desk]` is enabled. Fails closed
 /// without Postgres: the registry is what restore reads.
 pub async fn mount(
@@ -1253,12 +1297,16 @@ pub async fn mount(
                 floor_sources.clone(),
             )),
     ));
+    let model = Arc::new(crate::floor::gists::HubModel {
+        state: Arc::clone(state),
+        fallback: config.floor.fallback_providers,
+    });
     if let Some(floor) = crate::floor::installed() {
-        floor.gists.serve(Arc::new(crate::floor::gists::HubModel {
-            state: Arc::clone(state),
-            fallback: config.floor.fallback_providers,
-        }));
+        floor
+            .gists
+            .serve(Arc::clone(&model) as Arc<dyn crate::floor::gists::Model>);
     }
+    crate::desk_threads::summary::install(model, cancel.clone());
     if !config.desk.enabled {
         // A boss hub's bosses of Desk groups elsewhere, each group's
         // conversation read through its person's paired Desk.
@@ -1530,8 +1578,75 @@ pub(crate) fn desk_api(routes: Router) -> Router {
     crate::gateway::secured(routes, DESK_BODY_LIMIT)
 }
 
+#[cfg(all(test, feature = "postgres"))]
+mod last_saves_tests {
+    use super::*;
+    use workforce_desk::crew::{Event, Kind, Party};
+    use workforce_postgres::test_support::with_test_pool;
+
+    #[tokio::test]
+    async fn save_last_changes_waits_until_what_is_queued_is_written() {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = crate::desk_crew::tests::desk(pool.clone(), dir.path()).await;
+            install_desk_for_test(desk.clone());
+
+            let mut client = pool.get().await.unwrap();
+            let held = client.transaction().await.unwrap();
+            held.batch_execute("LOCK TABLE activity IN EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            desk.note(Event::new(
+                Kind::Started,
+                Party::manager("sarah", "Sarah"),
+                None,
+                "said last",
+            ));
+            let saving = tokio::spawn(save_last_changes());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!saving.is_finished(), "still to be written");
+            held.commit().await.unwrap();
+            saving.await.unwrap();
+            let kept = client
+                .query("SELECT 1 FROM activity WHERE text = 'said last'", &[])
+                .await
+                .unwrap();
+            assert_eq!(kept.len(), 1);
+        })
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A hub with no Desk of its own still serves its Threads lists, so it
+    /// has their summaries written. The summarist is the process's, so this
+    /// holds as its own test only where each test runs in a process of its
+    /// own, as under nextest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hub_without_a_desk_has_its_threads_summarised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scout, _llm) = crate::desk_attachments::tests::agent(
+            dir.path(),
+            "scout",
+            "ok",
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let (state, _) = crate::desk_attachments::tests::gateway(&scout);
+        let config = workforce_common::settings::WorkforceConfig::default();
+        assert!(!config.desk.enabled);
+        let _app = super::mount(
+            axum::Router::new(),
+            &state,
+            &config,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("mounted");
+        assert!(crate::desk_threads::summary::installed().is_some());
+    }
 
     /// A Desk route carries the gateway's headers and takes a hook's payload
     /// up to the limit, and a route's own smaller limit still holds.
@@ -2127,6 +2242,30 @@ mod tests {
     #[test]
     fn no_vault_means_no_voice_keys() {
         assert_eq!(VaultKeys::new(None).api_key(Provider::OpenAi), None);
+    }
+
+    #[tokio::test]
+    async fn a_learner_is_heard_with_the_key_for_voices_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = vault(dir.path());
+        let account = serde_json::json!({ "provider": "openai", "api_key": "oa-thinks" });
+        global
+            .set("llm/accounts/openai", &account.to_string())
+            .unwrap();
+        let keys = VaultKeys::new(Some(Arc::clone(&global)));
+        assert!(keys.has_key(SpeechProvider::OpenAi), "it speaks with it");
+        assert!(!keys.hears());
+        let sound = Hear {
+            wav: Vec::new(),
+            learning: workforce_desk::Language::Spanish,
+        };
+        assert_eq!(
+            keys.hear(sound).await,
+            Err(SpeakError::NoKey(SpeechProvider::OpenAi))
+        );
+        global.set("speech/openai/api_key", "oa-voices").unwrap();
+        assert!(keys.hears());
+        assert_eq!(keys.hearing_key().as_deref(), Some("oa-voices"));
     }
 
     fn speak(provider: SpeechProvider) -> Speak {

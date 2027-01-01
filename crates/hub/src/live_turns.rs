@@ -7,16 +7,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt};
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::mpsc;
 use tracing::warn;
 use workforce_agent::runner::{ProgressEvent, ServedLog};
+use workforce_common::channels::desk::DeskTurnContext;
 use workforce_core::code_citation::CodeCitation;
 use workforce_nats::chat::ChatProgress;
 
+use crate::broadcast::BroadcastMessage;
 use crate::hub_core::live_turns::{relay, FORWARD_DRAIN, RELAY_BUFFER};
 pub(crate) use crate::hub_core::live_turns::{Ending, LiveTurn, LiveTurns};
 use crate::quick_reply::QuickTo;
 use crate::serve::{AgentService, MessageProgress};
+
+/// The messages a turn cut by a restart answered, as the turn that goes on
+/// with it is to be on them.
+pub(crate) struct PickedUp {
+    /// The turn that goes on, named by the first of them.
+    pub(crate) desk: DeskTurnContext,
+    /// What each is kept in the session under, oldest first: the one the
+    /// turn began on, then those that joined it.
+    pub(crate) opening: String,
+    pub(crate) joined: Vec<Option<String>>,
+}
 
 /// What a conducted turn came to.
 pub(crate) struct Conducted {
@@ -39,10 +53,12 @@ impl Conducted {
             .collect(),
             Ending::Finished(Err(e)) => vec![ChatProgress::Error {
                 message: format!("Agent error: {e}"),
+                about: None,
             }],
             Ending::Stopped => Vec::new(),
             Ending::Failed(e) => vec![ChatProgress::Error {
                 message: format!("Agent task failed: {e}"),
+                about: None,
             }],
         }
     }
@@ -134,6 +150,8 @@ where
     // Follow-ups a stopped turn leaves are saved before its claim goes, so
     // no next turn's question lands ahead of them.
     turn.follow_ups_kept().await;
+    #[cfg(feature = "postgres")]
+    crate::desk_crew::phone_said::turn_over(svc, turn, &ending).await;
     if let Some(claim_id) = turn_claim_id {
         crate::session_turn_claim::release_claim(&svc.sessions, &session_id, &claim_id).await;
     }
@@ -181,11 +199,12 @@ pub(crate) async fn when_free<T, Fut>(
 where
     Fut: Future<Output = eyre::Result<T>>,
 {
-    let deadline = tokio::time::Instant::now() + within;
+    let began = tokio::time::Instant::now();
+    let deadline = began + within;
     let mut stop = std::pin::pin!(stop);
     loop {
         match attempt().await {
-            Err(e) if crate::session_turn_claim::held(&e) => {}
+            Err(e) if crate::session_turn_claim::held(&e) => waits(&e, began, within),
             done => return done,
         }
         let session = session();
@@ -209,6 +228,21 @@ where
             () = let_go(&service.live_turns, session.as_deref(), claimed) => {}
         }
     }
+}
+
+/// Says that a turn waits on `held`, the turn holding its session,
+/// `began` waiting up to `within`.
+fn waits(held: &eyre::Report, began: tokio::time::Instant, within: Duration) {
+    let claim = held
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::session_turn_claim::TurnClaimHeld>());
+    tracing::info!(
+        holder = claim.and_then(|c| c.holder.as_deref()),
+        expires_in_secs = claim.and_then(|c| c.expires_in_secs),
+        waited_ms = began.elapsed().as_millis(),
+        within_ms = within.as_millis(),
+        "a turn waits for the one holding its session"
+    );
 }
 
 /// Once the turn holding `session` lets it go: the end of the one live on
@@ -239,39 +273,54 @@ pub(crate) struct Beat {
     pub(crate) doing: Option<workforce_core::desk::Doing>,
 }
 
-/// Where a turn the person never wrote shows, from its start to its end, so
+/// Where a turn no connection asked for shows, from its start to its end, so
 /// Desk shows it working and offers Stop (a boss's in its DM, a request's
-/// pass in its conversation): to the
+/// pass in its conversation, a message from the person's phone): to the
 /// Desk connections of every replica by the hub's bus, where it has one,
 /// else to this one's.
 #[derive(Clone)]
 pub(crate) enum Shown {
     Bus {
         nats: async_nats::Client,
-        subject: String,
+        /// The session's, and that of the one the turn rolled over from.
+        subjects: Vec<String>,
     },
-    Here(tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>),
+    Here(broadcast::Sender<BroadcastMessage>),
 }
 
 impl Shown {
     pub(crate) fn of(
-        broadcast: &tokio::sync::broadcast::Sender<crate::broadcast::BroadcastMessage>,
+        broadcast: &broadcast::Sender<BroadcastMessage>,
         service: &AgentService,
         sid: &str,
     ) -> Self {
         match service.nats() {
             Some(nats) => Self::Bus {
                 nats,
-                subject: workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid),
+                subjects: vec![progress_subject(service, sid)],
             },
             None => Self::Here(broadcast.clone()),
         }
     }
 
+    /// This turn, rolled over from `old` into `new`: a DM left open on `old`
+    /// still hears it.
+    pub(crate) fn rolled(self, service: &AgentService, old: &str, new: &str) -> Self {
+        match self {
+            Self::Bus { nats, .. } => Self::Bus {
+                nats,
+                subjects: [new, old].map(|sid| progress_subject(service, sid)).into(),
+            },
+            Self::Here(tx) => Self::Here(both(tx, old.to_string())),
+        }
+    }
+
     pub(crate) async fn say(&self, sid: &str, progress: ChatProgress) {
         match self {
-            Self::Bus { nats, subject } => {
-                crate::chat_worker::publish_progress(nats, subject, progress).await
+            Self::Bus { nats, subjects } => {
+                for subject in subjects {
+                    crate::chat_worker::publish_progress(nats, subject, progress.clone()).await;
+                }
             }
             Self::Here(tx) => {
                 if let Some(message) = crate::gateway::chat_progress_to_broadcast(progress, sid) {
@@ -311,7 +360,8 @@ impl Shown {
         }))
     }
 
-    /// Close the turn `conducted` for Desk, its answer kept as `reply_id`:
+    /// Close the turn `conducted`, on the message `turn_ref` when on one of
+    /// its own, for Desk, its answer kept as `reply_id`:
     /// what closes it for a chat client, then its end. A turn that failed is
     /// said in words by the runner, once it keeps failing: its raw error is
     /// logged, never shown.
@@ -320,10 +370,11 @@ impl Shown {
         sid: &str,
         conducted: &Conducted,
         svc: &AgentService,
+        turn_ref: Option<String>,
         reply_id: Option<String>,
     ) {
         let end = ChatProgress::TurnEnd(workforce_common::channels::desk::TurnEnd {
-            turn_ref: None,
+            turn_ref,
             reply_id,
             command: false,
         });
@@ -336,21 +387,51 @@ impl Shown {
         }
     }
 
-    /// What passes the turn's progress on, as [`Self::say`] does.
+    /// What passes the turn's progress on, as [`Self::say`] does. `mentions`
+    /// are shown on this instance alone.
     pub(crate) fn forward(
         &self,
         sid: &str,
+        mentions: Option<crate::gateway::Mentions>,
     ) -> impl FnOnce(mpsc::Receiver<ProgressEvent>) -> BoxFuture<'static, ()> {
         let (shown, sid) = (self.clone(), sid.to_string());
         move |rx| match shown {
-            Self::Bus { nats, subject } => {
-                crate::chat_worker::forward_progress(rx, nats, subject, true).boxed()
+            Self::Bus { nats, subjects } => {
+                crate::chat_worker::forward_progress(rx, nats, subjects, true).boxed()
             }
             Self::Here(tx) => {
-                crate::gateway::forward_local_progress(rx, tx, sid, false, None, None).boxed()
+                crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None).boxed()
             }
         }
     }
+}
+
+fn progress_subject(service: &AgentService, sid: &str) -> String {
+    workforce_nats::subjects::agent_progress(service.agent_id.as_str(), sid)
+}
+
+/// A sender that delivers each message as tagged and again tagged `old`: a
+/// DM left open on a session the turn rolled over from still hears it.
+fn both(
+    tx: broadcast::Sender<BroadcastMessage>,
+    old: String,
+) -> broadcast::Sender<BroadcastMessage> {
+    let (relay, mut rx) = broadcast::channel::<BroadcastMessage>(1024);
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(message) => {
+                    let mut copy = message.clone();
+                    copy.session_id = old.clone();
+                    let _ = tx.send(message);
+                    let _ = tx.send(copy);
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            }
+        }
+    });
+    relay
 }
 
 #[cfg(test)]

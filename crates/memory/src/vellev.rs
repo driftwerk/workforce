@@ -445,6 +445,25 @@ impl VellevStore {
         Ok(ids.len())
     }
 
+    /// Adds each of `tags` a memory's `objects` don't have, in one step, so
+    /// one given them meanwhile is kept.
+    async fn append_tags(&self, objects: Vec<ObjectId>, tags: Vec<String>) -> Result<()> {
+        if objects.is_empty() || tags.is_empty() {
+            return Ok(());
+        }
+        let append = |object| Change::Append {
+            collection: self.collection.clone(),
+            id: object,
+            property: "tags".to_string(),
+            values: tags.clone(),
+            unique: true,
+        };
+        let changes = objects.into_iter().map(append).collect();
+        self.answered(self.tenants.writes.apply(changes).await)
+            .await?;
+        Ok(())
+    }
+
     fn patch_change(
         &self,
         id: ObjectId,
@@ -817,6 +836,10 @@ fn where_filter(filter: &MemoryFilter) -> Filter {
         .as_ref()
         .filter(|tags| !tags.is_empty())
         .map(|tags| Filter::Or(tags.iter().map(|tag| eq("tags", tag.as_str())).collect()));
+    let from = (!filter.origins.is_empty()).then(|| {
+        let tags = filter.origins.iter().map(|o| crate::origin::tag(*o));
+        Filter::Or(tags.map(|tag| eq("tags", tag)).collect())
+    });
     let conditions = [
         Some(eq("deleted", false)),
         filter
@@ -839,6 +862,7 @@ fn where_filter(filter: &MemoryFilter) -> Filter {
         filter.event_after.map(|at| event(gte, &at)),
         filter.event_before.map(|at| event(lte, &at)),
         tagged,
+        from,
     ];
     let excluded = filter.excluded_tags.iter().map(|tag| Filter::Ne {
         property: "tags".to_string(),
@@ -1314,6 +1338,10 @@ impl MemoryStore for VellevStore {
         Ok(())
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.append_tags(self.objects_of(id).await?, tags).await
+    }
+
     /// A compare-and-set: the importance read is replaced by the clamped
     /// sum only if it is still what was read, tried again after a jittered
     /// wait while other writers change it first, so that concurrent
@@ -1391,7 +1419,7 @@ impl MemoryStore for VellevStore {
     }
 
     /// Every object of the owner's is read once; a memory held in several
-    /// objects has its tags set on each, as `update_tags` does.
+    /// objects has the tag added to each, with [`Self::append_tags`].
     async fn add_tag(
         &self,
         owner: &AgentId,
@@ -1424,13 +1452,11 @@ impl MemoryStore for VellevStore {
             held.1.push(object.id);
         }
         let mut tagged = Vec::new();
-        for (memory, (mut tags, objects)) in by_memory {
+        for (memory, (tags, objects)) in by_memory {
             if tags.iter().any(|t| t.starts_with(unless_prefix)) {
                 continue;
             }
-            tags.push(tag.to_string());
-            self.patch_all(&objects, props([("tags", json!(tags))]))
-                .await?;
+            self.append_tags(objects, vec![tag.to_string()]).await?;
             tagged.push(MemoryId(memory));
         }
         if let Some(previous) = self.previous.get() {
@@ -1930,6 +1956,22 @@ pub(crate) mod node_tests {
             return;
         };
         crate::store::add_tag_contract(&node.store("Memories").await).await;
+    }
+
+    #[tokio::test]
+    async fn memories_are_found_by_where_they_came_from() {
+        let Some(node) = Node::fresh().await else {
+            return;
+        };
+        crate::store::origins_contract(&node.store("Memories").await).await;
+    }
+
+    #[tokio::test]
+    async fn the_join_tags_contract_holds() {
+        let Some(node) = Node::fresh().await else {
+            return;
+        };
+        crate::store::join_tags_contract(&node.store("Memories").await).await;
     }
 
     #[tokio::test]

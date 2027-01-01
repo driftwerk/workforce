@@ -70,7 +70,13 @@ fn doing(runtime: Runtime, tool: &str, input: &Value) -> Doing {
     let action = input["action"].as_str().map(str::trim).unwrap_or_default();
     match own {
         Some(crate::boss::work::NAME) => harmless(["list", "done", "drop"].contains(&action)),
-        Some(crate::boss::channels::NAME) => harmless(["list", "read"].contains(&action)),
+        // Its retired actions are refused, changing nothing.
+        Some(crate::boss::channels::NAME) => harmless(
+            [
+                "read", "list", "open", "hand", "take", "close", "promote", "move",
+            ]
+            .contains(&action),
+        ),
         Some(crate::boss::helpers::NAME) => harmless(["list", "stop"].contains(&action)),
         Some(name) => match route(name, input) {
             // Its own refusal says what is wrong with it.
@@ -224,6 +230,9 @@ impl CrewHub {
         let words = inbox::alike(&unseen, &on, &limited);
         if words.is_empty() {
             return Ok(None);
+        }
+        if let Some(turn) = &turn {
+            turn.hears_beside(&words);
         }
         newer_word::heard(store, c.id, &words).await?;
         if let Some(turn) = turn {
@@ -492,8 +501,14 @@ mod tests {
             (
                 Runtime::Conversation,
                 "crew.channel",
-                json!({ "action": "hand" }),
+                json!({ "action": "tell" }),
                 Doing::Runs,
+            ),
+            (
+                Runtime::Conversation,
+                "crew.channel",
+                json!({ "action": "hand" }),
+                Doing::Harmless,
             ),
             (
                 Runtime::Conversation,

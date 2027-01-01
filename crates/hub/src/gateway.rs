@@ -20,9 +20,9 @@ use tracing::{debug, info, warn};
 use workforce_agent::runner::ProgressEvent;
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::{DeskPlace, DeskTurn, TurnStamp};
-use workforce_common::session::{DICTATED_TURN_KEY, TTS_MODEL_KEY};
 use workforce_nats::chat::{
     ChatProgress, NatsChatAttachment, NatsChatRequest, TurnControl, TurnControlReply, REFUSED_BUSY,
+    REFUSED_NEWER,
 };
 use workforce_nats::envelope::Envelope;
 
@@ -226,10 +226,6 @@ pub struct WsQuery {
     /// that falls behind is sent `resync` and its running turn's snapshot,
     /// and kept open rather than closed.
     pub resync: Option<u8>,
-    /// `1`, with `desk`, on a person's DM, declares a Desk that shows a
-    /// boss's work channels: from then on its boss opens them for the
-    /// person's work, as their `channels` setting says.
-    pub channels: Option<u8>,
     /// The media types a `/ws` client shows, comma-separated
     /// (`image/*,application/pdf,video/*`, or `*/*`): the files agents
     /// deliver that it is sent. Images alone, inline, when omitted. See
@@ -1130,6 +1126,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(crate::api_handlers::relationship::my_relationship),
         )
         .route("/api/me/integrations", get(crate::api_handlers::my_settings::get_integrations))
+        .route("/api/me/media", get(crate::api_handlers::my_media::list))
+        .route("/api/me/media/{connector}", post(crate::api_handlers::my_media::add))
+        .route("/api/me/media/{connector}/{account}", axum::routing::delete(crate::api_handlers::my_media::remove))
+        .route("/api/me/media/{connector}/{account}/models", get(crate::api_handlers::my_media::models).put(crate::api_handlers::my_media::choose))
         .route("/api/me/vault", get(crate::api_handlers::my_settings::list_user_vault))
         .route("/api/me/secret", post(crate::api_handlers::my_settings::set_user_secret).delete(crate::api_handlers::my_settings::delete_user_secret))
         .route("/api/me/vault/move", post(crate::api_handlers::my_settings::move_user_vault))
@@ -1654,9 +1654,6 @@ async fn ws_handler(
     let shown = DeskShows {
         card: declared && query.card == Some(1),
         resync: declared && query.resync == Some(1),
-        channels: declared
-            && query.channels == Some(1)
-            && anchor_channel == workforce_common::channels::DESK_CHANNEL,
     };
     let origin = crate::socket_limits::Origin::of(&state, &headers, &extensions);
     let token = ws_token(&headers, query.token.as_deref());
@@ -1774,6 +1771,15 @@ const DESK_SEARCH: &str = "desk.search";
 /// a reply in one also sent to the DM by
 /// `POST /api/desk/conversations/{agent}/messages`.
 const DESK_DM_THREADS: &str = "desk.dm_threads";
+/// The DM's threads are listed for the Threads view: a page at a time
+/// (`before=`, `limit=`), each with its name, latest reply, unread and, on
+/// a boss's, what it waits on; the hub link says `threads_changed` when a
+/// thread's replies, mark or unread move.
+const DESK_THREADS: &str = "desk.threads";
+/// Every thread of the person's, with every agent here, is searched at once
+/// by `GET /api/desk/threads/search`, through the archive's full-text
+/// index: offered only where sessions are in Postgres.
+const DESK_THREADS_SEARCH: &str = "desk.threads_search";
 /// A message in a DM may start the thread on itself
 /// ([`workforce_common::channels::desk::DeskTurn::starts_thread`]): sent on
 /// the thread's channel under the id the thread names, it is kept in the DM
@@ -1832,16 +1838,21 @@ fn asked_already(service: &AgentService, session_id: &str, id: &str) -> bool {
     let Some(session) = service.sessions.get(session_id).ok().flatten() else {
         return false;
     };
-    let Some(at) = session.messages.iter().rposition(|m| {
-        m.role == workforce_common::session::MessageRole::User
-            && m.external_id.as_deref() == Some(id)
+    // Of one sent again, only a row a turn answers counts.
+    let again = crate::boss::is_again(id);
+    let Some(at) = session.messages.iter().rposition(|m| match again {
+        true => m.asks(id),
+        false => {
+            m.role == workforce_common::session::MessageRole::User
+                && m.external_id.as_deref() == Some(id)
+        }
     }) else {
         return false;
     };
     service.live_turns.running(session_id)
         || session.messages[at + 1..]
             .iter()
-            .any(|m| m.role == workforce_common::session::MessageRole::Assistant)
+            .any(workforce_common::session::SessionMessage::answers)
 }
 
 /// Whether a chat message is first offered to the session's live turn, to
@@ -1894,12 +1905,16 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         // Searching is too.
         .chain(deliveries.then_some(DESK_SEARCH))
         .chain(deliveries.then_some(DESK_DM_THREADS))
+        .chain(deliveries.then_some(DESK_THREADS))
         .chain(deliveries.then_some(DESK_THREAD_STARTS))
-        // A boss's channels are threads of its DM, kept where they are.
+        // A boss's threads are conversations of their own, each resumed
+        // alone: what Desks before helpers read these two as.
         .chain(deliveries.then_some(crate::boss::channels::FEATURE))
         .chain(deliveries.then_some(crate::boss::channels::RESUME_FEATURE))
-        // A boss's helpers are threads under the person's messages.
+        // A boss's helpers are threads under the person's messages, and a
+        // reply in one of its threads goes to the helper there.
         .chain(deliveries.then_some(crate::boss::helpers::FEATURE))
+        .chain(deliveries.then_some(crate::boss::helpers::THREADS_FEATURE))
         // A boss's quick replies reach the person while its turn runs, by
         // voice as soon as words.
         .chain(deliveries.then_some(crate::boss::quick::FEATURE))
@@ -1912,9 +1927,11 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                 [
                     workforce_desk::needs_you::FEATURE,
                     workforce_desk::needs_you::SOURCES_FEATURE,
+                    workforce_desk::mutes::FEATURE,
                     workforce_desk::sight::transcript::FEATURE,
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                     workforce_common::channels::desk::DeskSignal::Voices.feature(),
+                    workforce_desk::voices::HEARING_FEATURE,
                 ]
                 .into_iter(),
             )
@@ -1957,6 +1974,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
         .chain(signals)
         .chain(reads)
         .chain(in_postgres.then_some(DESK_CLIENT_IDS))
+        .chain(in_postgres.then_some(DESK_THREADS_SEARCH))
         .map(str::to_string)
         .collect()
 }
@@ -1967,9 +1985,11 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
 const DM_ALONE: &[&str] = &[
     DESK_SEARCH,
     DESK_DM_THREADS,
+    DESK_THREADS,
     crate::boss::channels::FEATURE,
     crate::boss::channels::RESUME_FEATURE,
     crate::boss::helpers::FEATURE,
+    crate::boss::helpers::THREADS_FEATURE,
     DESK_THREAD_STARTS,
     DESK_DELETE,
     DESK_EDIT,
@@ -2289,6 +2309,7 @@ mod desk_frame_tests {
                 since: "2026-10-29T09:00:00Z".parse().unwrap(),
                 status: TurnPhase::Working,
                 text: String::new(),
+                joined: Vec::new(),
                 progress: Some(card.clone()),
             },
         );
@@ -2370,6 +2391,7 @@ mod desk_frame_tests {
                 since: "2026-10-29T09:00:00Z".parse().unwrap(),
                 status: TurnPhase::Writing,
                 text: "Hel".into(),
+                joined: Vec::new(),
                 progress: None,
             },
         );
@@ -2745,7 +2767,7 @@ const RESYNC_WINDOW: Duration = Duration::from_secs(60);
 
 /// Whether a socket resynced at `recent` may be again at `now`, which is
 /// then noted.
-fn room_to_resync(
+pub(crate) fn room_to_resync(
     recent: &mut std::collections::VecDeque<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
@@ -2804,13 +2826,11 @@ mod resync_tests {
 }
 
 /// What a declared Desk connection says it shows, each with `desk`: a live
-/// turn's card, a catch-up in place (`resync`) and, on a person's DM, a
-/// boss's work channels.
+/// turn's card, and a catch-up in place (`resync`).
 #[derive(Clone, Copy)]
 struct DeskShows {
     card: bool,
     resync: bool,
-    channels: bool,
 }
 
 /// Handle an authenticated WebSocket connection.
@@ -2825,11 +2845,7 @@ async fn handle_ws(
     agent_id: Option<String>,
     caller: WsCaller,
 ) {
-    let DeskShows {
-        card,
-        resync,
-        channels: shows_channels,
-    } = shown;
+    let DeskShows { card, resync } = shown;
     let WsCaller {
         device_id,
         scopes: device_scopes,
@@ -2876,16 +2892,6 @@ async fn handle_ws(
     });
     if let Some(ref sid) = initial_session_id {
         *conn_session.lock().await = Some(sid.clone());
-    }
-    if let (true, Some(sid), Some(service), Some(_)) = (
-        shows_channels,
-        initial_session_id.as_deref(),
-        state.registry.get(resolved_id),
-        identity_id.as_deref(),
-    ) {
-        if let Err(e) = crate::boss::channels::shows(service.sessions.as_ref(), sid) {
-            tracing::warn!(session = sid, error = %format!("{e:#}"), "that the person's Desk shows work channels wasn't kept: their boss opens none yet");
-        }
     }
     let anchored_session_id = initial_session_id.clone();
 
@@ -3066,6 +3072,8 @@ async fn handle_ws(
         // Held for the life of the connection; a replacement or the task
         // ending (including abort) drops it and deregisters the listener.
         let mut voice_registration: Option<crate::voice_announce::VoiceListenerGuard> = None;
+        // The app its messages come from, once its pairing was read.
+        let mut app: Option<workforce_core::origin::App> = None;
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Text(text) => {
@@ -3121,6 +3129,7 @@ async fn handle_ws(
                                     continue;
                                 }
                             }
+                            let described = declared && client_msg.desk.is_some();
                             let desk_turn = match desk_turn_of(
                                 declared,
                                 client_msg.desk,
@@ -3402,6 +3411,25 @@ async fn handle_ws(
                             // so; nothing else dictates.
                             let dictated =
                                 !voice_turn && desk_turn.as_ref().is_some_and(DeskTurn::dictated);
+                            // With no device, its channel says, which each
+                            // message names.
+                            if app.is_none() || ws_device_id.is_none() {
+                                let device = ws_device_id.as_deref();
+                                app = match crate::message_origin::app_of(&state, device, &channel)
+                                    .await
+                                {
+                                    Ok(app) => Some(app),
+                                    Err(e) => {
+                                        warn!(error = %format!("{e:#}"), "which app a connection is couldn't be read");
+                                        None
+                                    }
+                                };
+                            }
+                            let origin = crate::message_origin::of_turn(
+                                app.unwrap_or(workforce_core::origin::App::Unknown),
+                                desk_turn.as_ref().filter(|_| described),
+                                client_msg.voice_mode,
+                            );
                             // The voice that reads the answer: the one a Desk
                             // turn names, else the mobile app's engine.
                             let tts = desk_turn
@@ -3440,49 +3468,13 @@ async fn handle_ws(
                                 // per message like `voice_turn`: the session
                                 // may last have been spoken to elsewhere.
                                 let mut changed = session.set_rendered_rich(rich);
-                                let turn_changed = session.is_voice_turn() != voice_turn
-                                    || session.is_dictated_turn() != dictated;
-                                if turn_changed || client_msg.voice_mode.is_some() || tts.is_some()
-                                {
-                                    // New sessions start with Null metadata — promote to object
-                                    if session.metadata.is_null() {
-                                        session.metadata = serde_json::json!({});
-                                    }
-                                    if let Some(obj) = session.metadata.as_object_mut() {
-                                        obj.insert(
-                                            "voice_turn".into(),
-                                            serde_json::json!(voice_turn),
-                                        );
-                                        obj.insert(
-                                            DICTATED_TURN_KEY.into(),
-                                            serde_json::json!(dictated),
-                                        );
-                                        if let Some(vm) = client_msg.voice_mode {
-                                            obj.insert("voice_mode".into(), serde_json::json!(vm));
-                                        }
-                                        // Provider and model together: a
-                                        // provider named without one (the
-                                        // mobile app) speaks its default.
-                                        if let Some((provider, model)) = &tts {
-                                            obj.insert(
-                                                "tts_provider".into(),
-                                                serde_json::json!(provider),
-                                            );
-                                            match model {
-                                                Some(m) => {
-                                                    obj.insert(
-                                                        TTS_MODEL_KEY.into(),
-                                                        serde_json::json!(m),
-                                                    );
-                                                }
-                                                None => {
-                                                    obj.remove(TTS_MODEL_KEY);
-                                                }
-                                            }
-                                        }
-                                        changed = true;
-                                    }
+                                changed |= crate::spoken_text::Saying {
+                                    voice_turn,
+                                    dictated,
+                                    voice_mode: client_msg.voice_mode,
+                                    tts,
                                 }
+                                .keep(&mut session);
                                 if changed {
                                     let _ = service.sessions.save(&session);
                                 }
@@ -3500,6 +3492,49 @@ async fn handle_ws(
                             // turn instead, and the client queues it — as does
                             // one sent to queue, files or not, which a live
                             // turn never takes in.
+                            // A message sent again is taken as `resent` says.
+                            #[cfg(feature = "postgres")]
+                            let (desk, had) = {
+                                use crate::boss::resent::{resent, Resent, MAY_HAVE};
+                                let mut desk = desk;
+                                let mut had = false;
+                                let sent = desk
+                                    .as_ref()
+                                    .filter(|d| {
+                                        matches!(d.turn.place, DeskPlace::Dm { .. })
+                                            && !d.turn.is_hand_off()
+                                    })
+                                    .and_then(|d| d.turn.message);
+                                if let (Some(d), Some(id)) = (desk.as_mut(), sent) {
+                                    match resent(&service, session_owner, id).await {
+                                        Ok(Resent::As(now)) if now != id => {
+                                            d.turn.message = Some(now);
+                                            // The thread is on the first.
+                                            d.turn.starts_thread = false;
+                                        }
+                                        Ok(Resent::As(_)) => {}
+                                        Ok(Resent::Had) => had = true,
+                                        Ok(Resent::Unanswered) => {
+                                            let _ = broadcast_tx.send(refused(
+                                                effective_session_id.clone(),
+                                                MAY_HAVE.into(),
+                                            ));
+                                            had = true;
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %format!("{e:#}"), "whether the person's message was sent again couldn't be read");
+                                            let _ = broadcast_tx.send(refused(
+                                                effective_session_id.clone(),
+                                                crate::boss::person::UNKEPT.into(),
+                                            ));
+                                            had = true;
+                                        }
+                                    }
+                                }
+                                (desk, had)
+                            };
+                            #[cfg(not(feature = "postgres"))]
+                            let had = false;
                             // The same DM message again (Desk's Retry sends it
                             // under its own id): once its turn has answered it,
                             // or while that turn runs, it is not asked twice. Its
@@ -3508,13 +3543,14 @@ async fn handle_ws(
                             // id of its own, which its first try saved.
                             if let Some(asked) = desk.as_ref().filter(|d| {
                                 matches!(d.turn.place, DeskPlace::Dm { .. })
-                                    && d.turn.message.is_some_and(|id| {
-                                        asked_already(
-                                            &service,
-                                            &effective_session_id,
-                                            &id.to_string(),
-                                        )
-                                    })
+                                    && (had
+                                        || d.turn.message.is_some_and(|id| {
+                                            asked_already(
+                                                &service,
+                                                &effective_session_id,
+                                                &id.to_string(),
+                                            )
+                                        }))
                             }) {
                                 let _ = broadcast_tx.send(BroadcastMessage::turn_end(
                                     effective_session_id.clone(),
@@ -3553,16 +3589,33 @@ async fn handle_ws(
                                     files: &files,
                                     unseen: None,
                                     spoken: d.turn.spoken,
+                                    origin,
                                 };
+                                // One sent again is its boss's conversation's
+                                // to take, whichever DM this connection is on.
+                                let again = d
+                                    .turn
+                                    .message
+                                    .is_some_and(|id| crate::boss::is_again(&id.to_string()))
+                                    && crate::boss::resent::conversing(&service);
+                                let now = (again
+                                    && anchor_channel == workforce_common::channels::DESK_CHANNEL)
+                                    .then(|| service.sessions.find(&anchor_channel, session_owner));
+                                let now = now.and_then(|dm| dm.ok().flatten()).map(|dm| dm.id);
                                 let given = crate::boss::person::given(
                                     &state,
                                     &service,
-                                    &effective_session_id,
+                                    now.as_deref().unwrap_or(&effective_session_id),
                                     session_owner,
                                     d,
                                     words,
                                 )
                                 .await;
+                                // Not made yet, or not to be read: no other
+                                // turn takes it.
+                                let given = given.or_else(|| {
+                                    again.then(|| Err(crate::boss::person::UNKEPT.into()))
+                                });
                                 if let Some(given) = given {
                                     let ended = BroadcastMessage::turn_end(
                                         effective_session_id.clone(),
@@ -3599,6 +3652,7 @@ async fn handle_ws(
                                             .and_then(|d| d.turn.message)
                                             .map(|id| id.to_string())
                                             .as_deref(),
+                                        origin,
                                     ),
                                 )
                                 .await;
@@ -3689,6 +3743,7 @@ async fn handle_ws(
                                     voice_channel: voice_channel.clone(),
                                     answers_approvals,
                                     desk: desk.clone(),
+                                    origin,
                                 };
                                 let envelope = Envelope::new(&chat_subject, "gateway", request);
 
@@ -3761,10 +3816,11 @@ async fn handle_ws(
                                     .map(|atts| atts.into_iter().map(session_attachment).collect());
 
                                 let (mut live, inbox) = match service
-                                    .begin_live_turn(
+                                    .begin_chat_turn(
                                         &effective_session_id,
                                         SelfServe::answerable_if(answers_approvals),
                                         desk.as_ref(),
+                                        crate::boss::opening(desk.as_ref()).as_deref(),
                                     )
                                     .await
                                 {
@@ -3792,7 +3848,8 @@ async fn handle_ws(
                                 };
 
                                 // Process message with progress events
-                                match crate::serve::chat_turn(
+                                match crate::serve::chat_turn(crate::message_origin::came_from(
+                                    origin,
                                     service.process_message_with_progress(
                                         &channel,
                                         session_owner,
@@ -3819,7 +3876,7 @@ async fn handle_ws(
                                         voice_channel.as_deref(),
                                         desk.as_ref(),
                                     ),
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(progress) => {
@@ -3914,6 +3971,7 @@ async fn handle_ws(
                                         let failed =
                                             BroadcastMessage::new(session, "error", e.to_string())
                                                 .stamped(stamp.as_ref());
+                                        live.over();
                                         std::iter::once(failed)
                                             .chain(turn_end(&effective_session_id))
                                             .for_each(|frame| {
@@ -4679,6 +4737,7 @@ fn applied_by(reply: &TurnControlReply) -> Applied {
     match (reply.applied, reply.refused.as_deref()) {
         (true, _) => Applied::Injected,
         (false, Some(REFUSED_BUSY)) => Applied::Busy,
+        (false, Some(REFUSED_NEWER)) => Applied::Newer,
         (false, _) => Applied::NotLive,
     }
 }
@@ -4702,14 +4761,15 @@ pub(crate) fn pasted_by(
 
 /// A chat message offered to a live turn: an `approve <id>` / `reject <id>`
 /// answers one of its prompts, anything else is a follow-up from `place`,
-/// saved under the client's `id` for it. One sent to `queue` is always a
-/// follow-up, which waits for the turn.
+/// saved under the client's `id` for it and as come from `origin`. One sent
+/// to `queue` is always a follow-up, which waits for the turn.
 fn followup_injection(
     content: &str,
     user: &str,
     place: Option<DeskPlace>,
     queue: bool,
     id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> TurnControl {
     let trimmed = content.trim();
     let lowered = trimmed.to_lowercase();
@@ -4733,6 +4793,7 @@ fn followup_injection(
             place,
             queue,
             id: id.map(str::to_string),
+            origin,
         },
     }
 }
@@ -4993,9 +5054,10 @@ pub(crate) fn chat_progress_to_broadcast(
         }
         ChatProgress::Route { line } => Some(BroadcastMessage::route(session_id, line)),
         ChatProgress::Done { .. } => None,
-        ChatProgress::Error { message } => {
-            Some(BroadcastMessage::new(session_id, "error", message))
-        }
+        ChatProgress::Error { message, about } => Some(BroadcastMessage {
+            id: about,
+            ..BroadcastMessage::new(session_id, "error", message)
+        }),
         ChatProgress::RateLimited { wait_secs, attempt } => Some(BroadcastMessage::new(
             session_id,
             "rate_limited",
@@ -5033,6 +5095,9 @@ pub(crate) fn chat_progress_to_broadcast(
         } => Some(BroadcastMessage::turn_alive(
             session_id, since, thread, doing,
         )),
+        ChatProgress::UserMessage { id, text, author } => {
+            Some(BroadcastMessage::user_message(session_id, id, text, author))
+        }
     }
 }
 
@@ -5486,22 +5551,35 @@ async fn chat_handler(
         );
     }
 
+    let app = crate::message_origin::app_of(&state, caller.device_id.as_deref(), channel)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "which app a REST caller is couldn't be read");
+            workforce_core::origin::App::Unknown
+        });
+    // Nothing says how a message over REST was put in.
+    let origin =
+        workforce_core::origin::MessageOrigin::new(app, workforce_core::origin::Mode::Unknown);
+
     // A person's message over REST: a chat turn.
-    match crate::serve::chat_turn(service.process_turn(
-        channel,
-        &owner,
-        &req.message,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        task_id.as_deref(),
-        Some(rest_chat_trust(&state, &caller)),
-        None,
-        crate::serve::RunAuthor::Other,
+    match crate::serve::chat_turn(crate::message_origin::came_from(
+        Some(origin),
+        service.process_turn(
+            channel,
+            &owner,
+            &req.message,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            task_id.as_deref(),
+            Some(rest_chat_trust(&state, &caller)),
+            None,
+            crate::serve::RunAuthor::Other,
+        ),
     ))
     .await
     {
@@ -17160,7 +17238,6 @@ mod session_visibility_tests {
             desk: None,
             card: None,
             resync: None,
-            channels: None,
             accept: None,
         });
         chat_handler(
@@ -18814,7 +18891,7 @@ mod turn_control_tests {
             .await
             .expect("no turn running yet");
 
-        let follow_up = followup_injection("and the tests too", "u1", None, false, None);
+        let follow_up = followup_injection("and the tests too", "u1", None, false, None, None);
         assert_eq!(
             steer(None, &service, "s1", follow_up).await,
             Applied::Injected
@@ -18823,7 +18900,7 @@ mod turn_control_tests {
             inbox.rx.recv().await,
             Some(InjectedMessage::UserMessage { text, .. }) if text == "and the tests too"
         ));
-        let answer = followup_injection("approve req-1", "u1", None, false, None);
+        let answer = followup_injection("approve req-1", "u1", None, false, None, None);
         assert_eq!(steer(None, &service, "s1", answer).await, Applied::Injected);
         assert!(matches!(
             inbox.rx.recv().await,
@@ -18847,7 +18924,7 @@ mod turn_control_tests {
     #[test]
     fn followup_injection_answers_prompts_and_forwards_everything_else() {
         assert_eq!(
-            followup_injection("  Approve req-1 ", "u1", None, false, None),
+            followup_injection("  Approve req-1 ", "u1", None, false, None, None),
             TurnControl::Approval {
                 request_id: "req-1".into(),
                 approved: true,
@@ -18856,17 +18933,18 @@ mod turn_control_tests {
             }
         );
         assert!(matches!(
-            followup_injection("reject req-2", "u1", None, false, None),
+            followup_injection("reject req-2", "u1", None, false, None, None),
             TurnControl::Approval { approved: false, request_id, .. } if request_id == "req-2"
         ));
         assert_eq!(
-            followup_injection("approve ", "u1", None, false, None),
+            followup_injection("approve ", "u1", None, false, None, None),
             TurnControl::FollowUp {
                 text: "approve ".into(),
                 user: "u1".into(),
                 place: None,
                 queue: false,
                 id: None,
+                origin: None,
             },
             "no request id is a plain follow-up"
         );
@@ -18876,7 +18954,8 @@ mod turn_control_tests {
                 "u1",
                 Some(DeskPlace::Dm { thread: None }),
                 false,
-                Some("c-7")
+                Some("c-7"),
+                None,
             ),
             TurnControl::FollowUp {
                 text: "approved, ship it".into(),
@@ -18884,6 +18963,7 @@ mod turn_control_tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some("c-7".into()),
+                origin: None,
             },
             "a follow-up carries the client's id for it"
         );
@@ -18893,7 +18973,8 @@ mod turn_control_tests {
                 "u1",
                 Some(DeskPlace::Dm { thread: None }),
                 true,
-                None
+                None,
+                None,
             ),
             TurnControl::FollowUp {
                 text: "approve req-1".into(),
@@ -18901,6 +18982,7 @@ mod turn_control_tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: true,
                 id: None,
+                origin: None,
             },
             "a queued message waits for the turn, whatever it says"
         );

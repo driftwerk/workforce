@@ -10,6 +10,7 @@ pub mod account;
 pub mod account_store;
 mod adopt;
 pub mod api;
+pub mod applies;
 pub mod asking;
 pub mod assignment;
 mod assignment_api;
@@ -98,12 +99,14 @@ pub mod memory_carry_store;
 pub mod memory_derive_store;
 pub mod memory_index_store;
 pub mod memory_store;
+pub mod merging;
 pub mod mode;
 pub mod model;
 pub mod monitor_held_store;
 mod move_api;
 pub mod move_store;
 pub mod moves;
+pub mod mutes;
 pub mod needs_you;
 pub mod needs_you_store;
 pub mod never;
@@ -112,6 +115,7 @@ pub mod open_item_store;
 pub mod overview;
 pub mod phone;
 pub mod phone_api;
+pub mod phone_message_store;
 pub mod phone_store;
 pub mod picture;
 pub mod picture_store;
@@ -119,12 +123,16 @@ pub mod plan;
 mod plan_api;
 pub mod plan_group;
 pub mod plan_store;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 pub mod pr_review_store;
 pub mod preference;
 pub mod preference_store;
 mod procs;
 pub mod providers;
 mod pty;
+pub mod questions;
 pub mod reads;
 pub mod realtime;
 pub mod repos;
@@ -165,8 +173,9 @@ pub use api::{router, sessions_router, Authorize, Signed};
 pub use claude::DIALOG_HOLD;
 pub use conversations::{
     Active, Author, Close, Closed, ConversationError, ConversationRead, ConversationUnread,
-    Conversations, Copied, CopyToChat, Cursor, Delete, Deleted, Match, Matches, Page, PutRead,
-    Said, SavedMemory, Speaker, SpeakerKind, Thread, Threads,
+    Conversations, Copied, CopyToChat, Cursor, Delete, Deleted, FoundThread, FoundThreads, Match,
+    MatchKind, Matches, Page, PutRead, Said, SavedMemory, Snippet, Speaker, SpeakerKind, Thread,
+    ThreadMark, ThreadMatch, ThreadOrigin, Threads, ThreadsCursor, ThreadsPage, ThreadsSearch,
 };
 pub use crew_store::CheckIn;
 /// Where Devin keeps its data, from the environment given.
@@ -208,7 +217,9 @@ pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,
 };
-pub use speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey};
+pub use speech::{
+    Audio, Hear, Language, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey,
+};
 pub use store::DeskStore;
 pub use token_pipe::private_run_dir;
 /// The project a folder belongs to, by git (an update names a session's

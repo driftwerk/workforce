@@ -183,7 +183,7 @@ fn absorb(mut tail: Tail, v: &Value) -> Tail {
             if !text.is_empty() {
                 let said = text.join("\n");
                 // A reply, not an API error: the call it came from succeeded.
-                if tail.failure.is_none() && !crate::limit::says_plan_limit(&said) {
+                if tail.failure.is_none() {
                     let at = str_at("timestamp")
                         .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
                         .map(|t| t.to_utc());
@@ -632,6 +632,15 @@ mod tests {
         .unwrap();
         let t = read_tail(f.path()).unwrap();
         assert_eq!(t.ok_at, Some(at("2026-11-13T11:30:00Z")));
+        assert_eq!(t.failure, None);
+        // An answer in a notice's very words is an answer.
+        writeln!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-11-13T11:45:00Z","message":{{"content":[{{"type":"text","text":"You've hit your weekly limit · resets Nov 19, 7am (UTC)"}}]}}}}"#
+        )
+        .unwrap();
+        let t = read_tail(f.path()).unwrap();
+        assert_eq!(t.ok_at, Some(at("2026-11-13T11:45:00Z")));
         assert_eq!(t.failure, None);
     }
 

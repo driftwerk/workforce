@@ -486,6 +486,10 @@ pub struct McpTurn {
     /// The turn's approval ledger; `None` when nobody can answer a prompt.
     pub(crate) approvals: Option<Arc<TurnApprovals>>,
     pub(crate) patience: Duration,
+    /// How long the round's client waits for one call before it gives up.
+    pub(crate) client: Duration,
+    /// When the work the round is part of is cut off, where that is known.
+    pub(crate) ends_at: Option<std::time::Instant>,
     pub(crate) writer: Option<Arc<dyn PermissionWriter>>,
     pub(crate) routed: Option<mpsc::Sender<RoutedApproval>>,
     pub(crate) resume: RouteResume,
@@ -865,7 +869,9 @@ impl GatedExecutor {
         name: &str,
         input: serde_json::Value,
     ) -> McpReply {
-        let call = ToolCall::new(turn.journal.clone(), input.clone());
+        let call = ToolCall::new(turn.journal.clone(), input.clone())
+            .given_up_after(turn.client)
+            .over_by(turn.ends_at);
         // Boxed before the scopes wrap it, so each wrapper holds a pointer
         // rather than another copy of the whole call on the poll stack.
         let held = Box::pin(async {

@@ -88,6 +88,7 @@ fn words(text: &str) -> Vec<Heard> {
         user: "kingsley".into(),
         external_id: None,
         at: Utc::now(),
+        origin: None,
     }]
 }
 

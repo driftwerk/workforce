@@ -247,7 +247,7 @@ pub struct OnTheFloor {
 
 /// The person's main conversations with the boss `agent` its banner reads,
 /// of `scope` alone when it names one: none set aside.
-async fn theirs(
+pub(crate) async fn theirs(
     bosses: &Bosses,
     person: &str,
     agent: &str,
@@ -317,6 +317,14 @@ pub(crate) fn routes(state: Arc<GatewayState>, crew: Option<Arc<CrewHub>>) -> Ro
         .route(
             "/api/desk/conversations/{agent}/channels/{conversation}/resume",
             post(channels::resume),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/helpers/{conversation}/stop",
+            post(channels::stop_helper),
+        )
+        .route(
+            "/api/desk/conversations/{agent}/helpers/{conversation}/resume",
+            post(channels::resume_helper),
         );
     let routes = match crew {
         Some(_) => theirs.route("/api/desk/boss/stop", get(stop_of).put(stop)),

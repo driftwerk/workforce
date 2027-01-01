@@ -162,6 +162,8 @@ pub(crate) mod desk_speech;
 pub(crate) mod desk_surface;
 pub mod desk_themes;
 #[cfg(feature = "postgres")]
+pub(crate) mod desk_threads;
+#[cfg(feature = "postgres")]
 pub mod desk_ticket_comments;
 #[cfg(feature = "postgres")]
 pub mod desk_ticket_files;
@@ -235,10 +237,18 @@ pub mod mcp_serving;
 pub mod mcp_session;
 pub mod mcp_turn;
 pub use hub_core::memory;
+#[cfg(feature = "postgres")]
+pub mod media_follow;
+#[cfg(feature = "postgres")]
+pub mod media_jobs;
+pub mod media_requests;
+#[cfg(feature = "postgres")]
+pub mod media_store;
 pub mod memory_cc;
 pub mod memory_consolidation;
 pub mod memory_metrics;
 pub mod memory_tool;
+pub(crate) mod message_origin;
 pub mod message_router;
 pub mod metabase_sync;
 pub mod monitor;

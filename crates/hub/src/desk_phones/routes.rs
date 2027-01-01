@@ -24,6 +24,7 @@ enum Part {
     Lit(&'static str),
 }
 
+#[derive(Clone, Copy)]
 struct Route {
     method: &'static str,
     /// As the router is given it.
@@ -67,8 +68,10 @@ const ROUTES: &[Route] = &[
     always("PUT", "/api/desk/conversations/{agent}/read"),
     always("GET", "/api/desk/conversations/{agent}/search"),
     always("GET", "/api/desk/conversations/{agent}/threads"),
+    always("GET", "/api/desk/dm/{agent}/listen"),
     always("POST", "/api/desk/dm/{agent}/say"),
     always("POST", "/api/desk/dm/{agent}/stop"),
+    always("POST", "/api/desk/dm/{agent}/stop/{message}"),
     always("GET", "/api/desk/events"),
     always("GET", "/api/desk/features"),
     always("GET", "/api/desk/floor"),
@@ -94,6 +97,7 @@ const ROUTES: &[Route] = &[
     always("GET", "/api/desk/sessions/{id}/pty"),
     always("GET", "/api/desk/terminals"),
     always("GET", "/api/desk/terminals/{id}/pty"),
+    always("GET", "/api/desk/threads/search"),
     always("GET", "/api/desk/voice/relay"),
     always("POST", "/api/desk/voice/session"),
     always("GET", "/api/desk/voices"),
@@ -101,6 +105,7 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/voices/custom"),
     always("POST", "/api/desk/voices/custom/remove"),
     always("PUT", "/api/desk/voices/default"),
+    always("POST", "/api/desk/voices/hear"),
     always("POST", "/api/desk/voices/lookup"),
     always("POST", "/api/desk/voices/sample"),
     always("POST", "/api/desk/voices/say"),
@@ -253,6 +258,14 @@ const ROUTES: &[Route] = &[
         "/api/desk/connections/{connector}/{connection}/approve",
     ),
     never(
+        "GET",
+        "/api/desk/connections/{connector}/{connection}/models",
+    ),
+    never(
+        "PUT",
+        "/api/desk/connections/{connector}/{connection}/models",
+    ),
+    never(
         "POST",
         "/api/desk/connections/{connector}/{connection}/test",
     ),
@@ -275,6 +288,14 @@ const ROUTES: &[Route] = &[
         "/api/desk/conversations/{agent}/channels/{conversation}/stop",
     ),
     never("POST", "/api/desk/conversations/{agent}/close"),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/resume",
+    ),
+    never(
+        "POST",
+        "/api/desk/conversations/{agent}/helpers/{conversation}/stop",
+    ),
     never("POST", "/api/desk/conversations/{agent}/messages"),
     never(
         "DELETE",
@@ -371,6 +392,8 @@ const ROUTES: &[Route] = &[
     never("PATCH", "/api/desk/memory/settings"),
     never("POST", "/api/desk/moves"),
     never("POST", "/api/desk/moves/preview"),
+    never("GET", "/api/desk/mutes"),
+    never("PUT", "/api/desk/mutes"),
     never("GET", "/api/desk/needs-you/sources"),
     never("PUT", "/api/desk/needs-you/sources/{from}"),
     never("GET", "/api/desk/notices"),
@@ -509,12 +532,17 @@ const ROUTES: &[Route] = &[
 /// give it to is marked, and never when that is none, or `path` could be
 /// read as another.
 pub fn may(method: &Method, path: &str) -> May {
+    may_by(ROUTES, method, path)
+}
+
+/// [`may`], by `routes`.
+fn may_by(routes: &[Route], method: &Method, path: &str) -> May {
     let Some(segments) = segments(path) else {
         return May::Never;
     };
     // The router takes the path to its most exact route first, whichever
     // methods that has.
-    let Some(pattern) = ROUTES
+    let Some(pattern) = routes
         .iter()
         .map(|r| r.pattern)
         .filter(|p| matches(p, &segments))
@@ -522,7 +550,7 @@ pub fn may(method: &Method, path: &str) -> May {
     else {
         return May::Never;
     };
-    ROUTES
+    routes
         .iter()
         .find(|r| r.pattern == pattern && r.method == method.as_str())
         .map_or(May::Never, |r| r.may)
@@ -603,8 +631,10 @@ mod tests {
     /// The sockets a phone may open. What each takes from one is said by the
     /// `needs` of the frames it reads (`workforce_desk::phone::Needs`):
     /// `Control` and `TYPED` for a terminal, `LinkRequest` for the hub link;
-    /// the events take nothing, and a call's sound needs nothing.
-    const SOCKETS: [&str; 5] = [
+    /// the events take nothing, a DM listened to only a ping, and a call's
+    /// sound needs nothing.
+    const SOCKETS: [&str; 6] = [
+        "/api/desk/dm/{agent}/listen",
         "/api/desk/events",
         "/api/desk/sessions/{id}/pty",
         "/api/desk/terminals/{id}/pty",
@@ -909,6 +939,23 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("/")
+    }
+
+    /// A hub that knows no stop of one message refuses it, rather than read
+    /// it as the stop of whatever runs.
+    #[test]
+    fn a_stop_of_one_message_is_refused_where_it_isnt_listed() {
+        let stop = "/api/desk/dm/scout/stop";
+        let one = format!("{stop}/8c1f2f0e-5a57-4d0b-9f0e-0c6b0d0f5a11");
+        let without: Vec<Route> = ROUTES
+            .iter()
+            .copied()
+            .filter(|r| r.pattern != "/api/desk/dm/{agent}/stop/{message}")
+            .collect();
+        assert_eq!(without.len() + 1, ROUTES.len());
+        assert_eq!(may(&Method::POST, &one), May::Always);
+        assert_eq!(may_by(&without, &Method::POST, &one), May::Never);
+        assert_eq!(may_by(&without, &Method::POST, stop), May::Always);
     }
 
     #[test]

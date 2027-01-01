@@ -8,6 +8,7 @@ pub mod embedding;
 pub mod group_tagged;
 pub mod in_memory;
 pub mod layers;
+pub mod origin;
 pub mod schema;
 pub(crate) mod shape;
 pub mod sqlite;

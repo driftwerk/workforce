@@ -32,6 +32,14 @@ pub struct TurnPrompt {
 }
 
 impl TurnPrompt {
+    /// Tells the agent, this turn, where the message it answers came from.
+    pub(crate) fn came_by(&mut self, origin: Option<workforce_core::origin::MessageOrigin>) {
+        if let Some(note) = origin.and_then(crate::message_origin::note) {
+            self.turn_context.push_str("\n\n");
+            self.turn_context.push_str(&note);
+        }
+    }
+
     /// The single-string form: the stable prompt, then the context as an
     /// uncached third segment. For runs with no next turn (isolated
     /// sub-agents), whose behaviour is byte-for-byte the pre-split prompt.

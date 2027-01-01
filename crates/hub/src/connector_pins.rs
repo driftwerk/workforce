@@ -223,6 +223,10 @@ fn primary(connector: &str) -> Option<&'static str> {
         "metabase" => "skills/metabase/api_key",
         "bank" => "skills/bank/api_key",
         "freeagent" => "skills/freeagent/workspaces/default/refresh_token",
+        "elevenlabs" => "skills/elevenlabs/api_key",
+        "fish_audio" => "skills/fish_audio/api_key",
+        "seedance" => "skills/seedance/api_key",
+        "seedream" => "skills/seedream/api_key",
         _ => return None,
     })
 }
@@ -377,6 +381,14 @@ mod tests {
         let mut read_only = after.clone();
         read_only.read_only.push("jira:acme".into());
         assert_eq!(changed(&after, &read_only), ["jira"]);
+    }
+
+    #[test]
+    fn every_connector_loads_again_when_it_turns_to_its_own_connection() {
+        for c in CONNECTORS.iter().copied() {
+            let after = binding(None, &[c]);
+            assert_eq!(changed(&binding(None, &[]), &after), [c]);
+        }
     }
 
     /// An agent's `config.toml` from before connections could be named
