@@ -663,10 +663,10 @@ async fn a_plan_written_on_one_hub_holds_off_another_hubs_write() {
     .await;
 }
 
-/// A plan write held for long is logged by the code that asked for it, and
-/// is held until its commit is answered.
+/// A plan write held for long is logged by the code that asked for it, from
+/// the task that commits it rather than as it drops.
 #[tokio::test]
-async fn a_plan_write_held_for_long_is_logged_by_who_asked_for_it_once_committed() {
+async fn a_plan_write_held_for_long_is_logged_by_who_asked_for_it() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let d = desk(pool, dir.path()).await;
@@ -685,7 +685,7 @@ async fn a_plan_write_held_for_long_is_logged_by_who_asked_for_it_once_committed
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), logged)
             .await
-            .expect("logged once committed");
+            .expect("logged by the task that commits it");
         let said = log.text();
         assert!(said.contains(&format!("{}:{line}:", file!())), "{said}");
     })

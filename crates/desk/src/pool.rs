@@ -99,7 +99,6 @@ impl Drop for Watch {
 mod tests {
     use workforce_postgres::test_support::with_test_pool;
 
-    use super::*;
     use crate::store::{build_pool, DeskStore};
     use crate::testing::Captured;
 
