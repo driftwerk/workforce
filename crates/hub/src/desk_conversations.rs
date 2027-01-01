@@ -970,8 +970,10 @@ pub(crate) fn start_thread(
     parent: &str,
     text: &str,
     files: Vec<workforce_core::desk::DeskFile>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> eyre::Result<()> {
-    keep_thread_parent(store, agent_id, owner, parent, text, parent_mark(files))
+    let mark = parent_mark(files);
+    keep_thread_parent(store, agent_id, owner, parent, text, mark, origin)
 }
 
 /// The mark of the person's message that starts the thread on itself,
@@ -987,7 +989,7 @@ pub(crate) fn parent_mark(
     }
 }
 
-/// [`start_thread`], the parent marked `mark`.
+/// [`start_thread`], the parent marked `mark` and come from `origin`.
 pub(crate) fn keep_thread_parent(
     store: &dyn SessionStore,
     agent_id: &str,
@@ -995,6 +997,7 @@ pub(crate) fn keep_thread_parent(
     parent: &str,
     text: &str,
     mark: workforce_core::desk::DeskMark,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> eyre::Result<()> {
     if let Some(head) = store.find(DESK_CHANNEL, owner)? {
         if crate::desk_surface::message_in_chain(store, &head.id, parent)?.is_some() {
@@ -1014,6 +1017,7 @@ pub(crate) fn keep_thread_parent(
         trust_level: None,
         actor: None,
         desk: Some(mark),
+        origin,
     };
     let session_id = crate::desk_surface::save_on_head(
         store,

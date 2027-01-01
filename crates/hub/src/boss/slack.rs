@@ -1391,6 +1391,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         files: &[],
         unseen: None,
         spoken: false,
+        origin: Some(crate::message_origin::of_slack(None)),
     }
 }
 

@@ -3735,6 +3735,7 @@ pub(crate) async fn process_turn(
     run_as: Option<&str>,
     author: RunAuthor,
 ) -> Result<TurnOutcome> {
+    let origin = crate::message_origin::taken();
     // Check for voice transcript messages and handle them specially
     if message.starts_with("[VOICE_TRANSCRIPT]")
         || message.starts_with("[VOICE_SESSION_START]")
@@ -4078,6 +4079,7 @@ pub(crate) async fn process_admitted(
 
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    session.came_from(origin);
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
@@ -4108,7 +4110,7 @@ pub(crate) async fn process_admitted(
         privacy == PromptPrivacy::Private,
     )
     .await;
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(principal),
@@ -4120,6 +4122,7 @@ pub(crate) async fn process_admitted(
         PromptSurface::of(&turn_tools),
     )
     .await;
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     // Always set/update the system message so the agent has latest context
@@ -5188,6 +5191,7 @@ pub(crate) async fn process_message_with_progress(
     voice_channel: Option<&str>,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
 ) -> Result<MessageProgress> {
+    let origin = crate::message_origin::taken();
     // One token per run, end-to-end: a caller that claimed the runner slot
     // before setup passes its token so stop/hard-stop reaches the runner
     // even while setup is still in flight.
@@ -5509,6 +5513,7 @@ pub(crate) async fn stream_admitted(
                 files,
                 ..desk.turn.mark()
             });
+            asked.origin = origin;
             let edited = crate::desk_surface::edit::set_aside(
                 service.sessions.as_ref(),
                 &current_session_id,
@@ -5749,6 +5754,7 @@ pub(crate) async fn stream_admitted(
             attachments.clone(),
             trust_level,
         );
+        session.came_from(origin);
         crate::boss::closing::mark_round(&mut session, &asked, None);
     }
     let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
@@ -5772,6 +5778,8 @@ pub(crate) async fn stream_admitted(
             });
         }
     }
+    // One the conversation held already came from where it was kept as from.
+    let origin = session.messages.get(archive_base).and_then(|m| m.origin);
     // The message this turn answers, for the resume sweep.
     let turn_message_id = session.messages.get(archive_base).map(|m| m.id.clone());
     let request = carry_on::taken(
@@ -5794,6 +5802,7 @@ pub(crate) async fn stream_admitted(
             &parent,
             store_content,
             files,
+            origin,
         )?;
     }
     stamp_tool_whitelist(&mut session);
@@ -5811,7 +5820,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("tools");
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(user),
@@ -5824,6 +5833,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("prompt");
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     session.set_system_message(&turn_prompt.stable);
@@ -6525,6 +6535,9 @@ pub(crate) async fn stream_admitted(
                                 None,
                                 heard_trust,
                             );
+                            // No registry feeds such an inbox: its one
+                            // surface does, as it began the turn.
+                            session.came_from(origin);
                         }
                     }
                 }

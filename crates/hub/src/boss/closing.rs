@@ -913,6 +913,7 @@ impl BossTurn {
                         weight: Some(Weight::Important),
                         ..DeskMark::default()
                     }),
+                    origin: None,
                 }
             })
             .collect()

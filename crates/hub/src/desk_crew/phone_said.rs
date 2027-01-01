@@ -548,12 +548,15 @@ impl CrewHub {
                 let (asked, heard) = tokio::sync::oneshot::channel();
                 let turn = told_when_asked(
                     asked,
-                    chat_turn(self.run_dm_turn_as(
-                        message.service,
-                        message.owner,
-                        message.text,
-                        message.id.to_string(),
-                        message.spoken,
+                    chat_turn(crate::message_origin::came_from(
+                        Some(crate::message_origin::of_phone(message.spoken)),
+                        self.run_dm_turn_as(
+                            message.service,
+                            message.owner,
+                            message.text,
+                            message.id.to_string(),
+                            message.spoken,
+                        ),
                     )),
                 );
                 let told = async {
@@ -582,7 +585,13 @@ impl CrewHub {
         }
         let begins = message.kept.begins().await?;
         let taken = self
-            .offered(message.service, message.owner, message.mark, message.text)
+            .offered(
+                message.service,
+                message.owner,
+                message.mark,
+                message.text,
+                Some(crate::message_origin::of_phone(message.spoken)),
+            )
             .await;
         match taken {
             true => {

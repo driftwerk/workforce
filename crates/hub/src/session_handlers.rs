@@ -549,6 +549,7 @@ pub async fn retry_session_message(
     }
 
     let content = msg.content.clone();
+    let origin = msg.origin;
     let channel = session.channel.clone();
     let owner = session.owner.clone();
 
@@ -572,8 +573,11 @@ pub async fn retry_session_message(
     // A retry of a person's message, as it was: a chat turn. A command that
     // ran was never kept, so one kept here was words to the agent, and is
     // again.
-    match crate::commands::as_words(crate::serve::chat_turn(service.process_message(
-        &channel, &owner, &content, None, None, None, None, None, None, None, None, None, None,
+    match crate::commands::as_words(crate::serve::chat_turn(crate::message_origin::came_from(
+        origin,
+        service.process_message(
+            &channel, &owner, &content, None, None, None, None, None, None, None, None, None, None,
+        ),
     )))
     .await
     {

@@ -4627,6 +4627,7 @@ pub mod tests {
             actor: None,
             external_id: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -5067,6 +5068,7 @@ pub mod tests {
             trust_level: trust,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -5163,6 +5165,7 @@ pub mod tests {
             trust_level: None,
             actor: actor.map(String::from),
             desk: None,
+            origin: None,
         }
     }
 

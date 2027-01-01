@@ -417,6 +417,7 @@ pub(crate) fn add_redacted_assistant_message(
     let masked = workforce_common::financial::scrubbed(response);
     let tokens = estimate_tokens(&masked);
     let (id, mark) = reply_slot(desk, &session.channel);
+    let origin = crate::message_origin::answered(session, desk.and_then(|desk| desk.turn.message));
     let round = desk.is_none() && answers_boss_round(session);
     let turn = round.then(crate::boss::hands::boss_turn).flatten();
     let mark = match round {
@@ -435,6 +436,7 @@ pub(crate) fn add_redacted_assistant_message(
     );
     if let Some(reply) = session.messages.last_mut() {
         reply.desk = mark;
+        reply.origin = origin;
     }
 }
 
@@ -675,6 +677,7 @@ pub(crate) fn keep_heard(
         }
         if let Some(said) = session.messages.last_mut() {
             said.timestamp = follow_up.at;
+            said.origin = follow_up.origin;
             said.desk = desk.map(|desk| workforce_common::channels::desk::DeskMark {
                 speaker: Some(workforce_common::channels::desk::DeskSpeaker::Person),
                 ..desk.turn.place.mark()
@@ -814,9 +817,11 @@ pub(crate) fn keep_failed_turn(
         None if session.is_boss_conversation() => failed_note(turn.ran),
         None => None,
     };
-    let Some(failure) = failure else {
+    let Some(mut failure) = failure else {
         return;
     };
+    let asked = turn.desk.and_then(|desk| desk.turn.message);
+    failure.origin = crate::message_origin::answered(session, asked);
     if let Err(e) = sessions.append_to_archive(&session.id, &failure) {
         tracing::warn!(error = %e, "Failed to archive a turn's failure");
     }

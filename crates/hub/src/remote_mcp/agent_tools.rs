@@ -818,36 +818,39 @@ pub(super) async fn begin_turn(
     let cancel = CancellationToken::new();
     let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
     // The person's message, sent through their own client: a chat turn.
-    let progress = crate::serve::chat_turn(service.process_message_with_progress(
-        &start.channel,
-        &start.uid,
-        None,
-        &start.message,
-        start.external_id.as_deref(),
-        start.resume.as_deref(),
-        None,
-        None,
-        None,
-        None,
-        Some(crate::serve::TurnInbox {
-            rx: inject_rx,
-            self_serve: start.self_serve,
-            heard: None,
-            reply_id: None,
-        }),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(trust_for(ctx, start.kind, &start.uid)),
-        Some(cancel.clone()),
-        None,
-        None,
+    let progress = crate::serve::chat_turn(crate::message_origin::came_from(
+        Some(crate::message_origin::of_mcp()),
+        service.process_message_with_progress(
+            &start.channel,
+            &start.uid,
+            None,
+            &start.message,
+            start.external_id.as_deref(),
+            start.resume.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            Some(crate::serve::TurnInbox {
+                rx: inject_rx,
+                self_serve: start.self_serve,
+                heard: None,
+                reply_id: None,
+            }),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(trust_for(ctx, start.kind, &start.uid)),
+            Some(cancel.clone()),
+            None,
+            None,
+        ),
     ))
     .await?;
     Ok(ChatTurn::spawn(
@@ -1737,6 +1740,7 @@ pub(super) mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let messages = [
             msg(MessageRole::System, "prompt"),

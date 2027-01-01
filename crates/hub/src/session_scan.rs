@@ -187,6 +187,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

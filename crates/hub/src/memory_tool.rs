@@ -1856,6 +1856,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -1884,6 +1885,7 @@ mod tests {
             desk: None,
             external_id: None,
             seq: None,
+            origin: None,
         }];
 
         assert_eq!(

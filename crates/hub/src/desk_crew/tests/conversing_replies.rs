@@ -547,6 +547,7 @@ async fn a_helper_given_the_person_s_words_replies_under_their_message_with_its_
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given = crate::boss::person::given(
             &main.crew.state,

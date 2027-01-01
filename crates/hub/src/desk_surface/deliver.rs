@@ -365,6 +365,31 @@ pub(crate) fn posted<'a>(
         .map(|m| m.id))
 }
 
+/// Where the message `asked` of `owner`'s conversation on `channel` came
+/// from, which its answer there keeps too.
+fn answered_origin(
+    sessions: &dyn SessionStore,
+    channel: &str,
+    owner: &str,
+    asked: uuid::Uuid,
+) -> Option<workforce_core::origin::MessageOrigin> {
+    let head = sessions.find(channel, owner).ok().flatten()?;
+    let asked = asked.to_string();
+    let live = head
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.id == asked || m.external_id.as_deref() == Some(asked.as_str()));
+    match live {
+        Some(message) => message.origin,
+        None => sessions
+            .read_archive_message(&head.id, &asked)
+            .ok()
+            .flatten()
+            .and_then(|entry| entry.origin),
+    }
+}
+
 /// [`deliver`], the message saved as `message_id`: what the caller keeps by
 /// the message (its extras) is kept before it, so whoever reads the message
 /// once it is announced reads it whole.
@@ -384,6 +409,9 @@ pub(crate) async fn deliver_as<'a>(
         Some(note) => format!("{note} {}", delivery.text),
         None => delivery.text,
     });
+    let origin = delivery
+        .in_reply_to
+        .and_then(|asked| answered_origin(sessions, &target.channel, owner, asked));
     let message = SessionMessage {
         id: message_id,
         role: MessageRole::Assistant,
@@ -415,6 +443,7 @@ pub(crate) async fn deliver_as<'a>(
             finishes: delivery.finishes,
             ..place_mark
         }),
+        origin,
     };
     let session_id = save_on_head(
         sessions,

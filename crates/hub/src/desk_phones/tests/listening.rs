@@ -1514,6 +1514,13 @@ async fn a_classic_agents_turn_is_spoken_only_for_a_message_that_was() {
             assert_eq!(sent.contains("[VOICE MODE ACTIVE"), spoken);
             assert_eq!(dm.metadata["tts_provider"], "kokoro");
             assert!(!dm.is_dictated_turn());
+            let asked = dm.messages.iter().rev().find(|m| m.content == body_text);
+            let origin = crate::message_origin::of_phone(spoken);
+            assert_eq!(asked.and_then(|m| m.origin), Some(origin));
+            assert!(
+                sent.contains(&format!("came by: iphone, {}", origin.mode.as_str())),
+                "the agent is told how it came"
+            );
         }
         let body = json!({ "id": Uuid::new_v4(), "text": "hi", "loud": true });
         let (status, _) = ask(&app, "POST", SAY, body).await;
@@ -1535,6 +1542,7 @@ fn row(id: &str, text: &str, mark: DeskMark) -> SessionMessage {
         trust_level: None,
         actor: None,
         desk: Some(mark),
+        origin: None,
     }
 }
 
@@ -1562,6 +1570,15 @@ async fn a_conversing_boss_is_heard_by_what_it_tells_and_which_message_that_answ
             let dedupe = format!("dm:{mark}");
             let kept = store.noticed(conversation, &dedupe).await.unwrap().unwrap();
             assert_eq!(kept.notice.source == SPOKEN, id == spoken);
+            let origin = crate::message_origin::of_phone(id == spoken);
+            let dm = hub.scout().sessions.get(&hub.sid()).unwrap().unwrap();
+            let shown = dm
+                .messages
+                .iter()
+                .find(|m| m.external_id.as_deref() == Some(mark.as_str()));
+            assert_eq!(shown.and_then(|m| m.origin), Some(origin));
+            let by = format!("the person, by iphone, {}", origin.mode.as_str());
+            assert!(kept.notice.text.contains(&by), "{}", kept.notice.text);
             let turn = store.begin_turn(conversation).await.unwrap();
             let turn = format!("{conversation}:{turn}");
             store.give(conversation, &[kept.seq], &turn).await.unwrap();

@@ -1740,6 +1740,7 @@ async fn steered_turn(
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some(steered.to_string()),
+                origin: None,
             }
             .into(),
         )
@@ -2429,6 +2430,7 @@ async fn a_stopped_turn_keeps_what_was_sent_into_it() {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some(steered.to_string()),
+                origin: None,
             }
             .into(),
         )
@@ -2463,6 +2465,7 @@ fn follow_ups_split_by_what_the_run_read() {
         user: "u1".into(),
         external_id: id.map(str::to_string),
         at: Utc::now(),
+        origin: None,
     };
     let (read, unread) = crate::turn_loop::records::read_by_run(
         vec![
@@ -2491,12 +2494,35 @@ fn follow_ups_split_by_what_the_run_read() {
     );
 }
 
+/// A follow-up said into a turn typed on another device keeps its own
+/// origin, and the answer has that of the message the turn began on.
+#[test]
+fn a_follow_up_keeps_its_own_origin() {
+    use workforce_core::origin::{App, MessageOrigin, Mode};
+    let typed = Some(MessageOrigin::new(App::Desk, Mode::Text));
+    let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
+    let asked = uuid::Uuid::new_v4();
+    let desk = dm_turn(asked);
+    let mut session = workforce_common::session::Session::new("desk", "identity-1", "a");
+    session.add_user_message("is it out?", Some(&asked.to_string()));
+    session.came_from(typed);
+    let heard = crate::hub_core::live_turns::Heard {
+        origin: aloud,
+        ..heard_now("and the docs?", None)
+    };
+    crate::turn_loop::records::keep_heard(&mut session, vec![heard], None, Some(&desk));
+    add_redacted_assistant_message(&mut session, "Both are.", Some(&desk), None);
+    let origins: Vec<_> = session.messages.iter().map(|m| m.origin).collect();
+    assert_eq!(origins, [typed, aloud, typed]);
+}
+
 fn heard_now(text: &str, id: Option<&str>) -> crate::hub_core::live_turns::Heard {
     crate::hub_core::live_turns::Heard {
         text: text.into(),
         user: "identity-1".into(),
         external_id: id.map(str::to_string),
         at: Utc::now(),
+        origin: None,
     }
 }
 

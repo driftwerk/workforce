@@ -1,0 +1,318 @@
+//! Where a person's message came from ([`MessageOrigin`]), settled where the
+//! hub takes it in and kept with it from there.
+
+use std::cell::Cell;
+use std::future::Future;
+
+use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
+use workforce_common::session::{MessageRole, Session, SessionAttachment};
+use workforce_core::origin::{App, MessageOrigin, Mode};
+
+use crate::gateway::GatewayState;
+
+tokio::task_local! {
+    /// Set around the turn a person's message starts: where it came from,
+    /// until the turn takes it. A turn no person's message starts (a job, a
+    /// notice) has none, whatever channel it runs on, and nor has one that
+    /// runs inside this one.
+    static CAME_FROM: Cell<Option<MessageOrigin>>;
+}
+
+/// Runs `turn`, which a person's message from `origin` starts.
+pub(crate) async fn came_from<F: Future>(origin: Option<MessageOrigin>, turn: F) -> F::Output {
+    CAME_FROM.scope(Cell::new(origin), turn).await
+}
+
+/// Where the message this turn starts on came from, for the turn itself
+/// alone to take.
+pub(crate) fn taken() -> Option<MessageOrigin> {
+    CAME_FROM.try_with(Cell::take).ok().flatten()
+}
+
+/// The app a connection's messages come from: what its device `device_id`
+/// said it was as it paired; with no device, the `channel`. A device that
+/// never said is unknown, whatever its channel or its message claims.
+pub(crate) async fn app_of(
+    state: &GatewayState,
+    device_id: Option<&str>,
+    channel: &str,
+) -> eyre::Result<App> {
+    let Some(device_id) = device_id else {
+        return Ok(match channel {
+            "web" => App::Web,
+            "terminal" => App::Terminal,
+            _ => App::Unknown,
+        });
+    };
+    let held_as = state
+        .identity_store
+        .as_ref()
+        .and_then(|store| crate::device_link::kind_said(store.as_ref(), device_id));
+    let kind = match (held_as, state.device_pairing.as_ref()) {
+        (Some(kind), _) => Some(kind.to_string()),
+        (None, Some(pairing)) => pairing.stated_kind_async(device_id.to_string()).await?,
+        (None, None) => None,
+    };
+    Ok(match kind.as_deref() {
+        Some("desktop_device") => App::Desk,
+        Some("ios_device") => App::Iphone,
+        Some("voice_device") => App::VoiceDevice,
+        _ => App::Unknown,
+    })
+}
+
+/// Where a message on a connection of `app` came from: `sent` is the Desk
+/// turn its app described, when it described one, and `voice_mode` the older
+/// clients' word that it was spoken. None for another agent's hand-off.
+pub(crate) fn of_turn(
+    app: App,
+    sent: Option<&DeskTurn>,
+    voice_mode: Option<bool>,
+) -> Option<MessageOrigin> {
+    if sent.is_some_and(|turn| turn.speaker != DeskSpeaker::Person) {
+        return None;
+    }
+    let mode = match sent {
+        _ if voice_mode == Some(true) => Mode::Voice,
+        Some(turn) => mode_of(app, turn),
+        // Neither takes speech.
+        None if matches!(app, App::Web | App::Terminal) => Mode::Text,
+        None => Mode::Unknown,
+    };
+    Some(MessageOrigin::new(app, mode))
+}
+
+/// How the message of `turn`, described by its app, was put in. `voice`
+/// says: an app names one on a message that was spoken, and on no other.
+/// `spoken` alone says the answer is heard. Desk said that only of spoken
+/// messages, before it named voices; the iPhone says it all through a spoken
+/// conversation, so there it is the typed ones that name no voice. A call's
+/// requests are said on it or typed in its chat, and Desk doesn't say which.
+fn mode_of(app: App, turn: &DeskTurn) -> Mode {
+    match &turn.voice {
+        Some(voice) => match voice.reply {
+            DeskReply::Spoken => Mode::Voice,
+            DeskReply::Written => Mode::Dictated,
+        },
+        None if turn.place == DeskPlace::Call => Mode::Unknown,
+        None if turn.spoken => match app {
+            App::Desk => Mode::Voice,
+            App::Iphone => Mode::Text,
+            _ => Mode::Unknown,
+        },
+        None => Mode::Text,
+    }
+}
+
+/// Where a message an iPhone sent over its own route came from: it says of
+/// each whether it was `spoken` aloud.
+pub(crate) fn of_phone(spoken: bool) -> MessageOrigin {
+    MessageOrigin::new(
+        App::Iphone,
+        match spoken {
+            true => Mode::Voice,
+            false => Mode::Text,
+        },
+    )
+}
+
+/// Where a message sent in Slack with `files` came from: typed, but for one
+/// with a recording, which may be all it says.
+pub(crate) fn of_slack(files: Option<&[SessionAttachment]>) -> MessageOrigin {
+    let recorded = files
+        .unwrap_or_default()
+        .iter()
+        .any(|file| file.mime_type.starts_with("audio/") || file.mime_type.starts_with("video/"));
+    MessageOrigin::new(
+        App::Slack,
+        match recorded {
+            true => Mode::Unknown,
+            false => Mode::Text,
+        },
+    )
+}
+
+/// Where a message the person's own MCP client sent came from: nothing says
+/// how it was put in there.
+pub(crate) const fn of_mcp() -> MessageOrigin {
+    MessageOrigin::new(App::Mcp, Mode::Unknown)
+}
+
+/// Where the message came from that the answer about to be kept last in
+/// `session` answers: the one the client knows as `asked`, when it names
+/// one there, else the last message given the model, past what the hub wrote
+/// for an answer to go on. None when that is no person's.
+pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<MessageOrigin> {
+    let asked = asked.map(|id| id.to_string());
+    let users = || {
+        session
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == MessageRole::User)
+    };
+    let named = asked
+        .as_deref()
+        .and_then(|id| users().find(|m| m.external_id.as_deref() == Some(id)));
+    let last = || {
+        users().find(|m| {
+            m.is_replayed()
+                && !m.content.starts_with(ORIENTATION)
+                && !m
+                    .content
+                    .starts_with(crate::agent_turn::connect::CONNECTED_PROMPT)
+                && !crate::turn_loop::carry_on::continues(&m.content)
+        })
+    };
+    named.or_else(last).and_then(|m| m.origin)
+}
+
+/// What compaction and the runner open the notes with that they leave in a
+/// conversation.
+const ORIENTATION: &str = "[System note:";
+
+/// What the agent is told of where the message it answers came from; None
+/// when nothing is known of it.
+pub(crate) fn note(origin: MessageOrigin) -> Option<String> {
+    known(origin).map(|known| format!("[This message came by: {known}]"))
+}
+
+/// What is known of `origin`, in words; None when nothing is.
+pub(crate) fn known(origin: MessageOrigin) -> Option<String> {
+    let known = [
+        Some(origin.app.as_str()).filter(|_| origin.app != App::Unknown),
+        Some(origin.mode.as_str()).filter(|_| origin.mode != Mode::Unknown),
+    ];
+    let known: Vec<_> = known.into_iter().flatten().collect();
+    (!known.is_empty()).then(|| known.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workforce_common::channels::desk::DeskVoice;
+
+    fn turn(spoken: bool, reply: Option<DeskReply>) -> DeskTurn {
+        DeskTurn {
+            spoken,
+            voice: reply.map(|reply| DeskVoice {
+                reply,
+                speech: None,
+            }),
+            ..DeskTurn::in_dm()
+        }
+    }
+
+    fn of(app: App, turn: &DeskTurn) -> Mode {
+        of_turn(app, Some(turn), None).unwrap().mode
+    }
+
+    /// What each app sends for a typed, a spoken and a dictated message, and
+    /// for one typed in a spoken conversation.
+    #[test]
+    fn a_message_is_known_by_what_its_app_sends_for_it() {
+        let typed = turn(false, None);
+        let voice = turn(true, Some(DeskReply::Spoken));
+        let dictated = turn(false, Some(DeskReply::Written));
+        let heard_only = turn(true, None);
+        for app in [App::Desk, App::Iphone] {
+            assert_eq!(of(app, &typed), Mode::Text);
+            assert_eq!(of(app, &voice), Mode::Voice);
+            assert_eq!(of(app, &dictated), Mode::Dictated);
+        }
+        // An older Desk said only that the answer is heard, and only of a
+        // spoken message; the iPhone says it of typed ones too.
+        assert_eq!(of(App::Desk, &heard_only), Mode::Voice);
+        assert_eq!(of(App::Iphone, &heard_only), Mode::Text);
+        assert_eq!(of(App::Unknown, &heard_only), Mode::Unknown);
+    }
+
+    /// A call's request may be typed in its chat or said on it.
+    #[test]
+    fn a_calls_request_is_never_taken_for_typed() {
+        let call = DeskTurn {
+            place: DeskPlace::Call,
+            ..turn(false, None)
+        };
+        assert_eq!(of(App::Desk, &call), Mode::Unknown);
+    }
+
+    #[test]
+    fn a_turn_its_app_never_described_proves_only_what_voice_mode_says() {
+        assert_eq!(
+            of_turn(App::Iphone, None, Some(true)).unwrap().mode,
+            Mode::Voice
+        );
+        for app in [App::Iphone, App::Desk, App::Unknown] {
+            assert_eq!(of_turn(app, None, None).unwrap().mode, Mode::Unknown);
+        }
+        assert_eq!(of_turn(App::Terminal, None, None).unwrap().mode, Mode::Text);
+    }
+
+    #[test]
+    fn another_agents_hand_off_came_from_no_person() {
+        let handed = DeskTurn {
+            speaker: DeskSpeaker::Agent {
+                name: "Scout".into(),
+            },
+            ..turn(false, None)
+        };
+        assert_eq!(of_turn(App::Desk, Some(&handed), None), None);
+    }
+
+    #[test]
+    fn a_recording_in_slack_is_not_taken_for_typed() {
+        let file = |mime: &str| SessionAttachment {
+            filename: "clip".into(),
+            mime_type: mime.into(),
+            data: String::new(),
+            artifact_id: None,
+        };
+        assert_eq!(of_slack(None).mode, Mode::Text);
+        assert_eq!(of_slack(Some(&[file("image/png")])).mode, Mode::Text);
+        assert_eq!(of_slack(Some(&[file("audio/mp4")])).mode, Mode::Unknown);
+    }
+
+    /// The turn a message starts takes its origin once: a turn run inside
+    /// it, as another agent's or a job's is, has none.
+    #[tokio::test]
+    async fn an_origin_is_its_own_turns_alone() {
+        let origin = of_phone(true);
+        let (first, nested) = came_from(Some(origin), async { (taken(), taken()) }).await;
+        assert_eq!(first, Some(origin));
+        assert_eq!(nested, None);
+        assert_eq!(taken(), None);
+    }
+
+    /// An answer has its message's origin, past what the hub put between
+    /// them; an answer to a job in the same conversation has none.
+    #[test]
+    fn an_answer_has_the_origin_of_what_it_answers() {
+        let mut session = Session::new("desk", "person-1", "agent-a");
+        let asked = uuid::Uuid::new_v4();
+        session.add_user_message("aloud", Some(&asked.to_string()));
+        session.came_from(Some(of_phone(true)));
+        session.add_user_message("[System note: context was compacted.]", None);
+        assert_eq!(answered(&session, None), Some(of_phone(true)));
+        session.add_user_message("typed since", None);
+        session.came_from(Some(of_phone(false)));
+        assert_eq!(answered(&session, None), Some(of_phone(false)));
+        assert_eq!(answered(&session, Some(asked)), Some(of_phone(true)));
+        session.add_user_message("the nightly report is due", None);
+        assert_eq!(answered(&session, None), None);
+    }
+
+    #[test]
+    fn the_agent_is_told_only_what_is_known() {
+        let told = |app, mode| note(MessageOrigin::new(app, mode));
+        assert_eq!(
+            told(App::Iphone, Mode::Voice).as_deref(),
+            Some("[This message came by: iphone, voice]")
+        );
+        assert_eq!(
+            told(App::Desk, Mode::Unknown).as_deref(),
+            Some("[This message came by: desk]")
+        );
+        assert_eq!(told(App::Unknown, Mode::Unknown), None);
+    }
+}

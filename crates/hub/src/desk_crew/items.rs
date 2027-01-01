@@ -1941,7 +1941,7 @@ impl CrewHub {
                 };
                 let id = answer_id(closed).to_string();
                 let id = phone.map_or_else(|| id.clone(), |p| theirs_mark(Some(p), &id));
-                if steers && me.offered(service, owner, &id, message).await {
+                if steers && me.offered(service, owner, &id, message, None).await {
                     // Left unread by that turn, a phone's words are said
                     // again here, never by a turn that isn't held to them.
                     return match phone {
@@ -2002,6 +2002,7 @@ impl CrewHub {
         owner: &str,
         id: &str,
         message: &str,
+        origin: Option<workforce_core::origin::MessageOrigin>,
     ) -> bool {
         let Some(dm) = service.sessions.find(DESK_CHANNEL, owner).ok().flatten() else {
             return false;
@@ -2012,6 +2013,7 @@ impl CrewHub {
             place: Some(DeskPlace::Dm { thread: None }),
             queue: false,
             id: Some(id.to_string()),
+            origin,
         };
         let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
             .await
