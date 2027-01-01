@@ -268,7 +268,7 @@ A refusal has the person's words in `error`, and one of these in `code`:
 | `409` | `no_access` | OpenAI refuses the key, or the key may not use the model |
 | `409` | `no_credit` | The OpenAI account has no credit |
 | `429` | `daily_limit` | The phone was heard for its 2 hours today |
-| `429` | `busy` | The phone has two requests to speech providers open already, or OpenAI has too many |
+| `429` | `busy` | The phone has two sounds on their way or being heard already, told before the third is read or anything else is looked at; or it has two requests to speech providers open, or OpenAI has too many |
 | `502` | `unavailable` | OpenAI wasn't reached, took too long or answered something else, or the hub couldn't count it |
 | `403` | `phones_only` | Something other than a phone asked |
 

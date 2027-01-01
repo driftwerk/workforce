@@ -426,6 +426,11 @@ fn refusal((status, code, error): (StatusCode, &str, &str)) -> Response {
     (status, Json(json!({ "error": error, "code": code }))).into_response()
 }
 
+/// What a phone is told that sends more sounds at once than are held.
+pub fn busy() -> Response {
+    Refused::Provider(Unspoken::Busy).into_response()
+}
+
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         refusal(self.told())

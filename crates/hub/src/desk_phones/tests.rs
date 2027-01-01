@@ -2430,6 +2430,40 @@ async fn a_phone_sends_a_minute_of_sound_to_be_heard_and_nothing_else_as_large()
     .await;
 }
 
+/// Over all of its links, and before any of a third is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sounds_of_a_phones_are_held_at_once_and_no_more() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let phone = hub.phones.connect(id).await.unwrap();
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let hears = async |body: Body| {
+            let request = Request::post("/api/desk/voices/hear?place=computer&agent=scout")
+                .body(body)
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status().as_u16();
+            let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let said: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, said["code"].as_str().unwrap_or("").to_string())
+        };
+        let (first, second) = (phone.sound().unwrap(), phone.sound().unwrap());
+        let unread = Body::from_stream(futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> { panic!("the sound was read") },
+        ));
+        assert_eq!(hears(unread).await, (429, "busy".to_string()));
+        drop(first);
+        for _ in 0..2 {
+            let refused = hears(Body::from("a sound")).await;
+            assert_eq!(refused, (409, "not_learning".to_string()), "room again");
+        }
+        drop(second);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phones_floor_says_beforehand_which_needs_wait_for_face_id() {
     use crate::floor::postgres::PgFloorStore;

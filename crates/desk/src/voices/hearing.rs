@@ -225,9 +225,12 @@ async fn heard(
     if !s.speech.hears() {
         return Err(Refused::NoKey);
     }
-    let wav = sound.wav();
     let counted = s.desk.store().phone_hears(phone.id(), sound.ms());
-    let asked = s.speech.hear(Hear { wav, learning });
+    // Made only once there is room to ask.
+    let asked = async {
+        let wav = sound.wav();
+        s.speech.hear(Hear { wav, learning }).await
+    };
     let began = Instant::now();
     let heard = s
         .asked(phone, counted, sound.answered_within(), asked)

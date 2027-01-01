@@ -146,9 +146,12 @@ async fn checked(State(phone): State<Phone>, mut request: Request, next: Next) -
     for credential in [header::AUTHORIZATION, header::COOKIE] {
         request.headers_mut().remove(credential);
     }
-    let most = match request.uri().path() {
-        HEARS => SOUND_MAX,
-        _ => BODY_MAX,
+    let (most, _held) = match request.uri().path() {
+        HEARS => match phone.sound() {
+            Some(room) => (SOUND_MAX, Some(room)),
+            None => return workforce_desk::voices::busy(),
+        },
+        _ => (BODY_MAX, None),
     };
     let (parts, body) = request.into_parts();
     let request = match received(body, most).await {
