@@ -311,6 +311,105 @@ async fn a_dialog_closed_since_it_was_looked_at_is_no_permission_prompt() {
     .await;
 }
 
+/// A question or a plan held for its boss, closed just after Desk looked at
+/// the session, is asked of no model: not as a dialog's, nor as a permission
+/// request. Nothing is said of it, and no key is pressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_dialog_closed_since_it_was_looked_at_is_asked_of_nobody() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, llm) = overseeing(&base, pool, "ok", THEIRS, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        // So a permission request Desk can't read is asked of the model.
+        directed(&d).await;
+        let (question, plan) = ("Which customer first?", "Plan: migrate on staging");
+        decides(&llm, question, "ANSWER: Acme.\nWHY: it asked first").await;
+        decides(&llm, plan, "CHANGES: back it up first.").await;
+        eventually("Desk to know it is unbound", async || {
+            d.boss_unbound("desk").then_some(())
+        })
+        .await;
+        let s = new_session(&d, &base, "Cufflink Migration").await;
+        let url = hook_url(&base, s.id).await;
+        // As a sweep tells Desk whose dialogs the boss answers.
+        let (answered, seen) = crew.dialog_answerers();
+        assert!(answered.contains_key(&s.id), "its boss's to answer");
+        d.set_dialog_answerers_of(answered, seen);
+
+        let asks = json!({"questions": [{"question": question, "header": "First",
+            "multiSelect": false,
+            "options": [{"label": "Acme", "description": "A."},
+                        {"label": "Globex", "description": "G."}]}]});
+        for (about, tool, call, input) in [
+            (question, "AskUserQuestion", "toolu_q", asks),
+            (
+                plan,
+                "ExitPlanMode",
+                "toolu_p",
+                json!({"plan": format!("# {plan}")}),
+            ),
+        ] {
+            let (_, mut events) = d.subscribe();
+            let start = json!({"hook_event_name": "PreToolUse", "tool_name": tool,
+                               "tool_use_id": call, "tool_input": input});
+            let hooked = url.clone();
+            let held = tokio::spawn(async move { hook(&hooked, start).await });
+            // The session as it was looked at while its dialog was held.
+            let looked = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(workforce_desk::model::DeskEvent::Session { session }) =
+                        events.recv().await
+                    {
+                        if session.id == s.id
+                            && session.pending.as_ref().is_some_and(|p| p.answerable)
+                        {
+                            break session;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("it to be held");
+            assert!(looked.asks_in_dialog, "{tool}: a dialog's");
+            // Its boss answers it, and it closes.
+            tokio::time::timeout(Duration::from_secs(20), held)
+                .await
+                .expect("answered within its hold")
+                .unwrap();
+            assert!(d.view(s.id).unwrap().pending.is_none(), "{tool}: over");
+            assert_eq!(calls_about(&llm, about).await.len(), 1, "{tool}: answered");
+
+            let waits = tokio::time::timeout(Duration::from_secs(20), crew.looked_through(*looked))
+                .await
+                .expect("the look to end");
+            assert!(waits.is_empty(), "{tool}: {waits:?}");
+            assert_eq!(
+                calls_about(&llm, about).await.len(),
+                1,
+                "{tool}: asked again"
+            );
+        }
+        for part in ["waiting on you", "refused", "asks:"] {
+            assert!(told(&overseer, part).is_empty(), "{part}");
+        }
+        let log = d
+            .activity(workforce_desk::crew::Filter::All, None, 100)
+            .await
+            .unwrap();
+        assert!(
+            !log.events
+                .iter()
+                .any(|e| e.kind == workforce_desk::crew::Kind::Interrupted),
+            "no Esc"
+        );
+    })
+    .await;
+}
+
 /// The boss's own turn answers a request its decision call answered a
 /// moment before: it is told that is done, not that something waits.
 #[tokio::test(flavor = "multi_thread")]
