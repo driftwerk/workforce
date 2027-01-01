@@ -23,11 +23,13 @@
 //!
 //! **Who may do what.** A call is the person's of the turn
 //! (`CURRENT_USER_ID`). Only that person's Desk is handed it or may answer
-//! it. The hub reads nothing of what is asked beyond its size: Desk checks
+//! it, and who is asking is checked again just before a call is handed over.
+//! The hub reads nothing of what is asked beyond its size: Desk checks
 //! what it is given.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -396,8 +398,39 @@ impl Jobs {
         jobs
     }
 
-    /// `person`'s calls, waiting `hold` at most for one to come.
+    /// Whether a call of `person`'s is here to be handed or claimed.
+    fn has_calls(&self, person: &str) -> bool {
+        let now = Instant::now();
+        let inner = self.inner.lock();
+        inner.queued.contains_key(person)
+            || inner
+                .offered
+                .get(person)
+                .is_some_and(|offered| offered.iter().any(|o| o.until > now))
+    }
+
+    /// [`Self::next_if`] with nothing to check.
+    #[cfg(test)]
     pub async fn next(&self, person: &str, hold: Duration) -> Vec<Job> {
+        let may = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.next_if(person, hold, may).await {
+            Ok(jobs) => jobs,
+            Err(never) => match never {},
+        }
+    }
+
+    /// `person`'s calls, waiting `hold` at most for one to come. `may_take`
+    /// is asked once one is here, before any is handed or claimed: when it
+    /// refuses, they all stay where they wait.
+    pub async fn next_if<E, F>(
+        &self,
+        person: &str,
+        hold: Duration,
+        may_take: impl Fn() -> F,
+    ) -> Result<Vec<Job>, E>
+    where
+        F: Future<Output = Result<(), E>>,
+    {
         let until = tokio::time::Instant::now() + hold;
         loop {
             let queued = self.queued.notified();
@@ -405,13 +438,16 @@ impl Jobs {
             // Seen before looking, so a call queued between the look and
             // the wait still wakes it.
             queued.as_mut().enable();
-            let mut jobs = self.take(person);
-            jobs.extend(self.take_offered(person).await);
-            if !jobs.is_empty() {
-                return jobs;
+            if self.has_calls(person) {
+                may_take().await?;
+                let mut jobs = self.take(person);
+                jobs.extend(self.take_offered(person).await);
+                if !jobs.is_empty() {
+                    return Ok(jobs);
+                }
             }
             if tokio::time::timeout_at(until, queued).await.is_err() {
-                return vec![];
+                return Ok(vec![]);
             }
         }
     }
@@ -651,6 +687,15 @@ fn refused(status: StatusCode, e: &str) -> Response {
     (status, Json(json!({ "error": e }))).into_response()
 }
 
+/// The answer when who is asking couldn't be read.
+fn unread(e: impl std::fmt::Display) -> Response {
+    tracing::warn!(error = %e, "Who is asking for Desk's calls couldn't be read");
+    refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the hub could not check who is asking",
+    )
+}
+
 /// The person asking, by their own Desk: their own sign-in, or a desktop
 /// device paired with this hub and linked to them; never a phone's or any
 /// other device's token, nor the hub's own. They are active here.
@@ -669,20 +714,26 @@ async fn person(state: &GatewayState, headers: &HeaderMap, what: &str) -> Result
         }
         None => {}
     }
+    let store = state.identity_store.as_ref();
     let Some(person) = caller.identity_id else {
+        // A device whose person couldn't be read names nobody above, as one
+        // linked to nobody does: told apart here.
+        if let (Some(store), Some(device)) = (store, caller.device_id.as_deref()) {
+            crate::device_link::try_identity_for_device(store.as_ref(), device).map_err(unread)?;
+        }
         return Err(refused(
             StatusCode::UNAUTHORIZED,
             &format!("A {what} call is a person's: ask as yourself, not as the hub"),
         ));
     };
-    let store = state.identity_store.as_ref();
     if let Some(device) = caller.device_id.as_deref() {
-        let at_desk = store.is_some_and(|store| {
-            crate::device_link::is_desktop_device(store.as_ref(), device)
-                && crate::device_link::identity_for_device(store.as_ref(), device).as_deref()
-                    == Some(person.as_str())
-        });
-        if !at_desk {
+        let holder = match store {
+            Some(store) => {
+                crate::device_link::desktop_holder(store.as_ref(), device).map_err(unread)?
+            }
+            None => None,
+        };
+        if holder.is_none_or(|holder| holder.id.to_string() != person) {
             return Err(refused(
                 StatusCode::FORBIDDEN,
                 &format!(
@@ -691,11 +742,12 @@ async fn person(state: &GatewayState, headers: &HeaderMap, what: &str) -> Result
             ));
         }
     }
-    let active = Uuid::parse_str(&person).ok().is_some_and(|id| {
-        store
-            .and_then(|s| s.get_by_id(id).ok().flatten())
-            .is_some_and(|i| i.status == workforce_identity::types::IdentityStatus::Active)
-    });
+    let identity = match (Uuid::parse_str(&person), store) {
+        (Ok(id), Some(store)) => store.get_by_id(id).map_err(unread)?,
+        _ => None,
+    };
+    let active =
+        identity.is_some_and(|i| i.status == workforce_identity::types::IdentityStatus::Active);
     if !active {
         return Err(refused(
             StatusCode::FORBIDDEN,
@@ -703,6 +755,22 @@ async fn person(state: &GatewayState, headers: &HeaderMap, what: &str) -> Result
         ));
     }
     Ok(person)
+}
+
+/// [`person`] once more: refused unless it still answers `asked`.
+async fn still_person(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    what: &str,
+    asked: &str,
+) -> Result<(), Response> {
+    if person(state, headers, what).await? != asked {
+        return Err(refused(
+            StatusCode::FORBIDDEN,
+            "This sign-in is no longer the one that asked",
+        ));
+    }
+    Ok(())
 }
 
 async fn jobs_route(
@@ -715,7 +783,11 @@ async fn jobs_route(
         Err(r) => return r,
     };
     let hold = Duration::from_secs(q.wait.unwrap_or(0)).min(HOLD_MOST);
-    Json(json!({ "jobs": jobs.next(&person, hold).await })).into_response()
+    let still = || still_person(&state, &h, jobs.errand.what, &person);
+    match jobs.next_if(&person, hold, still).await {
+        Ok(handed) => Json(json!({ "jobs": handed })).into_response(),
+        Err(r) => r,
+    }
 }
 
 async fn answer_route(
@@ -1128,7 +1200,8 @@ mod tests {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt as _;
-        use workforce_identity::store::IdentityStore;
+        use workforce_identity::sqlite::SqliteIdentityStore;
+        use workforce_identity::store::{IdentityAndTeamStore as _, IdentityStore};
         use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
 
         struct Hub {
@@ -1138,18 +1211,33 @@ mod tests {
             jwt: crate::jwt::JwtConfig,
             ann: Identity,
             ann_desk: String,
+            ann_desk_id: String,
+            /// A second computer of Ann's.
+            ann_laptop: String,
             ann_phone: String,
             ann_mcp: String,
             bob_desk: String,
         }
 
         fn hub() -> Hub {
-            let (fx, devices) = fixture_with_devices(false);
+            hub_with(None)
+        }
+
+        /// [`hub`], its people kept in a file at `people_at` when given.
+        fn hub_with(people_at: Option<&std::path::Path>) -> Hub {
+            let (mut fx, devices) = fixture_with_devices(false);
+            if let Some(path) = people_at {
+                let people = Arc::new(SqliteIdentityStore::new(path).unwrap());
+                fx.tokens = Arc::clone(&people).as_remote_mcp_token_store();
+                fx.identities = people;
+            }
+            let people = Arc::clone(&fx.identities) as Arc<dyn IdentityStore>;
             let mut ann = Identity::new("Ann", IdentityRole::Member);
             let mut bob = Identity::new("Bob", IdentityRole::Member);
             fx.identities.create(&ann).unwrap();
             fx.identities.create(&bob).unwrap();
-            let (_, ann_desk) = pair_device(&fx, &devices, &mut ann, "Ann's Mac");
+            let (desk, ann_desk) = pair_device(&fx, &devices, &mut ann, "Ann's Mac");
+            let (_, ann_laptop) = pair_device(&fx, &devices, &mut ann, "Ann's laptop");
             let (_, ann_phone) = pair_device_as(&fx, &devices, &mut ann, "Ann's phone", "ios");
             let (_, bob_desk) = pair_device(&fx, &devices, &mut bob, "Bob's Mac");
             let ann_mcp = issue(&fx, &ann, TokenShape::default());
@@ -1158,6 +1246,7 @@ mod tests {
                     .unwrap();
             let state = Arc::new(GatewayState {
                 jwt_config: Some(jwt.clone()),
+                identity_store: Some(people),
                 ..Arc::try_unwrap(fx.state)
                     .ok()
                     .expect("the fixture's only handle")
@@ -1170,6 +1259,8 @@ mod tests {
                 jwt,
                 ann,
                 ann_desk,
+                ann_desk_id: desk.id,
+                ann_laptop,
                 ann_phone,
                 ann_mcp,
                 bob_desk,
@@ -1299,6 +1390,165 @@ mod tests {
                 matches!(s, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
                 "{s}"
             );
+        }
+
+        /// An ask for calls held open at `app`, as `bearer`.
+        fn ask_held(
+            app: &Router,
+            bearer: &str,
+        ) -> tokio::task::JoinHandle<(StatusCode, Vec<Uuid>)> {
+            tokio::spawn(asked(app.clone(), bearer.to_string(), 20))
+        }
+
+        /// What `app` answers `bearer` asking for calls: the status, and the
+        /// ids of the calls handed.
+        async fn asked(app: Router, bearer: String, wait: u64) -> (StatusCode, Vec<Uuid>) {
+            let req = Request::builder()
+                .uri(format!("{}?wait={wait}", ERRAND.path))
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), MOST_ANSWER)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let handed: Vec<Job> = serde_json::from_value(body["jobs"].clone()).unwrap_or_default();
+            (status, handed.iter().map(|j| j.id).collect())
+        }
+
+        /// Queues a call for Ann on `on`, and returns its id once it waits.
+        async fn call_for_ann(hub: &Hub, on: &Arc<Jobs>) -> Uuid {
+            let (on, ann, j) = (Arc::clone(on), hub.ann.id.to_string(), job("propose"));
+            let id = j.id;
+            tokio::spawn(async move { on.ask(&ann, j, Duration::from_secs(10)).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            id
+        }
+
+        /// Whether call `id` still waits on `on` to be handed.
+        fn still_queued(on: &Jobs, id: Uuid) -> bool {
+            let inner = on.inner.lock();
+            inner.queued.values().flatten().any(|j| j.id == id)
+                && inner.waiting.get(&id).is_some_and(|w| !w.taken)
+        }
+
+        /// Lets a held ask get to its wait, or answer if it is going to.
+        async fn settle() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            Revoked,
+            Unlinked,
+            Suspended,
+        }
+
+        impl Hub {
+            fn change(&self, change: Change) {
+                let people = self.state.identity_store.as_ref().unwrap();
+                match change {
+                    Change::Revoked => {
+                        let pairing = self.state.device_pairing.as_ref().unwrap();
+                        pairing.revoke(&self.ann_desk_id).unwrap();
+                    }
+                    Change::Unlinked => {
+                        let changed = people.change_links(self.ann.id, &|links| {
+                            links.retain(|_, id| *id != self.ann_desk_id);
+                        });
+                        assert!(changed.unwrap());
+                    }
+                    Change::Suspended => self.set_status(IdentityStatus::Suspended),
+                }
+            }
+
+            fn set_status(&self, status: IdentityStatus) {
+                let mut ann = self.ann.clone();
+                ann.status = status;
+                let people = self.state.identity_store.as_ref().unwrap();
+                people.update(&ann).unwrap();
+            }
+        }
+
+        const CHANGES: [(Change, StatusCode); 3] = [
+            (Change::Revoked, StatusCode::UNAUTHORIZED),
+            (Change::Unlinked, StatusCode::UNAUTHORIZED),
+            (Change::Suspended, StatusCode::FORBIDDEN),
+        ];
+
+        /// A Desk waits on one instance, is no longer Ann's by the time a
+        /// call comes, queued there or offered by another instance, and is
+        /// refused; her other computer is handed the call.
+        #[tokio::test]
+        async fn a_waiting_desk_is_checked_again_before_it_is_handed_a_call() {
+            for (change, refusal) in CHANGES {
+                for offered in [false, true] {
+                    let hub = hub();
+                    let fleet = Arc::new(Fleet::default());
+                    let [turn, desk] = <[Arc<Jobs>; 2]>::try_from(fleet.instances(2)).ok().unwrap();
+                    let on = if offered { &turn } else { &desk };
+                    let app = router(Arc::clone(&hub.state), Arc::clone(&desk));
+                    let waiting = ask_held(&app, &hub.ann_desk);
+                    settle().await;
+                    hub.change(change);
+                    settle().await;
+                    assert!(!waiting.is_finished(), "{change:?}");
+
+                    let id = call_for_ann(&hub, on).await;
+                    let (status, handed) = waiting.await.unwrap();
+                    assert_eq!((status, handed), (refusal, vec![]), "{change:?} {offered}");
+                    assert!(still_queued(on, id), "{change:?} {offered}");
+
+                    if matches!(change, Change::Suspended) {
+                        hub.set_status(IdentityStatus::Active);
+                    }
+                    let other = asked(app, hub.ann_laptop.clone(), 0).await;
+                    assert_eq!(other, (StatusCode::OK, vec![id]), "{change:?} {offered}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_desk_still_linked_is_handed_a_call_as_it_comes() {
+            let hub = hub();
+            let waiting = ask_held(&hub.app, &hub.ann_desk);
+            settle().await;
+            let id = call_for_ann(&hub, &hub.jobs).await;
+            let answered = tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("handed without waiting out the hold");
+            assert_eq!(answered.unwrap(), (StatusCode::OK, vec![id]));
+        }
+
+        #[tokio::test]
+        async fn a_call_stays_queued_while_who_is_asking_cannot_be_read() {
+            let data = tempfile::tempdir().unwrap();
+            let file = data.path().join("people.db");
+            let hub = hub_with(Some(&file));
+            let sign_in = hub.sign_in(&hub.ann);
+            for bearer in [&hub.ann_desk, &sign_in] {
+                let waiting = ask_held(&hub.app, bearer);
+                settle().await;
+                let db = rusqlite::Connection::open(&file).unwrap();
+                let set = |value: &str| {
+                    let sql = format!("UPDATE identities SET created_at = {value}");
+                    assert!(db.execute(&sql, []).unwrap() > 0);
+                };
+                set("x'00'");
+                settle().await;
+                assert!(!waiting.is_finished());
+
+                let id = call_for_ann(&hub, &hub.jobs).await;
+                let (status, handed) = waiting.await.unwrap();
+                assert_eq!((status, handed), (StatusCode::SERVICE_UNAVAILABLE, vec![]));
+                assert!(still_queued(&hub.jobs, id));
+
+                set("'2026-01-01T00:00:00Z'");
+                let after = asked(hub.app.clone(), bearer.clone(), 0).await;
+                assert_eq!(after, (StatusCode::OK, vec![id]));
+            }
         }
     }
 }
