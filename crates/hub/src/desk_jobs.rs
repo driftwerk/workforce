@@ -1532,11 +1532,11 @@ mod tests {
                 let waiting = ask_held(&hub.app, bearer);
                 settle().await;
                 let db = rusqlite::Connection::open(&file).unwrap();
-                let set = |value: &str| {
-                    let sql = format!("UPDATE identities SET created_at = {value}");
-                    assert!(db.execute(&sql, []).unwrap() > 0);
+                let rename = |from: &str, to: &str| {
+                    let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                    db.execute_batch(&sql).unwrap();
                 };
-                set("x'00'");
+                rename("identities", "identities_away");
                 settle().await;
                 assert!(!waiting.is_finished());
 
@@ -1545,7 +1545,7 @@ mod tests {
                 assert_eq!((status, handed), (StatusCode::SERVICE_UNAVAILABLE, vec![]));
                 assert!(still_queued(&hub.jobs, id));
 
-                set("'2026-01-01T00:00:00Z'");
+                rename("identities_away", "identities");
                 let after = asked(hub.app.clone(), bearer.clone(), 0).await;
                 assert_eq!(after, (StatusCode::OK, vec![id]));
             }
