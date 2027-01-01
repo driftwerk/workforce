@@ -226,9 +226,9 @@ pub(crate) fn last_of(words: &[Notice], place: Option<&str>) -> Option<Notice> {
 
 /// Where the person's words came from that `c`'s boss answers, telling them
 /// something: those of the asks `named`; naming none, those given to its
-/// running turn where `place` names, or anywhere, else those of the asks
-/// `held` it answers all the same. None when they came from several places,
-/// or where one did isn't known.
+/// running turn where `place` names, or anywhere, of the asks `held` when it
+/// answers any, else those of `held`. None when they came from several
+/// places, or where one did isn't known.
 pub(crate) async fn answered_origin(
     store: &dyn BossStore,
     sessions: &dyn SessionStore,
@@ -251,6 +251,7 @@ pub(crate) async fn answered_origin(
         .filter(|key| {
             place.is_none_or(|place| Via::of_dedupe(key).is_some_and(|(via, _)| via.said_in(place)))
         })
+        .filter(|key| held.is_empty() || held.iter().any(|ask| words_key(ask) == Some(*key)))
         .collect();
     if keys.is_empty() {
         let asks = if named.is_empty() { held } else { named };
