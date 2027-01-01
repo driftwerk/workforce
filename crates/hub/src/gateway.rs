@@ -3053,6 +3053,8 @@ async fn handle_ws(
         // Held for the life of the connection; a replacement or the task
         // ending (including abort) drops it and deregisters the listener.
         let mut voice_registration: Option<crate::voice_announce::VoiceListenerGuard> = None;
+        // The app its messages come from, once its pairing was read.
+        let mut app: Option<workforce_core::origin::App> = None;
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Text(text) => {
@@ -3104,6 +3106,7 @@ async fn handle_ws(
                                     continue;
                                 }
                             }
+                            let described = declared && client_msg.desk.is_some();
                             let desk_turn = match desk_turn_of(
                                 declared,
                                 client_msg.desk,
@@ -3385,6 +3388,25 @@ async fn handle_ws(
                             // so; nothing else dictates.
                             let dictated =
                                 !voice_turn && desk_turn.as_ref().is_some_and(DeskTurn::dictated);
+                            // With no device, its channel says, which each
+                            // message names.
+                            if app.is_none() || ws_device_id.is_none() {
+                                let device = ws_device_id.as_deref();
+                                app = match crate::message_origin::app_of(&state, device, &channel)
+                                    .await
+                                {
+                                    Ok(app) => Some(app),
+                                    Err(e) => {
+                                        warn!(error = %format!("{e:#}"), "which app a connection is couldn't be read");
+                                        None
+                                    }
+                                };
+                            }
+                            let origin = crate::message_origin::of_turn(
+                                app.unwrap_or(workforce_core::origin::App::Unknown),
+                                desk_turn.as_ref().filter(|_| described),
+                                client_msg.voice_mode,
+                            );
                             // The voice that reads the answer: the one a Desk
                             // turn names, else the mobile app's engine.
                             let tts = desk_turn
@@ -3500,6 +3522,7 @@ async fn handle_ws(
                                     files: &files,
                                     unseen: None,
                                     spoken: d.turn.spoken,
+                                    origin,
                                 };
                                 let given = crate::boss::person::given(
                                     &state,
@@ -3546,6 +3569,7 @@ async fn handle_ws(
                                             .and_then(|d| d.turn.message)
                                             .map(|id| id.to_string())
                                             .as_deref(),
+                                        origin,
                                     ),
                                 )
                                 .await;
@@ -3636,6 +3660,7 @@ async fn handle_ws(
                                     voice_channel: voice_channel.clone(),
                                     answers_approvals,
                                     desk: desk.clone(),
+                                    origin,
                                 };
                                 let envelope = Envelope::new(&chat_subject, "gateway", request);
 
@@ -3739,7 +3764,8 @@ async fn handle_ws(
                                 };
 
                                 // Process message with progress events
-                                match crate::serve::chat_turn(
+                                match crate::serve::chat_turn(crate::message_origin::came_from(
+                                    origin,
                                     service.process_message_with_progress(
                                         &channel,
                                         session_owner,
@@ -3766,7 +3792,7 @@ async fn handle_ws(
                                         voice_channel.as_deref(),
                                         desk.as_ref(),
                                     ),
-                                )
+                                ))
                                 .await
                                 {
                                     Ok(progress) => {
@@ -4647,14 +4673,15 @@ pub(crate) fn pasted_by(
 
 /// A chat message offered to a live turn: an `approve <id>` / `reject <id>`
 /// answers one of its prompts, anything else is a follow-up from `place`,
-/// saved under the client's `id` for it. One sent to `queue` is always a
-/// follow-up, which waits for the turn.
+/// saved under the client's `id` for it and as come from `origin`. One sent
+/// to `queue` is always a follow-up, which waits for the turn.
 fn followup_injection(
     content: &str,
     user: &str,
     place: Option<DeskPlace>,
     queue: bool,
     id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> TurnControl {
     let trimmed = content.trim();
     let lowered = trimmed.to_lowercase();
@@ -4678,6 +4705,7 @@ fn followup_injection(
             place,
             queue,
             id: id.map(str::to_string),
+            origin,
         },
     }
 }
@@ -5410,22 +5438,35 @@ async fn chat_handler(
         );
     }
 
+    let app = crate::message_origin::app_of(&state, caller.device_id.as_deref(), channel)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "which app a REST caller is couldn't be read");
+            workforce_core::origin::App::Unknown
+        });
+    // Nothing says how a message over REST was put in.
+    let origin =
+        workforce_core::origin::MessageOrigin::new(app, workforce_core::origin::Mode::Unknown);
+
     // A person's message over REST: a chat turn.
-    match crate::serve::chat_turn(service.process_turn(
-        channel,
-        &owner,
-        &req.message,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        task_id.as_deref(),
-        Some(rest_chat_trust(&state, &caller)),
-        None,
-        crate::serve::RunAuthor::Other,
+    match crate::serve::chat_turn(crate::message_origin::came_from(
+        Some(origin),
+        service.process_turn(
+            channel,
+            &owner,
+            &req.message,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            task_id.as_deref(),
+            Some(rest_chat_trust(&state, &caller)),
+            None,
+            crate::serve::RunAuthor::Other,
+        ),
     ))
     .await
     {
@@ -18737,7 +18778,7 @@ mod turn_control_tests {
             .await
             .expect("no turn running yet");
 
-        let follow_up = followup_injection("and the tests too", "u1", None, false, None);
+        let follow_up = followup_injection("and the tests too", "u1", None, false, None, None);
         assert_eq!(
             steer(None, &service, "s1", follow_up).await,
             Applied::Injected
@@ -18746,7 +18787,7 @@ mod turn_control_tests {
             inbox.rx.recv().await,
             Some(InjectedMessage::UserMessage { text, .. }) if text == "and the tests too"
         ));
-        let answer = followup_injection("approve req-1", "u1", None, false, None);
+        let answer = followup_injection("approve req-1", "u1", None, false, None, None);
         assert_eq!(steer(None, &service, "s1", answer).await, Applied::Injected);
         assert!(matches!(
             inbox.rx.recv().await,
@@ -18770,7 +18811,7 @@ mod turn_control_tests {
     #[test]
     fn followup_injection_answers_prompts_and_forwards_everything_else() {
         assert_eq!(
-            followup_injection("  Approve req-1 ", "u1", None, false, None),
+            followup_injection("  Approve req-1 ", "u1", None, false, None, None),
             TurnControl::Approval {
                 request_id: "req-1".into(),
                 approved: true,
@@ -18779,17 +18820,18 @@ mod turn_control_tests {
             }
         );
         assert!(matches!(
-            followup_injection("reject req-2", "u1", None, false, None),
+            followup_injection("reject req-2", "u1", None, false, None, None),
             TurnControl::Approval { approved: false, request_id, .. } if request_id == "req-2"
         ));
         assert_eq!(
-            followup_injection("approve ", "u1", None, false, None),
+            followup_injection("approve ", "u1", None, false, None, None),
             TurnControl::FollowUp {
                 text: "approve ".into(),
                 user: "u1".into(),
                 place: None,
                 queue: false,
                 id: None,
+                origin: None,
             },
             "no request id is a plain follow-up"
         );
@@ -18799,7 +18841,8 @@ mod turn_control_tests {
                 "u1",
                 Some(DeskPlace::Dm { thread: None }),
                 false,
-                Some("c-7")
+                Some("c-7"),
+                None,
             ),
             TurnControl::FollowUp {
                 text: "approved, ship it".into(),
@@ -18807,6 +18850,7 @@ mod turn_control_tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some("c-7".into()),
+                origin: None,
             },
             "a follow-up carries the client's id for it"
         );
@@ -18816,7 +18860,8 @@ mod turn_control_tests {
                 "u1",
                 Some(DeskPlace::Dm { thread: None }),
                 true,
-                None
+                None,
+                None,
             ),
             TurnControl::FollowUp {
                 text: "approve req-1".into(),
@@ -18824,6 +18869,7 @@ mod turn_control_tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: true,
                 id: None,
+                origin: None,
             },
             "a queued message waits for the turn, whatever it says"
         );

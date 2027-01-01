@@ -893,12 +893,13 @@ pub(crate) fn left_retired(
 /// In a boss's conversation it is shown alone: the reply reaches the boss
 /// from its thread.
 /// Refused when the DM has no such message to be a thread of, or can't be
-/// written.
+/// written. It is kept as come from `origin`.
 fn copy_to_dm(
     store: &dyn SessionStore,
     agent_id: &str,
     owner: &str,
     copy: CopyToChat,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> Result<Copied, ConversationError> {
     let unwritable = |e: eyre::Report| ConversationError::Unavailable(format!("{e:#}"));
     if workforce_core::desk::dm_thread_parent(&workforce_core::desk::dm_thread_channel(
@@ -943,6 +944,7 @@ fn copy_to_dm(
             noticed: head.is_boss_conversation(),
             ..Default::default()
         }),
+        origin,
     };
     let session_id = crate::desk_surface::save_on_head(
         store,
@@ -970,8 +972,10 @@ pub(crate) fn start_thread(
     parent: &str,
     text: &str,
     files: Vec<workforce_core::desk::DeskFile>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> eyre::Result<()> {
-    keep_thread_parent(store, agent_id, owner, parent, text, parent_mark(files))
+    let mark = parent_mark(files);
+    keep_thread_parent(store, agent_id, owner, parent, text, mark, origin)
 }
 
 /// The mark of the person's message that starts the thread on itself,
@@ -987,7 +991,7 @@ pub(crate) fn parent_mark(
     }
 }
 
-/// [`start_thread`], the parent marked `mark`.
+/// [`start_thread`], the parent marked `mark` and come from `origin`.
 pub(crate) fn keep_thread_parent(
     store: &dyn SessionStore,
     agent_id: &str,
@@ -995,6 +999,7 @@ pub(crate) fn keep_thread_parent(
     parent: &str,
     text: &str,
     mark: workforce_core::desk::DeskMark,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> eyre::Result<()> {
     if let Some(head) = store.find(DESK_CHANNEL, owner)? {
         if crate::desk_surface::message_in_chain(store, &head.id, parent)?.is_some() {
@@ -1014,6 +1019,7 @@ pub(crate) fn keep_thread_parent(
         trust_level: None,
         actor: None,
         desk: Some(mark),
+        origin,
     };
     let session_id = crate::desk_surface::save_on_head(
         store,
@@ -1360,13 +1366,30 @@ impl Conversations for HubConversations {
         agent: &str,
         copy: CopyToChat,
     ) -> Result<Copied, ConversationError> {
-        let owner = self.person(headers, token).await?;
+        let caller = caller_of(&self.0, self.1.as_ref(), headers, token).await;
+        let owner = desk_person(&self.0, &caller)?;
         let service = self.agent(agent)?;
+        let app = match self.1.as_ref() {
+            Some(_) => workforce_core::origin::App::Iphone,
+            None => {
+                let device = caller.device_id.as_deref();
+                crate::message_origin::app_of(&self.0, device, DESK_CHANNEL)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %format!("{e:#}"), "which app a reply was copied from couldn't be read");
+                        workforce_core::origin::App::Unknown
+                    })
+            }
+        };
+        // Its thread has it with how it was put in; the copy doesn't say.
+        let origin =
+            workforce_core::origin::MessageOrigin::new(app, workforce_core::origin::Mode::Unknown);
         copy_to_dm(
             service.sessions.as_ref(),
             service.agent_id.as_str(),
             &owner,
             copy,
+            Some(origin),
         )
     }
 
@@ -1625,6 +1648,7 @@ mod tests {
                 text: " the first one ".into(),
                 thread_of: parent.clone(),
             },
+            None,
         )
         .unwrap();
         let read = page(&store, &scout(), ME, DESK_CHANNEL, Cursor::Newest, 10).unwrap();
@@ -1666,6 +1690,7 @@ mod tests {
                     text: "x".into(),
                     thread_of: thread_of.into(),
                 },
+                None,
             );
             assert!(refused.is_err(), "{thread_of}");
         }
@@ -2298,6 +2323,7 @@ mod tests {
         dm.add_user_message("what shall we ship?", None);
         let parent = dm.messages[0].id.clone();
         store.save(&dm).unwrap();
+        let aloud = Some(crate::message_origin::of_phone(true));
         let copy = || CopyToChat {
             text: "the first one".into(),
             thread_of: parent.clone(),
@@ -2314,8 +2340,11 @@ mod tests {
                 .is_replayed()
         };
 
-        let ordinary = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        let ordinary = copy_to_dm(&store, "scout", ME, copy(), aloud).unwrap();
         assert!(replayed(&ordinary.id), "an ordinary DM's agent reads it");
+        let kept = store.get(&dm.id).unwrap().unwrap();
+        let kept = kept.messages.iter().find(|m| m.id == ordinary.id);
+        assert_eq!(kept.and_then(|m| m.origin), aloud);
 
         store
             .merge_metadata(
@@ -2327,7 +2356,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let bossed = copy_to_dm(&store, "scout", ME, copy()).unwrap();
+        let bossed = copy_to_dm(&store, "scout", ME, copy(), aloud).unwrap();
         assert!(!replayed(&bossed.id), "the boss has it from its thread");
     }
 
@@ -2362,6 +2391,7 @@ mod tests {
                 &parent,
                 " what shall we ship? ",
                 vec![file.clone()],
+                None,
             )
             .unwrap();
         }

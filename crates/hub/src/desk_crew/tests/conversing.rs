@@ -1757,6 +1757,7 @@ async fn a_reply_in_a_thread_of_the_dm_starts_its_helper_that_acts_and_answers_u
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given =
             crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
@@ -1964,6 +1965,7 @@ async fn a_message_starting_its_thread_is_mains_once_and_answered_there() {
                     files: attached,
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -2135,6 +2137,7 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given = crate::boss::person::given(
             &crew.state,
@@ -2316,6 +2319,7 @@ async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
         files: &[],
         unseen: None,
         spoken: false,
+        origin: None,
     };
     let given = crate::boss::person::given(
         &crew.state,
@@ -2834,6 +2838,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     files: &[],
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 },
             )
         };

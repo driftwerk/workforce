@@ -41,6 +41,10 @@ pub struct NatsChatRequest {
     /// predates it runs the turn as before, without its context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<workforce_core::desk::DeskTurnContext>,
+    /// Where the message came from, when a person sent it. An instance that
+    /// predates it keeps the message without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 /// A control message for a live turn, sent as a request on
@@ -74,6 +78,10 @@ pub enum TurnControl {
         /// saves the follow-up without one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Where it came from, as [`NatsChatRequest::origin`] says of the
+        /// message a turn begins on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<workforce_core::origin::MessageOrigin>,
     },
     /// An answer to one of the turn's approval prompts.
     Approval {
@@ -270,6 +278,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: None,
+                origin: None,
             },
             TurnControl::FollowUp {
                 text: "and the thread".into(),
@@ -277,6 +286,7 @@ mod tests {
                 place: Some(workforce_core::desk::DeskPlace::Dm { thread: None }),
                 queue: true,
                 id: Some("7a1c3e52-0b44-4d1e-9a51-2f7f5d0c1b9e".into()),
+                origin: None,
             },
             TurnControl::Approval {
                 request_id: "r1".into(),
@@ -306,6 +316,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: None,
+                origin: None,
             })
             .unwrap(),
             serde_json::json!({"kind": "follow_up", "text": "hi", "user": "u1"})
@@ -468,6 +479,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: None,
+                origin: None,
             }
         );
         let reply: TurnControlReply =

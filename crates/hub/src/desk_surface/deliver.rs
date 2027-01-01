@@ -15,6 +15,7 @@ use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
 use workforce_core::alarm::DeskAlarm;
+use workforce_core::origin::MessageOrigin;
 
 use crate::desk_attachments::{into_desk_conversation, DeskConversation, StagedFile};
 use crate::serve::AgentService;
@@ -73,6 +74,8 @@ pub(crate) struct Delivery {
     pub draft: Option<Uuid>,
     /// The message of the person's it answers ([`DeskMark::in_reply_to`]).
     pub in_reply_to: Option<Uuid>,
+    /// Where the words of the person's it answers came from.
+    pub origin: Option<MessageOrigin>,
     /// What the turn that said it heard, as a boss's reply
     /// ([`DeskMark::heard`]).
     pub heard: Option<String>,
@@ -126,6 +129,7 @@ impl Delivery {
             talk: None,
             draft: None,
             in_reply_to: None,
+            origin: None,
             heard: None,
             finishes: false,
         }
@@ -197,10 +201,12 @@ impl Delivery {
         }
     }
 
-    /// It, the answer to the person's message `row`, when it names one.
-    pub(crate) fn replying_to(self, row: Option<Uuid>) -> Self {
+    /// It, the reply to the message `row`, when it names one, answering
+    /// words of the person's come from `origin`.
+    pub(crate) fn replying_to(self, row: Option<Uuid>, origin: Option<MessageOrigin>) -> Self {
         Self {
             in_reply_to: row,
+            origin,
             ..self
         }
     }
@@ -415,6 +421,7 @@ pub(crate) async fn deliver_as<'a>(
             finishes: delivery.finishes,
             ..place_mark
         }),
+        origin: delivery.origin,
     };
     let session_id = save_on_head(
         sessions,

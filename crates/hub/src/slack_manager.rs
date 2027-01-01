@@ -4065,48 +4065,58 @@ pub fn spawn_slack_dispatch_loop(
                             }
                         }
 
+                        // One with no message in Slack is a playbook's own
+                        // step or a button's: no one wrote it.
+                        let origin = message_ts.is_some().then(|| {
+                            crate::message_origin::of_slack(
+                                files.iter().map(|f| f.mimetype.as_str()),
+                            )
+                        });
                         let progress_result =
-                            crate::serve::chat_turn(svc.process_message_with_progress(
-                                &session_key,
-                                &effective_user,
-                                None,
-                                &content,
-                                message_ts.as_deref(),
-                                None,
-                                attachments,
-                                system_prompt.as_deref(),
-                                Some(&channel),
-                                thread_ts.as_deref().or(message_ts.as_deref()),
-                                Some(crate::serve::TurnInbox {
-                                    rx: inject_rx,
-                                    self_serve:
-                                        workforce_agent::tools::approval::SelfServe::Answerable,
-                                    heard: None,
-                                    reply_id: None,
-                                }),
-                                playbook_display.as_deref(),
-                                None,
-                                None,
-                                None,
-                                // Context eviction ON for interactive chat
-                                // (DW-418 machinery, previously step-only): a
-                                // code-question turn can pull hundreds of KB of
-                                // tool output that then rides every later
-                                // round — the observed thrash reached 453K
-                                // input tokens. Conservative on purpose: every
-                                // 8th round, keep the last 5 outputs per tool,
-                                // so a cited read is essentially never evicted
-                                // before the answer (the F12 risk) and the
-                                // prompt-cache prefix is rarely invalidated.
-                                Some(8),
-                                Some(5),
-                                None,
-                                None,
-                                Some(&workspace_id),
-                                session_trust_level,
-                                Some(cancel_token.clone()),
-                                None, // Slack turns are typed, never spoken,
-                                None,
+                            crate::serve::chat_turn(crate::message_origin::came_from(
+                                origin,
+                                svc.process_message_with_progress(
+                                    &session_key,
+                                    &effective_user,
+                                    None,
+                                    &content,
+                                    message_ts.as_deref(),
+                                    None,
+                                    attachments,
+                                    system_prompt.as_deref(),
+                                    Some(&channel),
+                                    thread_ts.as_deref().or(message_ts.as_deref()),
+                                    Some(crate::serve::TurnInbox {
+                                        rx: inject_rx,
+                                        self_serve:
+                                            workforce_agent::tools::approval::SelfServe::Answerable,
+                                        heard: None,
+                                        reply_id: None,
+                                    }),
+                                    playbook_display.as_deref(),
+                                    None,
+                                    None,
+                                    None,
+                                    // Context eviction ON for interactive chat
+                                    // (DW-418 machinery, previously step-only): a
+                                    // code-question turn can pull hundreds of KB of
+                                    // tool output that then rides every later
+                                    // round — the observed thrash reached 453K
+                                    // input tokens. Conservative on purpose: every
+                                    // 8th round, keep the last 5 outputs per tool,
+                                    // so a cited read is essentially never evicted
+                                    // before the answer (the F12 risk) and the
+                                    // prompt-cache prefix is rarely invalidated.
+                                    Some(8),
+                                    Some(5),
+                                    None,
+                                    None,
+                                    Some(&workspace_id),
+                                    session_trust_level,
+                                    Some(cancel_token.clone()),
+                                    None, // Slack turns are typed, never spoken,
+                                    None,
+                                ),
                             ))
                             .await;
 
@@ -5533,20 +5543,23 @@ pub fn spawn_slack_dispatch_loop(
                                 format!("{} {}", command, text)
                             };
 
-                            match crate::serve::chat_turn(svc.process_message(
-                                &session_key,
-                                &user,
-                                &prompt,
-                                None,
-                                None,
-                                Some(&channel),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
+                            match crate::serve::chat_turn(crate::message_origin::came_from(
+                                Some(crate::message_origin::of_slack(std::iter::empty())),
+                                svc.process_message(
+                                    &session_key,
+                                    &user,
+                                    &prompt,
+                                    None,
+                                    None,
+                                    Some(&channel),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                ),
                             ))
                             .await
                             {

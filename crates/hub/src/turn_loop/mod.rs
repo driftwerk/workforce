@@ -101,6 +101,8 @@ pub(crate) struct AdmittedTurn<'a> {
     task_id: Option<&'a str>,
     trust_level: Option<workforce_common::trust::TrustLevel>,
     author: RunAuthor,
+    /// Where the person's message it starts on came from.
+    origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 /// A turn [`AgentService::process_message_with_progress`] admitted, as its
@@ -130,6 +132,8 @@ pub(crate) struct StreamedTurn<'a> {
     cancel_token: tokio_util::sync::CancellationToken,
     voice_channel: Option<&'a str>,
     desk: Option<&'a workforce_common::channels::desk::DeskTurnContext>,
+    /// Where the person's message it starts on came from.
+    origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 /// The hub's turn loop, as [`TurnHost`].
@@ -844,7 +848,8 @@ pub(crate) fn asked_at(session: &Session, asked: Option<&str>, added: usize) -> 
 
 /// Saves a turn answered by a notice. Its messages from `archive_base` are
 /// attributed to `user` in a shared session, and those from `archive_from`
-/// archived (a streamed turn archived its question already).
+/// archived (a streamed turn archived its question already). It answers the
+/// message from `origin`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_notice_turn(
     service: &AgentService,
@@ -855,8 +860,9 @@ pub(crate) fn save_notice_turn(
     notice: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
     reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> Result<()> {
-    add_redacted_assistant_message(session, notice, desk, reply_id);
+    records::add_answer(session, notice, desk, reply_id, origin);
     if session.is_shared_conversation() {
         session.attribute_messages_from(archive_base, user);
     }
@@ -3735,6 +3741,7 @@ pub(crate) async fn process_turn(
     run_as: Option<&str>,
     author: RunAuthor,
 ) -> Result<TurnOutcome> {
+    let origin = crate::message_origin::taken();
     // Check for voice transcript messages and handle them specially
     if message.starts_with("[VOICE_TRANSCRIPT]")
         || message.starts_with("[VOICE_SESSION_START]")
@@ -3885,6 +3892,7 @@ pub(crate) async fn process_turn(
             task_id,
             trust_level,
             author,
+            origin,
         },
     ))))
     .await
@@ -3910,6 +3918,7 @@ pub(crate) async fn process_admitted(
         task_id,
         trust_level,
         author,
+        origin,
     } = turn;
 
     // Defence-in-depth tokenization. No-op when the surface layer
@@ -4078,6 +4087,7 @@ pub(crate) async fn process_admitted(
 
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
+    session.came_from(origin);
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
@@ -4108,7 +4118,7 @@ pub(crate) async fn process_admitted(
         privacy == PromptPrivacy::Private,
     )
     .await;
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(principal),
@@ -4120,6 +4130,7 @@ pub(crate) async fn process_admitted(
         PromptSurface::of(&turn_tools),
     )
     .await;
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     // Always set/update the system message so the agent has latest context
@@ -4269,6 +4280,7 @@ pub(crate) async fn process_admitted(
                         trust_level: None,
                         actor: None,
                         desk: None,
+                        origin: None,
                     });
                 session.total_tokens = session.estimated_total_tokens() as u64;
 
@@ -4413,6 +4425,7 @@ pub(crate) async fn process_admitted(
     let (mut result, route) = match outcome {
         crate::agent_turn::ChainOutcome::Served { result, route } => (*result, route),
         crate::agent_turn::ChainOutcome::Notice { text } => {
+            let answers = crate::message_origin::answered(&session, None);
             save_notice_turn(
                 service,
                 &mut session,
@@ -4422,6 +4435,7 @@ pub(crate) async fn process_admitted(
                 &text,
                 None,
                 None,
+                answers,
             )?;
             turn_journal.clear();
             return Ok(TurnOutcome::Answered(text));
@@ -4497,7 +4511,9 @@ pub(crate) async fn process_admitted(
         record.as_ref().map_or("", carry_on::Record::token),
         &mut result,
     );
-    let telemetry_provider = settle_served(&mut session, &result, route, reserved, None, None);
+    let answers = crate::message_origin::answered(&session, None);
+    let telemetry_provider =
+        settle_served(&mut session, &result, route, reserved, None, None, answers);
 
     // Record cost in the cost tracker — use the actual model from the run
     // (may differ from resolved_model if failover occurred)
@@ -5188,6 +5204,7 @@ pub(crate) async fn process_message_with_progress(
     voice_channel: Option<&str>,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
 ) -> Result<MessageProgress> {
+    let origin = crate::message_origin::taken();
     // One token per run, end-to-end: a caller that claimed the runner slot
     // before setup passes its token so stop/hard-stop reaches the runner
     // even while setup is still in flight.
@@ -5349,6 +5366,7 @@ pub(crate) async fn process_message_with_progress(
             cancel_token,
             voice_channel,
             desk,
+            origin,
         },
     )))
     .await
@@ -5400,6 +5418,7 @@ pub(crate) async fn stream_admitted(
         cancel_token,
         voice_channel,
         desk,
+        origin,
     } = turn;
     // Of what is offered to the turn from a phone, what it has.
     let intake = inbox.as_ref().map(|inbox| {
@@ -5509,6 +5528,7 @@ pub(crate) async fn stream_admitted(
                 files,
                 ..desk.turn.mark()
             });
+            asked.origin = origin;
             let edited = crate::desk_surface::edit::set_aside(
                 service.sessions.as_ref(),
                 &current_session_id,
@@ -5749,6 +5769,7 @@ pub(crate) async fn stream_admitted(
             attachments.clone(),
             trust_level,
         );
+        session.came_from(origin);
         crate::boss::closing::mark_round(&mut session, &asked, None);
     }
     let phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
@@ -5772,6 +5793,8 @@ pub(crate) async fn stream_admitted(
             });
         }
     }
+    // One the conversation held already came from where it was kept as from.
+    let origin = session.messages.get(archive_base).and_then(|m| m.origin);
     // The message this turn answers, for the resume sweep.
     let turn_message_id = session.messages.get(archive_base).map(|m| m.id.clone());
     let request = carry_on::taken(
@@ -5794,6 +5817,7 @@ pub(crate) async fn stream_admitted(
             &parent,
             store_content,
             files,
+            origin,
         )?;
     }
     stamp_tool_whitelist(&mut session);
@@ -5811,7 +5835,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("tools");
-    let turn_prompt = build_enhanced_prompt_with_context(
+    let mut turn_prompt = build_enhanced_prompt_with_context(
         service,
         Some(&current_session_id),
         Some(user),
@@ -5824,6 +5848,7 @@ pub(crate) async fn stream_admitted(
     )
     .await;
     crate::boss::hands::reached("prompt");
+    turn_prompt.came_by(origin);
     note_surfaced_lessons(service, &mut session, &turn_prompt);
 
     session.set_system_message(&turn_prompt.stable);
@@ -6382,10 +6407,14 @@ pub(crate) async fn stream_admitted(
                 let (mut result, route) = match outcome {
                     crate::agent_turn::ChainOutcome::Served { result, route } => (*result, route),
                     crate::agent_turn::ChainOutcome::Notice { text } => {
+                        let answers = crate::message_origin::answered(
+                            &session,
+                            desk_for_task.as_ref().and_then(|desk| desk.turn.message),
+                        );
                         if let Some(intake) = &intake_for_task {
                             records::keep_heard(&mut session, intake.left().await, trust_level, desk_for_task.as_ref());
                         }
-                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref(), reply_id.as_deref());
+                        let saved = save_notice_turn(&me, &mut session, archive_base_for_task, archived_upto, &user_id_for_attr, &text, desk_for_task.as_ref(), reply_id.as_deref(), answers);
                         turn_journal.clear();
                         end_turn_record(&sessions, &session.id, &turn_token_for_task);
                         saved?;
@@ -6502,6 +6531,12 @@ pub(crate) async fn stream_admitted(
                 // not answered: in the person's DM it is kept after the
                 // answer and is the conversation's next turn, which the hub
                 // runs; anywhere else it is kept as it always was.
+                // Read before they are: the answer is to the message the turn
+                // began on.
+                let answers = crate::message_origin::answered(
+                    &session,
+                    desk_for_task.as_ref().and_then(|desk| desk.turn.message),
+                );
                 let mut next_up = Vec::new();
                 let (heard_in, heard_trust) = next_turn::heard_in(desk_for_task.as_ref(), &session_key_for_next, trust_level);
                 match heard_for_task.as_ref() {
@@ -6525,6 +6560,13 @@ pub(crate) async fn stream_admitted(
                                 None,
                                 heard_trust,
                             );
+                            // No registry feeds such an inbox: Slack alone
+                            // does, and each of its messages has an id, where
+                            // a button that began the turn has none.
+                            session.came_from(match follow_up.external_id {
+                                Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
+                                None => origin,
+                            });
                         }
                     }
                 }
@@ -6537,7 +6579,7 @@ pub(crate) async fn stream_admitted(
                     &turn_token_for_task,
                     &mut result,
                 );
-                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref(), reply_id.as_deref())
+                let telemetry_provider = settle_served(&mut session, &result, route, reserved, desk_for_task.as_ref(), reply_id.as_deref(), answers)
                     .map_or(telemetry_provider, str::to_string);
                 records::keep_heard(&mut session, next_up.clone(), heard_trust, heard_in.as_ref());
                 // Attribute this turn's tool messages to the asker so a shared

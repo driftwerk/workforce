@@ -274,6 +274,7 @@ impl Message<'_> {
             files: &[],
             unseen: None,
             spoken: self.spoken,
+            origin: Some(crate::message_origin::of_phone(self.spoken)),
         };
         let told = given(state, self.service, &dm.id, self.person, &context, words)
             .await

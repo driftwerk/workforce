@@ -248,6 +248,7 @@ pub mod memory_cc;
 pub mod memory_consolidation;
 pub mod memory_metrics;
 pub mod memory_tool;
+pub(crate) mod message_origin;
 pub mod message_router;
 pub mod metabase_sync;
 pub mod monitor;

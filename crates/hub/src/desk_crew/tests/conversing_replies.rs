@@ -199,6 +199,7 @@ impl Main {
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given = crate::boss::person::given(
             &self.crew.state,
@@ -765,6 +766,104 @@ async fn after_a_quick_reply_a_helper_s_holding_words_reach_no_one_and_its_answe
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_s_progress_tell_answers_the_words_given_to_its_turn() {
     with_stores(|pool, store| async move { told_where_it_stands(pool, &store, false).await }).await;
+}
+
+/// A boss's reply in its DM has the origin of the words it replies to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_s_reply_has_the_origin_of_the_words_it_answers() {
+    use workforce_core::origin::{App, MessageOrigin, Mode};
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let c = &main.c;
+        let asked = "Which tickets are open?";
+        let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
+        let message = SessionMessage {
+            id: Uuid::new_v5(&c.id, b"m1").to_string(),
+            origin: aloud,
+            ..SessionMessage::user(asked, None, None, None)
+        };
+        let sessions = main.overseer.sessions.as_ref();
+        crate::boss::dm::keep_once_where(sessions, c, crate::boss::person::Via::Desk, &message)
+            .unwrap();
+        let given = heard(&store, c, "dm:m1", asked).await;
+        says_once(&main.llm, asked, TABLE).await;
+
+        let closing = main.turn(c, &given, asked).await;
+
+        assert_eq!(closing, Closing::Answered);
+        let rows = main.rows(c);
+        let reply = rows
+            .iter()
+            .find(|m| m.content == TABLE && m.desk.as_ref().is_some_and(|d| d.told));
+        assert_eq!(reply.expect("its reply").origin, aloud);
+    })
+    .await;
+}
+
+/// A helper's answer has the origin of the words it answers: of the request
+/// it helps with, or of what the person said in its thread since, from
+/// whatever app; and none when it answers words from several at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_answer_has_the_origin_of_the_words_it_answers() {
+    use crate::boss::person::Via;
+    use workforce_core::origin::{App, MessageOrigin, Mode};
+    with_stores(|pool, store| async move {
+        let main = Main::readied(pool, &store).await;
+        let (helper, _) = main.helped(&store, "Draw me the release flow.").await;
+        let parent = Uuid::new_v4().to_string();
+        let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let kept = |via: Via<'_>, id: String, text: &str, origin: MessageOrigin| {
+            let message = SessionMessage {
+                id,
+                origin: Some(origin),
+                ..SessionMessage::user(text, None, None, None)
+            };
+            crate::boss::dm::keep_once_where(
+                main.overseer.sessions.as_ref(),
+                &main.c,
+                via,
+                &message,
+            )
+            .unwrap();
+        };
+        let row = |id: &str| Uuid::new_v5(&main.c.id, id.as_bytes()).to_string();
+        let thread = Via::Thread(&parent);
+        kept(Via::Desk, row("m1"), "Draw me the release flow.", aloud);
+        kept(thread, row("m2"), "How far along is it?", typed);
+        kept(thread, row("m3"), "And the tests?", aloud);
+        let (_, oversight) = main.crew.overseer_named(&helper.key.agent).unwrap();
+        let bound = main
+            .crew
+            .conversing_bound(&helper.key.agent, &oversight.scope)
+            .unwrap();
+        for (said, text, origin) in [
+            (None, "The build step is in.", Some(aloud)),
+            (Some("m2"), "Half drawn: the ship step is in.", Some(typed)),
+            (Some("m3"), "The tests come after the build.", None),
+        ] {
+            if let Some(id) = said {
+                heard(&store, &helper, &format!("thread:{parent}:{id}"), "Go on.").await;
+            }
+            let telling = crate::desk_crew::conversing::Telling {
+                text,
+                place: None,
+                kind: None,
+                done: false,
+                asks: &[],
+                answer: None,
+                about: None,
+            };
+            main.crew
+                .tell_person(&bound, &helper, telling)
+                .await
+                .unwrap();
+            let rows = main.rows(&main.c);
+            let answer = rows.iter().find(|m| m.content == text).expect(text);
+            assert_eq!(answer.origin, origin, "{text}");
+        }
+    })
+    .await;
 }
 
 /// The person's words given to a helper's turn, put to wait on the person

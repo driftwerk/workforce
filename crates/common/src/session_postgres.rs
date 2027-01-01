@@ -1970,6 +1970,7 @@ impl SessionStore for PostgresSessionStore {
                     trust_level: None,
                     actor: None,
                     desk: None,
+                    origin: None,
                 };
                 if scrub_message(&mut msg).changed() {
                     redacted += 1;
@@ -2073,7 +2074,8 @@ impl SessionStore for PostgresSessionStore {
             };
             let asked = tx
                 .query_opt(
-                    "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                    "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                            external_id, origin
                      FROM session_archive
                      WHERE session_id = $1 AND tenant_id = $2 AND message_id = $3
                      ORDER BY seq ASC LIMIT 1",
@@ -2088,7 +2090,7 @@ impl SessionStore for PostgresSessionStore {
                 let later: Vec<SessionMessage> = tx
                     .query(
                         "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
-                                external_id
+                                external_id, origin
                          FROM session_archive
                          WHERE session_id = $1 AND tenant_id = $2 AND seq > $3
                          ORDER BY seq ASC LIMIT $4",
@@ -2254,7 +2256,7 @@ impl SessionStore for PostgresSessionStore {
                                            WHERE session_id = $1 AND tenant_id = $2
                                              AND message_id = $3)
                              RETURNING seq, message_id, role, content, tool_data, ts, tokens, desk,
-                                       external_id",
+                                       external_id, origin",
                             &[&id, &self.tenant_id(), &from_id, &newest_seq],
                         )
                         .await?;
@@ -2284,6 +2286,7 @@ impl SessionStore for PostgresSessionStore {
                         &self.tenant_id(),
                         &desk,
                         &replacement.external_id,
+                        &replacement.origin.map(|from| from.to_string()),
                     ],
                 )
                 .await?;
@@ -2400,7 +2403,8 @@ impl SessionStore for PostgresSessionStore {
             let rows = scoped
                 .query(
                     "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts,
-                            a.tokens, a.desk, a.external_id, a.session_id
+                            a.tokens, a.desk, a.external_id, a.session_id,
+                            a.origin
                      FROM sessions s
                      JOIN session_archive a ON a.session_id = s.id
                           AND a.tenant_id = s.tenant_id
@@ -2646,7 +2650,8 @@ impl SessionStore for PostgresSessionStore {
                     .query(
                         "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens,
                                 a.desk, a.external_id, a.session_id,
-                                array_position($1::uuid[], a.session_id) AS pos
+                                array_position($1::uuid[], a.session_id) AS pos,
+                                a.origin
                          FROM session_archive a
                          JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
                          WHERE a.session_id = ANY($1) AND s.agent_id = $2 AND a.tenant_id = $3
@@ -2725,6 +2730,7 @@ impl SessionStore for PostgresSessionStore {
                         &self.tenant_id(),
                         &desk,
                         &message.external_id,
+                        &message.origin.map(|from| from.to_string()),
                     ],
                 )
                 .await?;
@@ -2795,30 +2801,29 @@ impl SessionStore for PostgresSessionStore {
             let limit_i = limit as i64;
             // Fetch the newest `limit` rows below the cursor, then reverse to
             // chronological. `has_more` is whether an older row remains.
-            let rows = match cursor_seq {
-                Some(seq) => {
-                    scoped
+            let rows =
+                match cursor_seq {
+                    Some(seq) => scoped
                         .query(
-                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                                    external_id, origin
                              FROM session_archive
                              WHERE session_id = $1 AND seq < $2 AND tenant_id = $4
                              ORDER BY seq DESC LIMIT $3",
                             &[&id, &seq, &(limit_i + 1), &self.tenant_id()],
                         )
-                        .await?
-                }
-                None => {
-                    scoped
+                        .await?,
+                    None => scoped
                         .query(
-                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                                    external_id, origin
                              FROM session_archive
                              WHERE session_id = $1 AND tenant_id = $3
                              ORDER BY seq DESC LIMIT $2",
                             &[&id, &(limit_i + 1), &self.tenant_id()],
                         )
-                        .await?
-                }
-            };
+                        .await?,
+                };
             scoped.finish().await?;
             let has_more = rows.len() as i64 > limit_i;
             let take = rows.len().min(limit);
@@ -2924,7 +2929,7 @@ impl SessionStore for PostgresSessionStore {
             let row = scoped
                 .query_opt(
                     "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, a.desk,
-                            a.external_id
+                            a.external_id, a.origin
                      FROM session_archive a
                      JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
                      WHERE a.session_id = $1 AND a.message_id = $2
@@ -3203,6 +3208,7 @@ impl PostgresSessionStore {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             if scrub_message(&mut msg).changed() {
                 redacted += 1;
@@ -3290,15 +3296,16 @@ fn prefix_tsquery(query: &str) -> String {
 }
 
 /// One message into the archive. Its parameters: session, message id,
-/// role, content, tool data, time, tokens, tenant, Desk mark, client id.
+/// role, content, tool data, time, tokens, tenant, Desk mark, client id, origin.
 ///
 /// DO NOTHING: a CAS-losing post-turn save can replay an archive append for
 /// a message another writer already archived. No target, for the same
 /// reason as `get_or_create`: a hub keeps the single-tenant message index
 /// beside the tenant-first one, and the primary key's `seq` never conflicts.
 const ARCHIVE_INSERT: &str = "INSERT INTO session_archive
-     (tenant_id, session_id, message_id, role, content, tool_data, ts, tokens, desk, external_id)
-     VALUES ($8, $1, $2, $3, $4, $5, $6, $7, $9, $10)
+     (tenant_id, session_id, message_id, role, content, tool_data, ts, tokens, desk, external_id,
+      origin)
+     VALUES ($8, $1, $2, $3, $4, $5, $6, $7, $9, $10, $11)
      ON CONFLICT DO NOTHING";
 
 /// A message's content, tool data and Desk mark as the archive keeps them:
@@ -3401,7 +3408,7 @@ fn thread_search_sql() -> String {
          )
          SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
                 r.tokens, r.desk, r.external_id, r.session_id, r.parent,
-                r.anchor, b.best_rank, b.best_ts, b.best_seq, r.answer
+                r.anchor, b.best_rank, b.best_ts, b.best_seq, r.answer, r.origin
          FROM ranked r JOIN best b ON b.parent = r.parent
          WHERE r.nth <= $15
          ORDER BY b.best_rank DESC, b.best_ts DESC, b.best_seq DESC, r.nth",
@@ -3428,7 +3435,7 @@ const FULL_TEXT_MARKED: &str = "SELECT CASE WHEN to_tsvector('english', x.t) @@ 
 /// What a search of Desk threads reads of an archive row `a`, in the order
 /// [`archive_row_to_entry`] reads it, then its session and its rank.
 const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
-     a.desk, a.external_id, a.session_id, \
+     a.desk, a.external_id, a.session_id, a.origin, \
      ts_rank(a.content_tsv, websearch_to_tsquery('english', $4)) AS rank";
 
 /// Whether an archive row's Desk mark makes it an aside, as
@@ -3450,7 +3457,8 @@ fn archive_row_to_entry(session_id: &str, r: &tokio_postgres::Row) -> Transcript
 }
 
 /// An archive row (`seq, message_id, role, content, tool_data, ts, tokens,
-/// desk, external_id`) as the message it keeps.
+/// desk, external_id`, and its `origin` wherever it is read) as the message
+/// it keeps.
 fn archive_row_to_message(r: &tokio_postgres::Row) -> SessionMessage {
     SessionMessage {
         id: r.get(1),
@@ -3466,6 +3474,9 @@ fn archive_row_to_message(r: &tokio_postgres::Row) -> SessionMessage {
         desk: r
             .get::<_, Option<serde_json::Value>>(7)
             .and_then(|mark| serde_json::from_value(mark).ok()),
+        origin: r
+            .get::<_, Option<&str>>("origin")
+            .and_then(|from| from.parse().ok()),
     }
 }
 
@@ -3595,6 +3606,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_keeps_where_it_came_from() {
+        with_store(|store| async move {
+            crate::session::assert_origin_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn setting_aside_from_a_message_takes_its_archive_rows_and_live_context() {
         with_store(|store| async move {
             crate::session::assert_set_aside_contract(store.as_ref(), true);
@@ -3623,6 +3642,7 @@ pub(crate) mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

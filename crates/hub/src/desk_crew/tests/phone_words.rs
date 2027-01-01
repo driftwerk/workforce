@@ -379,6 +379,9 @@ async fn an_answer_from_a_phone_that_may_run_things_joins_the_running_turn() {
                 .filter(|m| m.role == MessageRole::User && m.content.contains(text))
                 .count();
             assert_eq!(count, 1, "{text}: {said:?}");
+            let asked = said.iter().find(|m| m.content.contains(text));
+            let origin = Some(crate::message_origin::of_card(true));
+            assert_eq!(asked.and_then(|m| m.origin), origin, "{text}");
         }
         assert!(!start());
     })
@@ -878,6 +881,7 @@ impl workforce_agent::tools::Tool for SentAgain {
             place: None,
             queue: false,
             id: Some(self.mark.clone()),
+            origin: None,
         };
         let session = CURRENT_SESSION_ID.with(String::clone);
         let taken = self.turns.apply(&session, follow_up.into()).await;

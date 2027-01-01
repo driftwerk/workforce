@@ -37,6 +37,7 @@ fn words<'a>(id: &str, text: &'a str) -> Words<'a> {
         files: &[],
         unseen: None,
         spoken: false,
+        origin: None,
     }
 }
 

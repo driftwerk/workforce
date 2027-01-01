@@ -612,6 +612,7 @@ impl BossTurn {
                     user: person.to_string(),
                     external_id: follow_up.map(str::to_string),
                     at: of.iter().map(|h| h.at).min()?,
+                    origin: None,
                 })
             })
             .collect()
@@ -913,6 +914,7 @@ impl BossTurn {
                         weight: Some(Weight::Important),
                         ..DeskMark::default()
                     }),
+                    origin: None,
                 }
             })
             .collect()
@@ -1637,6 +1639,7 @@ pub(crate) mod tests {
             user: "kingsley".into(),
             external_id: Some("c:1:1".into()),
             at: t0,
+            origin: None,
         };
         assert!(
             turn.waiting_words("kingsley", &[untaken], Utc::now())

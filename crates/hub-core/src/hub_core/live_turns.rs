@@ -25,6 +25,7 @@ use workforce_common::cost::CostTracker;
 use workforce_core::desk::{
     DeskPlace, DeskTurnContext, TurnPhase, TurnProgress, TurnSnapshot, TurnStamp,
 };
+use workforce_core::origin::MessageOrigin;
 use workforce_nats::chat::{TurnControl, TurnControlReply, REFUSED_BUSY, REFUSED_NEWER};
 
 use super::turn_progress::ProgressFold;
@@ -94,6 +95,8 @@ pub enum Control {
         message: InjectedMessage,
         place: Option<DeskPlace>,
         queue: bool,
+        /// Where it came from.
+        origin: Option<MessageOrigin>,
     },
 }
 
@@ -109,6 +112,7 @@ impl From<TurnControl> for Control {
                 place,
                 queue,
                 id,
+                origin,
             } => Self::FollowUp {
                 message: InjectedMessage::UserMessage {
                     text,
@@ -117,6 +121,7 @@ impl From<TurnControl> for Control {
                 },
                 place,
                 queue,
+                origin,
             },
             TurnControl::Approval {
                 request_id,
@@ -183,6 +188,8 @@ pub struct Heard {
     pub user: String,
     pub external_id: Option<String>,
     pub at: chrono::DateTime<chrono::Utc>,
+    /// Where it came from.
+    pub origin: Option<MessageOrigin>,
 }
 
 /// The follow-ups a live turn took in, in the order they arrived. Kept
@@ -226,10 +233,10 @@ struct Kept {
 }
 
 impl Heard {
-    /// `message`, heard now, if it is something a person said: an approval
-    /// answer is no message, and the hub's own injections (a job's result)
-    /// are no one's.
-    fn of(message: &InjectedMessage) -> Option<Self> {
+    /// `message` from `origin`, heard now, if it is something a person said:
+    /// an approval answer is no message, and the hub's own injections (a
+    /// job's result) are no one's.
+    fn of(message: &InjectedMessage, origin: Option<MessageOrigin>) -> Option<Self> {
         match message {
             InjectedMessage::UserMessage {
                 text,
@@ -240,6 +247,7 @@ impl Heard {
                 user: user.clone(),
                 external_id: external_id.clone(),
                 at: chrono::Utc::now(),
+                origin,
             }),
             _ => None,
         }
@@ -577,9 +585,9 @@ impl Entry {
     /// wound up instead, so the message starts the next turn once this one
     /// has saved; the hub's own note never winds it up. It waits untaken
     /// from before it is sent, so a run quick to take it in leaves none.
-    async fn inject(&self, message: InjectedMessage) -> Applied {
+    async fn inject(&self, message: InjectedMessage, origin: Option<MessageOrigin>) -> Applied {
         let said = matches!(message, InjectedMessage::UserMessage { .. });
-        let heard = Heard::of(&message);
+        let heard = Heard::of(&message, origin);
         if self.is_on(heard.as_ref()) {
             return Applied::Injected;
         }
@@ -823,9 +831,10 @@ impl LiveTurns {
             Control::FollowUp {
                 place: Some(place), ..
             } if entry.desk.as_ref().is_some_and(|live| live.place != place) => Applied::Busy,
-            Control::FollowUp { message, .. } | Control::Inject(message) => {
-                entry.inject(message).await
-            }
+            Control::FollowUp {
+                message, origin, ..
+            } => entry.inject(message, origin).await,
+            Control::Inject(message) => entry.inject(message, None).await,
         }
     }
 
@@ -1402,6 +1411,7 @@ mod tests {
                         place: None,
                         queue: false,
                         id: Some("c-2".into()),
+                        origin: None,
                     })
                 )
                 .await,
@@ -1456,6 +1466,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: id.map(str::to_string),
+                origin: None,
             })
         };
         assert!(turns.follow_ups("s1").is_empty());
@@ -1487,6 +1498,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: Some(id.to_string()),
+                origin: None,
             })
         };
         assert_eq!(turns.apply("s1", named("c-1")).await, Applied::Injected);
@@ -1731,6 +1743,7 @@ mod tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: true,
                 id: None,
+                origin: None,
             }),
             Control::FollowUp {
                 message: InjectedMessage::UserMessage {
@@ -1739,6 +1752,7 @@ mod tests {
                 },
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: true,
+                origin: None,
             }
         ));
         // The client's id for a follow-up is the one it is saved under.
@@ -1749,6 +1763,7 @@ mod tests {
                 place: Some(DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some("c-1".into()),
+                origin: None,
             }),
             Control::FollowUp {
                 message: InjectedMessage::UserMessage {
@@ -1769,6 +1784,7 @@ mod tests {
             },
             place,
             queue: false,
+            origin: None,
         }
     }
 
@@ -1778,6 +1794,7 @@ mod tests {
                 message,
                 place,
                 queue: true,
+                origin: None,
             },
             _ => unreachable!(),
         }
@@ -2230,6 +2247,7 @@ mod tests {
             place: Some(room_thread(3)),
             queue: false,
             id: None,
+            origin: None,
         };
         let reply = request(&elsewhere).await.expect("the owner replies");
         let reply: TurnControlReply = serde_json::from_slice(&reply.payload).unwrap();
@@ -2262,6 +2280,7 @@ mod tests {
                 place: None,
                 queue: false,
                 id: Some(id.into()),
+                origin: None,
             };
             let reply = request(&sent).await.expect("the owner replies");
             let reply: TurnControlReply = serde_json::from_slice(&reply.payload).unwrap();
