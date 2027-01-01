@@ -111,6 +111,9 @@ pub(crate) struct Watch {
     /// is over whose session couldn't be told, by its question: till what
     /// it is kept for is kept.
     unrecorded: HashMap<Uuid, Tried>,
+    /// Why each try in [`Self::unrecorded`] was counted, when and where.
+    #[cfg(test)]
+    why_tried: HashMap<Uuid, Vec<String>>,
     /// How many looks at the plans finished.
     #[cfg(test)]
     pub(super) looks: u64,
@@ -163,6 +166,14 @@ impl Watch {
     #[cfg(test)]
     pub(super) fn tries(&self, id: Uuid) -> u32 {
         self.unrecorded.get(&id).map_or(0, |t| t.times)
+    }
+
+    /// Why each try of `id` was counted, for a test that fails to print.
+    #[cfg(test)]
+    pub(super) fn why_tried(&self, id: Uuid) -> String {
+        self.why_tried
+            .get(&id)
+            .map_or_else(String::new, |w| w.join("; "))
     }
 
     /// Whether `record` is kept, and how many lines are under way.
@@ -1573,6 +1584,8 @@ impl CrewHub {
                 // Given up on, its boss is told, and Desk is done with it:
                 // nothing holds it open any more.
                 Err(Unrecorded::No(why)) => {
+                    #[cfg(test)]
+                    self.note_try(r.id, &why);
                     let gave_up = self.record_failed(r.id);
                     // Kept as clean, and still to be told: failing to read it
                     // again, however often, doesn't lose that. Given up on,
@@ -1725,8 +1738,23 @@ impl CrewHub {
     /// Whether Desk gives up on telling a session what is known by `id`
     /// ([`Self::record_failed`]), untold for `why`: never while that is the
     /// person's to settle.
+    #[cfg_attr(test, track_caller)]
     fn given_up(&self, id: Uuid, why: &Untold) -> bool {
+        #[cfg(test)]
+        if let Untold::Failed(why) = why {
+            self.note_try(id, why);
+        }
         matches!(why, Untold::Failed(_)) && self.record_failed(id)
+    }
+
+    /// Keeps why a try of `id` is counted ([`Watch::why_tried`]).
+    #[cfg(test)]
+    #[track_caller]
+    fn note_try(&self, id: Uuid, why: &str) {
+        let at = std::panic::Location::caller();
+        let said = format!("{} at {at}: {why}", Utc::now().format("%H:%M:%S%.3f"));
+        let mut w = self.plan_watch.lock();
+        w.why_tried.entry(id).or_default().push(said);
     }
 
     /// Keeps that what is known by `id`, given up on, was left to its boss

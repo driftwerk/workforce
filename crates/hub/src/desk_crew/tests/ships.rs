@@ -1295,6 +1295,19 @@ async fn past_its_tries(crew: &CrewHub) {
     .await;
 }
 
+/// Prints why each try of a review was counted, should the test that holds
+/// it fail.
+struct SaysTries(Arc<CrewHub>, uuid::Uuid);
+
+impl Drop for SaysTries {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let why = self.0.plan_watch.lock().why_tried(self.1);
+            eprintln!("tries counted: [{why}]");
+        }
+    }
+}
+
 /// Has Postgres refuse to `doing` (`INSERT`, `UPDATE` or `DELETE`) the rows
 /// of `table` that are `when`, till [`allowed`].
 async fn refused(pool: &workforce_postgres::PostgresPool, doing: &str, table: &str, when: &str) {
@@ -1339,6 +1352,7 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
+        let _says = SaysTries(crew.clone(), review.id);
         let recorded = async || {
             let link = d.store().pr_review_of(review.id).await.unwrap();
             link.unwrap().recorded
@@ -1355,7 +1369,11 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
         past_its_tries(&crew).await;
-        assert_eq!(crew.plan_watch.lock().tries(review.id), 0, "none spent");
+        assert_eq!(
+            crew.plan_watch.lock().why_tried(review.id),
+            "",
+            "none spent"
+        );
         assert!(!recorded().await);
         assert_eq!(told_times(&d, web.id, "is clean").await, 0);
         d.hand_back(web.id).await.unwrap();
@@ -1383,6 +1401,7 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
+        let _says = SaysTries(crew.clone(), review.id);
         d.drive(web.id).await.unwrap();
 
         let claude = Claude::started(&base, review.id).await;
@@ -1521,13 +1540,19 @@ async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
         // Each read keeps it anew, at its own time.
         let first = eventually("its verdict kept", kept).await;
         assert!(first.clean);
+        let untried = |when: &str| {
+            let w = crew.plan_watch.lock();
+            assert_eq!(w.why_tried(review.id), "", "{when}");
+        };
+        untried("no try by the time its verdict is kept");
         past_its_tries(&crew).await;
         let waiting = kept().await.unwrap().at;
         past_its_tries(&crew).await;
         assert_eq!(kept().await.unwrap().at, waiting, "not read again");
+        untried("no try before GitHub is down");
         gh.down.store(true, Ordering::SeqCst);
         past_its_tries(&crew).await;
-        assert_eq!(crew.plan_watch.lock().tries(review.id), 0, "nor tried");
+        untried("nor tried");
         assert_eq!(told_times(&d, web.id, "is clean").await, 0);
 
         gh.down.store(false, Ordering::SeqCst);
@@ -1540,6 +1565,58 @@ async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
         .await;
         assert!(kept().await.unwrap().at > waiting, "read afresh");
         assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// A try counted before the verdict is first kept, here by one refused write
+/// of it, is forgotten once a read keeps the verdict and telling it only waits,
+/// as while Act fully's budget is spent: a later failure has all its tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_failed_before_the_verdict_was_kept_is_forgotten_once_it_is() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let budgeted = UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        let (overseer, crew, d, _llm) =
+            shipping_with(&base, pool.clone(), &gh.server, &budgeted).await;
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        crew.pin_spent_today("desk", 500.0);
+        // Only the first write is refused: a sequence keeps what a refused
+        // statement took from it.
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("CREATE SEQUENCE first_write")
+            .await
+            .unwrap();
+        refused(&pool, "INSERT", "pr_reviews", "nextval('first_write') = 1").await;
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        // Only now: looked at while it rested unasked, a prompt arriving under
+        // the read would count a try of its own.
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        let kept = async || d.store().pr_review_by(review.id, &pr, &head).await.unwrap();
+        eventually("its verdict kept", kept).await;
+        past_its_tries(&crew).await;
+        let w = crew.plan_watch.lock();
+        let why = w.why_tried(review.id);
+        assert_eq!(w.tries(review.id), 0, "left over: {why}");
+        assert!(why.contains("Desk couldn't keep the review"), "{why}");
     })
     .await;
 }
@@ -1586,14 +1663,14 @@ async fn a_turn_begun_under_a_read(at: ReadAt) {
         assert_eq!(kept().await, None);
         {
             let w = crew.plan_watch.lock();
-            assert_eq!(w.tries(review.id), 0, "no try");
+            assert_eq!(w.why_tried(review.id), "", "no try");
             let nudged = w.keeps(&format!("verdict:{}:{prompts}", review.id)).0;
             assert!(!nudged, "not asked for a verdict while it works");
         }
 
         claude.replies(&d, review.id, &clean).await;
         eventually("its verdict kept", kept).await;
-        assert_eq!(crew.plan_watch.lock().tries(review.id), 0);
+        assert_eq!(crew.plan_watch.lock().why_tried(review.id), "");
     })
     .await;
 }
