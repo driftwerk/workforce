@@ -1603,8 +1603,8 @@ async fn a_read_that_failed_before_the_verdict_was_kept_is_forgotten_once_it_is(
         })
         .await;
         claude.asked(&asked).await;
-        // Only now: looked at while it rested unasked, a prompt arriving under
-        // the read would count a try of its own.
+        // Only now: no look reads it while it rests unasked, so the refused
+        // write is its one failure.
         *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))

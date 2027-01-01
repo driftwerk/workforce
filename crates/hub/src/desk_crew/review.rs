@@ -476,9 +476,6 @@ impl CrewHub {
         out
     }
 
-    /// Records the verdict of review session `id` that `boss`, as
-    /// `service`, runs, once its turn has ended: the review kept, and its
-    /// final reply.
     /// Holds the next read of `id` to reach `at`: what is sent once it does,
     /// and what lets it go on.
     #[cfg(test)]
@@ -524,6 +521,9 @@ impl CrewHub {
             .filter(|r| r.by_session == id)
     }
 
+    /// Records the verdict of review session `id` that `boss`, as
+    /// `service`, runs, once its turn has ended: the review kept, and its
+    /// final reply.
     pub(super) async fn record_of(
         &self,
         service: &AgentService,

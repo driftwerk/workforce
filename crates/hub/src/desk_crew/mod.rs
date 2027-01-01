@@ -295,7 +295,7 @@ pub struct CrewHub {
     spent_pinned: Mutex<HashMap<String, f64>>,
     /// The reads of reviews a test holds ([`Self::hold_read`]).
     #[cfg(test)]
-    read_gates: Mutex<HashMap<(Uuid, review::ReadAt), review::ReadGate>>,
+    read_gates: Mutex<HashMap<(uuid::Uuid, review::ReadAt), review::ReadGate>>,
     /// What each machine last said each boss's sessions there spent today
     /// ([`shared_budget`]): one Act fully budget across them all.
     machine_spent: Mutex<shared_budget::Machines>,
