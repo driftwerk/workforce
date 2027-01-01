@@ -787,8 +787,7 @@ impl CrewHub {
     /// Whether `pull`, pull request `n` of `repo` that `v`'s account names,
     /// is shown to be `v`'s: kept as started for it or reviewed as its
     /// work, or `v` is the only open session on its branch, whoever runs
-    /// the others. Named alone it isn't: `v` may only have read it (HOP-19
-    /// was told to merge HOP-7's #1487).
+    /// the others. Named alone it isn't: `v` may only have read it.
     async fn owns(
         &self,
         v: &workforce_desk::model::SessionView,
@@ -1136,8 +1135,7 @@ impl CrewHub {
                     return;
                 }
                 // What it was told before the hub last started is on its
-                // line, by whichever boss ran it then: not said again
-                // (#1487, told of one head three times).
+                // line, by whichever boss ran it then: not said again.
                 let said = ci_said(n, &head, failed > 0);
                 let told = match self.desk.store().line_told(None, Some(v.id), &said).await {
                     Ok(told) => told,

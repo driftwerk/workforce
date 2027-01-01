@@ -435,8 +435,8 @@ fn green(branch: &str, head: &str) -> Pull {
     }
 }
 
-/// VEL-88: HOP-19 was told of the checks of Mantis #1487, HOP-7's pull
-/// request that it only named. Both name it and both rest: the one whose
+/// VEL-88: a session was told of the checks of another's pull request
+/// that it only named. Both name it and both rest: the one whose
 /// folder is on its branch is told, once, and the other isn't.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_checks() {
@@ -445,9 +445,9 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
-        let theirs = base.join("vellev-hop-7");
+        let theirs = base.join("vellev-acm-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
-        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
@@ -457,31 +457,31 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
             sessions.iter().find(|s| s.cwd == cwd).unwrap()
         };
         let (owner, reader) = (at(&theirs), at(&folder));
-        crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
-        names_pr(&d, owner.id, 1487).await;
-        turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
+        crew.pull_seen(REPO, 1407, green("acm-7", "4c5d6e78c0ffee"));
+        names_pr(&d, owner.id, 1407).await;
+        turn_ends(&d, &base, owner, "Opened #1407; waiting on CI.").await;
         eventually("its owner told", async || {
-            (told_times(&d, owner.id, "CI on #1487's head 633bd9a is green").await == 1)
+            (told_times(&d, owner.id, "CI on #1407's head 4c5d6e7 is green").await == 1)
                 .then_some(())
         })
         .await;
 
         // Its owner told, the boss isn't told too of what the reader names;
         // nor of a new head, both at rest, whichever is looked at first.
-        names_pr(&d, reader.id, 1487).await;
-        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
         looked(&crew).await;
         between_looks(&d, &crew, id, async || {
-            crew.pull_seen(REPO, 1487, green("hop-7", "744ce0b9c0ffee"));
+            crew.pull_seen(REPO, 1407, green("acm-7", "5d6e7f89c0ffee"));
         })
         .await;
         eventually("its owner told of the new head", async || {
-            (told_times(&d, owner.id, "CI on #1487's head 744ce0b is green").await == 1)
+            (told_times(&d, owner.id, "CI on #1407's head 5d6e7f8 is green").await == 1)
                 .then_some(())
         })
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let names = &["CI on #1487's head", "session names it"];
+        let names = &["CI on #1407's head", "session names it"];
         assert_eq!(asked_with(&llm, names).await, 0);
 
         // The reader is told of its own, so it was looked at all along.
@@ -492,8 +492,8 @@ async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_che
                 .then_some(())
         })
         .await;
-        assert_eq!(told_times(&d, reader.id, "CI on #1487").await, 0);
-        assert_eq!(told_times(&d, owner.id, "CI on #1487").await, 2);
+        assert_eq!(told_times(&d, reader.id, "CI on #1407").await, 0);
+        assert_eq!(told_times(&d, owner.id, "CI on #1407").await, 2);
     })
     .await;
 }
@@ -508,20 +508,20 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session_and_the_bos
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
-        let theirs = base.join("vellev-hop-7");
+        let theirs = base.join("vellev-acm-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
-        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        let owner = new_session(&d, &theirs, "HOP-7").await;
+        let owner = new_session(&d, &theirs, "ACM-7").await;
         d.end(owner.id, Some(By::you())).await.unwrap();
         let (_id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
         // One closed here, and one no folder here was ever on.
         for (n, branch, head) in [
-            (1487, "hop-7", "633bd9a8c0ffee"),
-            (1488, "on-devbox", "744ce0b9c0ffee"),
+            (1407, "acm-7", "4c5d6e78c0ffee"),
+            (1488, "on-devbox", "5d6e7f89c0ffee"),
         ] {
             crew.pull_seen(REPO, n, green(branch, head));
             names_pr(&d, s.id, n).await;
@@ -545,10 +545,10 @@ async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session_and_the_bos
             .await
             .unwrap();
         eventually("told once it is its own", async || {
-            (told_times(&d, s.id, "CI on #1488's head 744ce0b is green").await == 1).then_some(())
+            (told_times(&d, s.id, "CI on #1488's head 5d6e7f8 is green").await == 1).then_some(())
         })
         .await;
-        assert_eq!(told_times(&d, s.id, "CI on #1487").await, 0);
+        assert_eq!(told_times(&d, s.id, "CI on #1407").await, 0);
     })
     .await;
 }
@@ -570,10 +570,10 @@ async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks_and
         let (_id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
         // The person's own, which no boss runs.
-        let beside = new_session(&d, &folder, "HOP-7").await;
+        let beside = new_session(&d, &folder, "ACM-7").await;
         crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
         names_pr(&d, s.id, 1490).await;
-        turn_ends(&d, &base, s, "I read #1490; it is HOP-7's.").await;
+        turn_ends(&d, &base, s, "I read #1490; it is ACM-7's.").await;
         let whose = "Desk can't tell whose pull request it is: 2 open sessions are on its branch";
         let said = ["CI on #1490's head d05e8a4 is green", whose];
         eventually("the boss told", async || {
@@ -634,8 +634,8 @@ async fn a_merged_pull_request_of_a_session_that_closed_is_said_to_be_one() {
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
-        let owner = new_session(&d, &base, "HOP-7").await;
-        let pr = workforce_desk::plan::PrRef::new("acme", "vellev", 1487);
+        let owner = new_session(&d, &base, "ACM-7").await;
+        let pr = workforce_desk::plan::PrRef::new("acme", "vellev", 1407);
         d.store()
             .session_pull_link(owner.id, "desk", &pr)
             .await
@@ -645,19 +645,19 @@ async fn a_merged_pull_request_of_a_session_that_closed_is_said_to_be_one() {
         let s = &sessions[0];
         crew.pull_seen(
             REPO,
-            1487,
+            1407,
             Pull {
                 merged: true,
-                branch: Some("hop-7".into()),
+                branch: Some("acm-7".into()),
                 ..Default::default()
             },
         );
-        names_pr(&d, s.id, 1487).await;
-        turn_ends(&d, &base, s, "I read #1487; it is HOP-7's.").await;
+        names_pr(&d, s.id, 1407).await;
+        turn_ends(&d, &base, s, "I read #1407; it is ACM-7's.").await;
         eventually("the boss told whose it was", async || {
             let closed =
-                "Desk's record has #1487 as another session's work, and that session has closed";
-            (asked_with(&llm, &["DES-1: #1487 merged", closed]).await >= 1).then_some(())
+                "Desk's record has #1407 as another session's work, and that session has closed";
+            (asked_with(&llm, &["DES-1: #1407 merged", closed]).await >= 1).then_some(())
         })
         .await;
         assert_eq!(
@@ -686,7 +686,7 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
         // The ticket's first session, and the one it is given to after.
         let before = &sessions[0];
         let s = new_session(&d, &folder, "DES-1, again").await;
-        let fix = new_session(&d, &base, "Fix #1487").await;
+        let fix = new_session(&d, &base, "Fix #1407").await;
         for taken in [&s, &fix] {
             d.take_on(
                 taken.id,
@@ -698,7 +698,7 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
             .await
             .unwrap();
         }
-        for (kept, n) in [(&fix, 1487), (before, 1488)] {
+        for (kept, n) in [(&fix, 1407), (before, 1488)] {
             let pr = workforce_desk::plan::PrRef::new("acme", "vellev", n);
             d.store()
                 .session_pull_link(kept.id, "desk", &pr)
@@ -713,8 +713,8 @@ async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
         d.stop(before.id, Some(By::you())).unwrap();
 
         for (n, branch, head) in [
-            (1487, "hop-7", "633bd9a8c0ffee"),
-            (1488, "des-1", "744ce0b9c0ffee"),
+            (1407, "acm-7", "4c5d6e78c0ffee"),
+            (1488, "des-1", "5d6e7f89c0ffee"),
         ] {
             let kept = "Desk's record has it as another session's work";
             crew.pull_seen(REPO, n, green(branch, head));
@@ -760,9 +760,9 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
-        let theirs = base.join("vellev-hop-7");
+        let theirs = base.join("vellev-acm-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
-        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
@@ -773,14 +773,14 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
         };
         let (owner, reader) = (at(&theirs), at(&folder));
         // #1499 can't be read.
-        crew.pull_seen(REPO, 1487, green("hop-7", "633bd9a8c0ffee"));
-        names_prs(&d, owner.id, &[1487, 1499]).await;
-        turn_ends(&d, &base, owner, "Opened #1487; waiting on CI.").await;
-        names_pr(&d, reader.id, 1487).await;
-        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        crew.pull_seen(REPO, 1407, green("acm-7", "4c5d6e78c0ffee"));
+        names_prs(&d, owner.id, &[1407, 1499]).await;
+        turn_ends(&d, &base, owner, "Opened #1407; waiting on CI.").await;
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
         let whose = "the only open session on its branch";
         eventually("the boss told of its checks", async || {
-            let ci = "CI on #1487's head 633bd9a is green";
+            let ci = "CI on #1407's head 4c5d6e7 is green";
             (asked_with(&llm, &[ci, whose]).await >= 1).then_some(())
         })
         .await;
@@ -793,23 +793,23 @@ async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
         };
         let merged = Pull {
             merged: true,
-            branch: Some("hop-7".into()),
+            branch: Some("acm-7".into()),
             ..Default::default()
         };
         between_looks(&d, &crew, id, async || {
-            crew.pull_seen(REPO, 1499, pending("hop-7-next"));
+            crew.pull_seen(REPO, 1499, pending("acm-7-next"));
             crew.pull_seen(REPO, 1501, pending("main"));
             names_pr(&d, reader.id, 1501).await;
-            crew.pull_seen(REPO, 1487, merged);
+            crew.pull_seen(REPO, 1407, merged);
         })
         .await;
         eventually("the boss told of its merge", async || {
-            let said = format!("{}: #1487 merged", reader.name);
+            let said = format!("{}: #1407 merged", reader.name);
             (asked_with(&llm, &[said.as_str(), whose]).await >= 1).then_some(())
         })
         .await;
         for session in [owner, reader] {
-            assert_eq!(told_times(&d, session.id, "#1487").await, 0);
+            assert_eq!(told_times(&d, session.id, "#1407").await, 0);
         }
     })
     .await;
@@ -825,9 +825,9 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let folder = base.join("vellev");
         repo(&folder, "git@github.com:acme/vellev.git");
-        let theirs = base.join("vellev-hop-7");
+        let theirs = base.join("vellev-acm-7");
         repo(&theirs, "git@github.com:acme/vellev.git");
-        git(&theirs, &["checkout", "-q", "-b", "hop-7"]);
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
         let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
         let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
         *crew.close_settle.lock() = chrono::Duration::zero();
@@ -842,18 +842,18 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
             branch: Some(branch.into()),
             ..Default::default()
         };
-        crew.pull_seen(REPO, 1487, merged("hop-7"));
-        names_pr(&d, owner.id, 1487).await;
-        turn_ends(&d, &base, owner, "Merged #1487.").await;
+        crew.pull_seen(REPO, 1407, merged("acm-7"));
+        names_pr(&d, owner.id, 1407).await;
+        turn_ends(&d, &base, owner, "Merged #1407.").await;
         let of = |s: &SessionView, n: u64| format!("{}: #{n} merged", s.name);
         eventually("its owner's ticket said", async || {
-            (asked_with(&llm, &[of(owner, 1487).as_str()]).await >= 1).then_some(())
+            (asked_with(&llm, &[of(owner, 1407).as_str()]).await >= 1).then_some(())
         })
         .await;
-        names_pr(&d, reader.id, 1487).await;
-        turn_ends(&d, &base, reader, "I read #1487; it is HOP-7's.").await;
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
+        assert_eq!(asked_with(&llm, &[of(reader, 1407).as_str()]).await, 0);
         let unknown = "Desk couldn't tell whose pull request";
         assert_eq!(asked_with(&llm, &[unknown]).await, 0, "its owner is known");
 
@@ -879,7 +879,7 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         assert_eq!(asked_with(&llm, &["#1493 merged", "#1494 merged"]).await, 0);
 
         // Another turn done, the reader's own are said again, together. Not
-        // #1487: its owner has closed, so only the record that it was said
+        // #1407: its owner has closed, so only the record that it was said
         // of that one's ticket keeps it from being said as nobody's.
         d.end(owner.id, Some(By::you())).await.unwrap();
         hook(
@@ -893,8 +893,8 @@ async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_kn
         })
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(asked_with(&llm, &[of(reader, 1487).as_str()]).await, 0);
-        assert_eq!(asked_with(&llm, &[unknown, "#1487 is:"]).await, 0);
+        assert_eq!(asked_with(&llm, &[of(reader, 1407).as_str()]).await, 0);
+        assert_eq!(asked_with(&llm, &[unknown, "#1407 is:"]).await, 0);
     })
     .await;
 }
@@ -921,7 +921,7 @@ async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_requ
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
-        turn_ends(&d, &base, s, "I read #1487; it isn't mine.").await;
+        turn_ends(&d, &base, s, "I read #1407; it isn't mine.").await;
 
         // Its boss runs as one conversation from now on.
         let level = "level = \"act\"\n";
@@ -951,9 +951,9 @@ async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_requ
                 .collect::<std::collections::HashSet<_>>()
                 .len()
         };
-        crew.pull_seen(REPO, 1487, green("on-devbox", "633bd9a8c0ffee"));
-        names_pr(&d, s.id, 1487).await;
-        let ci = "CI on #1487's head 633bd9a is green";
+        crew.pull_seen(REPO, 1407, green("on-devbox", "4c5d6e78c0ffee"));
+        names_pr(&d, s.id, 1407).await;
+        let ci = "CI on #1407's head 4c5d6e7 is green";
         eventually("its checks told", async || {
             (noticed(ci).await >= 1).then_some(())
         })
@@ -963,15 +963,15 @@ async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_requ
             branch: Some("on-devbox".into()),
             ..Default::default()
         };
-        crew.pull_seen(REPO, 1487, merged);
+        crew.pull_seen(REPO, 1407, merged);
         eventually("its merge told", async || {
-            (noticed("#1487 merged").await >= 1).then_some(())
+            (noticed("#1407 merged").await >= 1).then_some(())
         })
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(noticed(ci).await, 1, "once");
-        assert_eq!(noticed("#1487 merged").await, 1, "once");
-        assert_eq!(told_times(&d, s.id, "#1487").await, 0);
+        assert_eq!(noticed("#1407 merged").await, 1, "once");
+        assert_eq!(told_times(&d, s.id, "#1407").await, 0);
         // Desk starts no ticket of it, and neither notice says it does.
         assert_eq!(noticed("Desk doesn't start this plan's tickets").await, 2);
         assert_eq!(noticed("what waits on it is yours to hand out").await, 1);
@@ -997,18 +997,18 @@ async fn what_a_dropped_turn_didnt_say_is_said_by_a_later_look() {
         *crew.close_settle.lock() = chrono::Duration::zero();
         let (id, sessions) = running(&d, &folder, 1).await;
         let s = &sessions[0];
-        turn_ends(&d, &base, s, "I read #1487; it isn't mine.").await;
+        turn_ends(&d, &base, s, "I read #1407; it isn't mine.").await;
         let (service, o) = crew.overseer_named("desk").unwrap();
         while crew.spend_boss_turn(&service, &o) {}
-        crew.pull_seen(REPO, 1487, green("on-devbox", "633bd9a8c0ffee"));
-        names_pr(&d, s.id, 1487).await;
+        crew.pull_seen(REPO, 1407, green("on-devbox", "4c5d6e78c0ffee"));
+        names_pr(&d, s.id, 1407).await;
 
         let dropped = || {
             let w = crew.plan_watch.lock();
-            w.times_dropped(id, "CI on #1487's head 633bd9a")
+            w.times_dropped(id, "CI on #1407's head 4c5d6e7")
         };
         eventually("its turn dropped", async || (dropped() >= 1).then_some(())).await;
-        let ci = "CI on #1487's head 633bd9a is green";
+        let ci = "CI on #1407's head 4c5d6e7 is green";
         assert_eq!(asked_with(&llm, &[ci]).await, 0);
         let mut most = 0;
         eventually("the boss told by a later look", async || {
@@ -1048,7 +1048,7 @@ async fn below_act_fully_a_reviews_changes_say_nothing_of_merging() {
             &key,
             s.id,
             &workforce_desk::plan::PrRef::new("acme", "vellev", 7),
-            "633bd9a8c0ffee",
+            "4c5d6e78c0ffee",
             "The empty state is missing.",
         )
         .await;
