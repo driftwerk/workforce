@@ -2398,8 +2398,8 @@ impl SessionStore for PostgresSessionStore {
 
     fn find_messages(&self, find: &MessageFind) -> Result<Vec<SessionSearchResult>> {
         let words = match find.words.as_deref() {
-            Some(_) => "a.content_tsv @@ plainto_tsquery('english', $4)",
-            None => "$4::text IS NULL AND a.role = 'user'",
+            Some(_) => "a.content_tsv @@ plainto_tsquery('english', $4)".to_string(),
+            None => format!("$4::text IS NULL AND {PERSONS}"),
         };
         let sql = format!(
             "SELECT a.session_id, a.seq, a.message_id, a.role, a.ts, s.label,
@@ -2411,7 +2411,7 @@ impl SessionStore for PostgresSessionStore {
                AND NOT COALESCE((a.desk->>'failed')::boolean, false)
                AND ((cardinality($5::text[]) = 0 AND NOT $6)
                     OR {RECORDED_ORIGIN} = ANY($5)
-                    OR ($6 AND a.role = 'user' AND {RECORDED_ORIGIN} IS NULL))
+                    OR ($6 AND {PERSONS} AND {RECORDED_ORIGIN} IS NULL))
                AND ($7::timestamptz IS NULL OR a.ts >= $7)
                AND ($8::timestamptz IS NULL OR a.ts <= $8)
                AND NOT (a.session_id = ANY($9::uuid[]))
@@ -2445,21 +2445,42 @@ impl SessionStore for PostgresSessionStore {
                     ],
                 )
                 .await?;
-            let mut found = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let session: Uuid = row.get(0);
-                found.push(SessionSearchResult {
-                    session_id: session.to_string(),
-                    label: row.get(5),
-                    message_id: row.get(2),
-                    role: role_from_str(row.get::<_, &str>(3)),
-                    excerpt: self.build_excerpt(&scoped, session, row.get(1)).await?,
-                    timestamp: row.get(4),
-                    origin: origin_of(row),
-                });
-            }
             scoped.finish().await?;
-            Ok(found)
+            let found = rows.iter().map(|row| SessionSearchResult {
+                session_id: row.get::<_, Uuid>(0).to_string(),
+                label: row.get(5),
+                message_id: row.get(2),
+                role: role_from_str(row.get::<_, &str>(3)),
+                excerpt: String::new(),
+                timestamp: row.get(4),
+                origin: origin_of(row),
+            });
+            Ok(found.collect())
+        })
+    }
+
+    fn excerpt(&self, session_id: &str, message_id: &str) -> Result<String> {
+        let Ok(session) = Uuid::parse_str(session_id) else {
+            return Ok(String::new());
+        };
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let hit = scoped
+                .query_opt(
+                    "SELECT a.seq FROM session_archive a
+                     JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
+                     WHERE a.session_id = $1 AND a.message_id = $2
+                       AND s.agent_id = $3 AND s.tenant_id = $4",
+                    &[&session, &message_id, &self.agent_id, &self.tenant_id()],
+                )
+                .await?;
+            let excerpt = match hit {
+                Some(row) => self.build_excerpt(&scoped, session, row.get(0)).await?,
+                None => String::new(),
+            };
+            scoped.finish().await?;
+            Ok(excerpt)
         })
     }
 
@@ -3525,6 +3546,16 @@ const RECORDED_ORIGIN: &str = "COALESCE(a.origin, CASE
     WHEN a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:' THEN 'iphone:unknown'
     WHEN a.external_id ~ '^[0-9]{10}[.][0-9]{6}$' THEN 'slack:unknown'
     END)";
+
+/// Whether the archive row `a` is a person's message, as
+/// [`persons`](crate::session) has it: with an origin, or the id their app
+/// gave it and no mark that it is a notice or another agent's.
+const PERSONS: &str = "a.role = 'user' AND (a.origin IS NOT NULL
+    OR a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:'
+    OR a.external_id ~ '^[0-9]{10}[.][0-9]{6}$'
+    OR (a.external_id ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+        AND COALESCE(a.desk->'speaker'->>'kind', 'person') = 'person'
+        AND a.desk->'notice' IS NULL))";
 
 /// A row's `origin`.
 fn origin_of(r: &tokio_postgres::Row) -> Option<MessageOrigin> {

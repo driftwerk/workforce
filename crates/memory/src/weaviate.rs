@@ -1561,15 +1561,16 @@ fn build_get_by_id_query(id: &MemoryId, collection: &str) -> String {
 /// where-clause admits token cross-matches (see `build_where_filter`), and
 /// those are dropped only AFTER Weaviate applied `limit` — a page crowded
 /// with cross-matched cousins could starve genuine rows. Overfetch 3×
-/// (capped) when tags are requested, and when event dates are, which the
+/// (capped) when tags are requested, and 10× when event dates are, which the
 /// `where` only roughly meets; callers still get at most `limit`.
 fn fetch_limit_for(filter: &MemoryFilter, limit: usize) -> usize {
     let dated = filter.event_after.is_some() || filter.event_before.is_some();
-    if dated || filter.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        limit.saturating_mul(3).min(500).max(limit)
-    } else {
-        limit
-    }
+    let over = match filter.tags.as_ref().is_some_and(|t| !t.is_empty()) {
+        _ if dated => 10,
+        true => 3,
+        false => 1,
+    };
+    limit.saturating_mul(over).min(500).max(limit)
 }
 
 fn build_list_query(filter: &MemoryFilter, limit: usize, collection: &str) -> String {

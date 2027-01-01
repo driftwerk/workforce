@@ -439,13 +439,10 @@ impl SqliteMemoryStore {
         }
 
         // Before any limit, as those asked for are.
-        for tag in filter
-            .excluded_tags
-            .iter()
-            .filter(|tag| crate::origin::is_tag(tag))
-        {
-            params.push(Box::new(format!("%\"{tag}\"%")));
-            conditions.push(format!("tags NOT LIKE ?{}", param_offset + params.len()));
+        for tag in &filter.excluded_tags {
+            let quoted = serde_json::to_string(tag).unwrap_or_default();
+            params.push(Box::new(quoted));
+            conditions.push(format!("instr(tags, ?{}) = 0", param_offset + params.len()));
         }
 
         if let Some(min_imp) = filter.min_importance {

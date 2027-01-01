@@ -76,6 +76,8 @@ struct Found {
     hits: Vec<SessionSearchResult>,
     /// The scopes each session they are of read.
     scopes: std::collections::HashMap<String, Scopes>,
+    /// Whether it gave up looking past sessions the caller may not read.
+    gave_up: bool,
 }
 
 /// How many times a search by app, mode or date leaves out the sessions it
@@ -84,6 +86,9 @@ const LOOKS: usize = 20;
 
 /// The most messages one of those looks reads.
 const MOST_LOOKED_AT: usize = 200;
+
+/// Told when a search stopped before it had looked at every message.
+const INCOMPLETE: &str = "There may be more: search again with words or fewer days.";
 
 /// Told beside what was found by app or mode, when more might be.
 const UNRECORDED: &str = "Some other messages match but nothing records which app they came from or how they were put in, so they are left out.";
@@ -354,6 +359,9 @@ impl SessionsTool {
         if more.is_some_and(|more| !more.hits.is_empty()) {
             output["unrecorded"] = UNRECORDED.into();
         }
+        if found.gave_up {
+            output["incomplete"] = INCOMPLETE.into();
+        }
         ToolResult::success(output, elapsed)
     }
 
@@ -388,12 +396,16 @@ impl SessionsTool {
                     found.hits.push(hit);
                 }
             }
-            if found.hits.len() >= wanted || find.left_out.len() == left_out {
+            found.gave_up = found.hits.len() < wanted && find.left_out.len() > left_out;
+            if !found.gave_up {
                 break;
             }
             find.limit = (find.limit * 2).min(MOST_LOOKED_AT);
         }
         found.hits.truncate(wanted);
+        for hit in &mut found.hits {
+            hit.excerpt = self.sessions.excerpt(&hit.session_id, &hit.message_id)?;
+        }
         let hits = &found.hits;
         found
             .scopes
@@ -860,7 +872,12 @@ mod tests {
             store.save(&session).unwrap();
         };
         keep("desk", "sam", "book the ferry", aloud);
-        keep("slack:D1", "sam", "typed before any of this was kept", None);
+        let mut old = store.get_or_create("slack:D1", "sam", "agent").unwrap();
+        old.add_user_message(
+            "typed before any of this was kept",
+            Some("1700000000.000100"),
+        );
+        store.save(&old).unwrap();
         keep("desk", "alex", "book their ferry", aloud);
         for i in 0..40 {
             let mut left = store

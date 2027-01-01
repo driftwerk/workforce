@@ -3323,7 +3323,7 @@ pub struct MessageFind {
 
 impl MessageFind {
     fn finds(&self, entry: &TranscriptEntry, terms: &[String]) -> bool {
-        let asked = entry.role == MessageRole::User;
+        let asked = persons(entry);
         let origin = recorded_origin(entry);
         let from_there = match origin {
             _ if self.origins.is_empty() && !self.unrecorded => true,
@@ -3350,6 +3350,26 @@ pub fn recorded_origin(entry: &TranscriptEntry) -> Option<MessageOrigin> {
             .then(|| MessageOrigin::of_record(entry.external_id.as_deref()?))
             .flatten()
     })
+}
+
+/// Whether `entry` is known to be a person's message: it has an origin, or
+/// the id their app gave it. What the hub or another agent wrote into the
+/// conversation (a job, a notice, a hand-off) is kept under the same role,
+/// with neither or marked as theirs.
+fn persons(entry: &TranscriptEntry) -> bool {
+    use crate::channels::desk::DeskSpeaker;
+    let sent = entry
+        .external_id
+        .as_deref()
+        .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok());
+    let anothers = entry.desk.as_ref().is_some_and(|mark| {
+        mark.notice.is_some()
+            || mark
+                .speaker
+                .as_ref()
+                .is_some_and(|s| *s != DeskSpeaker::Person)
+    });
+    entry.role == MessageRole::User && (recorded_origin(entry).is_some() || (sent && !anothers))
 }
 
 /// Who said a message a search of Desk threads asks for: the person, or the
@@ -4247,7 +4267,8 @@ pub trait SessionStore: Send + Sync {
     fn search_sessions(&self, query: &str, limit: usize) -> eyre::Result<Vec<SessionSearchResult>>;
 
     /// The messages `find` describes, newest first, read from the sessions'
-    /// archives. Everything it asks is met before its limit is.
+    /// archives. Everything it asks is met before its limit is. Each comes
+    /// with no excerpt: [`SessionStore::excerpt`] has one.
     fn find_messages(&self, find: &MessageFind) -> eyre::Result<Vec<SessionSearchResult>> {
         let terms = find.words.as_deref().map(search_terms).unwrap_or_default();
         if find.words.is_some() && terms.is_empty() {
@@ -4259,21 +4280,16 @@ pub trait SessionStore: Send + Sync {
                 continue;
             }
             let entries = self.read_archive_page(&session.id, None, WHOLE)?.messages;
-            for (hit, entry) in entries.iter().enumerate() {
+            for entry in &entries {
                 if !find.finds(entry, &terms) {
                     continue;
                 }
-                let around = hit.saturating_sub(2)..(hit + 3).min(entries.len());
-                let rows = around.map(|i| {
-                    let role = format!("{:?}", entries[i].role).to_lowercase();
-                    (i == hit, role, entries[i].content.clone())
-                });
                 found.push(SessionSearchResult {
                     session_id: session.id.clone(),
                     label: session.label.clone(),
                     message_id: entry.id.clone(),
                     role: entry.role.clone(),
-                    excerpt: format_excerpt_rows(rows),
+                    excerpt: String::new(),
                     timestamp: entry.timestamp,
                     origin: recorded_origin(entry),
                 });
@@ -4282,6 +4298,21 @@ pub trait SessionStore: Send + Sync {
         found.sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
         found.truncate(find.limit);
         Ok(found)
+    }
+
+    /// The message `message_id` of a session with those around it, as a
+    /// search shows it; nothing when it isn't there.
+    fn excerpt(&self, session_id: &str, message_id: &str) -> eyre::Result<String> {
+        let mut entries = self.read_archive_page(session_id, None, WHOLE)?.messages;
+        entries.retain(|entry| !entry.is_failure());
+        let Some(hit) = entries.iter().position(|entry| entry.id == message_id) else {
+            return Ok(String::new());
+        };
+        let around = hit.saturating_sub(2)..(hit + 3).min(entries.len());
+        Ok(format_excerpt_rows(around.map(|i| {
+            let role = format!("{:?}", entries[i].role).to_lowercase();
+            (i == hit, role, entries[i].content.clone())
+        })))
     }
 
     /// Where the messages of the session `session_id` came from, each origin
@@ -8041,7 +8072,10 @@ pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
     );
     let relayed = format!("desk-relay:phone:{}:m-1", Uuid::new_v4());
     keep(&mut mine, "relayed plan", None, Some(&relayed), 28);
-    keep(&mut mine, "unlabelled plan", None, None, 27);
+    let sent = Uuid::new_v4().to_string();
+    keep(&mut mine, "unlabelled plan", None, Some(&sent), 27);
+    keep(&mut mine, "the plan is due: no one's words", None, None, 26);
+    keep(&mut mine, "no one's old words", None, None, 24 * 31);
     for i in 0..8 {
         let typed = of(App::Desk, Mode::Text);
         keep(&mut mine, &format!("typed plan {i}"), typed, None, 20 - i);
@@ -8077,7 +8111,8 @@ pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
                     .unwrap()
                     .unwrap();
                 assert_eq!(hit.origin, recorded_origin(&entry));
-                assert!(hit.excerpt.contains(&format!("» [user] {}", entry.content)));
+                let excerpt = store.excerpt(&hit.session_id, &hit.message_id).unwrap();
+                assert!(excerpt.contains(&format!("» [user] {}", entry.content)));
                 entry.content
             })
             .collect()

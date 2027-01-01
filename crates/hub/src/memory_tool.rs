@@ -261,7 +261,7 @@ impl Tool for MemoryTool {
                 },
                 "from": {
                     "type": "string",
-                    "description": "Start date for recall or timeline (YYYY-MM-DD, timeline default: 7 days ago)"
+                    "description": "Start date for recall or timeline (YYYY-MM-DD, timeline default: 7 days before `to`)"
                 },
                 "to": {
                     "type": "string",
@@ -420,9 +420,16 @@ impl MemoryTool {
     /// The sealed items readable here that match `query`; none when the
     /// hub keeps none, no one is in scope, none may be read here, or the
     /// query is blank (listing them is the `sealed` action's).
-    async fn recall_sealed(&self, query: &str, max: usize) -> Result<Vec<SealedItem>> {
+    async fn recall_sealed(
+        &self,
+        query: &str,
+        asked: &Asked,
+        max: usize,
+    ) -> Result<Vec<SealedItem>> {
         match self.sealed_in_turn() {
-            Ok(turn) if !query.trim().is_empty() => turn.recall(query, max).await,
+            Ok(turn) if !query.trim().is_empty() => {
+                turn.recall(query, asked.from, asked.to, max).await
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -705,9 +712,9 @@ impl MemoryTool {
         if unrecorded {
             output["unrecorded"] = UNRECORDED.into();
         }
-        // Sealed memory doesn't say where or when it was said.
-        let sealed = match asked.is_any() {
-            true => self.recall_sealed(&query, input.max_results).await,
+        // Sealed memory doesn't say where it was said.
+        let sealed = match asked.origin.is_any() {
+            true => self.recall_sealed(&query, &asked, input.max_results).await,
             false => Ok(Vec::new()),
         };
         let sealed = match sealed {
@@ -903,13 +910,16 @@ impl MemoryTool {
     }
 
     async fn handle_timeline(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let week_ago = (chrono::Utc::now() - chrono::Duration::days(7))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        let from = input.from.unwrap_or(week_ago);
-        let to = input.to.unwrap_or(today);
+        let to = input
+            .to
+            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        // The week up to then; a `to` that is no date is refused below.
+        let from = input.from.unwrap_or_else(|| {
+            chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d").map_or_else(
+                |_| to.clone(),
+                |to| (to - chrono::Duration::days(7)).to_string(),
+            )
+        });
 
         // Filter on `event_time` (when the depicted event happened) rather
         // than `created_at` (when the memory was written). For live turns the
@@ -945,6 +955,7 @@ impl MemoryTool {
         };
         let unrecorded = self.unrecorded(&filter, asked.origin).await;
 
+        let mut incomplete = false;
         // By app or mode, all there are: no words of theirs to be like.
         let memories: Vec<Memory> = match asked.origin.is_any() {
             true => {
@@ -959,6 +970,7 @@ impl MemoryTool {
                 };
                 let mut all = self.store.list(filter).await?;
                 all.sort_by_key(|memory| std::cmp::Reverse(memory.event_time));
+                incomplete = all.len() >= MOST_SORTED;
                 all.truncate(TIMELINE_ENTRIES);
                 all
             }
@@ -983,6 +995,9 @@ impl MemoryTool {
             "entries": entries,
             "count": entries.len(),
         });
+        if incomplete {
+            output["incomplete"] = "There are more than were looked at: ask for fewer days.".into();
+        }
         if unrecorded {
             output["unrecorded"] = UNRECORDED.into();
         }
