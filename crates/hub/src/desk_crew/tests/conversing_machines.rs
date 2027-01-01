@@ -394,8 +394,8 @@ fn four_close(apart: &[Duration]) -> bool {
         .any(|four| four.iter().sum::<Duration>() < BETWEEN * 4)
 }
 
-/// Whether takes came as rarely as held ones do, on average, and not so
-/// rarely that the home's word lapses between them.
+/// Whether takes came as rarely as held ones do, and more often than the
+/// home's word lapses ([`FRESH`]), both on average.
 fn held_apart(apart: &[Duration]) -> bool {
     let all: Duration = apart.iter().sum();
     let takes = apart.len() as u32;
@@ -406,7 +406,7 @@ fn held_apart(apart: &[Duration]) -> bool {
 /// many come in a while. A take delivered late lengthens the time before
 /// it and can shorten the one after, where one sent late moves the next
 /// with it: so one time alone says little, and four together leave room
-/// for about 2 s of delay either way.
+/// for 2 s of delay or more either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second() {
     let (apart, takes) = takes_at_act_fully(true, Duration::ZERO, |apart| apart.len() >= 4).await;
@@ -420,8 +420,8 @@ async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_
     takes_at_act_fully(false, Duration::ZERO, four_close).await;
 }
 
-/// Answers 1.3 s late put takes about 1.5 s apart: more than 5 s to every
-/// four, so that counting them over 5 s found 3, as on a busy runner, though
+/// Answers 1.3 s late put takes about 1.5 s apart: more than 5 s to four,
+/// so that counting them over 5 s would find 3, as on a busy runner, though
 /// nothing was wrong. The time between them still tells the machine from one
 /// that holds.
 #[tokio::test(flavor = "multi_thread")]
@@ -430,11 +430,9 @@ async fn a_machine_that_answers_its_takes_late_is_still_taken_from_more_often_th
     let late = Duration::from_millis(1_300);
     let (apart, _) =
         takes_at_act_fully(false, late, |apart| apart.len() >= 8 && four_close(apart)).await;
+    // Not slowed, they come about 1.25 s apart: eight short of this.
     let eight: Duration = apart.iter().take(8).sum();
-    assert!(
-        eight > Duration::from_secs(5) * 2,
-        "not slow enough to have failed a count over 5 s: {apart:?}"
-    );
+    assert!(eight >= late * 8, "not slowed: {apart:?}");
 }
 
 /// What each kind of machine is held to fails the other's usual times.
