@@ -326,11 +326,10 @@ fn close_asked(terminal: Uuid) -> end_asked::EndAsked {
     }
 }
 
-/// What is kept of the ends asked for, once every save so far is through.
-async fn kept(d: &Desk) -> Option<Value> {
+/// The ends asked for that are kept, once every save so far is through.
+async fn kept(d: &Desk) -> HashMap<Uuid, end_asked::EndAsked> {
     d.persisted().await;
-    let entry = d.0.store.state(end_asked::END_ASKED).await.unwrap();
-    entry.map(|e| e.value)
+    end_asked::kept(&d.0.store).await.unwrap()
 }
 
 #[tokio::test]
@@ -360,15 +359,12 @@ async fn a_request_left_for_another_process_or_a_removed_session_ends_nothing() 
         first.persisted().await;
         // As left by a hub that started the session again without knowing
         // of the request, and for a session that is gone.
-        let left = HashMap::from([
-            (s.id, close_asked(Uuid::new_v4())),
-            (Uuid::new_v4(), close_asked(Uuid::new_v4())),
-        ]);
-        let store = &first.0.store;
-        store
-            .put_state(end_asked::END_ASKED, &serde_json::json!(left))
-            .await
-            .unwrap();
+        for id in [s.id, Uuid::new_v4()] {
+            let left = serde_json::json!(close_asked(Uuid::new_v4()));
+            let store = &first.0.store;
+            store.put_state(&end_asked::key(id), &left).await.unwrap();
+        }
+        assert_eq!(kept(&first).await.len(), 2);
         cancel.cancel();
         eventually("the first hub letting go", async || {
             first.0.state.lock().live.is_empty().then_some(())
@@ -386,7 +382,7 @@ async fn a_request_left_for_another_process_or_a_removed_session_ends_nothing() 
         let v = second.view(s.id).unwrap();
         assert!(v.live, "taken back, as {:?}", v.state);
         assert_eq!(second.attach(s.id).unwrap().pid(), pid, "as it was");
-        assert_eq!(kept(&second).await, Some(serde_json::json!({})));
+        assert_eq!(kept(&second).await, HashMap::new());
         stop_holder.cancel();
     })
     .await;
@@ -413,7 +409,7 @@ async fn a_session_ends_though_its_request_cannot_be_saved() {
         tx.rollback().await.unwrap();
         // And once its end is recorded, nothing is asked of it any more.
         eventually("the request going", async || {
-            (kept(&d).await == Some(serde_json::json!({}))).then_some(())
+            kept(&d).await.is_empty().then_some(())
         })
         .await;
     })
@@ -427,7 +423,11 @@ async fn a_stop_that_is_part_of_a_restart_is_not_kept() {
         let d = super::tests::desk(build_pool(&config).unwrap(), dir.path()).await;
         let s = new_session(&d, dir.path()).await;
         d.stop_to_start_again(s.id).unwrap();
-        assert_eq!(kept(&d).await, None, "a hub started now brings it back");
+        assert_eq!(
+            kept(&d).await,
+            HashMap::new(),
+            "a hub started now brings it back"
+        );
     })
     .await;
 }

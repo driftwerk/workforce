@@ -2176,8 +2176,7 @@ impl Desk {
         let (holder, mut held) = connect_holder(opts.holder.as_ref()).await;
         // What the last hub was asked to close or stop and hadn't seen end:
         // neither lost nor taken back.
-        let mut end_asked: HashMap<Uuid, end_asked::EndAsked> =
-            serde_json::from_value(kept(end_asked::END_ASKED).await).unwrap_or_default();
+        let mut end_asked: HashMap<Uuid, end_asked::EndAsked> = end_asked::kept(&store).await?;
         let mut left_asked = end_asked::LeftAsked::sort(&mut end_asked, &mut held);
         let rooms = store
             .rooms()
@@ -2207,7 +2206,7 @@ impl Desk {
                 r.updated_at = Utc::now();
             }
             // One that runs carries on as it was started.
-            if !r.state.is_running() {
+            if ending || !r.state.is_running() {
                 let account =
                     crate::engine_accounts::still_kept(&engine_accounts, r.engine, r.account);
                 if account != r.account {
@@ -7774,7 +7773,7 @@ impl Desk {
                 r.state.after_loss()
             };
         });
-        // Only now: its end is saved before the request goes.
+        // Only now: the record of its end is written before the request goes.
         self.end_asked_done(id, |a| a.terminal == terminal);
     }
 

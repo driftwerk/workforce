@@ -1,7 +1,7 @@
 //! A session asked to close or stop whose process hasn't ended yet, kept so
 //! that a hub started meanwhile still does it. Saved before the process is
-//! told to end, and let go of once its end is recorded or the session is
-//! started again.
+//! told to end, and let go of once the record of its end is written or the
+//! session is started again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,9 +16,35 @@ use super::{finish, Desk, HeldSet, Persist, State};
 use crate::holder::Held;
 use crate::model::{Engine, Origin, SessionRecord, SessionState};
 use crate::pty::Pty;
+use crate::store::DeskStore;
 
-/// Where they are kept ([`crate::store::DeskStore::state`]).
-pub(super) const END_ASKED: &str = "sessions.end_asked";
+/// What the keys they are kept under begin with, one for each session
+/// ([`DeskStore::state`]).
+const KEPT: &str = "sessions.end_asked.";
+
+/// Where what was asked of session `id` is kept.
+pub(super) fn key(id: Uuid) -> String {
+    format!("{KEPT}{id}")
+}
+
+/// What the last hub was asked to close or stop and didn't record as ended.
+/// An error when it can't be read: those sessions would run again.
+pub(super) async fn kept(store: &DeskStore) -> eyre::Result<HashMap<Uuid, EndAsked>> {
+    let listed = store.list_state(KEPT, true).await?;
+    Ok(listed
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.key.strip_prefix(KEPT)?.parse::<Uuid>().ok()?;
+            match serde_json::from_value::<EndAsked>(e.value?) {
+                Ok(asked) => Some((id, asked)),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "what was asked of a session's end can't be read");
+                    None
+                }
+            }
+        })
+        .collect())
+}
 
 /// How long a session's end waits for its request to be saved: past it, or
 /// when it can't be, the session ends all the same.
@@ -42,8 +68,8 @@ pub(super) struct LeftAsked {
     pub(super) ending: HashSet<Uuid>,
     /// Those whose process is still there, or may be.
     there: HashSet<Uuid>,
-    /// Some were for a process the session no longer runs in.
-    dropped: bool,
+    /// Those asked of a process the session no longer runs in.
+    dropped: Vec<Uuid>,
 }
 
 impl LeftAsked {
@@ -53,7 +79,6 @@ impl LeftAsked {
     /// left as it is, and its request dropped.
     pub(super) fn sort(asked: &mut HashMap<Uuid, EndAsked>, held: &mut HeldSet) -> Self {
         let mut left = Self::default();
-        let before = asked.len();
         asked.retain(|id, a| {
             let started_since = held
                 .sessions
@@ -64,6 +89,7 @@ impl LeftAsked {
                     .iter()
                     .any(|h| Some(h.id) != a.terminal && ran_since(h, *id, a.at));
             if started_since {
+                left.dropped.push(*id);
                 return false;
             }
             if held.sessions.remove(id).is_some() || (held.unread && a.terminal.is_some()) {
@@ -71,7 +97,6 @@ impl LeftAsked {
             }
             true
         });
-        left.dropped = asked.len() != before;
         left
     }
 
@@ -112,10 +137,14 @@ async fn until_kept(id: Uuid, kept: oneshot::Receiver<()>) {
 }
 
 impl Desk {
-    /// Sends every request to be saved, in the order of Desk's other saves:
-    /// called with Desk's state held, so no older one is written last.
-    fn save_end_asked(&self, st: &State, done: Option<oneshot::Sender<()>>) {
-        self.persist(Persist::EndAsked(serde_json::json!(st.end_asked), done));
+    /// Sends what is asked of `id` now to be saved, in the order of Desk's
+    /// other saves: called with Desk's state held, so no older one is
+    /// written last. What it returns hears once it is written.
+    fn save_end_asked(&self, st: &State, id: Uuid) -> oneshot::Receiver<()> {
+        let (done, kept) = oneshot::channel();
+        let asked = st.end_asked.get(&id).cloned();
+        self.persist(Persist::EndAsked(id, asked, Some(done)));
+        kept
     }
 
     /// Keeps that session `id`, whose process runs in `terminal`, was asked
@@ -142,9 +171,7 @@ impl Desk {
                 at,
             },
         );
-        let (done, kept) = oneshot::channel();
-        self.save_end_asked(st, Some(done));
-        kept
+        self.save_end_asked(st, id)
     }
 
     /// Ends `id`'s process once what was asked is saved. By itself: a caller
@@ -210,32 +237,25 @@ impl Desk {
         until_kept(id, kept).await;
     }
 
-    /// Lets go of what was asked of `id`, when it is what `of` says.
+    /// Lets go of what was asked of `id`, when it is what `of` says: called
+    /// once the change that records its end is sent, which is written first.
     pub(super) fn end_asked_done(&self, id: Uuid, of: impl FnOnce(&EndAsked) -> bool) {
         let mut st = self.0.state.lock();
         if st.end_asked.get(&id).is_some_and(of) {
             st.end_asked.remove(&id);
-            self.save_end_asked(&st, None);
+            drop(self.save_end_asked(&st, id));
         }
     }
 
     /// `id` is about to be started again: what was asked of its process
     /// before is not asked of the next.
     pub(super) async fn end_asked_over(&self, id: Uuid) {
-        if self.0.state.lock().end_asked.contains_key(&id) {
-            self.end_asked_settled(id).await;
-        }
-    }
-
-    /// Nothing is asked of `id` any more: returns once that is saved, and so
-    /// is every save of Desk's before it.
-    pub(super) async fn end_asked_settled(&self, id: Uuid) {
         let kept = {
             let mut st = self.0.state.lock();
-            st.end_asked.remove(&id);
-            let (done, kept) = oneshot::channel();
-            self.save_end_asked(&st, Some(done));
-            kept
+            if st.end_asked.remove(&id).is_none() {
+                return;
+            }
+            self.save_end_asked(&st, id)
         };
         until_kept(id, kept).await;
     }
@@ -245,8 +265,8 @@ impl Desk {
     pub(super) fn end_left_asked(&self, left: LeftAsked) {
         let asked = {
             let st = self.0.state.lock();
-            if left.dropped {
-                self.save_end_asked(&st, None);
+            for id in &left.dropped {
+                drop(self.save_end_asked(&st, *id));
             }
             st.end_asked.clone()
         };
