@@ -848,6 +848,12 @@ pub(crate) async fn tell_main_as(
     Ok(())
 }
 
+/// What the notice that tells main the `event` of its child `child`, once
+/// for `key`, is known by.
+pub(crate) fn told_by(child: Uuid, event: Event, key: &str) -> String {
+    format!("channel:{child}:{}:{key}", event.as_str())
+}
+
 /// What tells `child`'s main, once for `key`, `text` of its `event`, at `at`.
 fn to_main(
     child: &Conversation,
@@ -861,7 +867,7 @@ fn to_main(
         kind: NoticeKind::Channel,
         source: "hub".into(),
         about: Some(about(child.id)),
-        dedupe: format!("channel:{}:{}:{key}", child.id, event.as_str()),
+        dedupe: told_by(child.id, event, key),
         text,
         at,
         digest: None,
@@ -981,9 +987,13 @@ fn left_told(
 
 /// Marks done each open channel of `c`'s whose work is closed, its work
 /// and sessions handed back to main: `c`'s own when it is one, main told;
-/// else each of `c`'s, closed by main itself.
+/// else each of `c`'s, closed by main itself. A helper whose turn was kept
+/// hands main every request it closed ([`super::helpers::hands_back`]).
 pub(crate) async fn settle(bosses: &Bosses, c: &Conversation) -> Result<()> {
     let store = bosses.store.as_ref();
+    if super::helpers::is_helper(c) {
+        super::helpers::hands_back(store, c).await?;
+    }
     let family = match c.child {
         Some(_) => vec![c.clone()],
         None => store.children(c.id, false).await?,

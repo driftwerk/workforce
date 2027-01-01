@@ -1250,8 +1250,9 @@ pub trait BossStore: Send + Sync {
     async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
-    /// once. Whether it did: not when there is no such item, or `to` is
-    /// neither.
+    /// once; but for one that holds open work still of the child the root
+    /// takes `item` from, which goes on hearing it. Whether it did: not when
+    /// there is no such item, or `to` is neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
     /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
     /// root), so of two asking at once one hands it, and only what of it
@@ -1551,6 +1552,11 @@ pub trait BossStore: Send + Sync {
     /// nor lets go a wait on the work for it (its waits on and due time):
     /// only a wait on something else said in their place replaces it.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
+    /// [`save_item`](Self::save_item), the root of its family taking it in
+    /// the same step from the child that acts on it, with what of
+    /// everything under it that child acts on and the sessions, as
+    /// [`hand`](Self::hand) takes them: the item as it is now.
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// Names the item `id` of `conversation`'s list `name`, whoever acts on
     /// it, its title left as it is: the item as it is now, or `None` when
     /// there is no such item.

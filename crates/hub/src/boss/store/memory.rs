@@ -85,10 +85,10 @@ impl Rows {
             at += 1;
         }
         under.retain(|i| from.is_none_or(|from| self.items[i].held_by == from));
-        let sessions: Vec<String> = under
+        let mut sessions: Vec<Uuid> = under
             .iter()
             .filter_map(|i| match self.items[i].holder {
-                Holder::Session(s) => Some(s.to_string()),
+                Holder::Session(s) => Some(s),
                 _ => None,
             })
             .collect();
@@ -97,8 +97,18 @@ impl Rows {
                 i.held_by = (to != root).then_some(to);
             }
         }
+        if let Some(by) = held_by.filter(|_| to == root) {
+            sessions.retain(|s| {
+                !self.items.values().any(|i| {
+                    i.conversation == root
+                        && i.held_by == Some(by)
+                        && i.state.is_open()
+                        && i.holder == Holder::Session(*s)
+                })
+            });
+        }
         let now = Utc::now();
-        for session in sessions {
+        for session in sessions.iter().map(Uuid::to_string) {
             match self.charges.get_mut(&session) {
                 Some(charge) if charge.root != root => {}
                 Some(charge) => {
@@ -178,6 +188,46 @@ impl Rows {
             n.note = Some(note.into());
         }
         Ok(said)
+    }
+
+    /// [`BossStore::save_item`].
+    fn saved(&mut self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        if self
+            .items
+            .get(&item.id)
+            .is_none_or(|i| i.conversation != item.conversation)
+        {
+            return Ok(None);
+        }
+        self.parent_kept(item)?;
+        let Some(kept) = self
+            .items
+            .get_mut(&item.id)
+            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
+        else {
+            return Ok(None);
+        };
+        let worked = [kept.waits_on.as_deref(), item.waits_on.as_deref()];
+        let (waits_on, due_at) = match worked {
+            [_, Some(WORK_WAIT)] | [Some(WORK_WAIT), None] => (kept.waits_on.clone(), kept.due_at),
+            _ => (item.waits_on.clone(), item.due_at),
+        };
+        *kept = WorkItem {
+            waits_on,
+            due_at,
+            due_told_at: kept.due_told_at,
+            source: kept.source.clone(),
+            carries: kept.carries,
+            carry_at: kept.carry_at,
+            replied_at: kept.replied_at,
+            work: kept.work.clone(),
+            work_rev: kept.work_rev,
+            created_at: kept.created_at,
+            updated_at: Utc::now(),
+            held_by: kept.held_by,
+            ..item.clone()
+        };
+        Ok(Some(kept.clone()))
     }
 
     /// Records each of `copies`, the watch it tells of having ended as
@@ -2370,43 +2420,16 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        self.rows.lock().saved(item)
+    }
+
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
         let mut rows = self.rows.lock();
-        if rows
-            .items
-            .get(&item.id)
-            .is_none_or(|i| i.conversation != item.conversation)
-        {
+        if rows.saved(item)?.is_none() {
             return Ok(None);
         }
-        rows.parent_kept(item)?;
-        let Some(kept) = rows
-            .items
-            .get_mut(&item.id)
-            .filter(|i| i.conversation == item.conversation && i.held_by == item.held_by)
-        else {
-            return Ok(None);
-        };
-        let worked = [kept.waits_on.as_deref(), item.waits_on.as_deref()];
-        let (waits_on, due_at) = match worked {
-            [_, Some(WORK_WAIT)] | [Some(WORK_WAIT), None] => (kept.waits_on.clone(), kept.due_at),
-            _ => (item.waits_on.clone(), item.due_at),
-        };
-        *kept = WorkItem {
-            waits_on,
-            due_at,
-            due_told_at: kept.due_told_at,
-            source: kept.source.clone(),
-            carries: kept.carries,
-            carry_at: kept.carry_at,
-            replied_at: kept.replied_at,
-            work: kept.work.clone(),
-            work_rev: kept.work_rev,
-            created_at: kept.created_at,
-            updated_at: Utc::now(),
-            held_by: kept.held_by,
-            ..item.clone()
-        };
-        Ok(Some(kept.clone()))
+        rows.handed(item.id, Some(item.held_by), item.conversation);
+        Ok(rows.items.get(&item.id).cloned())
     }
 
     async fn name_item(

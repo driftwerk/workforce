@@ -24,9 +24,10 @@ use workforce_agent::security::external_content::{unfenced, unfenced_from_last};
 use workforce_desk::phone::speaking;
 
 use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, TEXT_MAX};
-use crate::boss::channels::{child_of, event_of, own_key, Event};
+use crate::boss::channels::{child_of, event_of, own_key, told_by, Event};
 use crate::boss::closing::{goes_on_from, OUT_OF_ROUNDS_MOST};
 use crate::boss::person::{self, Via};
+use crate::boss::resent::{RESENT, TOLD};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
     NoticeState, Waited, WorkItem,
@@ -363,20 +364,69 @@ pub(crate) fn no_longer_owed(ask: &WorkItem, id: Uuid) -> bool {
     }
 }
 
-/// Whether the end of the child `id` opens `ask`, closed, again
-/// ([`BossStore::end_helper`]): it is of the person's words to `id`, not
-/// done with yet nor marked [`LEFT`](crate::boss::store::LEFT), which that
-/// end passes over, and still owed them ([`no_longer_owed`]).
-pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+/// Whether the end of the child `id` leaves main the person's words `ask` is
+/// of, to answer ([`BossStore::end_helper`]): they were said to `id`, which
+/// isn't done with them yet, aren't marked [`LEFT`](crate::boss::store::LEFT),
+/// which that end passes over, and are still owed them ([`no_longer_owed`]).
+pub(crate) async fn left_to_main(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
     let Some(key) = words_key(ask).filter(|key| ask.id == ask_id(id, key)) else {
         return Ok(false);
     };
-    Ok(!ask.state.is_open()
-        && !no_longer_owed(ask, id)
+    Ok(!no_longer_owed(ask, id)
         && store
             .noticed(id, key)
             .await?
             .is_some_and(|n| n.state != NoticeState::Done && !n.left()))
+}
+
+/// Whether the words `ask` is of, said to the child `id` or to its main, are
+/// marked [`LEFT`](crate::boss::store::LEFT), or were and their person was
+/// told of them or sent them again since: none of them is answered then.
+pub(crate) async fn words_left(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    let Some(key) = words_key(ask) else {
+        return Ok(false);
+    };
+    for to in [id, ask.conversation] {
+        if ask.id == ask_id(to, key) {
+            let over = |n: &Notice| matches!(n.note.as_deref(), Some(TOLD | RESENT));
+            let words = store.noticed(to, key).await?;
+            return Ok(words.is_some_and(|n| n.left() || over(&n)));
+        }
+    }
+    Ok(false)
+}
+
+/// Whether main alone answers `ask`, the request the child `id` is on, once
+/// `id` ends: that end leaves main the words it is of ([`left_to_main`]), or
+/// others of the person's to `id`, which may ask after it. One of main's own
+/// then comes back to main as it carries on, so only one that does
+/// ([`stalled`]) is left to it so.
+pub(crate) async fn main_answers(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    Ok(left_to_main(store, ask, id).await? || (stalled(ask) && leaves_words(store, id).await?))
+}
+
+/// Whether the end of the child `id` leaves main any of the person's words
+/// to answer: words `id` isn't done with nor marked
+/// [`LEFT`](crate::boss::store::LEFT), still owed them
+/// ([`no_longer_owed`]).
+async fn leaves_words(store: &dyn BossStore, id: Uuid) -> Result<bool> {
+    let since = store.now().await? - GIVEN_WITHIN;
+    for n in store.person_words(id, since).await? {
+        if n.notice.kind != NoticeKind::Person || n.state == NoticeState::Done || n.left() {
+            continue;
+        }
+        let ask = store.item(ask_id(id, &n.notice.dedupe)).await?;
+        if ask.is_none_or(|a| !no_longer_owed(&a, id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the end of the child `id` opens `ask`, closed, again, as it
+/// leaves main the words it is of ([`left_to_main`]).
+pub(crate) async fn opens_again(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
+    Ok(!ask.state.is_open() && left_to_main(store, ask, id).await?)
 }
 
 /// What the boss is told when it closes an ask it never replied to.
@@ -470,6 +520,58 @@ pub(crate) async fn close(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     store.close_item(&ask, evidence, now).await
+}
+
+/// Keeps `ask`, marked done before the person was told its answer, as
+/// answered at `now`, shown by `evidence`: whether it was, not when it is
+/// gone or another conversation took it meanwhile.
+pub(crate) async fn marked_answered(
+    store: &dyn BossStore,
+    ask: WorkItem,
+    evidence: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    Ok(store
+        .save_item(&WorkItem {
+            evidence: Some(evidence.into()),
+            done_at: Some(now),
+            ..ask
+        })
+        .await?
+        .is_some())
+}
+
+/// Opens `ask`, closed and never answered, again, unreplied and at its next
+/// revision, waiting on nothing but the work set going for it, which may
+/// still go on, as what closed it was done waiting, and the boss's unless a
+/// session holds it, whose end the boss hears: so it comes back to the boss.
+/// Whether it did, not when it is gone or another conversation took it
+/// meanwhile.
+pub(crate) async fn reopened(store: &dyn BossStore, ask: &WorkItem) -> Result<bool> {
+    let holder = match &ask.holder {
+        Holder::Session(session) => Holder::Session(*session),
+        _ => Holder::Boss,
+    };
+    let open = WorkItem {
+        state: ItemState::Open,
+        holder,
+        watch: None,
+        waits_on: None,
+        due_at: None,
+        evidence: None,
+        done_at: None,
+        ..ask.clone()
+    };
+    // Saving keeps its wait on its work.
+    let Some(open) = store.save_item(&open).await? else {
+        return Ok(false);
+    };
+    // What the boss said since they asked is no answer, and saving keeps it.
+    store.unreplied(&[ask.id]).await?;
+    // What read it before it closed then closes nothing. Not so only when it
+    // changed since, which moves it on as well.
+    store.rewait(&open, &open.work_wait()).await?;
+    Ok(true)
 }
 
 /// How far back the person's words a running turn was given are looked for.
@@ -613,9 +715,9 @@ pub(crate) async fn named_for_start(
     Ok(())
 }
 
-/// Closes as answered the asks `named` that `c` holds open, or those
-/// [`given_open`] gives when it names none, now `c`'s boss has told the
-/// person it is done with them; their handles.
+/// Closes as answered the asks `named` that `c` may close by name
+/// ([`closes_named`]), or those [`given_open`] gives when it names none, now
+/// `c`'s boss has told the person it is done with them; their handles.
 async fn told(
     store: &dyn BossStore,
     c: &Conversation,
@@ -628,7 +730,7 @@ async fn told(
         named => {
             let mut held = Vec::with_capacity(named.len());
             for id in named {
-                held.extend(store.item(*id).await?.filter(|i| holds(c, i)));
+                held.extend(store.item(*id).await?.filter(|i| closes_named(c, i)));
             }
             held
         }
@@ -646,6 +748,59 @@ async fn told(
 /// Whether `ask` is one of the person's that `c` holds open itself.
 fn holds(c: &Conversation, ask: &WorkItem) -> bool {
     ask.conversation == c.root() && ask.held_by == c.holds() && the_boss_holds(ask)
+}
+
+/// Whether `c`, done with `ask` and naming it, closes it: one it holds open
+/// itself ([`holds`]), or, the Watch, one its main does, as a request a
+/// helper handed back is main's while the Watch sees to it.
+fn closes_named(c: &Conversation, ask: &WorkItem) -> bool {
+    let mains = c.is_watch()
+        && ask.conversation == c.root()
+        && ask.held_by.is_none()
+        && the_boss_holds(ask);
+    holds(c, ask) || mains
+}
+
+/// Those of the asks `named` by the Watch `c` that main holds and is still
+/// answering: the notice that gave main their words, as the person's own or
+/// left by a child that couldn't answer them, isn't done, nor marked
+/// [`LEFT`](crate::boss::store::LEFT), as no round is given those. None for
+/// any other conversation.
+pub(crate) async fn main_at_work_on(
+    store: &dyn BossStore,
+    c: &Conversation,
+    named: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let mut at_work = Vec::new();
+    if !c.is_watch() {
+        return Ok(at_work);
+    }
+    let main = c.root();
+    for id in named {
+        let Some(ask) = store
+            .item(*id)
+            .await?
+            .filter(|i| i.conversation == main && i.held_by.is_none())
+        else {
+            continue;
+        };
+        let Some(key) = words_key(&ask) else { continue };
+        let given_as = match ask.id == ask_id(main, key) {
+            true => Some(key.to_string()),
+            false => store
+                .children(main, true)
+                .await?
+                .iter()
+                .find(|child| ask.id == ask_id(child.id, key))
+                .map(|child| told_by(child.id, Event::Wrote, key)),
+        };
+        let Some(given_as) = given_as else { continue };
+        let given = store.noticed(main, &given_as).await?;
+        if given.is_some_and(|n| n.state != NoticeState::Done && !n.left()) {
+            at_work.push(*id);
+        }
+    }
+    Ok(at_work)
 }
 
 /// `said`, what a post of the boss's to the person of `c` that reached

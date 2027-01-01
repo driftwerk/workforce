@@ -1145,7 +1145,8 @@ impl CrewHub {
     /// asks given this turn where it is told, those it names alone when it
     /// names any, are closed as answered when it says it finishes them; with
     /// several open and none named, nothing is told, so one answer never
-    /// closes another. A helper's words are its answer, under the person's
+    /// closes another. Nor is Watch's word on an ask main is still
+    /// answering. A helper's words are its answer, under the person's
     /// message ([`Self::helper_tells`]).
     pub(crate) async fn tell_person(
         &self,
@@ -1161,6 +1162,22 @@ impl CrewHub {
         };
         if crate::boss::helpers::is_helper(c) {
             return self.helper_tells(b, c, told, &named).await;
+        }
+        let at_work = crate::boss::work::asks::main_at_work_on(store, c, &named)
+            .await
+            .map_err(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "whether main is answering what its Watch would couldn't be read");
+                UNTOLD.to_string()
+            })?;
+        if !at_work.is_empty() {
+            return Err(format!(
+                "Not told: main is still answering ask {}, so this could answer the person twice. Leave it to main, and see to it only if it is still open once main is done with it.",
+                at_work
+                    .iter()
+                    .map(|id| crate::boss::work::handle(*id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         let Telling {
             text,
@@ -1406,6 +1423,9 @@ impl CrewHub {
             None => None,
         };
         if posted.is_none() {
+            if answer.is_none() {
+                helpers::none_answered(named, kind, &answers)?;
+            }
             deliver::helper_passing(
                 store,
                 b.service.sessions.as_ref(),
@@ -1492,7 +1512,7 @@ impl CrewHub {
         )
         .await;
         let closed = match sent.is_ok() || done {
-            true => helpers::answered(bosses, &c, &answers, done, text).await,
+            true => helpers::answered(bosses, &c, &answers, named, done, text).await,
             false => Ok(Vec::new()),
         };
         let said = |said: String| match closed {
