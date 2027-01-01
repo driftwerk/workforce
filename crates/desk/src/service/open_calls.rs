@@ -6,6 +6,7 @@
 //! shorter, written over, another file in its place) is read again from its
 //! tail, as a record not read before is.
 
+use std::borrow::Borrow;
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,48 @@ use crate::transcript::TAIL_BYTES;
 const OPEN_KEPT: usize = 256;
 /// How much of a record before where it was read to must still be there.
 const MARK: u64 = 256;
+
+/// A call open while a record is read. One opened by this look still has
+/// its input as the record wrote it, so it is never kept, returned or said:
+/// [`Held::redacted`] is the only way on from here.
+struct Held {
+    call: OpenCall,
+    new: bool,
+}
+
+impl From<OpenCall> for Held {
+    fn from(call: OpenCall) -> Self {
+        Self { call, new: true }
+    }
+}
+
+impl Borrow<OpenCall> for Held {
+    fn borrow(&self) -> &OpenCall {
+        &self.call
+    }
+}
+
+impl Held {
+    /// A call kept from an earlier look, redacted then.
+    fn kept(call: &OpenCall) -> Self {
+        Self {
+            call: call.clone(),
+            new: false,
+        }
+    }
+
+    /// The call as it may be kept, its input redacted now if it is new;
+    /// empty where secrets can't be hidden.
+    fn redacted(self, redactor: Option<&dyn Redactor>) -> OpenCall {
+        let Self { mut call, new } = self;
+        if new {
+            call.input = redactor
+                .map(|r| crate::crew::clip(&r.stored(&call.input).text, INPUT_MAX))
+                .unwrap_or_default();
+        }
+        call
+    }
+}
 
 /// A record as listed: its path, length and last write.
 pub(super) type RecordSeen = (PathBuf, u64, SystemTime);
@@ -151,7 +194,7 @@ fn read_on(
         _ => None,
     };
     let (from, mut open) = match grown {
-        Some(k) => (k.read_to, k.open.clone()),
+        Some(k) => (k.read_to, k.open.iter().map(Held::kept).collect()),
         None => (len.saturating_sub(TAIL_BYTES), Vec::new()),
     };
     // A tail starting mid-file starts mid-line.
@@ -174,7 +217,7 @@ fn read_on(
                 continue;
             }
             parsed += 1;
-            follow_line(&mut open, engine, &line, &mut codex, redactor);
+            follow_line(&mut open, engine, &line, &mut codex);
         }
     }
     // A tail with no line's end in it is all one line, too long to be read.
@@ -188,19 +231,14 @@ fn read_on(
         written: meta.modified()?,
         read_to,
         mark: mark(&mut file, read_to)?,
-        open,
+        // Only what is still open at the end of the look is redacted.
+        open: open.into_iter().map(|c| c.redacted(redactor)).collect(),
     };
     Ok((followed, parsed))
 }
 
 /// What one record line does to the calls open before it.
-fn follow_line(
-    open: &mut Vec<OpenCall>,
-    engine: Engine,
-    line: &[u8],
-    codex: &mut CodexParts,
-    redactor: Option<&dyn Redactor>,
-) {
+fn follow_line(open: &mut Vec<Held>, engine: Engine, line: &[u8], codex: &mut CodexParts) {
     let text = String::from_utf8_lossy(line);
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return;
@@ -208,7 +246,7 @@ fn follow_line(
     let Some(at) = harvest::time(&v, "/timestamp") else {
         return;
     };
-    let mut parts = match engine {
+    let parts = match engine {
         Engine::Claude => harvest::claude_part(&v),
         Engine::Codex => harvest::codex_part(&v, codex),
         Engine::Gemini
@@ -218,20 +256,13 @@ fn follow_line(
         | Engine::Devin
         | Engine::Custom => Vec::new(),
     };
-    for part in &mut parts {
-        if let Part::Call { input, .. } = part {
-            *input = redactor
-                .map(|r| crate::crew::clip(&r.stored(input).text, INPUT_MAX))
-                .unwrap_or_default();
-        }
-    }
     // Codex writes no result for a web search: what comes after it shows it
     // is over, so it isn't kept as open for the rest of the turn.
     let moved_on = parts
         .iter()
         .any(|p| matches!(p, Part::Call { .. } | Part::Result { .. }));
     if engine == Engine::Codex && moved_on {
-        open.retain(|c| c.tool != "web_search");
+        open.retain(|c| c.call.tool != "web_search");
     }
     sight::follow(open, at, parts);
     open.drain(..open.len().saturating_sub(OPEN_KEPT));

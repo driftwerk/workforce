@@ -7,6 +7,8 @@ pub mod logs;
 pub mod procs;
 pub mod transcript;
 
+use std::borrow::Borrow;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -98,18 +100,22 @@ pub struct OpenCall {
 
 /// What one record line, its time and parts, does to the calls open before
 /// it, oldest first: a call is closed by its result, and every call by the
-/// turn's end or the next prompt.
-pub fn follow(open: &mut Vec<OpenCall>, at: DateTime<Utc>, parts: Vec<Part>) {
+/// turn's end or the next prompt. Each call it opens is made a `T`, so a
+/// caller may keep more of it than the call.
+pub fn follow<T>(open: &mut Vec<T>, at: DateTime<Utc>, parts: Vec<Part>)
+where
+    T: From<OpenCall> + Borrow<OpenCall>,
+{
     parts.into_iter().for_each(|part| match part {
         Part::Call {
             id, tool, input, ..
-        } => open.push(OpenCall {
+        } => open.push(T::from(OpenCall {
             id,
             tool,
             input,
             since: at,
-        }),
-        Part::Result { id, .. } => open.retain(|c| c.id != id),
+        })),
+        Part::Result { id, .. } => open.retain(|c| c.borrow().id != id),
         Part::Ask { .. } | Part::End { .. } | Part::Compacted { .. } => open.clear(),
         Part::Text(_) => {}
     });

@@ -1,11 +1,14 @@
 //! Open calls read on from where the last look ended.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
 use super::*;
+use crate::memory::Redacted;
 use crate::service::sight::redactor_for_tests;
 
 fn stamp(n: u32) -> String {
@@ -229,6 +232,37 @@ fn an_input_is_kept_only_redacted() {
     assert!(!format!("{:?}", first.followed).contains("SECRET"));
     let bare = look(&[path], Engine::Claude, "Bash", &[], None);
     assert_eq!(bare.open_call.unwrap().input, "");
+}
+
+/// Counts the inputs it is asked to redact.
+#[derive(Default)]
+struct Counts(AtomicUsize);
+
+impl Redactor for Counts {
+    fn stored<'a>(&self, text: &'a str) -> Redacted<'a> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Redacted {
+            text: Cow::Borrowed(text),
+            count: 0,
+        }
+    }
+}
+
+#[test]
+fn only_a_call_left_open_is_redacted_and_only_once() {
+    let (_dir, path) = record(&[call(1, "a"), result(2, "a")].concat());
+    let records = [path.clone()];
+    let counts = Counts::default();
+    let after = |kept: &[Followed]| look(&records, Engine::Claude, "Bash", kept, Some(&counts));
+    let redacted = || counts.0.load(Ordering::Relaxed);
+    let closed = after(&[]);
+    assert_eq!((open_id(&closed), redacted()), (None, 0));
+    append(&path, &call(3, "b"));
+    let left = after(&closed.followed);
+    assert_eq!((open_id(&left), redacted()), (Some("b"), 1));
+    append(&path, &[call(4, "c"), result(5, "c")].concat());
+    let later = after(&left.followed);
+    assert_eq!((open_id(&later), redacted()), (Some("b"), 1));
 }
 
 #[test]
