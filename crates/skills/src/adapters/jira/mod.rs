@@ -552,7 +552,7 @@ impl JiraSkill {
                             "workspace": { "type": "string" },
                             "issue_key": { "type": "string" },
                             "time_spent": { "type": "string" },
-                            "comment": { "type": "string" },
+                            "comment": { "type": ["string", "object"] },
                             "started": { "type": "string" }
                         },
                         "required": ["issue_key", "time_spent"]
@@ -715,6 +715,24 @@ mod tests {
         assert_eq!(skill.default_workspace(), "gone");
         let skill = JiraSkill::new(named(&["acme", "client"], None)).unwrap();
         assert_eq!(skill.default_workspace(), "default");
+    }
+
+    #[test]
+    fn definition_text_parameters_accept_a_string_or_an_object() {
+        let def = JiraSkill::definition();
+        for (name, key) in [
+            ("jira.create_issue", "description"),
+            ("jira.update_issue", "description"),
+            ("jira.add_comment", "body"),
+            ("jira.add_worklog", "comment"),
+        ] {
+            let tool = def.tools.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                tool.input_schema["properties"][key]["type"],
+                serde_json::json!(["string", "object"]),
+                "{name}"
+            );
+        }
     }
 
     #[test]

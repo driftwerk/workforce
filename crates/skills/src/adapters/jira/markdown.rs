@@ -41,6 +41,33 @@ fn empty_doc() -> Value {
     json!({ "type": "doc", "version": 1, "content": [] })
 }
 
+/// The parser keeps only the first definition of a label. Blanking the ones
+/// it kept and reading again finds the repeats, at their offsets in `source`.
+fn repeated_definitions(source: &str, first: &RefDefs) -> Vec<Range<usize>> {
+    let mut text = source.to_string();
+    let mut found: Vec<Range<usize>> = first.iter().map(|(_, d)| d.span.clone()).collect();
+    let kept = found.len();
+    let mut blanked = 0;
+    while blanked < found.len() {
+        for span in &found[blanked..] {
+            let blank: String = text[span.clone()]
+                .bytes()
+                .map(|b| if b == b'\n' { '\n' } else { ' ' })
+                .collect();
+            text.replace_range(span.clone(), &blank);
+        }
+        blanked = found.len();
+        let parser = Parser::new_ext(&text, Options::ENABLE_FOOTNOTES);
+        found.extend(
+            parser
+                .reference_definitions()
+                .iter()
+                .map(|(_, d)| d.span.clone()),
+        );
+    }
+    found.split_off(kept)
+}
+
 /// ADF rejects repeated marks of one type on a node (nested same-type
 /// emphasis, an image inside a link); keep the first of each type.
 fn dedup_marks(marks: &[Value]) -> Vec<Value> {
@@ -86,7 +113,9 @@ enum BlockKind {
         language: Option<String>,
     },
     BulletList,
-    OrderedList,
+    OrderedList {
+        start: u64,
+    },
     ListItem,
     Table,
     TableRow,
@@ -283,6 +312,7 @@ impl<'s> Visitor<'s> {
             .map(|(_, definition)| definition.span.clone())
             .filter(|span| !self.used_definitions.contains(&span.start))
             .collect();
+        unused.extend(repeated_definitions(self.source, definitions));
         unused.sort_by_key(|span| span.start);
         let source = self.source;
         for span in unused {
@@ -316,10 +346,9 @@ impl<'s> Visitor<'s> {
                 };
                 self.push_block(BlockKind::CodeBlock { language });
             }
-            Tag::List(start) => self.push_block(if start.is_some() {
-                BlockKind::OrderedList
-            } else {
-                BlockKind::BulletList
+            Tag::List(start) => self.push_block(match start {
+                Some(start) => BlockKind::OrderedList { start },
+                None => BlockKind::BulletList,
             }),
             Tag::Item => self.push_block(BlockKind::ListItem),
             Tag::Emphasis => self.marks.push(json!({ "type": "em" })),
@@ -561,8 +590,14 @@ fn block_to_value(block: Block) -> Value {
             "type": "bulletList",
             "content": block.content,
         }),
-        BlockKind::OrderedList => json!({
+        // A list that starts elsewhere keeps its number: "2024." is a word.
+        BlockKind::OrderedList { start: 1 } => json!({
             "type": "orderedList",
+            "content": block.content,
+        }),
+        BlockKind::OrderedList { start } => json!({
+            "type": "orderedList",
+            "attrs": { "order": start },
             "content": block.content,
         }),
         BlockKind::ListItem => json!({
@@ -957,6 +992,8 @@ mod tests {
             "> quoted[^q]\n>\n> [^q]: quoted footnote",
             "- [ ] open task\n- [x] closed task",
             "[Note]: remember",
+            "[Status]: done\n[Status]: verified\n[status]: shipped",
+            "[see][a]\n\n[a]: https://one.example\n[a]: https://two.example",
             "see [this][ref]\n\n[ref]: https://example.com \"titled words\"",
             "[](https://example.com/empty) and ![](https://example.com/image.png)",
         ] {
@@ -969,6 +1006,14 @@ mod tests {
             }
             assert!(!out.contains("unsupported: table"), "md: {md}");
         }
+    }
+
+    #[test]
+    fn ordered_list_keeps_its_start_number() {
+        let v = markdown_to_adf("2024. Revenue fell");
+        assert_eq!(v["content"][0]["attrs"]["order"], 2024);
+        let v = markdown_to_adf("1. first");
+        assert!(v["content"][0].get("attrs").is_none());
     }
 
     #[test]
