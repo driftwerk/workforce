@@ -2524,7 +2524,10 @@ fn a_follow_up_keeps_its_own_origin() {
         session.came_from(from);
     }
     let next = crate::message_origin::unanswered(&session);
-    assert_eq!(next, [typed.unwrap(), aloud.unwrap()]);
+    assert_eq!(
+        next.into_iter().map(Some).collect::<Vec<_>>(),
+        [typed, aloud]
+    );
 }
 
 fn heard_now(text: &str, id: Option<&str>) -> crate::hub_core::live_turns::Heard {
