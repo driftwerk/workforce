@@ -13,6 +13,11 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, RefDefs, Tag, TagEnd
 use serde_json::{json, Value};
 use tracing::warn;
 
+/// Task lists and maths stay off, so `[x]` and `$x$` arrive as plain text.
+const PARSE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH
+    .union(Options::ENABLE_TABLES)
+    .union(Options::ENABLE_FOOTNOTES);
+
 /// Convert a markdown string into an ADF document.
 ///
 /// Empty or whitespace-only input yields an empty doc. Any input that survives
@@ -25,9 +30,7 @@ pub(super) fn markdown_to_adf(s: &str) -> Value {
         return empty_doc();
     }
 
-    // Task lists and maths stay off, so `[x]` and `$x$` arrive as plain text.
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
-    let mut events = Parser::new_ext(s, opts).into_offset_iter();
+    let mut events = Parser::new_ext(s, PARSE_OPTIONS).into_offset_iter();
 
     let mut visitor = Visitor::new(s);
     for (event, range) in events.by_ref() {
@@ -57,7 +60,7 @@ fn repeated_definitions(source: &str, first: &RefDefs) -> Vec<Range<usize>> {
             text.replace_range(span.clone(), &blank);
         }
         blanked = found.len();
-        let parser = Parser::new_ext(&text, Options::ENABLE_FOOTNOTES);
+        let parser = Parser::new_ext(&text, PARSE_OPTIONS);
         found.extend(
             parser
                 .reference_definitions()
@@ -994,6 +997,7 @@ mod tests {
             "[Note]: remember",
             "[Status]: done\n[Status]: verified\n[status]: shipped",
             "[see][a]\n\n[a]: https://one.example\n[a]: https://two.example",
+            "[x]: a\n\n> |h|\n> |-|\n[x]: lost",
             "see [this][ref]\n\n[ref]: https://example.com \"titled words\"",
             "[](https://example.com/empty) and ![](https://example.com/image.png)",
         ] {
