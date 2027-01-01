@@ -438,7 +438,16 @@ async fn an_open_call_is_followed_across_passes_and_dropped_with_its_session() {
         tokio::join!(d.sight_pass(), d.sight_pass());
         assert_eq!(d.sample(s.id).unwrap().open_call, None);
 
-        post(&d, s.id, json!({"hook_event_name": "Stop"})).await;
+        // Its shell still runs: a Stop that reports no background tasks would
+        // leave Desk counting it, and the session still sampled.
+        post(
+            &d,
+            s.id,
+            json!({"hook_event_name": "Stop", "background_tasks": []}),
+        )
+        .await;
+        let v = d.view(s.id).unwrap();
+        assert_eq!((v.state, v.background), (SessionState::Done, None));
         d.sight_pass().await;
         assert!(d.sample(s.id).is_none(), "nothing of it is kept");
         kill_work(&first);
