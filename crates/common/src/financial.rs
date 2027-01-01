@@ -59,6 +59,9 @@ const JSON_DEPTH: u8 = 32;
 /// The fewest digits any identifier holds: text with fewer holds none.
 const FEWEST_DIGITS: usize = 6;
 
+/// The longest an IBAN is written: 34 characters, with spaces between.
+const IBAN_WRITTEN: usize = 67;
+
 /// IBAN lengths by country (the ISO 13616 registry).
 const IBAN_LENGTHS: &[(&str, usize)] = &[
     ("AD", 24),
@@ -390,11 +393,34 @@ fn ibans(text: &str) -> impl Iterator<Item = Finding> + '_ {
 /// digits after its check digits (as every country's account part is, and
 /// no run of words), and passes the mod-97 check.
 fn iban_at(text: &str, start: usize) -> Option<Finding> {
+    let length = iban_length(text, start)?;
+    let (compact, end) = iban_compact(text, start, length)?;
+    let bounded = !text[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mostly_digits =
+        |bban: &str| bban.bytes().filter(u8::is_ascii_digit).count() * 2 >= bban.len();
+    (compact.len() == length && bounded && mostly_digits(&compact[4..]) && mod97(&compact))
+        .then_some(Finding {
+            start,
+            end,
+            kind: Kind::Iban,
+        })
+}
+
+/// How long an IBAN of the country `text` names at `start` is.
+fn iban_length(text: &str, start: usize) -> Option<usize> {
     let country = text[start..start + 2].to_ascii_uppercase();
-    let length = IBAN_LENGTHS
+    IBAN_LENGTHS
         .iter()
         .find(|(c, _)| *c == country)
-        .map(|(_, l)| *l)?;
+        .map(|(_, length)| *length)
+}
+
+/// The characters of an IBAN of `length` starting at `start`, as many as
+/// `text` has, and where they end; `None` when it says something else.
+fn iban_compact(text: &str, start: usize, length: usize) -> Option<(String, usize)> {
     let mut compact = String::with_capacity(length);
     let mut end = start;
     let mut spaced = false;
@@ -412,18 +438,24 @@ fn iban_at(text: &str, start: usize) -> Option<Finding> {
             _ => return None,
         }
     }
-    let bounded = !text[end..]
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let mostly_digits =
-        |bban: &str| bban.bytes().filter(u8::is_ascii_digit).count() * 2 >= bban.len();
-    (compact.len() == length && bounded && mostly_digits(&compact[4..]) && mod97(&compact))
-        .then_some(Finding {
-            start,
-            end,
-            kind: Kind::Iban,
+    Some((compact, end))
+}
+
+/// Where the IBAN starts that `text` ends in the middle of, if in one: what
+/// follows may complete it.
+pub(crate) fn iban_begun(text: &str) -> Option<usize> {
+    let from = text.ceil_char_boundary(text.len().saturating_sub(IBAN_WRITTEN));
+    let heads = std::iter::successors(IBAN_HEAD.find_at(text, from), |head| {
+        IBAN_HEAD.find_at(text, head.end())
+    });
+    heads.map(|head| head.start()).find(|&start| {
+        iban_length(text, start).is_some_and(|length| {
+            iban_compact(text, start, length).is_some_and(|(compact, _)| {
+                let letters = compact[4..].bytes().filter(u8::is_ascii_alphabetic).count();
+                compact.len() < length && letters * 2 <= length - 4
+            })
         })
+    })
 }
 
 fn mod97(iban: &str) -> bool {

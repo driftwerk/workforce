@@ -340,6 +340,10 @@ pub struct SessionView {
     /// person approves it in its terminal, in words.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<String>,
+    /// The person muted it, or its project: nothing of it pops up, sounds,
+    /// is said aloud or goes to their phone until then ([`crate::mutes`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<crate::mutes::Muted>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -557,6 +561,7 @@ impl SessionView {
             deps: None,
             waits: None,
             untrusted: None,
+            muted: None,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -575,7 +580,7 @@ pub enum DeskEvent {
     },
     /// One of the person's settings changed (`memory.paused`,
     /// `memory.group.<id>`, `memory.session.<id>` for a session's own
-    /// switch): read it again.
+    /// switch; `mute`, for what they muted): read it again.
     Setting {
         key: String,
     },

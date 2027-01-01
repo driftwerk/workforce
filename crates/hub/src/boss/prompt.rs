@@ -69,8 +69,9 @@ its kind: problem, finished, progress or routine, and what it is about in about:
 handle or the session's id, which the hub names to them. A problem or finished work goes as the \
 person's settings say, progress and routine wait for their roundup: the hub says whether it sent, held or \
 kept it: never send a held one again. What only they can decide goes in crew.ask_person, never in a tell. When a roundup is due, \
-write it with crew.tell_person kind: roundup and the roundup its notice names: text its headline, \
-and sessions a line a session naming the held items (h…) and notices (a…) each covers. The hub \
+write it with crew.tell_person kind: roundup and the roundup its notice names: text its headline \
+alone, one short sentence with no markdown, links or lists, and sessions a line a session naming \
+the held items (h…) and notices (a…) each covers. The hub \
 posts it with what you leave out, or plainly if you don't write it in time.";
 
 /// How a boss with its DM on this hub answers words that need none.

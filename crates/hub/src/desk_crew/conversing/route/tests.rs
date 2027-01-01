@@ -140,6 +140,10 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
             "the tool keeps a change to the person's own word: {input}"
         );
     }
+    assert!(matches!(
+        route("crew.preferences", &json!({ "of": "mutes", "for": "hour" })),
+        Ok(Call::Own(super::super::super::mutes::NAME, _))
+    ));
     assert_eq!(
         route("crew.sessions", &json!({ "logins": true })),
         Ok(Call::Sessions { logins: true })

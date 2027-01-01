@@ -960,6 +960,35 @@ async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_t
     }
 }
 
+/// The same of one whose work still goes on: opened again, it waits on that
+/// work as before, and what read it before it closed closes nothing.
+#[tokio::test]
+async fn a_request_whose_work_goes_on_waits_on_it_still_once_opened_again() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+    let (now, session) = (Utc::now(), Uuid::new_v4().to_string());
+    let on_it = work::waits::waiting_on(&session, now, now + chrono::Duration::hours(1));
+    assert!(store.rewait(&ask, &on_it).await.unwrap());
+    let before = store.item(ask.id).await.unwrap().unwrap();
+    f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+        .await;
+
+    f.told_once_failed(&helper, "turn-1").await;
+
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(asks::unreplied(&back), "{back:?}");
+    assert_eq!(back.held_by, None, "main's");
+    assert_eq!(back.work_wait(), before.work_wait());
+    assert_eq!(back.work_rev, before.work_rev + 1);
+    let stale = WorkItem {
+        held_by: None,
+        ..before
+    };
+    let closed = store.close_item(&stale, "answered", Utc::now()).await;
+    assert!(!closed.unwrap(), "read before it was opened again");
+}
+
 /// The same of words a helper heard itself in a turn it finished: marked
 /// done in a later one that failed, they are no longer its to leave main.
 #[tokio::test]

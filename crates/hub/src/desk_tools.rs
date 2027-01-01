@@ -342,7 +342,7 @@ impl DeskTool {
             }
             Verb::Stop => {
                 let i: IdInput = parse(input)?;
-                out(d.stop(i.session_id, caller(&self.agent))?)
+                out(d.stop_saved(i.session_id, caller(&self.agent)).await?)
             }
             Verb::Interrupt => {
                 let i: IdInput = parse(input)?;

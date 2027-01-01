@@ -169,6 +169,9 @@ pub(super) struct Trigger {
     /// The sidebar group of what it is about: the overseer whose scope sees
     /// that is the one it wakes.
     pub group: Option<String>,
+    /// The session of this Desk's it is about, when it is one: muted by the
+    /// person, nothing said of it pops up.
+    pub session: Option<uuid::Uuid>,
     /// The session whose turn end the fast call handed to the full turn
     /// with its refused next step (`super::idle`): said over once the
     /// check-in given it ran.
@@ -188,9 +191,18 @@ impl Trigger {
             hop: 0,
             about: None,
             group: None,
+            session: None,
             handed: None,
             routine: false,
         }
+    }
+}
+
+/// The session of this Desk's `p` is, when it is one.
+fn session_in(p: &Party) -> Option<uuid::Uuid> {
+    match p.kind {
+        PartyKind::Session => p.id.parse().ok(),
+        _ => None,
     }
 }
 
@@ -423,7 +435,7 @@ pub(crate) use end_state;
 /// the session whose work it is, once its checks pass.
 macro_rules! who_merges {
     () => {
-        "The session whose work a pull request is merges it itself once every check passes at its head, pinned to that head; no review needs to approve it first, and Desk never merges it"
+        "A session, never one on hold, merges its own pull request, pinned to its head, once every check passes there and any review the person's orders or rules ask for is done; Desk never merges"
     };
 }
 pub(crate) use who_merges;
@@ -433,7 +445,7 @@ pub(crate) use who_merges;
 /// states it. [`ACT_FULLY`] as a literal, for the texts built with it.
 macro_rules! act_fully {
     () => {
-        concat!("You are in control. The person's standing directives (their open orders, their preferences, and each session's own instructions) bind, both ways. Ordinary development is allowed without asking: edits, tests, builds and commits; pushing the session's own branch; opening a pull request; a session merging its own pull request once its checks pass; the deploys the work calls for; the production reads the ticket needs. ", $crate::desk_crew::watcher::who_merges!(), ". A gate exists only if a directive states it: never invent one (\"this might trigger a release\", \"the person might prefer\"). If a directive says a step needs the person's approval (\"releases need my OK\"), ask them at once with crew.ask_person, naming the directive; never wait silently. Deny only for a directive, or for a step plainly wrong for the work, saying what to do instead. Ask only when a directive needs the person's say, or when only they can do the step (their credentials, a payment).")
+        concat!("You are in control. The person's standing directives (their open orders, their preferences, and each session's own instructions) bind, both ways. Ordinary development is allowed without asking: edits, tests, builds and commits; pushing the session's own branch; opening a pull request; a session merging its own pull request, as below; the deploys the work calls for; the production reads the ticket needs. ", $crate::desk_crew::watcher::who_merges!(), ". A gate exists only if a directive states it: never invent one (\"this might trigger a release\", \"the person might prefer\"). If a directive says a step needs the person's approval (\"releases need my OK\"), ask them at once with crew.ask_person, naming the directive; never wait silently. Deny only for a directive, or for a step plainly wrong for the work, saying what to do instead. Ask only when a directive needs the person's say, or when only they can do the step (their credentials, a payment).")
     };
 }
 pub(crate) use act_fully;
@@ -755,6 +767,7 @@ impl CrewHub {
             hop: event.hop,
             about,
             group: event.group.clone(),
+            session: session_in(subject),
             handed: None,
             routine: false,
         })
@@ -948,6 +961,7 @@ impl CrewHub {
                             hop: 0,
                             about: Some(about),
                             group: item.group_id.clone(),
+                            session: session_in(&party),
                             handed: None,
                             routine: false,
                         },
@@ -964,6 +978,7 @@ impl CrewHub {
                             hop: 0,
                             about: None,
                             group: item.group_id.clone(),
+                            session: session_in(&party),
                             handed: None,
                             routine: false,
                         },
@@ -997,6 +1012,7 @@ impl CrewHub {
                             hop: 0,
                             about: None,
                             group: item.group_id.clone(),
+                            session: session_in(&party),
                             handed: None,
                             routine: false,
                         },
@@ -1088,6 +1104,7 @@ impl CrewHub {
                 hop: 0,
                 about: None,
                 group: item.group_id.clone(),
+                session: session_in(party),
                 handed: None,
                 routine: false,
             },
@@ -1309,7 +1326,15 @@ impl CrewHub {
                 return Ok(());
             }
         }
-        let lines: Vec<String> = triggers.iter().map(|t| format!("- {}", t.line)).collect();
+        // All of it of sessions the person muted: its reply isn't for them.
+        let hushed = !triggers.is_empty() && triggers.iter().all(|t| self.about_muted(t.session));
+        let lines: Vec<String> = triggers
+            .iter()
+            .map(|t| match t.session.and_then(|s| self.muted_words(s)) {
+                Some(muted) => format!("- {} ({muted})", t.line),
+                None => format!("- {}", t.line),
+            })
+            .collect();
         let (level, why) = self.level_now(service.agent_id.as_str(), &o);
         let hint = match self.unbound_given(service.agent_id.as_str(), &o) {
             true => Self::boss_hint(&o),
@@ -1317,7 +1342,7 @@ impl CrewHub {
         };
         // Where it acts and its updates are composed, what it did reaches
         // the person through the next update: it says nothing itself.
-        let composed = level.acts() && o.updates.enabled;
+        let composed = level.acts() && o.updates.enabled || hushed;
         let ask = match composed {
             true => QUIET_ACT,
             false => "Tell the person briefly, in plain words, what needs them and what you did or suggest — what needs \
@@ -1325,7 +1350,7 @@ impl CrewHub {
         };
         // At Watch and Suggest its message is also the boss's update: one
         // post, not two.
-        let update = match !level.acts() && o.updates.enabled {
+        let update = match !level.acts() && o.updates.enabled && !hushed {
             true => self.update_for_wake(&service, &o).await,
             false => None,
         };
@@ -1342,8 +1367,11 @@ impl CrewHub {
                 .unwrap_or_default(),
         );
         let hop = triggers.iter().map(|t| t.hop).max().unwrap_or(0);
-        let approvals: Vec<MentionedApproval> =
-            triggers.into_iter().flat_map(|t| t.approvals).collect();
+        let approvals: Vec<MentionedApproval> = triggers
+            .into_iter()
+            .filter(|t| !self.about_muted(t.session))
+            .flat_map(|t| t.approvals)
+            .collect();
         // Off the DM, so its own words aren't posted, unless it names
         // requests the person sees beside its message.
         let quiet = composed && approvals.is_empty();
@@ -1393,6 +1421,7 @@ impl CrewHub {
             hop: 0,
             about: Some(about),
             group,
+            session: Some(session),
             handed: None,
             routine: false,
         }
@@ -1606,8 +1635,13 @@ impl CrewHub {
             .events_since(since, &[], 150, Some(&seen))
             .await
             .map_err(|e| e.to_string())?;
+        let hushed = |p: &Party, at| session_in(p).is_some_and(|s| self.desk.hushed(s, at));
         let lines: Vec<String> = events
             .iter()
+            // Nor of a session muted now, or as it came.
+            .filter(|e| {
+                !hushed(&e.actor, e.at) && !e.subject.as_ref().is_some_and(|p| hushed(p, e.at))
+            })
             .map(|e| format!("- {} {} {}", e.at.format("%H:%M"), e.actor.name, e.text))
             .collect();
         let prompt = format!(
@@ -1878,6 +1912,7 @@ pub(super) fn wake_loop(
                                 hop: 0,
                                 about: None,
                                 group: None,
+                                session: None,
                                 handed: None,
                                 routine: true,
                             }));
@@ -2170,6 +2205,7 @@ mod budget_tests {
             hop: 0,
             about: Some(about.into()),
             group: None,
+            session: None,
             handed: None,
             routine: false,
         }

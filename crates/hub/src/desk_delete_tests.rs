@@ -26,6 +26,7 @@ fn say(role: MessageRole, text: &str) -> SessionMessage {
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     }
 }
 

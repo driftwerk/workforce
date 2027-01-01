@@ -35,6 +35,11 @@ pub(crate) const FRONT_TURN: Duration = Duration::from_secs(30);
 /// to a helper.
 pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 
+/// What [`RUNNING_LONG`] is known by in `turn`.
+pub(crate) fn long_as(turn: &str) -> String {
+    format!("front-soft:{turn}")
+}
+
 /// What main's front runs [`FRONT_TURN`] after the person's words: its
 /// bookkeeping ([`Weight::Bookkeeping`]), as main is told it here and in
 /// its prompt ([`FRONT`](super::prompt::FRONT)).
@@ -256,9 +261,7 @@ pub(crate) fn runs(main: Uuid) {
 /// `external_id`: when it carries the person's words, its clock starts
 /// again, so their words have the whole of [`FRONT_TURN`].
 pub(crate) fn followed(main: Uuid, external_id: &str) {
-    restart(main, |live| {
-        live.turn.person_words_in(external_id).is_some()
-    });
+    restart(main, |live| live.turn.given_words(Some(external_id)));
 }
 
 /// Whether `session` is a main conversation whose turn is running here:

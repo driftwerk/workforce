@@ -11,8 +11,10 @@ mod scopes;
 mod stops;
 mod transcripts;
 mod updates;
+mod waiting;
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +37,8 @@ use super::store::{Conversation, ItemState, NewNotice, NoticeKind, Watch, WatchK
 use super::watch::{Github, Poller, Unread};
 use super::{BossKey, BossStore, Bosses};
 use crate::desk_crew::tests::{
-    agent, desk, eventually, hook, hook_url, hub_with, new_session, write_config, FAST, PERSON,
+    agent, desk, eventually, hook, hook_url, hub_with, looks_ended, new_session, write_config,
+    FAST, PERSON,
 };
 use crate::desk_crew::{CrewHub, Timing};
 use crate::serve::AgentService;
@@ -82,12 +85,14 @@ fn all_day(c: Cadence) -> Cadence {
 }
 
 /// A scenario's Postgres: Desk's pool, and the boss store on the same
-/// database, with what reaches its rows.
+/// database, with what reaches its rows. However the test ends, what is in
+/// [`Kept::running`] is stopped after it ([`stop_hubs`]).
 async fn on_postgres<F, Fut>(test: F)
 where
     F: FnOnce(PostgresPool, Kept) -> Fut,
     Fut: Future<Output = ()>,
 {
+    use futures::FutureExt as _;
     let config = Mutex::new(None);
     let config = &config;
     with_test_pool(
@@ -97,10 +102,73 @@ where
         },
         |pool| async move {
             let c = config.lock().unwrap().take().unwrap();
-            test(pool, Kept::new(&c).await).await
+            let kept = Kept::new(&c).await;
+            let running = Arc::clone(&kept.running);
+            let test = Box::pin(test(pool, kept));
+            let ran = AssertUnwindSafe(test).catch_unwind().await;
+            let running = std::mem::take(&mut *running.lock().unwrap());
+            let stopped = AssertUnwindSafe(stop_hubs(running)).catch_unwind().await;
+            // The test's own error first.
+            if let Err(why) = ran.and(stopped) {
+                std::panic::resume_unwind(why);
+            }
         },
     )
     .await;
+}
+
+/// The hubs of a test whose sessions are in Postgres, and their pool.
+#[derive(Default)]
+struct Running {
+    hubs: Vec<(Arc<CrewHub>, CancellationToken)>,
+    sessions: Option<deadpool_postgres::Pool>,
+}
+
+/// Stops the hubs, and waits until no call to their sessions is left and
+/// their loops over the open items have ended. Other loops of theirs call the
+/// sessions, and so does what one left to a task: a call can still begin, but
+/// with the pool closed it fails at once, without waiting.
+async fn stop_hubs(running: Running) {
+    for (_, cancel) in &running.hubs {
+        cancel.cancel();
+    }
+    if let Some(sessions) = &running.sessions {
+        sessions.close();
+        eventually(
+            "the end of the last call to the hubs' sessions",
+            async || {
+                // One given back as the pool closed can be left in it.
+                sessions.retain(|_, _| false);
+                let left = sessions.status();
+                // One still opening its connection only waits.
+                (left.size == 0 && left.waiting == 0).then_some(())
+            },
+        )
+        .await;
+    }
+    for (crew, _) in &running.hubs {
+        looks_ended(crew).await;
+    }
+}
+
+/// Runs `test` on a runtime of its own, as `tokio::test` does, which ends
+/// within a fixed time: one that doesn't fails the test.
+fn on_a_runtime(test: impl Future<Output = ()>) {
+    let limit = std::time::Duration::from_secs(10);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ran = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(test)));
+    let ending = std::time::Instant::now();
+    runtime.shutdown_timeout(limit);
+    if let Err(why) = ran {
+        std::panic::resume_unwind(why);
+    }
+    assert!(
+        ending.elapsed() < limit,
+        "a thread of the test's hubs never ended"
+    );
 }
 
 /// The boss store, and its rows as a test reads them.
@@ -108,6 +176,9 @@ where
 struct Kept {
     store: Arc<dyn BossStore>,
     rows: PostgresPool,
+    config: PostgresConfig,
+    /// What to stop once the test is over.
+    running: Arc<Mutex<Running>>,
 }
 
 /// A notice's row: its kind, its state, how many turns were given it.
@@ -123,6 +194,8 @@ impl Kept {
         Self {
             store: Arc::new(PostgresBossStore::new(config).await.unwrap()),
             rows: PostgresBossStore::build_pool(config).unwrap(),
+            config: config.clone(),
+            running: Arc::default(),
         }
     }
 
@@ -271,6 +344,30 @@ impl Hub {
         llm: Arc<wiremock::MockServer>,
         timing: Timing,
     ) -> Self {
+        let cancel = CancellationToken::new();
+        Self::until(cancel, dir, pool, kept, overseer, llm, timing).await
+    }
+
+    /// [`Hub::start`], its crew's loops and its runner stopped from the
+    /// start: nothing sweeps but the test.
+    async fn stopped(dir: &Path, pool: PostgresPool, kept: &Kept, oversight: &str) -> Self {
+        let (overseer, llm) = agent(dir, BOSS, "ok").await;
+        write_config(&overseer, oversight);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        Self::until(cancel, dir, pool, kept, overseer, Arc::new(llm), FAST).await
+    }
+
+    /// [`Hub::over`], its loops running until `cancel`.
+    async fn until(
+        cancel: CancellationToken,
+        dir: &Path,
+        pool: PostgresPool,
+        kept: &Kept,
+        overseer: Arc<AgentService>,
+        llm: Arc<wiremock::MockServer>,
+        timing: Timing,
+    ) -> Self {
         let dm = overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, overseer.agent_id.as_str())
@@ -278,7 +375,6 @@ impl Hub {
         overseer.sessions.save(&dm).unwrap();
         let d = desk(pool, dir).await;
         let bosses = Bosses::local(Arc::clone(&kept.store));
-        let cancel = CancellationToken::new();
         let crew = CrewHub::start(
             hub_with(std::slice::from_ref(&overseer), Some(bosses.clone())),
             d.clone(),

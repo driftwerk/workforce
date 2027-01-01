@@ -16,23 +16,31 @@ use std::future::Future;
 use std::sync::Arc;
 
 use eyre::Result;
+use futures::FutureExt;
+use serde_json::Value;
 use uuid::Uuid;
 use workforce_agent::tools::approval::SelfServe;
-use workforce_common::channels::desk::{DeskPlace, DeskScope, DeskTarget, Relayer};
+use workforce_common::channels::desk::{
+    DeskPlace, DeskReply, DeskScope, DeskSpeech, DeskTarget, DeskTurn, DeskTurnContext, DeskVoice,
+    Relayer,
+};
 use workforce_common::channels::DESK_CHANNEL;
-use workforce_common::session::MessageRole;
+use workforce_common::session::{MessageRole, Session};
 use workforce_common::trust::TrustLevel;
 use workforce_desk::conversations::SpeakerKind;
 use workforce_desk::crew::MentionedApproval;
 use workforce_desk::phone::speaker;
 use workforce_desk::Speaker;
+use workforce_nats::chat::ChatProgress;
 
 use super::CrewHub;
-use crate::broadcast::BroadcastMessage;
-use crate::live_turns::Ending;
+use crate::desk_phones::reach::Unreached;
+use crate::gateway::AgentViewer;
+use crate::hub_core::live_turns::{HeardLog, LiveTurn};
+use crate::live_turns::{Ending, Shown};
 use crate::serve::AgentService;
-
-pub use crate::broadcast::USER_MESSAGE;
+use crate::spoken_text::{Saying, PLAIN_VOICE};
+use crate::turn_loop::kept_if::Look;
 
 /// What a crew turn the person stopped fails with: told by its type,
 /// never its words.
@@ -101,9 +109,17 @@ tokio::task_local! {
     /// Set around a crew turn whose caller is told once its prompt is kept
     /// in the session, before it runs ([`told_when_asked`]).
     static ASKED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
-    /// Set around a crew turn on a message that has an id of its own: what
-    /// it is kept under in the DM, after its mark.
-    static SAID_AS: String;
+    /// Set around a crew turn on a message that has an id of its own.
+    static SAID_AS: SaidAs;
+}
+
+/// How a message with an id of its own was said.
+#[derive(Clone)]
+struct SaidAs {
+    /// What it is kept under in the DM, after its mark.
+    id: String,
+    /// Aloud, its answer to be heard.
+    spoken: bool,
 }
 
 /// Runs `turn`, sending on `asked` once the crew turn in it has kept its
@@ -118,6 +134,61 @@ pub(super) async fn told_when_asked<F: Future>(
 }
 
 impl CrewHub {
+    /// Has the follow-ups `owner` typed into a turn of their DM `sid`
+    /// answered next, when its own message was refused: `heard`, its inbox
+    /// closed. The turn, `live` till then, ends once they are kept.
+    async fn answer_heard(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        live: LiveTurn,
+        sid: &str,
+        heard: Option<HeardLog>,
+    ) {
+        let Some(heard) = heard else { return };
+        let looks = self.person_looks(service, owner, sid);
+        let next = crate::turn_loop::next_turn::answer_heard(service, owner, &heard, live, looks);
+        if let Err(e) = next.await {
+            tracing::warn!(agent_id = %service.agent_id, error = %format!("{e:#}"), "a refused turn's follow-ups weren't answered");
+        }
+    }
+
+    /// Whether the agent's access policy lets `owner` talk with it, as the
+    /// look a turn on what they typed is kept by, given the ids of those
+    /// messages. When it doesn't they are told so of each in their DM `sid`,
+    /// on whichever copy of the hub their Desk is connected to.
+    fn person_looks(
+        &self,
+        service: &Arc<AgentService>,
+        owner: &str,
+        sid: &str,
+    ) -> impl Fn(Vec<String>) -> Look + Send + 'static {
+        let (crew, agent) = (self.me(), service.agent_id.clone());
+        let (owner, sid) = (owner.to_string(), sid.to_string());
+        let shown = Shown::of(&self.state.broadcast_tx, service, &sid);
+        move |ids| {
+            let (crew, agent) = (Arc::clone(&crew), agent.clone());
+            let (owner, sid, shown) = (owner.clone(), sid.clone(), shown.clone());
+            Arc::new(move || {
+                let caller = crate::desk_phones::person_caller(&owner);
+                let refusal = AgentViewer::new(&crew.state, caller).access_refusal(agent.as_str());
+                let (sid, shown, ids) = (sid.clone(), shown.clone(), ids.clone());
+                async move {
+                    let Some(why) = refusal else { return Ok(()) };
+                    for id in ids {
+                        let refused = ChatProgress::Error {
+                            message: why.clone(),
+                            about: Some(id),
+                        };
+                        shown.say(&sid, refused).await;
+                    }
+                    Err(Unreached::Denied(why).into())
+                }
+                .boxed()
+            })
+        }
+    }
+
     /// Runs `prompt` as a turn in `service`'s Desk DM with `owner`, at `hop`
     /// hand-offs; `listed` are the requests a wake-up names. A prompt with
     /// an `author` (a nudge or task sent on) is a message of the DM: kept as
@@ -137,16 +208,22 @@ impl CrewHub {
     }
 
     /// [`Self::run_dm_turn`] on `text`, a message of the person's own that
-    /// has the id `id`: kept under it.
+    /// has the id `id`: kept under it, and answered to be heard when it was
+    /// `spoken`. Sent from a phone, it is refused ([`Unreached`]) unless
+    /// that phone reaches the agent once the turn has the DM, and still does
+    /// as the message is about to be kept. What the person typed into the
+    /// turn meanwhile is then the DM's next turn, if they may still talk
+    /// with the agent.
     pub(super) async fn run_dm_turn_as(
         &self,
         service: &Arc<AgentService>,
         owner: &str,
         text: &str,
         id: String,
+        spoken: bool,
     ) -> Result<(String, String)> {
         let turn = self.run_dm_turn(service, owner, text, 0, None, Some(Speaker::you()));
-        SAID_AS.scope(id, turn).await
+        SAID_AS.scope(SaidAs { id, spoken }, turn).await
     }
 
     /// Runs `turn` in `service`'s DM with `owner`, and again each time
@@ -260,17 +337,25 @@ impl CrewHub {
         let by_overseer = in_dm && author.as_ref().is_some_and(|a| a.kind != SpeakerKind::You);
         let _relayed = by_overseer.then(|| Relayed::mark(&self.relayed_turns, &sid));
         let theirs = theirs.filter(|_| by_overseer);
+        let said_as = SAID_AS.try_with(SaidAs::clone).ok();
         // A message of the DM is found again by a mark of its own.
         let relay = author.as_ref().map(|a| {
-            let id = SAID_AS
-                .try_with(String::clone)
-                .unwrap_or_else(|_| workforce_desk::crew::new_id().to_string());
+            let id = said_as.as_ref().map_or_else(
+                || workforce_desk::crew::new_id().to_string(),
+                |said| said.id.clone(),
+            );
             match a.kind {
                 SpeakerKind::You => theirs_mark(speaker(), &id),
                 _ => sent_on_mark(speaker(), &id),
             }
         });
-        let tx = self.state.broadcast_tx.clone();
+        // The DM's turns are shown on every copy of the hub, named and closed
+        // as those asked on a connection are.
+        let desk = in_dm.then(|| dm_turn(said_as.as_ref()));
+        let shown = match in_dm {
+            true => Shown::of(&self.state.broadcast_tx, service, &sid),
+            false => Shown::Here(self.state.broadcast_tx.clone()),
+        };
         // Theirs, relayed: in this boss's picture as their word, before
         // its turn on it begins.
         if let Some(words) = &theirs {
@@ -280,7 +365,7 @@ impl CrewHub {
             .begin_live_turn_on(
                 &sid,
                 SelfServe::answerable_if(false),
-                None,
+                desk.as_ref(),
                 relay.as_deref(),
             )
             .await
@@ -288,6 +373,19 @@ impl CrewHub {
             Ok(begun) => begun,
             Err(busy) => return Err(busy.into()),
         };
+        // Looked at with the DM held, before anything of the turn is shown
+        // or kept and before a command in it runs.
+        let look = speaker()
+            .filter(|_| said_as.is_some())
+            .map(|phone| self.phone_look(service, phone));
+        let heard = inbox.heard.clone();
+        if let Some(look) = &look {
+            if let Err(refused) = look().await {
+                drop(inbox);
+                self.answer_heard(service, owner, live, &sid, heard).await;
+                return Err(refused);
+            }
+        }
         let phoned = speaker().map(|phone| Phoned::mark(&self.phone_turns, &sid, phone));
         if hop > 0 {
             self.hops.lock().insert(sid.clone(), hop);
@@ -307,9 +405,11 @@ impl CrewHub {
         // named only once the turn is the crew's (a session busy with the
         // person's own turn is never named).
         let _wake = crate::desk_browser::CrewWake::begin(&sid);
-        let _ = tx.send(BroadcastMessage::new(sid.clone(), "typing", String::new()));
         let scope = DeskScope {
-            target: DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
+            target: desk.as_ref().map_or_else(
+                || DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
+                |desk| desk.target.clone(),
+            ),
             owner: owner.to_string(),
             // A quiet check-in is the DM's own turn, off it only so its
             // words aren't posted: it acts as the DM's would.
@@ -359,35 +459,51 @@ impl CrewHub {
                 return Err(eyre::Report::new(HeldByPlan(why)));
             }
         }
+        // A message looked at again before it is kept shows nothing until it
+        // is.
+        let shows_once_kept = look.is_some();
+        if !shows_once_kept {
+            shown.say(&sid, ChatProgress::Typing).await;
+        }
+        let said = desk
+            .as_ref()
+            .filter(|_| said_as.is_some())
+            .and_then(|desk| {
+                let saying = Saying::of(&desk.turn);
+                keep_saying(service, &sid, &saying).map(|before| (saying, before))
+            });
         let progress = Box::pin(workforce_common::work_use::within_opt(
             work.clone(),
             workforce_agent::runner::with_desk(
                 Some(scope),
-                service.process_message_with_progress(
-                    channel,
-                    owner,
-                    None,
-                    prompt,
-                    relay.as_deref(),
-                    Some(&sid),
-                    None,
-                    told,
-                    None,
-                    None,
-                    Some(inbox),
-                    None,
-                    None,
-                    None,
-                    model.as_deref(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(TrustLevel::Paired),
-                    Some(live.cancel_token()),
-                    None,
-                    None,
+                crate::turn_loop::kept_if::kept_if(
+                    look,
+                    service.process_message_with_progress(
+                        channel,
+                        owner,
+                        None,
+                        prompt,
+                        relay.as_deref(),
+                        Some(&sid),
+                        None,
+                        told,
+                        None,
+                        None,
+                        Some(inbox),
+                        None,
+                        None,
+                        None,
+                        model.as_deref(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(TrustLevel::Paired),
+                        Some(live.cancel_token()),
+                        None,
+                        None,
+                    ),
                 ),
             ),
         ))
@@ -396,27 +512,41 @@ impl CrewHub {
             Ok(progress) => progress,
             Err(e) => {
                 self.tell_if_stopped(service, work.as_ref()).await;
+                if e.downcast_ref::<Unreached>().is_some() {
+                    // Before the DM is free for a turn on what was typed.
+                    drop(phoned);
+                    let spoken = said.filter(|(s, _)| s.voice_turn || s.dictated);
+                    if let Some((saying, before)) = &spoken {
+                        resaid(service, &sid, |session| saying.take_back(session, before));
+                    }
+                    self.answer_heard(service, owner, live, &sid, heard).await;
+                } else if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
+                    // Held on another copy of the hub, the DM shows that turn.
+                    let end = crate::desk_surface::turn_end(service, &sid, &desk, None);
+                    shown.say(&sid, ChatProgress::TurnEnd(end)).await;
+                }
                 return Err(e);
             }
         };
+        if shows_once_kept {
+            shown.say(&sid, ChatProgress::Typing).await;
+        }
         let session_id = progress.session_id.clone();
         if let Some(asked) = ASKED.try_with(|a| a.take()).ok().flatten() {
             let _ = asked.send(());
         }
-        let tx = if session_id == sid {
-            tx
+        let shown = if session_id == sid {
+            shown
         } else {
             self.rolled(&sid, &session_id);
-            both(tx, sid.clone())
+            shown.rolled(service, &sid, &session_id)
         };
         if let (Some(author), Some(relay)) = (author, relay.as_deref()) {
-            self.relayed(service, &session_id, relay, author, &tx).await;
+            self.relayed(service, &session_id, relay, author, &shown)
+                .await;
         }
-        let forward = {
-            let (tx, sid) = (tx.clone(), session_id.clone());
-            let mentions = crate::gateway::mentions_for(service, &sid);
-            move |rx| crate::gateway::forward_local_progress(rx, tx, sid, false, mentions, None)
-        };
+        let mentions = crate::gateway::mentions_for(service, &session_id);
+        let forward = shown.forward(&session_id, mentions);
         let conducted =
             crate::live_turns::conduct(&mut live, service, progress, forward, None).await;
         self.tell_if_stopped(service, work.as_ref()).await;
@@ -441,14 +571,12 @@ impl CrewHub {
             Ending::Stopped => Err(eyre::Report::new(TurnStopped)),
             Ending::Failed(e) => Err(eyre::Report::new(TurnFailed(e.clone()))),
         };
-        for message in conducted
-            .closing(service)
-            .into_iter()
-            .filter_map(|progress| {
-                crate::gateway::chat_progress_to_broadcast(progress, &session_id)
-            })
-        {
-            let _ = tx.send(message);
+        let end = desk.map(|desk| {
+            let end = crate::desk_surface::turn_end(service, &session_id, &desk, None);
+            ChatProgress::TurnEnd(end)
+        });
+        for progress in conducted.closing(service).into_iter().chain(end) {
+            shown.say(&session_id, progress).await;
         }
         // Before the session is free for a turn on another's words.
         drop(phoned);
@@ -458,6 +586,71 @@ impl CrewHub {
             answer: answer?,
             acted,
         })
+    }
+}
+
+/// The DM's turn that goes on with the one begun on the message `id`, as its
+/// frames name it.
+pub(super) fn dm_turn_on(id: Uuid) -> DeskTurnContext {
+    dm_turn(Some(&SaidAs {
+        id: id.to_string(),
+        spoken: false,
+    }))
+}
+
+/// A turn of the DM as its frames name it: by the id of the message it runs
+/// on, when that has one of its own.
+fn dm_turn(said: Option<&SaidAs>) -> DeskTurnContext {
+    let spoken = said.is_some_and(|said| said.spoken);
+    DeskTurnContext::new(
+        said.map_or_else(DeskTurn::in_dm, |said| said_on_phone(said.spoken)),
+        DESK_CHANNEL,
+        None,
+        spoken,
+        said.map(|said| said.id.clone()),
+        Uuid::new_v4().to_string(),
+    )
+}
+
+/// Keeps in the session `sid` how the message its next turn runs on was
+/// said, as a connection to the DM does for one typed or spoken there. The
+/// session's metadata before that, when it changed it.
+fn keep_saying(service: &AgentService, sid: &str, saying: &Saying) -> Option<Value> {
+    let mut before = None;
+    resaid(service, sid, |session| {
+        let was = session.metadata.clone();
+        let changed = saying.keep(session);
+        before = changed.then_some(was);
+        changed
+    });
+    before
+}
+
+/// Saves the session `sid` as `change` leaves it, when that says it did.
+fn resaid(service: &AgentService, sid: &str, change: impl FnOnce(&mut Session) -> bool) {
+    let kept = service.sessions.get(sid).and_then(|session| {
+        let changed = session.and_then(|mut session| change(&mut session).then_some(session));
+        changed.map_or(Ok(()), |session| service.sessions.save(&session))
+    });
+    if let Err(e) = kept {
+        tracing::warn!(session_id = %sid, error = %format!("{e:#}"), "keeping how a message was said failed");
+    }
+}
+
+/// The person's turn in the DM on a message from their phone, which reads
+/// the answer to one that was `spoken` with a voice that takes no directions.
+pub(crate) fn said_on_phone(spoken: bool) -> DeskTurn {
+    let voice = || DeskVoice {
+        reply: DeskReply::Spoken,
+        speech: Some(DeskSpeech {
+            provider: PLAIN_VOICE.into(),
+            model: None,
+        }),
+    };
+    DeskTurn {
+        spoken,
+        voice: spoken.then(voice),
+        ..DeskTurn::in_dm()
     }
 }
 
@@ -627,6 +820,13 @@ pub(crate) fn phone_of(mark: &str) -> Option<Uuid> {
         .ok()
 }
 
+/// The phone a DM message kept under `mark` came from and the id it gave
+/// it, if one.
+pub(crate) fn sent_from(mark: &str) -> Option<(Uuid, Uuid)> {
+    let id = mark.rsplit(':').next()?;
+    phone_of(mark).zip(id.parse().ok())
+}
+
 /// A DM session marked as running a relayed message, unmarked when the
 /// turn is done.
 struct Relayed<'a>(
@@ -647,31 +847,6 @@ impl Drop for Relayed<'_> {
     }
 }
 
-/// A sender that delivers each message as tagged and again tagged `old`: a
-/// DM left open on a session the turn rolled over from still hears it.
-fn both(
-    tx: tokio::sync::broadcast::Sender<BroadcastMessage>,
-    old: String,
-) -> tokio::sync::broadcast::Sender<BroadcastMessage> {
-    use tokio::sync::broadcast::error::RecvError;
-    let (relay, mut rx) = tokio::sync::broadcast::channel::<BroadcastMessage>(1024);
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(message) => {
-                    let mut copy = message.clone();
-                    copy.session_id = old.clone();
-                    let _ = tx.send(message);
-                    let _ = tx.send(copy);
-                }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return,
-            }
-        }
-    });
-    relay
-}
-
 impl CrewHub {
     /// The prompt just saved in `service`'s DM session `sid`, marked `relay`,
     /// is `author`'s: kept by its message, and sent to an open DM as it
@@ -682,7 +857,7 @@ impl CrewHub {
         sid: &str,
         relay: &str,
         author: Speaker,
-        tx: &tokio::sync::broadcast::Sender<BroadcastMessage>,
+        shown: &Shown,
     ) {
         // Saved, marked `relay`, before the turn began.
         let message = service.sessions.get(sid).ok().flatten().and_then(|s| {
@@ -704,12 +879,12 @@ impl CrewHub {
         {
             tracing::warn!(error = %e, "keeping a message's author failed");
         }
-        let frame = BroadcastMessage {
-            id: Some(id),
+        let said = ChatProgress::UserMessage {
+            id,
+            text: crate::desk_surface::shown(&content),
             author: serde_json::to_value(&author).ok(),
-            ..BroadcastMessage::silent(sid, USER_MESSAGE, crate::desk_surface::shown(&content))
         };
-        let _ = tx.send(frame);
+        shown.say(sid, said).await;
     }
 
     /// The overseer's turn in `old` runs in its successor `new`: what is

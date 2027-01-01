@@ -153,6 +153,18 @@ pub fn save_refreshing_archiving(
     })
 }
 
+/// [`save_refreshing_archiving`] of what a turn that kept nothing leaves,
+/// which no one gives again: a busy pool is waited out as at a turn's end.
+pub fn save_left_archiving(
+    sessions: &Arc<dyn workforce_common::session::SessionStore>,
+    session: &mut workforce_common::session::Session,
+    archive: impl std::ops::RangeBounds<usize>,
+) -> eyre::Result<Vec<workforce_common::session::SessionMessage>> {
+    saved_with(session, archive, |session| {
+        sessions.save_turn_end(session, &[])
+    })
+}
+
 /// `session` saved by `save`, and its messages in `archive` before it as it
 /// holds them after: a save merged into another write puts what was stored
 /// ahead of them, and leaves out any that write took out.
@@ -2618,6 +2630,24 @@ impl AgentService {
             .await
     }
 
+    /// [`Self::begin_live_turn`] for a message a person sent as a chat, which
+    /// waits for a turn that is just ending to let the session go, and begins
+    /// on the message as [`Self::begin_live_turn_on`] does.
+    pub async fn begin_chat_turn(
+        &self,
+        session_id: &str,
+        self_serve: workforce_agent::tools::approval::SelfServe,
+        desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+        opening: Option<&str>,
+    ) -> Result<
+        (crate::hub_core::live_turns::LiveTurn, TurnInbox),
+        crate::hub_core::live_turns::TurnBusy,
+    > {
+        self.live_turns
+            .begin_next(session_id, self_serve, desk, opening, self.nats())
+            .await
+    }
+
     /// [`Self::begin_live_turn`] on the message that has the id `opening`:
     /// one sent again under it while the turn runs is the message it is on.
     pub async fn begin_live_turn_on(
@@ -3369,6 +3399,9 @@ pub struct TurnInbox {
     /// `None` for an inbox fed some other way, whose turn saves what its run
     /// absorbed.
     pub heard: Option<crate::hub_core::live_turns::HeardLog>,
+    /// The id the turn's frames say its answer is kept under, for a live
+    /// turn shown on Desk.
+    pub reply_id: Option<String>,
 }
 
 /// Tool allowlist for [`crate::hub_core::jobs::AgentProfile::Worker`] — read-only
@@ -4596,6 +4629,7 @@ pub mod tests {
             actor: None,
             external_id: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -5036,6 +5070,7 @@ pub mod tests {
             trust_level: trust,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -5132,6 +5167,7 @@ pub mod tests {
             trust_level: None,
             actor: actor.map(String::from),
             desk: None,
+            origin: None,
         }
     }
 

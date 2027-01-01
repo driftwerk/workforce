@@ -689,6 +689,21 @@ pub(crate) async fn closed(bosses: &Bosses, helper: &Conversation, ask: &WorkIte
     }
 }
 
+/// The helper on the person's words kept under `dedupe` in the conversation
+/// `main`, if one is: it holds the ask of them open.
+pub(crate) async fn on_words(
+    store: &dyn BossStore,
+    main: Uuid,
+    dedupe: &str,
+) -> Result<Option<Conversation>> {
+    let ask = store.item(asks::ask_id(main, dedupe)).await?;
+    let holder = ask.filter(|a| a.state.is_open()).and_then(|a| a.held_by);
+    Ok(match holder {
+        Some(id) => store.conversation(id).await?.filter(is_helper),
+        None => None,
+    })
+}
+
 /// Whether `helper` has work still: one of the person's requests it holds
 /// open, or what it was given or is to be given.
 async fn goes_on(store: &dyn BossStore, helper: &Conversation) -> Result<bool> {
@@ -906,6 +921,15 @@ pub(crate) async fn answering(
         .collect())
 }
 
+/// Whether the turn `helper` runs was given what the person said in its
+/// thread and no work: what it tells them naming no ask is of that, and of
+/// the ask it helps with only when it finishes it.
+pub(crate) async fn is_on_its_thread(store: &dyn BossStore, helper: &Conversation) -> Result<bool> {
+    let given = store.given(helper.id, &helper.latest_turn()).await?;
+    let any = |kind| given.iter().any(|n| n.notice.kind == kind);
+    Ok(any(NoticeKind::Person) && !any(NoticeKind::Handed))
+}
+
 /// The id of `helper`'s answer finishing `answers`, since it was started
 /// for the `starts`th time ([`super::store::Child::starts`]): the same
 /// however often it is told, so one told again by a turn its hub lost is
@@ -921,11 +945,12 @@ pub(crate) fn answer_id(helper: Uuid, starts: i64, answers: &[WorkItem]) -> Stri
 }
 
 /// `helper`'s tell `text` to the person told, answering `answers`, those it
-/// `named` if any: kept as replied to now, and those still open closed when
-/// it said it is `done` with them, main told each it answered, once,
-/// without being woken: the handles of those it closed. One it had marked
-/// done before it told them is kept as answered too, unless it named none
-/// and has another they still wait on, which it may be the answer to alone.
+/// `named` if any: kept as replied to now, and those still open, and held as
+/// they were, closed as they are now when it said it is `done` with them,
+/// main told each it answered, once, without being woken: the handles of
+/// those it closed. One it had marked done before it told them is kept as
+/// answered too, unless it named none and has another they still wait on,
+/// which it may be the answer to alone.
 pub(crate) async fn answered(
     bosses: &Bosses,
     helper: &Conversation,
@@ -941,7 +966,6 @@ pub(crate) async fn answered(
     if !done {
         return Ok(Vec::new());
     }
-    let closes = |a: &&WorkItem| a.state.is_open() && asks::the_boss_holds(a);
     let owed: Vec<Uuid> = work::held(store, helper)
         .await?
         .iter()
@@ -954,10 +978,25 @@ pub(crate) async fn answered(
             && (named.contains(&a.id) || owed.iter().all(|other| *other == a.id))
     };
     let mut closed = Vec::new();
-    for ask in answers.iter().filter(|a| closes(a) || marked(a)) {
-        if asks::close(store, ask.clone(), asks::HELPER_ANSWERED, now).await? {
-            channels::tell_main(bosses, helper, Event::Answered, &ask.id.to_string(), text).await?;
-            closed.push(work::handle(ask.id));
+    for was in answers {
+        let Some(ask) = store
+            .item(was.id)
+            .await?
+            .filter(|a| a.held_by == was.held_by)
+        else {
+            continue;
+        };
+        let kept = if ask.state.is_open() && asks::the_boss_holds(&ask) {
+            asks::close(store, ask, asks::HELPER_ANSWERED, now).await?
+        } else if marked(&ask) {
+            asks::marked_answered(store, ask, asks::HELPER_ANSWERED, now).await?
+        } else {
+            false
+        };
+        if kept {
+            let id = was.id.to_string();
+            channels::tell_main(bosses, helper, Event::Answered, &id, text).await?;
+            closed.push(work::handle(was.id));
         }
     }
     Ok(closed)
@@ -1021,6 +1060,45 @@ pub(crate) fn none_answered(
             already.join(", ")
         )),
     }
+}
+
+/// Where in the person's DM they asked the asks `named`: a thread of it by
+/// its id, or [`person::DM`]; none when it names none. Why a tell of them to
+/// `place` is refused, said to the boss, when they were asked in different
+/// places, or in another than that: it goes to one, so who asked elsewhere
+/// would never hear their answer.
+pub(crate) async fn asked_in(
+    store: &dyn BossStore,
+    named: &[Uuid],
+    place: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    let mut places = Vec::with_capacity(named.len());
+    for id in named {
+        let ask = store.item(*id).await.map_err(|_| {
+            "Not told: their messages couldn't be read just now; try again.".to_string()
+        })?;
+        let thread = ask.as_ref().and_then(asks::thread);
+        places.push(thread.unwrap_or_else(|| person::DM.to_string()));
+    }
+    let is_one = places.windows(2).all(|two| two[0] == two[1]);
+    let elsewhere = place.filter(|place| places.first().is_some_and(|asked| asked != place));
+    if is_one && elsewhere.is_none() {
+        return Ok(places.pop());
+    }
+    let each: Vec<String> = named
+        .iter()
+        .zip(&places)
+        .map(|(id, place)| format!("ask {} in {place}", work::handle(*id)))
+        .collect();
+    let each = each.join(", ");
+    Err(match elsewhere.filter(|_| is_one) {
+        Some(place) => format!(
+            "Not told: they asked that elsewhere ({each}), and this goes to {place}: tell them where they asked it, leaving thread out."
+        ),
+        None => format!(
+            "Not told: they asked those in different places ({each}), and this goes to one: tell them once for each place, naming what they asked there."
+        ),
+    })
 }
 
 /// Nothing when a tell of `c`'s said done in `place` closes at most one of

@@ -811,7 +811,7 @@ fn front_door(
     first: Option<(&str, Value)>,
 ) -> String {
     use crate::agent_turn::tests::{mcp_call, MCP_CONFIG};
-    use crate::claude_code::tests::scripted::{answer, print};
+    use crate::claude_code::tests::scripted::{answer, claims, print};
     let first_call = |kept: &str| {
         first
             .as_ref()
@@ -837,7 +837,8 @@ fn front_door(
     for (i, words) in slow.iter().enumerate() {
         let handle = handle_of(c, words);
         script.push_str(&format!(
-            "if grep -qF '{words}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-{i}\" 2>/dev/null; then\n{}{}{}fi\n",
+            "if grep -qF '{words}' \"$dir/$n.stdin\" && {}; then\n{}{}{}fi\n",
+            claims(&format!("acked-{i}")),
             first_call(&format!("front{i}")),
             mcp_call(
                 1,
@@ -856,7 +857,8 @@ fn front_door(
     // Main's quick answer, in a turn of its own or in a round its live
     // turn was given the words in, as a follow-up without the front's words.
     script.push_str(&format!(
-        "fi\nif grep -qF '{quick}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-quick\" 2>/dev/null; then\n{}fi\n",
+        "fi\nif grep -qF '{quick}' \"$dir/$n.stdin\" && {}; then\n{}fi\n",
+        claims("acked-quick"),
         mcp_call(
             1,
             "crew_tell_person",
@@ -978,7 +980,8 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
         claude.claude.put("release", "1");
 
         for words in slow {
-            on_claude_until(&claude, "each answered under its own request", async || {
+            let answered = format!("“{words}” answered once, under its own request,");
+            on_claude_until(&claude, &answered, async || {
                 hub.posted(&answer_of(words)) == 1
             })
             .await;

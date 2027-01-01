@@ -479,6 +479,17 @@ pub fn default_of(accounts: &[Account], engine: Engine) -> Option<Uuid> {
         .map(|a| a.id)
 }
 
+/// The account a session that isn't running starts on next, its record
+/// naming `account`: once that one was removed, its engine's default, as
+/// removing it said. A copy of the record made before may have been written
+/// after.
+pub fn still_kept(accounts: &[Account], engine: Engine, account: Option<Uuid>) -> Option<Uuid> {
+    match account {
+        Some(id) if !accounts.iter().any(|a| a.id == id) => default_of(accounts, engine),
+        kept => kept,
+    }
+}
+
 /// What a session's switch to another account does, by what it is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -939,20 +950,29 @@ impl Standing {
         self.read_at.max(self.ok_at)
     }
 
-    /// Whether Desk reads the account's plan itself `now`, its last read
-    /// that answered at `answered` ([`usage::read_due`]): nothing heard
-    /// before its last sign-in counts, and a stop counts while the account
-    /// is full by it, and once its reset has passed.
-    pub fn read_due(&self, answered: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    /// Why Desk reads the account's plan itself `now`, if it does, its last
+    /// read that answered at `answered` ([`usage::read_due`]): nothing heard
+    /// or read before its last sign-in counts, a call that served says
+    /// nothing of its windows, and a stop counts while the account is full
+    /// by it, and once its reset has passed.
+    pub fn read_due(
+        &self,
+        answered: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<usage::ReadDue> {
         let stopped = self
             .live_hit()
             .map(|hit| self.hit_until.unwrap_or(hit + HIT_FOR))
             .filter(|until| *until <= now || self.full_by(now).is_some());
         let windows: Vec<usage::Window> = self.windows.iter().map(usage::Window::from).collect();
-        let heard = self.heard_at().max(answered).filter(|heard| {
-            self.signed_in_at
-                .is_none_or(|signed_in| *heard >= signed_in)
-        });
+        let since_sign_in = |at: Option<DateTime<Utc>>| {
+            at.max(answered)
+                .filter(|at| self.signed_in_at.is_none_or(|signed_in| *at >= signed_in))
+        };
+        let heard = usage::Heard {
+            any: since_sign_in(self.heard_at()),
+            read: since_sign_in(self.read_at),
+        };
         usage::read_due(heard, &windows, stopped, now)
     }
 }
@@ -1383,28 +1403,65 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(Standing::default().read_due(None, now), "nothing heard");
+        assert!(
+            Standing::default().read_due(None, now).is_some(),
+            "nothing heard"
+        );
         assert!(
             Standing {
                 read_at: Some(now - mins(5)),
                 signed_in_at: Some(now - mins(1)),
                 ..Default::default()
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_some(),
             "nothing heard since it was signed in again"
         );
-        assert!(full.read_due(None, now), "full, a quarter of an hour on");
+        assert_eq!(
+            full.read_due(None, now),
+            Some(usage::ReadDue::Full),
+            "full, a quarter of an hour on"
+        );
         assert!(
-            !Standing {
+            Standing {
                 ok_at: Some(now - mins(2)),
                 ..full.clone()
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_none(),
             "a call served on it lately"
         );
         assert!(
-            !full.read_due(Some(now - mins(2)), now),
+            full.read_due(Some(now - mins(2)), now).is_none(),
             "a read of it answered lately, its windows unsaid"
+        );
+        let roomy = Standing {
+            read_at: Some(now - usage::IDLE_READ_EVERY),
+            ok_at: Some(now - mins(1)),
+            windows: vec![crate::usage::LimitWindow {
+                used_percent: 40.0,
+                resets_at: Some(now + mins(60)),
+                minutes: 300,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            roomy.read_due(None, now),
+            Some(usage::ReadDue::Idle),
+            "room, unread for half an hour, however lately a call served"
+        );
+        assert!(
+            Standing {
+                read_at: Some(now - mins(20)),
+                ..roomy.clone()
+            }
+            .read_due(None, now)
+            .is_none(),
+            "room, read lately"
+        );
+        assert!(
+            roomy.read_due(Some(now - mins(2)), now).is_none(),
+            "room, a read of it answered lately"
         );
         let stopped = Standing {
             read_at: Some(stale),
@@ -1412,7 +1469,7 @@ mod tests {
             hit_until: Some(now + mins(60)),
             ..Default::default()
         };
-        assert!(stopped.read_due(None, now), "full by its stop");
+        assert!(stopped.read_due(None, now).is_some(), "full by its stop");
         let began_again = Standing {
             hit_window: Some(300),
             read_at: Some(now - mins(20)),
@@ -1425,7 +1482,7 @@ mod tests {
         };
         assert!(began_again.full(now).is_none());
         assert!(
-            !began_again.read_due(None, now),
+            began_again.read_due(None, now).is_none(),
             "a stop a reading since shows over holds nothing"
         );
         assert!(
@@ -1434,7 +1491,8 @@ mod tests {
                 read_at: Some(now - mins(10)),
                 ..stopped
             }
-            .read_due(None, now),
+            .read_due(None, now)
+            .is_some(),
             "the reset its stop said passed"
         );
     }
@@ -2115,8 +2173,8 @@ mod tests {
             is_default,
             created_at: at(0),
         };
-        let apple = account("Kingsley Apple", Engine::Claude, true);
-        let codex = account("Kingsley ChatGPT", Engine::Codex, false);
+        let apple = account("Alex Apple", Engine::Claude, true);
+        let codex = account("Alex ChatGPT", Engine::Codex, false);
         let on = HashMap::from([(Some(apple.id), vec![Uuid::new_v4()])]);
         let full = HashMap::from([(Some(apple.id), standing(&[(100.0, Some(900))], 100, None))]);
         let usable: std::collections::HashSet<Uuid> = [apple.id, codex.id].into();
@@ -2139,8 +2197,8 @@ mod tests {
         );
         // Of two of its own with room, the one under the guard, though the
         // other comes first.
-        let busy = account("Kingsley Starmoire", Engine::Claude, false);
-        let gmail = account("Kingsley Gmail", Engine::Claude, false);
+        let busy = account("Alex Spare", Engine::Claude, false);
+        let gmail = account("Alex Gmail", Engine::Claude, false);
         let usable: std::collections::HashSet<Uuid> = [apple.id, busy.id, gmail.id].into();
         let used = HashMap::from([(Some(busy.id), 92.0), (Some(gmail.id), 30.0)]);
         let n = needs(
@@ -2158,7 +2216,7 @@ mod tests {
         let [AccountNeed::Limit { to, .. }] = &n[..] else {
             panic!("{n:?}");
         };
-        assert_eq!(to.name, "Kingsley Gmail");
+        assert_eq!(to.name, "Alex Gmail");
         // One left out of `usable` (turned away) is never moved to.
         let usable: std::collections::HashSet<Uuid> = [apple.id, busy.id].into();
         let n = needs(
@@ -2176,7 +2234,78 @@ mod tests {
         let [AccountNeed::Limit { to, .. }] = &n[..] else {
             panic!("{n:?}");
         };
-        assert_eq!(to.name, "Kingsley Starmoire");
+        assert_eq!(to.name, "Alex Spare");
+    }
+
+    #[test]
+    fn a_login_past_its_reset_is_moved_to_and_one_still_full_on_another_window_is_not() {
+        use std::collections::HashMap;
+        let at = |m: i64| chrono::DateTime::from_timestamp(m * 60, 0).unwrap();
+        let account = |name: &str, is_default| Account {
+            id: Uuid::new_v4(),
+            engine: Engine::Claude,
+            name: name.into(),
+            is_default,
+            created_at: at(0),
+        };
+        let reading = |windows: &[(f64, i64, u32)]| Standing {
+            windows: windows
+                .iter()
+                .map(|(used, reset, minutes)| crate::usage::LimitWindow {
+                    used_percent: *used,
+                    resets_at: Some(at(*reset)),
+                    minutes: *minutes,
+                })
+                .collect(),
+            read_at: Some(at(100)),
+            ..Default::default()
+        };
+        let (work, spare, home) = (
+            account("Work", true),
+            account("Spare", false),
+            account("Home", false),
+        );
+        let standing = HashMap::from([
+            (Some(work.id), reading(&[(100.0, 900, 300)])),
+            (
+                Some(spare.id),
+                reading(&[(100.0, 150, 300), (100.0, 9_000, 10_080)]),
+            ),
+            (
+                Some(home.id),
+                reading(&[(100.0, 150, 300), (60.0, 9_000, 10_080)]),
+            ),
+        ]);
+        let now = at(200);
+        assert_eq!(standing[&Some(home.id)].full(now), None, "reset since");
+        assert_eq!(
+            standing[&Some(home.id)].plan_used(now),
+            Some(60.0),
+            "the reset window counts for nothing"
+        );
+        assert_eq!(
+            standing[&Some(spare.id)].full(now),
+            Some(Some(at(9_000))),
+            "its weekly window is still full"
+        );
+        let on = HashMap::from([(Some(work.id), vec![Uuid::new_v4()])]);
+        let usable: std::collections::HashSet<Uuid> = [work.id, spare.id, home.id].into();
+        let n = needs(
+            Engine::Claude,
+            &[work, spare, home],
+            &standing,
+            &on,
+            &[],
+            false,
+            true,
+            &usable,
+            &Default::default(),
+            now,
+        );
+        let [AccountNeed::Limit { to, .. }] = &n[..] else {
+            panic!("{n:?}");
+        };
+        assert_eq!(to.name, "Home");
     }
 
     #[test]
@@ -2186,7 +2315,7 @@ mod tests {
         let gmail = Account {
             id: Uuid::new_v4(),
             engine: Engine::Claude,
-            name: "Kingsley Gmail".into(),
+            name: "Alex Gmail".into(),
             is_default: true,
             created_at: at(0),
         };

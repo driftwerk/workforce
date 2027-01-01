@@ -9,7 +9,7 @@ use serde_json::json;
 use super::*;
 use crate::boss::closing::GO_ON;
 use crate::boss::newer_word::given_to_turn;
-use crate::desk_crew::tests::{answers_after, hold_session};
+use crate::desk_crew::tests::{answers_first_after, hold_session};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_lost_with_its_replica_comes_back_on_another_said_so() {
@@ -145,7 +145,7 @@ async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
         *hub.overseer.active_max_rounds.write() = Some(2);
         let c = hub.watch().await;
         let (one, two) = ("Ticket 1 finished.", "Ticket 2 finished.");
-        answers_after(&hub.llm, one, std::time::Duration::from_secs(4)).await;
+        answers_first_after(&hub.llm, one, std::time::Duration::from_secs(4)).await;
         hub.tell(&c, NoticeKind::TurnEnd, one).await;
         eventually("its first round", async || {
             hub.sent()
@@ -157,6 +157,18 @@ async fn a_turn_knows_its_cap_and_leaves_a_sessions_turn_to_the_next() {
         .await;
         hub.tell(&c, NoticeKind::TurnEnd, two).await;
 
+        eventually("the first kept", async || {
+            (kept.inbox(c.id).await[0].state == "done").then_some(())
+        })
+        .await;
+        eventually("the second's round", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(two))
+                .then_some(())
+        })
+        .await;
         eventually("both kept", async || {
             let rows = kept.inbox(c.id).await;
             rows.iter().all(|r| r.state == "done").then_some(())

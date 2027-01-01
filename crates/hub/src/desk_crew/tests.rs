@@ -58,7 +58,7 @@ async fn agent_calling(
 }
 
 /// [`agent_calling`], with `configure` applied to its config last.
-async fn agent_configured(
+pub(crate) async fn agent_configured(
     dir: &Path,
     id: &str,
     reply: &str,
@@ -138,6 +138,26 @@ pub(crate) async fn answers_after(server: &wiremock::MockServer, marker: &str, a
         .and(path("/v1/chat/completions"))
         .and(body_string_contains(marker))
         .respond_with(streamed("ok").set_delay(after))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// The mock model answers the first streamed request carrying `marker`
+/// `after` it came, and each after it at once: a later turn's requests carry
+/// it too, as what was said before.
+pub(crate) async fn answers_first_after(
+    server: &wiremock::MockServer,
+    marker: &str,
+    after: Duration,
+) {
+    use wiremock::matchers::{body_partial_json, body_string_contains, method, path};
+    wiremock::Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains(marker))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(streamed("ok").set_delay(after))
+        .up_to_n_times(1)
         .with_priority(1)
         .mount(server)
         .await;
@@ -567,6 +587,126 @@ pub(crate) async fn hold_session(
         .ok()
     })
     .await
+}
+
+/// The turns of a crew whose loops are stopped, each held where it waits
+/// for its agent's tools.
+pub(crate) struct TurnsHeld<'a>(&'a CrewHub);
+
+impl<'a> TurnsHeld<'a> {
+    pub(crate) async fn of(crew: &'a CrewHub) -> Self {
+        let synced = async || (*crew.synced.borrow() > 0).then_some(());
+        eventually("the crew's one sync", synced).await;
+        crew.synced.send_replace(0);
+        Self(crew)
+    }
+
+    /// Once a turn waits.
+    pub(crate) async fn one_waits(&self) {
+        let waits = async || (self.0.synced.receiver_count() > 0).then_some(());
+        eventually("a turn about to begin", waits).await;
+    }
+
+    /// Has the turns waiting go on, as two syncs would.
+    pub(crate) fn go_on(&self) {
+        self.0.synced.send_replace(2);
+    }
+}
+
+/// A DM filled so that it compacts.
+pub(crate) struct Compacting;
+
+impl Compacting {
+    /// A message of the filled DM starts with it.
+    const FILLED: &'static str = "Filled in before.";
+
+    /// Compacts a DM once [`Compacting::fill`]ed, whose turn then has room
+    /// for an answer: an agent's tools and prompt take some 75k tokens.
+    pub(crate) fn soon(config: &mut workforce_common::settings::WorkforceConfig) {
+        config.compaction.max_context_tokens = 200_000;
+        config.compaction.keep_recent_messages = 2;
+        config.compaction.min_messages_to_compact = 2;
+        config.compaction.enable_memory_flush = false;
+    }
+
+    /// Fills `session` past where it compacts before its next answer.
+    pub(crate) fn fill(
+        sessions: &dyn workforce_common::session::SessionStore,
+        mut session: workforce_common::session::Session,
+    ) {
+        let words = format!("{} {}", Self::FILLED, "words ".repeat(5_000));
+        for _ in 0..12 {
+            session.add_user_message(&words, None);
+            session.add_assistant_message(&words, 7_500);
+        }
+        sessions.save(&session).unwrap();
+    }
+
+    /// Holds the first compaction that asks `model` from here on.
+    pub(crate) async fn held(model: &wiremock::MockServer) -> ModelHeld {
+        ModelHeld::on(model, Self::FILLED).await
+    }
+}
+
+/// Holds a model: its answer to the first request that isn't streamed and
+/// carries some words waits until it is let go. So does all else it is
+/// asked meanwhile.
+pub(crate) struct ModelHeld {
+    asked: tokio::sync::mpsc::UnboundedReceiver<()>,
+    go_on: std::sync::mpsc::Sender<()>,
+}
+
+impl ModelHeld {
+    pub(crate) async fn on(model: &wiremock::MockServer, words: &'static str) -> Self {
+        let answer = wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "id": "c2", "object": "chat.completion", "model": "mock",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "They talked."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }));
+        Self::once(model, words, false, answer).await
+    }
+
+    /// [`Self::on`], for the first request that is streamed: a turn's answer.
+    pub(crate) async fn answering(model: &wiremock::MockServer, words: &'static str) -> Self {
+        Self::once(model, words, true, streamed("Shipped.")).await
+    }
+
+    async fn once(
+        model: &wiremock::MockServer,
+        words: &'static str,
+        streams: bool,
+        answer: wiremock::ResponseTemplate,
+    ) -> Self {
+        let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
+        let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+        let goes_on = parking_lot::Mutex::new(goes_on);
+        let carries = move |r: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&r.body);
+            let streamed = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["stream"] == true);
+            streamed == streams && body.contains(words)
+        };
+        wiremock::Mock::given(carries)
+            .respond_with(move |_: &wiremock::Request| {
+                let _ = asks.send(());
+                let _ = goes_on.lock().recv_timeout(Duration::from_secs(60));
+                answer.clone()
+            })
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(model)
+            .await;
+        Self { asked, go_on }
+    }
+
+    /// Once it is asked.
+    pub(crate) async fn begun(&mut self) {
+        let asked = tokio::time::timeout(Duration::from_secs(60), self.asked.recv()).await;
+        asked.expect("it is asked in time").unwrap();
+    }
+
+    pub(crate) fn go_on(&self) {
+        self.go_on.send(()).unwrap();
+    }
 }
 
 pub(crate) struct Anyone;
@@ -2356,7 +2496,7 @@ async fn relayed_frame(
         if frame.session_id != sid {
             continue;
         }
-        if frame.msg_type == super::deliver::USER_MESSAGE {
+        if frame.msg_type == crate::broadcast::USER_MESSAGE {
             return (frame, before);
         }
         before.push(frame.msg_type);
@@ -2553,6 +2693,7 @@ mod needs_drafts;
 mod needs_follow;
 mod needs_talks;
 mod needs_you;
+pub(crate) use needs_you::looks_ended;
 mod one_mind;
 mod one_picture;
 mod phone_words;
@@ -2570,6 +2711,7 @@ mod urgent;
 
 mod away;
 mod monitors;
+mod mutes;
 
 mod boss_waits;
 mod orchestrator;

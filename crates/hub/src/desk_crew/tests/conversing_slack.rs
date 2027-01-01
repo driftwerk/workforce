@@ -775,6 +775,110 @@ async fn a_thread_is_let_go_once_when_its_person_no_longer_has_the_boss_in_slack
     .await;
 }
 
+/// DW-1308: a word about a session whose work ended tells its outcome
+/// once it is sent the person or kept to reach them, held for the roundup
+/// as much as posted now; one that only holds them off tells none, though
+/// it goes under the session's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_kept_for_the_roundup_tells_the_outcome_of_work_and_holding_words_none() {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::store::{NewNotice, Notice, NoticeKind, NoticeState};
+    use crate::boss::work::waits;
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Slacked::new(
+            dir.path(),
+            pool,
+            store,
+            &oversight("\"conversation\"", "\"slack\""),
+        )
+        .await;
+        let session = new_session(&s.d, dir.path(), "acme-web")
+            .await
+            .id
+            .to_string();
+        let now = s.store.now().await.unwrap();
+        let ask = crate::boss::work::blank(Uuid::new_v4(), s.c.id, now, now);
+        let ask = s.store.add_item(&ask).await.unwrap();
+        let waiting = waits::waiting_on(
+            &session,
+            now - chrono::Duration::seconds(1),
+            now + chrono::Duration::hours(2),
+        );
+        assert!(s.store.rewait(&ask, &waiting).await.unwrap());
+        let notice = NewNotice {
+            conversation: s.c.id,
+            kind: NoticeKind::TurnEnd,
+            source: "desk".into(),
+            about: Some(format!("session:{session}")),
+            dedupe: format!("turn_end:{session}"),
+            text: "acme-web finished its turn.".into(),
+            at: chrono::Utc::now(),
+            digest: None,
+        };
+        let given = [Notice {
+            seq: 1,
+            notice,
+            recorded_at: now,
+            state: NoticeState::Pending,
+            given_turn: None,
+            given_at: None,
+            gives: 1,
+            done_at: None,
+            note: None,
+            waited_at: None,
+            wait_claimed_at: None,
+            ended_well: None,
+            phone: None,
+        }];
+        let turn = BossTurn::new(s.c.latest_turn(), &given);
+        let released = waits::work_ended(s.store.as_ref(), &s.c, &given, turn.id(), waits::unlined)
+            .await
+            .unwrap();
+        assert_eq!(released.len(), 1, "{released:?}");
+        turn.work(|w| w.release(released));
+
+        let tell = |text: &str, kind: &str| {
+            let input = json!({ "text": text, "kind": kind, "about": session });
+            let tool = s.overseer.tools.get("crew.tell_person").unwrap();
+            let telling = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(s.c.id.to_string(), async move { tool.execute(input).await });
+            crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), telling)
+        };
+        let store = &s.store;
+        let told = |ask: Uuid| async move {
+            let item = store.item(ask).await.unwrap().unwrap();
+            item.work
+                .iter()
+                .all(|w| w.ended.is_some() && w.told.is_some())
+        };
+        let holding = tell("On it: checking the failed CI run now.", "problem")
+            .await
+            .unwrap();
+        assert!(
+            holding.success && holding.output.get("unsent").is_none(),
+            "{holding:?}"
+        );
+        assert!(
+            !told(ask.id).await,
+            "only holding them off, though said under the session's name"
+        );
+        let held = tell("acme-web merged ticket 3.", "finished").await.unwrap();
+        assert!(
+            held.success
+                && held.output["unsent"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Held for the")),
+            "{held:?}"
+        );
+        assert!(
+            told(ask.id).await,
+            "kept for the roundup, it reaches them: what its work came to is told"
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_held_for_the_roundup_is_posted_neither_in_desk_nor_in_slack_and_held_once() {
     with_stores(|pool, store| async move {
@@ -1720,6 +1824,174 @@ async fn what_cant_be_given_is_told_to_the_person_before_it_goes() {
         in_order(&s.all_given(1).await, &["any news?"]);
     })
     .await;
+}
+
+/// Its boss switched, and the line its person gets.
+impl Slacked {
+    /// Its boss switched to classic, in its config alone.
+    fn goes_classic(&self) {
+        write_config(&self.overseer, &oversight("\"classic\"", "\"slack\""));
+        self.synced();
+    }
+
+    /// Its tools said to be set as its config has them now, as its crew's
+    /// loops, which would, are stopped: its turns don't wait for them.
+    fn synced(&self) {
+        for (s, o) in self.crew.overseeing() {
+            let id = s.agent_id.as_str().to_string();
+            let set = (o.scope, o.level, o.runtime);
+            self.crew.tooled.lock().insert(id, set);
+        }
+    }
+
+    /// Its boss given another scope, in its config alone.
+    async fn goes_to_acme(&self) {
+        self.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let there = oversight("\"conversation\"", "\"slack\"");
+        write_config(&self.overseer, &format!("{there}group = \"acme\"\n"));
+        self.synced();
+    }
+
+    /// Sweeps until the person has a line about `text` in Slack: one, and
+    /// no turn is given it.
+    async fn has_one_line(&self, text: &str) {
+        let bosses = self.crew.bosses().unwrap().clone();
+        let hands = crate::boss::hands::HubHands::new(&self.crew, bosses);
+        let told = || {
+            let sent = self.slack.sent();
+            let told = sent
+                .iter()
+                .filter(|(_, _, said)| said.contains(text) && said.contains("reach"));
+            told.count()
+        };
+        eventually("told", async || {
+            crate::boss::runner::Hands::ready(&hands).await;
+            (told() > 0).then_some(())
+        })
+        .await;
+        crate::boss::runner::Hands::ready(&hands).await;
+        assert_eq!(told(), 1, "recorded: {:?}", self.persons().await);
+        let dm = self.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+        let read = dm.unwrap().messages.into_iter().find(|m| {
+            m.role == workforce_common::session::MessageRole::User
+                && m.is_replayed()
+                && m.content.contains(text)
+        });
+        assert!(read.is_none(), "a turn was given it: {read:?}");
+    }
+}
+
+/// A message claimed beside a switch to classic has one line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claimed_message_has_one_line_after_a_switch() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        let stopping = s.another(dir.path()).await;
+        stopping.crew.stopping().cancel();
+        stopping.wrote(&thread, "9.1", "and the header", &[]).await;
+        assert_eq!(s.waits().await.len(), 1, "it waits");
+
+        let mut client = s.raw.get().await.unwrap();
+        let row = client.transaction().await.unwrap();
+        let holder: i32 = row
+            .query_one(
+                "SELECT pg_backend_pid() FROM boss.conversations \
+                 WHERE id = $1 FOR NO KEY UPDATE",
+                &[&s.c.id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let giving = s.sweeps().await;
+        assert_eq!(giving.len(), 1);
+        eventually("the claim waiting on main's row", async || {
+            s.raw
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&holder],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+                .then_some(())
+        })
+        .await;
+        s.goes_classic();
+        row.commit().await.unwrap();
+        for given in giving {
+            given.await.unwrap();
+        }
+        s.has_one_line("and the header").await;
+    })
+    .await;
+}
+
+/// A message with files, beside a switch to classic, has one line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_with_files_has_one_line_after_a_switch() {
+    with_stores(|pool, store| async move {
+        crate::desk_attachments::tests::store();
+        let dir = tempfile::tempdir().unwrap();
+        let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+        s.slack.give_file("F1", png("shot.png"));
+        s.slack.hold_files(true);
+        s.wrote(&thread, "9.1", "see attached", &[shared("F1", "shot.png")])
+            .await;
+        eventually("the download begun", async || {
+            (s.slack.fetches() == ["F1"]).then_some(())
+        })
+        .await;
+        s.goes_classic();
+        s.slack.hold_files(false);
+        eventually("nothing waits", async || {
+            s.waits().await.is_empty().then_some(())
+        })
+        .await;
+        s.has_one_line("see attached").await;
+    })
+    .await;
+}
+
+/// A message beside a scope change has one line, with files or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_has_one_line_after_a_scope_change() {
+    for with_file in [false, true] {
+        with_stores(|pool, store| async move {
+            crate::desk_attachments::tests::store();
+            let dir = tempfile::tempdir().unwrap();
+            let (s, thread) = Slacked::quiet(dir.path(), pool, store).await;
+            if with_file {
+                s.slack.give_file("F1", png("shot.png"));
+                s.slack.hold_files(true);
+                let files = [shared("F1", "shot.png")];
+                s.wrote(&thread, "9.1", "see attached", &files).await;
+                eventually("the download begun", async || {
+                    (s.slack.fetches() == ["F1"]).then_some(())
+                })
+                .await;
+                s.goes_to_acme().await;
+                s.slack.hold_files(false);
+            } else {
+                s.wrote(&thread, "9.1", "see attached", &[]).await;
+                s.all_given(1).await;
+                s.goes_to_acme().await;
+            }
+            eventually("nothing waits", async || {
+                s.waits().await.is_empty().then_some(())
+            })
+            .await;
+            s.has_one_line("see attached").await;
+        })
+        .await;
+    }
 }
 
 /// A boss whose config can't be read as a hub starts isn't one that no

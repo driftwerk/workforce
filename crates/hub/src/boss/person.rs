@@ -19,10 +19,11 @@ use workforce_common::session::{
     MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
 };
 use workforce_common::trust::TrustLevel;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
-use workforce_desk::phone::speaker;
+use workforce_desk::phone::{speaker, PhoneRefused};
 
-use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
+use super::store::{Conversation, NewNotice, Notice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -177,6 +178,24 @@ pub(crate) struct Words<'a> {
     pub unseen: Option<String>,
     /// Said aloud, its answer heard.
     pub spoken: bool,
+    /// Where it came from.
+    pub origin: Option<MessageOrigin>,
+}
+
+impl Words<'_> {
+    /// Who the boss reads they are from, and by which app and how they were
+    /// put in where that is known. Slack's say so already.
+    fn from(&self) -> String {
+        let from = self.via.from();
+        let by = self
+            .origin
+            .filter(|_| !matches!(self.via, Via::Slack))
+            .and_then(crate::message_origin::known);
+        match by {
+            Some(by) => format!("{from}, by {by}"),
+            None => from,
+        }
+    }
 }
 
 /// Gives the person's DM message to the conversation `session_id` is: the
@@ -250,9 +269,11 @@ pub(crate) async fn given(
     }
     let hears = match words.via {
         Via::Thread(parent) => {
-            let helpers = here.is_some()
-                && !super::remote::is_remote(service, &main)
-                && lets_work(here).await;
+            let lets = match lets_work(here).await {
+                Ok(lets) => lets,
+                Err(refused) => return Some(Err(refused.said().into())),
+            };
+            let helpers = here.is_some() && !super::remote::is_remote(service, &main) && lets;
             let opened = beside(
                 &bosses,
                 service,
@@ -293,6 +314,7 @@ pub(crate) async fn given(
                 noticed: true,
                 ..crate::desk_conversations::parent_mark(words.mark.files.clone())
             },
+            words.origin,
         );
         if let Err(e) = kept {
             tracing::warn!(conversation = %main.id, error = %format!("{e:#}"), "the message starting the person's thread wasn't kept in their DM");
@@ -455,7 +477,8 @@ pub(crate) struct Waited {
 /// Gives the person's `words`, which `waited`, to `c`, which its boss runs
 /// as one conversation ([`take_after`]), their go-on lifting what holds it
 /// back the first time they are kept when its boss is of this hub's Desk
-/// (`crew`): else what they are answered with.
+/// (`crew`): else what they are answered with. From a phone that may do
+/// nothing now, they aren't given.
 pub(crate) async fn spoke_after(
     crew: Option<&CrewHub>,
     bosses: &Bosses,
@@ -464,11 +487,13 @@ pub(crate) async fn spoke_after(
     words: Words<'_>,
     waited: Waited,
 ) -> Result<(), String> {
+    let lets = lets_work(crew)
+        .await
+        .map_err(|refused| refused.said().to_string())?;
     if let Some(crew) = crew {
         crew.dm_sent(&c.key.agent);
     }
     let said = words.text;
-    let lets = lets_work(crew).await;
     let new = take_after(bosses, sessions, c, words, waited, lets).await.map_err(|e| {
         tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "the person's message to their boss wasn't kept");
         UNKEPT.to_string()
@@ -490,12 +515,13 @@ pub(crate) async fn spoke_after(
 
 /// Whether the person's words may let work go on, lifting what holds a
 /// boss back or starting a helper: a phone's do only while that phone may
-/// run things, when its boss is of this hub's Desk (`crew`).
-async fn lets_work(crew: Option<&CrewHub>) -> bool {
+/// run things, when its boss is of this hub's Desk (`crew`). An error says
+/// why that phone may do nothing at all.
+async fn lets_work(crew: Option<&CrewHub>) -> Result<bool, PhoneRefused> {
     match (speaker(), crew) {
-        (None, _) => true,
-        (Some(phone), Some(crew)) => crew.phone_runs(phone).await == Ok(true),
-        (Some(_), None) => false,
+        (None, _) => Ok(true),
+        (Some(phone), Some(crew)) => crew.phone_runs(phone).await,
+        (Some(_), None) => Ok(false),
     }
 }
 
@@ -584,6 +610,7 @@ fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
             noticed: true,
             ..words.mark
         }),
+        origin: words.origin,
         ..SessionMessage::user(words.shown, Some(&words.id), files, words.trust)
     }
 }
@@ -612,6 +639,20 @@ pub(crate) fn kept(
         .map(|m| m.attachments.unwrap_or_default())
 }
 
+/// Where the person's words among `given` came from, as the DM of `c` or
+/// the thread of it they were said in keeps them.
+pub(crate) fn came_from(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    given: &[Notice],
+) -> Vec<MessageOrigin> {
+    given
+        .iter()
+        .filter(|n| n.notice.kind == NoticeKind::Person)
+        .filter_map(|n| super::dm::said_from(sessions, c, &n.notice.dedupe))
+        .collect()
+}
+
 /// The thread of the DM the person's words whose notice is keyed `dedupe`
 /// were said in, if any.
 pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
@@ -628,7 +669,7 @@ pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
 fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice {
     let filed = !words.files.is_empty() || words.unseen.is_some();
     let said = (!words.text.trim().is_empty() || !filed)
-        .then(|| notices::quoted_own(words.text, &words.via.from()));
+        .then(|| notices::quoted_own(words.text, &words.from()));
     NewNotice {
         conversation,
         kind: NoticeKind::Person,

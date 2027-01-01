@@ -143,6 +143,57 @@ pub enum Unspoken {
     Unavailable,
 }
 
+/// A language someone can be learning with an agent, by the code Desk keeps
+/// it under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[serde(rename = "pt-BR")]
+    BrazilianPortuguese,
+    #[serde(rename = "pt-PT")]
+    EuropeanPortuguese,
+    #[serde(rename = "es")]
+    Spanish,
+    #[serde(rename = "fr")]
+    French,
+    #[serde(rename = "it")]
+    Italian,
+    #[serde(rename = "de")]
+    German,
+    #[serde(rename = "nl")]
+    Dutch,
+    #[serde(rename = "ja")]
+    Japanese,
+    #[serde(rename = "zh")]
+    Mandarin,
+    #[serde(rename = "ko")]
+    Korean,
+}
+
+impl Language {
+    /// Its name in English.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BrazilianPortuguese => "Brazilian Portuguese",
+            Self::EuropeanPortuguese => "European Portuguese",
+            Self::Spanish => "Spanish",
+            Self::French => "French",
+            Self::Italian => "Italian",
+            Self::German => "German",
+            Self::Dutch => "Dutch",
+            Self::Japanese => "Japanese",
+            Self::Mandarin => "Mandarin Chinese",
+            Self::Korean => "Korean",
+        }
+    }
+}
+
+/// What someone learning a language said.
+#[derive(Clone)]
+pub struct Hear {
+    pub wav: Vec<u8>,
+    pub learning: Language,
+}
+
 /// What a provider says about a voice id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -199,6 +250,19 @@ pub trait Speech: Send + Sync {
     /// Asks `provider` for the voice `id`. What it says never holds the key.
     async fn look_up(&self, _provider: SpeechProvider, _id: &str) -> Lookup {
         Lookup::NoKey
+    }
+
+    /// Whether a learner can be heard: with the OpenAI key kept for voices
+    /// alone, as in Desk, never with one that only agents think with.
+    fn hears(&self) -> bool {
+        false
+    }
+
+    /// The words OpenAI hears in `sound`, asked with the key [`Self::hears`]
+    /// looks for. An error never holds them, nor what OpenAI says. How long to
+    /// wait is the caller's to say.
+    async fn hear(&self, _sound: Hear) -> Result<String, SpeakError> {
+        Err(SpeakError::NoKey(SpeechProvider::OpenAi))
     }
 
     /// Tries `key` with the smallest call its provider takes, then keeps
