@@ -2171,6 +2171,36 @@ async fn switch_memory(
     }
 }
 
+/// What the person muted: sessions, and projects.
+async fn mutes(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
+    guarded!(s, h, q);
+    Json(s.desk.mutes()).into_response()
+}
+
+/// Mutes something, or turns it back on: `{"of": {"session": <id>},
+/// "for": "hour"}`; `project_of` a session or a `project`'s folder; for
+/// `hour`, `tomorrow`, `always`, `{"minutes": 90}` or `off`.
+#[derive(Deserialize)]
+struct MuteAsk {
+    of: crate::mutes::MuteOf,
+    #[serde(rename = "for")]
+    how: crate::mutes::MuteFor,
+}
+
+async fn put_mute(
+    State(s): S,
+    h: HeaderMap,
+    Query(q): Q,
+    body: Result<Json<MuteAsk>, JsonRejection>,
+) -> Response {
+    guarded!(s, h, q);
+    let Json(ask) = match body {
+        Ok(b) => b,
+        Err(e) => return DeskError::Invalid(e.body_text()).into_response(),
+    };
+    s.desk.mute(ask.of, ask.how).await.map(Json).into_response()
+}
+
 /// The person's memory settings, the install's limits, and what is kept.
 async fn memory_settings(State(s): S, h: HeaderMap, Query(q): Q) -> Response {
     guarded!(s, h, q);
@@ -2606,6 +2636,7 @@ pub fn sessions_router(desk: Desk, auth: Arc<dyn Authorize>) -> Router {
             get(memory_settings).patch(change_memory_settings),
         )
         .route("/api/desk/memory/retain-preview", get(retain_preview))
+        .route("/api/desk/mutes", get(mutes).put(put_mute))
         .route("/api/desk/memory/groups/{id}", patch(change_group_memory))
         .route("/api/desk/budgets", get(budgets).post(put_budget))
         .route(

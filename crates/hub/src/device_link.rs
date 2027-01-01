@@ -160,6 +160,17 @@ pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> b
     desktop_holder(store, device_id).is_ok_and(|holder| holder.is_some())
 }
 
+/// The kind `device_id` is held as when that is no default: someone said so
+/// then, the device as it paired or whoever linked it.
+pub(crate) fn kind_said(store: &dyn IdentityStore, device_id: &str) -> Option<&'static str> {
+    let holder = holder_of(store, device_id)?;
+    DEVICE_KINDS
+        .iter()
+        .copied()
+        .filter(|kind| *kind != DEFAULT_DEVICE_KIND)
+        .find(|kind| held_as(&holder, kind, device_id))
+}
+
 /// The person `device_id` was paired with as a desktop (Desk) device, or the
 /// store's error when it couldn't answer.
 pub(crate) fn desktop_holder(

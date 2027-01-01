@@ -177,6 +177,24 @@ pub(crate) struct Words<'a> {
     pub unseen: Option<String>,
     /// Said aloud, its answer heard.
     pub spoken: bool,
+    /// Where it came from.
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
+}
+
+impl Words<'_> {
+    /// Who the boss reads they are from, and by which app and how they were
+    /// put in where that is known. Slack's say so already.
+    fn from(&self) -> String {
+        let from = self.via.from();
+        let by = self
+            .origin
+            .filter(|_| !matches!(self.via, Via::Slack))
+            .and_then(crate::message_origin::known);
+        match by {
+            Some(by) => format!("{from}, by {by}"),
+            None => from,
+        }
+    }
 }
 
 /// Gives the person's DM message to the conversation `session_id` is: the
@@ -295,6 +313,7 @@ pub(crate) async fn given(
                 noticed: true,
                 ..crate::desk_conversations::parent_mark(words.mark.files.clone())
             },
+            words.origin,
         );
         if let Err(e) = kept {
             tracing::warn!(conversation = %main.id, error = %format!("{e:#}"), "the message starting the person's thread wasn't kept in their DM");
@@ -544,8 +563,7 @@ async fn take_after(
         return Ok(shown || waited.again);
     }
     if unheard {
-        let event = super::channels::Event::Wrote;
-        super::channels::tell_main(bosses, c, event, &heard.dedupe, text).await?;
+        super::channels::wrote_to_main(bosses, c, &heard, text).await?;
         return Ok(shown || waited.again);
     }
     let noticed = bosses.store.record(&heard).await?.is_some();
@@ -591,6 +609,7 @@ fn row(conversation: Uuid, words: Words<'_>) -> SessionMessage {
             noticed: true,
             ..words.mark
         }),
+        origin: words.origin,
         ..SessionMessage::user(words.shown, Some(&words.id), files, words.trust)
     }
 }
@@ -635,7 +654,7 @@ pub(crate) fn thread_of(dedupe: &str) -> Option<String> {
 fn notice(conversation: Uuid, words: &Words<'_>, on: Option<&str>) -> NewNotice {
     let filed = !words.files.is_empty() || words.unseen.is_some();
     let said = (!words.text.trim().is_empty() || !filed)
-        .then(|| notices::quoted_own(words.text, &words.via.from()));
+        .then(|| notices::quoted_own(words.text, &words.from()));
     NewNotice {
         conversation,
         kind: NoticeKind::Person,

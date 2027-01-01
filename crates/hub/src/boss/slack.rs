@@ -1197,6 +1197,10 @@ impl Held {
                 .spoke(service, words(id.to_string(), text, false))
                 .await;
         }
+        // One it couldn't fetch may have held what they said, too.
+        let recorded = files
+            .iter()
+            .any(|file| crate::message_origin::is_recording(&file.mimetype));
         let sessions = &service.sessions;
         let kept =
             person::kept(sessions.as_ref(), &self.c, id).or_else(|| self.line.fetched.clone());
@@ -1242,6 +1246,10 @@ impl Held {
             return Ok(Came::Given);
         }
         let said = words(id.to_string(), text, false);
+        let origin = match recorded {
+            true => Some(crate::message_origin::of_recording()),
+            false => said.origin,
+        };
         self.spoke(
             service,
             Words {
@@ -1251,6 +1259,7 @@ impl Held {
                     ..said.mark
                 },
                 unseen,
+                origin,
                 ..said
             },
         )
@@ -1391,6 +1400,7 @@ fn words(id: String, text: &str, edited: bool) -> Words<'_> {
         files: &[],
         unseen: None,
         spoken: false,
+        origin: Some(crate::message_origin::of_slack(std::iter::empty())),
     }
 }
 

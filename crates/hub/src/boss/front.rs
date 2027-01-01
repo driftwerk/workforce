@@ -35,6 +35,11 @@ pub(crate) const FRONT_TURN: Duration = Duration::from_secs(30);
 /// to a helper.
 pub(crate) const FRONT_SOFT: Duration = Duration::from_secs(45);
 
+/// What [`RUNNING_LONG`] is known by in `turn`.
+pub(crate) fn long_as(turn: &str) -> String {
+    format!("front-soft:{turn}")
+}
+
 /// What main's front runs [`FRONT_TURN`] after the person's words: its
 /// bookkeeping ([`Weight::Bookkeeping`]), as main is told it here and in
 /// its prompt ([`FRONT`](super::prompt::FRONT)).

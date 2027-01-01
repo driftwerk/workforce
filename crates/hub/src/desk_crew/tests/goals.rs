@@ -1476,6 +1476,7 @@ async fn clicks_while_the_boss_is_mid_turn_join_that_turn_in_the_order_given() {
             message: typed,
             place: Some(workforce_common::channels::desk::DeskPlace::Dm { thread: None }),
             queue: false,
+            origin: None,
         };
         let said = |m: Option<InjectedMessage>| match m {
             Some(InjectedMessage::UserMessage { text, .. }) => text,

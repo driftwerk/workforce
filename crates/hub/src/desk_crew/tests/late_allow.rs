@@ -19,11 +19,13 @@ use workforce_desk::grant::BossRef;
 use workforce_desk::hold_store::{Hold, Until};
 use workforce_desk::model::Decision;
 
-use super::super::relayed_decide::{DECIDED, TAKE};
+use super::super::relayed_decide::{DECIDED, FRESH, TAKE};
 use super::super::served::{ServedCall, ServedStatus};
 use super::act_fully::git;
 use super::decides_at_once::behavior;
-use super::relayed_decide::{ask, counted, grant, pending, post, relayed, waits_on_person, SARAH};
+use super::relayed_decide::{
+    ask, counted, grant, pending, post, pre, relayed, waits_on_person, SARAH,
+};
 use super::served::native;
 use super::ships::{checks_say, head_of, pull_request};
 use super::*;
@@ -338,6 +340,15 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
         let prompt = given["prompt"].as_str().unwrap();
         assert!(
             prompt.contains(workforce_desk::plan::MERGE_CHECKED),
+            "{prompt}"
+        );
+        // Only the wording: passed checks don't make it a plain ALLOW, as the
+        // person may ask for more. No rule of theirs is kept here, and none
+        // kept at her home is in what her call is given.
+        let rule = "a rule of the person's asks for a review";
+        assert!(prompt.contains(rule), "{prompt}");
+        assert!(
+            prompt.contains("a review you recorded on yours isn't known here"),
             "{prompt}"
         );
         b.decided(
@@ -661,6 +672,10 @@ async fn an_allow_of_a_merge_whose_checks_cant_be_read_is_refused() {
             }
             assert_eq!(behavior(&out), "deny", "{out}");
             assert!(refused(&out), "{out}");
+            assert!(
+                out.to_string().contains(workforce_desk::plan::MERGE_AGAIN),
+                "its session is told when it may merge, whole: {out}"
+            );
         }
         assert_eq!(allowed, Vec::<String>::new());
     })
@@ -751,6 +766,34 @@ async fn a_merge_not_written_out_goes_back_to_its_session_told_how() {
                 .await;
             assert_eq!(behavior(&answered(asked).await), "allow", "{command}");
         }
+    })
+    .await;
+}
+
+/// A merge Desk can't tell, allowed by her decision call: refused, and its
+/// session is told how to ask it and, whole, when it may merge at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_merge_desk_cant_tell_isnt_told_just_to_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        checks_say(&b.base, &b.head, "completed", r#""success""#);
+        let asked = ask(&b.url, "N=7; gh pr merge $N --squash");
+        let given = b.handed().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        let out = answered(asked).await;
+        assert_eq!(behavior(&out), "deny", "{out}");
+        assert!(
+            out.to_string()
+                .contains(workforce_desk::plan::MERGE_PLAINLY),
+            "{out}"
+        );
     })
     .await;
 }
@@ -1376,6 +1419,459 @@ async fn once_act_fully_lapses_her_allow_is_refused_and_the_request_waits() {
     .await;
 }
 
+impl Devbox {
+    /// Her home isn't heard from for longer than its word holds.
+    async fn lapse(&self) {
+        tokio::time::sleep(FRESH + Duration::from_millis(200)).await;
+        assert!(!self.d.boss_unbound(SARAH), "its word lapsed");
+    }
+
+    /// Request `approval` waits to be asked of Sarah again, its decision
+    /// call having failed `times`: not allowed, and not the person's.
+    async fn asked_again(&self, approval: uuid::Uuid, times: u32) {
+        eventually("to be asked again", async || {
+            let failed = self.crew.undecided.lock().get(&approval).copied();
+            (failed? == times).then_some(())
+        })
+        .await;
+        // Past a sweep, which would leave it to the person.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert!(self.still_waits(approval));
+        assert!(!self.left_to_person(approval).await);
+    }
+
+    /// Whether `approval` was recorded as left to the person.
+    async fn left_to_person(&self, approval: uuid::Uuid) -> bool {
+        let since = chrono::DateTime::UNIX_EPOCH;
+        let kept = self.d.store().decisions_since(SARAH, since, 50).await;
+        let of = Some(approval.to_string());
+        kept.unwrap().iter().any(|r| r.need_ref == of)
+    }
+}
+
+/// Her home's word lapses while a request waits on it, and comes back: what
+/// was decided meanwhile isn't done, by her call or in her turn, and the
+/// request is asked of her again, never left to the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_homes_word_lapsed_is_asked_of_its_boss_again_once_it_is_back() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        let first = b.handed().await;
+
+        // Her allow, in a turn of hers and then by her call, comes while
+        // her home isn't heard from.
+        b.lapse().await;
+        let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(out.to_string().contains("try again in a moment"), "{out}");
+        b.decided(
+            &first["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        b.asked_again(a, 0).await;
+        assert!(!asked.is_finished(), "nothing was allowed");
+
+        // Heard again: asked of her anew, and done as she decides it.
+        let again = b.handed().await;
+        assert_ne!(again["decideId"], first["decideId"]);
+        assert_eq!(again["asking"]["approval"], json!(a), "{again}");
+        b.decided(
+            &again["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+/// The same, but Act fully turned out to be off at home: once it says so,
+/// the request is the person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_homes_word_lapsed_is_the_persons_once_act_fully_is_off() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        let given = b.handed().await;
+        b.lapse().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        b.asked_again(a, 0).await;
+
+        b.take(false).await;
+        waits_on_person(&b.d, b.session).await;
+        eventually("left to the person", async || {
+            b.left_to_person(a).await.then_some(())
+        })
+        .await;
+        assert!(b.still_waits(a) && !asked.is_finished());
+        b.d.decide(b.session, a, Decision::Deny, None).unwrap();
+        answered(asked).await;
+    })
+    .await;
+}
+
+/// Her home's word lapsing time after time uses up none of the tries a
+/// request's failing decision calls have: one failure after five lapses is
+/// tried again as a first one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn lapses_of_her_homes_word_use_up_none_of_a_requests_tries() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let asked = ask(&b.url, &b.merge());
+        let a = pending(&b.d, b.session, &b.merge()).await;
+        for _ in 0..super::super::decide::RETRIES {
+            b.handed().await;
+            // Its word ends at once, on there but for a count.
+            let unread = json!({"inForce": false, "why": "unconfirmed",
+                                "sentAt": chrono::Utc::now().timestamp_millis()});
+            b.post(TAKE, counted(unread)).await;
+            b.asked_again(a, 0).await;
+        }
+        // Its model fails, both times it is asked in one round.
+        for _ in 0..2 {
+            let given = b.handed().await;
+            b.post(
+                DECIDED,
+                json!({"decideId": given["decideId"], "error": "its model failed",
+                       "code": "model_failed", "heldJobs": []}),
+            )
+            .await;
+        }
+        b.asked_again(a, 1).await;
+        assert!(!asked.is_finished(), "not given up");
+        let again = b.handed().await;
+        b.decided(
+            &again["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        assert_eq!(behavior(&answered(asked).await), "allow");
+    })
+    .await;
+}
+
+impl Devbox {
+    /// What a call of its session's that isn't safe on its own is told, and
+    /// how long that took: never run.
+    async fn told(&self) -> (String, Duration) {
+        let began = std::time::Instant::now();
+        let said = hook(&self.url, pre("git -C /src/acme-api log")).await;
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+        let why = said["permissionDecisionReason"].as_str().unwrap();
+        (why.to_string(), began.elapsed())
+    }
+
+    /// Its hub restarted on the same store: nothing in memory is left.
+    fn rebuilt(&mut self) {
+        let state = Arc::clone(&self.crew.state);
+        self.crew = CrewHub::start(state, self.d.clone(), FAST, CancellationToken::new());
+        self.app =
+            super::super::relay::routes(Arc::clone(&self.crew.state), Arc::clone(&self.crew));
+    }
+}
+
+/// Her home said Act fully is off, and devbox's hub restarted since: its
+/// sessions' calls still need the person, though her home, with nothing new
+/// to say, says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn act_fully_said_to_be_off_is_still_off_after_the_machines_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let off = json!({"inForce": false, "sentAt": chrono::Utc::now().timestamp_millis()});
+        let out = b.post(TAKE, counted(off)).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+        assert!(b.told().await.0.contains("needs the person"));
+
+        b.rebuilt();
+        eventually("what her home last said, read back", async || {
+            b.crew.heard_ago(SARAH, "acme").map(drop)
+        })
+        .await;
+        let (why, took) = b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+        assert!(took < Duration::from_secs(3), "not waited for: {took:?}");
+
+        // On again: that is forgotten, so a later restart doesn't say off.
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH));
+        let kept = b.d.store().setting("relayed_off:home/sarah:acme").await;
+        assert_eq!(kept.unwrap(), None);
+    })
+    .await;
+}
+
+/// Her home says Act fully is on, then off. Reading what devbox spent holds
+/// the first up until the second was heard, too late to be its latest word:
+/// Act fully stays off, until her home says it is on again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_held_up_while_off_was_heard_late_never_puts_act_fully_back() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = pool.clone();
+        let b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+
+        let mut client = ledger.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE ledger_billings_seen IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let sent = chrono::Utc::now().timestamp_millis();
+        let on = counted(json!({"inForce": true, "sentAt": sent}));
+        let mut call = relayed(TAKE, on, &format!("local:{}", b.agent), "full");
+        call["act"] = grant(2, "full", &b.base)["act"].clone();
+        let on = tokio::spawn({
+            let (app, token) = (b.app.clone(), b.token.clone());
+            async move { post(&app, &token, call).await }
+        });
+        // Sent just after it, and over 2.5 s on its way. It names no count,
+        // so nothing is read for it.
+        tokio::time::sleep(Duration::from_millis(2_600)).await;
+        let off = json!({"inForce": false, "sentAt": sent + 1});
+        let out = b.post(TAKE, off).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+        assert!(!on.is_finished(), "its spend is still being read");
+        held.rollback().await.unwrap();
+
+        let out = on.await.unwrap();
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.d.boss_unbound(SARAH), "still off");
+        assert!(b.told().await.0.contains("needs the person"));
+
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH), "on again");
+    })
+    .await;
+}
+
+/// Her home said off, on and off again, and devbox's hub restarted: that it
+/// was on, come only now, waits for what was kept, which is the last off,
+/// and doesn't put Act fully back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_sent_before_off_doesnt_count_after_the_machines_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = pool.clone();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+        let mut client = kept.get().await.unwrap();
+        let sent = chrono::Utc::now().timestamp_millis();
+        for sent in [sent - 200, sent] {
+            let off = json!({"inForce": false, "sentAt": sent});
+            let out = b.post(TAKE, counted(off)).await;
+            assert_eq!(out["body"]["offKept"], true, "{out}");
+        }
+
+        // What was kept can't be read yet.
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE settings IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        b.rebuilt();
+        let on = counted(json!({"inForce": true, "sentAt": sent - 1}));
+        let mut call = relayed(TAKE, on, &format!("local:{}", b.agent), "full");
+        call["act"] = grant(2, "full", &b.base)["act"].clone();
+        let on = tokio::spawn({
+            let (app, token) = (b.app.clone(), b.token.clone());
+            async move { post(&app, &token, call).await }
+        });
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!b.crew.home_holds_full(SARAH, "acme"), "not judged yet");
+        }
+        held.rollback().await.unwrap();
+        let out = on.await.unwrap();
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "still off");
+        assert!(b.told().await.0.contains("needs the person"));
+        let kept = b.d.store().setting("relayed_off:home/sarah:acme").await;
+        assert!(kept.unwrap().is_some(), "still kept");
+
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH), "on again");
+    })
+    .await;
+}
+
+/// Devbox's hub restarted after her home said off, and can't read that back
+/// at first: takes that say it is on, by a clock that is ahead, or that only
+/// wait for a count leave nothing that outlasts it once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_that_cant_be_read_back_at_first_still_stands_once_it_can() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = pool.clone();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let sent = chrono::Utc::now().timestamp_millis();
+        let off = json!({"inForce": false, "sentAt": sent});
+        let out = b.post(TAKE, counted(off)).await;
+        assert_eq!(out["body"]["offKept"], true, "{out}");
+
+        let client = kept.get().await.unwrap();
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            client.batch_execute(&sql).await.unwrap();
+        };
+        rename("settings", "settings_away").await;
+        b.rebuilt();
+        let now = || chrono::Utc::now().timestamp_millis();
+        for word in [
+            json!({"inForce": true, "sentAt": now() + 3_000}),
+            json!({"inForce": false, "why": "unconfirmed", "sentAt": now()}),
+        ] {
+            let out = b.post(TAKE, counted(word)).await;
+            assert_eq!(out["body"]["full"], false, "{out}");
+        }
+        rename("settings_away", "settings").await;
+
+        eventually("what her home last said, read back", async || {
+            b.crew.heard_ago(SARAH, "acme").map(drop)
+        })
+        .await;
+        let (why, _) = b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+    })
+    .await;
+}
+
+/// Her home's clock is ahead as it says off, and put right soon after: what
+/// it sent before, by that clock, doesn't undo it, a take that only waits for
+/// a count neither, whichever comes last and past a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn off_from_a_clock_ahead_stands_over_what_was_sent_before_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Devbox::start(dir.path(), pool).await;
+        let t0 = chrono::Utc::now().timestamp_millis();
+        let until = async |ms: i64| {
+            let left = t0 + ms - chrono::Utc::now().timestamp_millis();
+            tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
+        };
+        // The later sent comes first.
+        for ahead in [3_500, 1_800] {
+            let off = json!({"inForce": false, "sentAt": t0 + ahead});
+            let out = b.post(TAKE, counted(off)).await;
+            assert_eq!(out["body"]["offKept"], true, "{out}");
+        }
+        // Sent after either off came, by this clock, so that it isn't passed
+        // over as older than they are; and before the first, by its home's.
+        // Not so far ahead that its clock counts as wrong.
+        let sent = (chrono::Utc::now().timestamp_millis() + 900).min(t0 + 3_400);
+        let waits = json!({"inForce": false, "why": "unconfirmed", "sentAt": sent});
+        b.post(TAKE, counted(waits)).await;
+        assert!(b.told().await.0.contains("needs the person"), "a count");
+
+        let on = json!({"inForce": true, "sentAt": t0 + 2_200});
+        until(1_500).await;
+        let out = b.post(TAKE, counted(on)).await;
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "on, by that clock");
+
+        b.rebuilt();
+        let on = json!({"inForce": true, "sentAt": t0 + 3_000});
+        until(2_300).await;
+        let out = b.post(TAKE, counted(on)).await;
+        assert_eq!(out["body"]["full"], false, "{out}");
+        assert!(!b.crew.home_holds_full(SARAH, "acme"), "after a restart");
+        assert!(b.told().await.0.contains("needs the person"));
+    })
+    .await;
+}
+
+/// A take under a grant devbox doesn't have for her says so; one whose grant
+/// only doesn't serve her just now is refused with no such word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_under_no_grant_is_told_from_one_whose_grant_is_paused() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let take = async |boss: &str| {
+            let off = json!({"inForce": false, "sentAt": chrono::Utc::now().timestamp_millis()});
+            let call = relayed(TAKE, counted(off), boss, "full");
+            let out = post(&b.app, &b.token, call).await;
+            assert_eq!(
+                out["status"],
+                if boss == "local:sarah" && !b.d.bosses_paused() {
+                    "ok"
+                } else {
+                    "refused"
+                },
+                "{out}"
+            );
+            out["body"]["code"].clone()
+        };
+        assert_eq!(take("local:sarah").await, Value::Null);
+        assert_eq!(take("local:another").await, "no_grant");
+        let (code, out) = native(&b.d, "POST", "/api/desk/bosses/stop", json!({})).await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        assert_eq!(take("local:sarah").await, Value::Null, "it has one");
+        assert_eq!(take("local:another").await, Value::Null, "not while paused");
+    })
+    .await;
+}
+
+/// Clocks too far apart are said to be that, never a link that is down, and
+/// give no word: a take from the future, by devbox alone; one too old, once
+/// her home says its takes don't take that long.
+#[tokio::test(flavor = "multi_thread")]
+async fn clocks_too_far_apart_are_said_to_be_that_and_never_count() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        b.lapse().await;
+        // A home whose clock is `off_ms` ahead of devbox's.
+        let take = async |off_ms: i64, clocks: bool| {
+            let sent = chrono::Utc::now().timestamp_millis() + off_ms;
+            let mut input = counted(json!({"inForce": true, "sentAt": sent}));
+            if clocks {
+                input["clocksApart"] = json!(true);
+            }
+            let out = b.post(TAKE, input).await;
+            assert_eq!(out["body"]["full"], false, "{out}");
+            assert!(!b.d.boss_unbound(SARAH), "it gives no word");
+            out["body"]["cameAt"].as_i64().unwrap() - sent
+        };
+        assert!(take(-3_000, false).await >= 3_000, "its home can tell");
+        let (why, _) = b.told().await;
+        assert!(why.contains("is down or slow"), "it may be the link: {why}");
+        for (off_ms, clocks) in [(-3_000, true), (2_000, false)] {
+            take(off_ms, clocks).await;
+            let (why, _) = b.told().await;
+            assert!(why.contains("the clocks of this machine"), "{why}");
+            assert!(!why.contains("needs the person"), "{why}");
+            assert!(!why.contains("down or slow"), "{why}");
+        }
+        // The same after her home said it is off, then on by such a clock:
+        // the person has nothing to answer, and nothing runs.
+        b.take(false).await;
+        assert!(b.told().await.0.contains("needs the person"));
+        take(2_000, false).await;
+        let (why, _) = b.told().await;
+        assert!(why.contains("the clocks of this machine"), "{why}");
+        // Set right: it counts at once.
+        b.take(true).await;
+        assert!(b.d.boss_unbound(SARAH));
+    })
+    .await;
+}
+
 /// What Desk's native side does between a home and devbox: each call the
 /// home queued is posted to devbox as it was made, and its answer brought
 /// back. The home's own decisions ([`DECIDED`]) are kept back, so a call
@@ -1505,8 +2001,10 @@ impl Ends {
     }
 }
 
-/// `test` with [`Ends`], Act fully in force by the home's own takes.
-async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(Ends) -> F) {
+/// `test` with [`Ends`], Act fully in force by the home's own takes. Shared,
+/// so a test that names only some of its fields still holds them all: the
+/// link and the folders last until it ends.
+async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(Arc<Ends>) -> F) {
     super::conversing::with_stores(|home_pool, store| async move {
         with_test_pool(workforce_desk::store::build_pool, |pool| async move {
             let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1527,15 +2025,54 @@ async fn at_both_ends<F: std::future::Future<Output = ()>>(test: impl FnOnce(End
                     .then_some(())
             })
             .await;
-            test(Ends {
+            let ends = Ends {
                 boss,
                 b,
                 link,
                 _dirs: dirs,
-            })
-            .await;
+            };
+            test(Arc::new(ends)).await;
         })
         .await;
+    })
+    .await;
+}
+
+/// The person turns the boss itself off at home, Act fully being on: devbox
+/// is still told that it is off, without waiting to see if it is back, and
+/// keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_turned_off_at_home_is_said_to_be_off_on_devbox() {
+    at_both_ends(|e| async move {
+        let began = std::time::Instant::now();
+        write_config(&e.boss.overseer, "[oversight]\nenabled = false\n");
+        eventually("kept on devbox that it is off", async || {
+            let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
+            kept.unwrap()
+        })
+        .await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "at once: {took:?}");
+        let (why, _) = e.b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
+    })
+    .await;
+}
+
+/// The boss's group names devbox's session no more, Act fully being on:
+/// devbox is told that it is off all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_that_no_longer_names_devbox_is_said_to_be_off_there() {
+    at_both_ends(|e| async move {
+        let item = format!("session:devbox/{}", e.b.session);
+        e.boss.d.change_layout(|l| l.remove(&item)).await.unwrap();
+        eventually("kept on devbox that it is off", async || {
+            let kept = e.b.d.store().setting("relayed_off:home/desk:acme").await;
+            kept.unwrap()
+        })
+        .await;
+        let (why, _) = e.b.told().await;
+        assert!(why.contains("needs the person"), "{why}");
     })
     .await;
 }

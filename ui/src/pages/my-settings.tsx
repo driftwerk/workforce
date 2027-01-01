@@ -34,6 +34,7 @@ import type { IntegrationStatus } from "@/lib/api/my-settings";
 import { VaultTable } from "@/components/vault/vault-table";
 import { VaultMoveDialog } from "@/components/vault/vault-move-dialog";
 import { VaultSecretForm } from "@/components/vault/vault-secret-form";
+import { MediaAccountCards } from "@/components/media/media-accounts";
 import { RemoteMcpTokensCard } from "@/components/remote-mcp/remote-mcp-tokens-card";
 import { MyModelsCard } from "@/components/subscriptions/route-cards";
 import type { VaultEntryView, VaultTier } from "@/lib/api/vault";
@@ -732,6 +733,7 @@ export default function MySettingsPage() {
         <JiraSection status={integrations.jira ?? EMPTY_STATUS} />
         <SendGridSection status={integrations.sendgrid ?? EMPTY_STATUS} />
         <FreeAgentSection status={integrations.freeagent ?? EMPTY_STATUS} />
+        <MediaAccountCards />
         <SpeechProviderSection
           provider="fish_audio"
           title="Fish Audio (voice)"

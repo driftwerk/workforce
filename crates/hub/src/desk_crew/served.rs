@@ -51,6 +51,7 @@ use super::conversing::cards::{self, MadeIn};
 use super::watcher::reported;
 use super::CrewHub;
 use crate::boss::notices::remote::{self, Linked};
+use crate::boss::work::waits;
 
 /// The reading tools served.
 pub const SERVED_READ: [&str; 4] = [
@@ -655,6 +656,21 @@ impl CrewHub {
                 None => {}
             }
         }
+        // Its home's word lapsed, and nothing else: its allow isn't judged as
+        // one within Desk, which would call the request the person's. Before
+        // its home was ever heard from here there is no word to lapse, and
+        // it acts within Desk as at Act.
+        if tool == "crew.approve"
+            && o.level == Level::Full
+            && !self.desk.boss_unbound(&boss)
+            && self.heard_ago(&boss, group).is_some()
+        {
+            let session = call.input["session_id"].as_str();
+            let session = session.and_then(|s| s.trim().parse::<Uuid>().ok());
+            if session.is_some_and(|id| self.held_back(&boss, id).is_some()) {
+                return refused(super::relayed_decide::NOT_HEARD);
+            }
+        }
         let result = if SERVED_READ.contains(&tool) {
             self.served_read(tool, &call.input, &grant, &boss)
                 .await
@@ -998,6 +1014,87 @@ impl CrewHub {
             unbound: true,
             group: None,
         })
+    }
+
+    /// Why `boss`, relayed from its home, doesn't act fully on session `id`
+    /// now, when all that is missing is its home's word
+    /// ([`super::relayed_decide`]): every live grant naming it is at Act
+    /// fully in every other way, as [`Self::served_full`] judges it, its
+    /// budget by what was last counted, and none's home said it is off.
+    pub(crate) fn held_back(
+        &self,
+        boss: &str,
+        id: Uuid,
+    ) -> Option<workforce_desk::charge::HeldBack> {
+        if !super::relayed_decide::relayed_party(boss) {
+            return None;
+        }
+        let mut holds = false;
+        // Every word fresh: it came since it was found missing.
+        let mut back = workforce_desk::charge::HeldBack::Settling;
+        for (g, not_live) in self.desk.grants_bossed() {
+            if not_live.is_some() || g.boss.as_ref().is_none_or(|b| b.party_id() != boss) {
+                continue;
+            }
+            match self.word_missing(boss, &g) {
+                Ok(None) => {}
+                Ok(Some(b)) => back = back.max(b),
+                Err(_) => return None,
+            }
+            holds |= self.in_grant(&g, id);
+        }
+        holds.then_some(back)
+    }
+
+    /// What `boss`'s home's word lacks for it to act fully under its grant
+    /// `g`, none while it is fresh; or what else stands in the way.
+    fn word_missing(
+        &self,
+        boss: &str,
+        g: &Grant,
+    ) -> Result<Option<workforce_desk::charge::HeldBack>, String> {
+        use super::relayed_decide::Word;
+        let o = served_oversight(g);
+        if self.overseer_for(&o.scope).is_some() {
+            return Err("another boss here oversees its group".into());
+        }
+        if !sees::shows(g.sees, Part::Question) || !sees::shows(g.sees, Part::Reply) {
+            return Err("its grant doesn't show it what its sessions ask and reply".into());
+        }
+        if !o.unbound() {
+            return Err("its grant isn't at Act fully".into());
+        }
+        super::fully_for(boss, &o, Some(self.relayed_spent_last(boss)))?;
+        match self.home_word(boss, &g.group) {
+            Word::Fresh => Ok(None),
+            Word::Missing(back) => Ok(Some(back)),
+            Word::Off => Err("its home says Act fully is off".into()),
+        }
+    }
+
+    /// Why `boss`, relayed from its home, doesn't act fully here, and under
+    /// which grant's group, for the log.
+    pub(super) fn why_not_full(&self, boss: &str) -> (String, String) {
+        use workforce_desk::charge::HeldBack;
+        for (g, not_live) in self.desk.grants_bossed() {
+            if g.boss.as_ref().is_none_or(|b| b.party_id() != boss) || not_live.is_some() {
+                continue;
+            }
+            let why = match self.word_missing(boss, &g) {
+                Ok(None) => continue,
+                Ok(Some(HeldBack::LinkDown)) => "its home wasn't heard from in time".into(),
+                Ok(Some(HeldBack::ClocksApart)) => {
+                    "its home's clock and this machine's are too far apart".into()
+                }
+                Ok(Some(HeldBack::Settling)) => "its home's word isn't settled yet".into(),
+                Err(why) => why,
+            };
+            return (g.group.clone(), why);
+        }
+        (
+            String::new(),
+            "no live grant of its is short of it now".into(),
+        )
     }
 
     /// The live grant here that serves `boss` (`<hub>/<agent>`, or
@@ -1428,7 +1525,7 @@ impl CrewHub {
             }
             Gate::Suggest(why) => Ok(self.served_suggestion(&left, &why).await),
             Gate::Run => {
-                let done = match launch {
+                let (done, started, behind) = match launch {
                     // Recorded as any order (its goal, its declared job),
                     // with the session it started.
                     Some(launch) => {
@@ -1446,11 +1543,28 @@ impl CrewHub {
                             let id = started.as_ref().ok().map(|(_, id)| *id);
                             Box::pin(self.assign_after(r, &who, None, id, started.is_ok())).await;
                         }
-                        started?.0
+                        let (said, id) = started?;
+                        (said, Some(id), false)
                     }
-                    None => Box::pin(self.perform_with(&action, by, &order)).await?,
+                    None => {
+                        let done = Box::pin(self.perform_judged(&action, by, &order))
+                            .await
+                            .map_err(String::from)?;
+                        let behind = self
+                            .sent_line(&action, &done, order.urgent)
+                            .await
+                            .is_some_and(|line| line.behind());
+                        (done.said, None, behind)
+                    }
                 };
-                Ok((ServedStatus::Ok, json!({ "done": done })))
+                let mut answer = json!({ "done": done });
+                if let Some(id) = started {
+                    answer["session_id"] = json!(id);
+                }
+                if behind {
+                    answer[waits::BEHIND] = json!(true);
+                }
+                Ok((ServedStatus::Ok, answer))
             }
         }
     }

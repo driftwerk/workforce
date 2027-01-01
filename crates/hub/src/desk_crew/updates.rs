@@ -183,6 +183,10 @@ pub(super) struct Batch {
     pub for_you: Vec<OpenItem>,
     restated: Vec<(Uuid, bool)>,
     pub told: HashMap<Uuid, Told>,
+    /// What a session said while the person had it muted, that none of it
+    /// tells: kept as told ([`CrewHub::keep_quieted`]), so it isn't news
+    /// once the mute is over.
+    pub quieted: HashMap<Uuid, Told>,
     /// Suggestions its quiet check-ins made, or notes on finished
     /// sessions, wait for the next update.
     noted: bool,
@@ -273,6 +277,7 @@ impl Batch {
             for_you,
             restated,
             told,
+            quieted: self.quieted,
             noted: self.noted && needs,
             open: self.open,
             held: self.held,
@@ -305,7 +310,33 @@ impl CrewHub {
         Duration::from_std(self.timing.minute).unwrap_or_default() * n as i32
     }
 
+    /// `a`, an account of a session, with nothing it did while the person
+    /// had that session muted.
+    fn heard_of(&self, a: &Account) -> Account {
+        let mut heard = a.clone();
+        heard.done.retain(|d| !self.desk.hushed(a.session, d.at));
+        heard
+    }
+
+    /// Keeps what `b` found said by sessions while the person had them
+    /// muted as told, no update telling it.
+    pub(super) async fn keep_quieted(
+        &self,
+        boss: &str,
+        state: &UpdateState,
+        b: &Batch,
+    ) -> eyre::Result<()> {
+        if b.quieted.is_empty() {
+            return Ok(());
+        }
+        let mut told = state.told.clone();
+        told.extend(b.quieted.clone());
+        self.desk.store().update_regather(boss, &told).await
+    }
+
     /// What `service`'s next update would say, from `state`, at `now`.
+    /// Nothing that came of a session while the person had it muted is in
+    /// it, then or later.
     pub(super) async fn batch(
         &self,
         service: &AgentService,
@@ -338,10 +369,12 @@ impl CrewHub {
         let mut change = Change::None;
         let mut sessions = Vec::new();
         let mut told = state.told.clone();
+        let mut quieted = HashMap::new();
         for v in &views {
-            let Some(a) = accounts.iter().find(|a| a.session == v.id) else {
+            let Some(whole) = accounts.iter().find(|a| a.session == v.id) else {
                 continue;
             };
+            let a = &self.heard_of(whole);
             let was = state.told.get(&v.id);
             let mut c = update::changed(was, a, state.since);
             let mut new: Vec<Done> = update::done_since(was, a, state.since)
@@ -360,7 +393,16 @@ impl CrewHub {
                     new = all.into_iter().cloned().collect();
                 }
             }
-            told.insert(v.id, Told::of(a));
+            // What comes next, or what it waits on, said while it was muted.
+            let quiet = self.desk.hushed(v.id, whole.written_at);
+            if quiet && new.is_empty() {
+                c = Change::None;
+            }
+            let says = Told::of(whole);
+            if quiet && c == Change::None && was != Some(&says) {
+                quieted.insert(v.id, says.clone());
+            }
+            told.insert(v.id, says);
             if c == Change::None {
                 continue;
             }
@@ -403,6 +445,7 @@ impl CrewHub {
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.at > last && d.at <= now && d.undone_at.is_none())
+            .filter(|d| !d.session.is_some_and(|s| self.desk.hushed(s, d.at)))
             // Without the composer, an answer to a session was said at once.
             .filter(|d| composed || d.need != Need::Question)
             .collect();
@@ -413,6 +456,7 @@ impl CrewHub {
                 .unwrap_or_default()
                 .iter()
                 .filter(|i| i.closed_at.is_some_and(|at| at > last && at <= now))
+                .filter(|i| !i.closed_at.is_some_and(|at| self.item_quiet_at(i, at)))
                 .filter_map(super::items::kept_line)
                 .collect(),
             false => Vec::new(),
@@ -435,6 +479,9 @@ impl CrewHub {
             .collect();
         let open: Vec<OpenItem> = all_open
             .iter()
+            // Nor of a session they muted: what it asked meanwhile has a
+            // card of its own, put to them silently once the mute is over.
+            .filter(|i| !self.item_quiet(i))
             // The person in that session now: theirs, nothing said of it,
             // nor counted as said again.
             .filter(|i| {
@@ -490,6 +537,7 @@ impl CrewHub {
             for_you,
             restated,
             told,
+            quieted,
             noted,
             open: all_open,
             held,
@@ -1077,7 +1125,10 @@ impl CrewHub {
             return Ok(false);
         }
         let gather_since = match (b.change, state.gather_since) {
-            (Change::None, None) => return Ok(false),
+            (Change::None, None) => {
+                self.keep_quieted(boss, &state, &b).await?;
+                return Ok(false);
+            }
             (Change::None, Some(_)) => {
                 // What was gathered no longer says anything (undone, or
                 // told another way): nothing to send.
@@ -1776,6 +1827,12 @@ impl CrewHub {
                 return;
             }
         };
+        // Of a session the person muted: there to read, and in no update.
+        let (muted, made): (Vec<_>, Vec<_>) =
+            made.into_iter().partition(|s| self.suggestion_muted(s));
+        for s in &muted {
+            self.suggest_quietly(boss, s).await;
+        }
         if made.is_empty() {
             return;
         }

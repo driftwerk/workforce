@@ -1127,6 +1127,118 @@ async fn a_question_given_to_the_person_is_a_floor_need_until_it_is_answered() {
     .await;
 }
 
+/// A boss's "wait" to a muted session's question given to the person is
+/// refused as its answer would be: here, while the person drives it.
+#[tokio::test]
+async fn a_bosss_wait_is_refused_where_its_answer_would_be() {
+    use crate::charge::{How, Wheel};
+    use crate::mutes::{MuteFor, MuteOf};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let by = By::manager("sarah", "Sarah", "They are out.");
+        d.take_on(s.id, &by.party, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "text": "Which branch?", "wait_seconds": 60}),
+                Some(Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
+        let mut q = row(&d, ask).await;
+        q.to = by.party.clone();
+        q.asked = Some(Asked::Escalated);
+        q.escalation = Some(line::Escalation {
+            why: "Pushing is the person's.".into(),
+            options: vec![],
+            draft: None,
+        });
+        d.0.store.put_line(&q).await.unwrap();
+        for event in [
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "try the other fix"}),
+            json!({"hook_event_name": "Stop", "last_assistant_message": "Tried it."}),
+        ] {
+            hook(&d, s.id, event).await;
+        }
+        assert_eq!(d.wheel_of(s.id), Some(Wheel::Person));
+        for said in ["Main.", "Wait until they are back."] {
+            let refused = d
+                .line_answer(ask, Sender::Overseer(by.clone()), said.into())
+                .await;
+            assert!(
+                matches!(&refused, Err(LineError::Desk(DeskError::Conflict(why))) if why.contains("driving")),
+                "{said}: {refused:?}"
+            );
+        }
+        let thread = d.line_thread(s.id, None, None).await.unwrap();
+        assert!(!thread.iter().any(|m| m.text.contains("Wait until")));
+    })
+    .await;
+}
+
+/// A boss's "wait" still queued as its answer is taken never goes in: the
+/// session doesn't read "hold" after its answer.
+#[tokio::test]
+async fn a_bosss_wait_is_withdrawn_once_the_answer_is_taken() {
+    use crate::mutes::{MuteFor, MuteOf};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let by = sarah_bosses(&d);
+        d.mute(MuteOf::Session(s.id), MuteFor::Always)
+            .await
+            .unwrap();
+        let r = d
+            .line_call(
+                s.id,
+                "ask",
+                &json!({"to": "you", "text": "Archive them?", "wait_seconds": 60}),
+                Some(Duration::from_millis(10)),
+            )
+            .await
+            .unwrap();
+        let ask: Uuid = serde_json::from_value(r["id"].clone()).unwrap();
+        let mut q = row(&d, ask).await;
+        q.to = by.party.clone();
+        q.asked = Some(Asked::Escalated);
+        q.escalation = Some(line::Escalation {
+            why: "Archiving is the person's.".into(),
+            options: vec![],
+            draft: None,
+        });
+        d.0.store.put_line(&q).await.unwrap();
+        // Both between two of the plugin's polls.
+        let boss = || Sender::Overseer(by.clone());
+        let hold = "Hold until the person decides.";
+        let wait = d.line_answer(ask, boss(), hold.into()).await.unwrap();
+        assert_eq!(wait.kind, LineKind::Tell);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Queued);
+        let yes = "Yes, archive them.";
+        let answer = d.line_answer(ask, boss(), yes.into()).await.unwrap();
+        assert_eq!(answer.kind, LineKind::Answer);
+        let got = d
+            .line_await(s.id, ask, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(got["answer"].as_str().unwrap().contains(yes), "{got}");
+        assert_eq!(row(&d, answer.id).await.delivery, Delivery::Delivered);
+        assert_eq!(row(&d, wait.id).await.delivery, Delivery::Withdrawn);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_overseers_answer_counts_against_the_session_that_asked() {
     with_test_pool(build_pool, |pool| async move {
@@ -4234,13 +4346,14 @@ async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes
         let _crew = sarah_at(&d, "watch", true);
         let s = new_session(&d, dir.path()).await;
         idle(&d, s.id).await;
-        let stance = d.line_stance_told(s.id);
+        let stance = d.line_stance_told(s.id).await;
         assert_eq!(
             stance,
             Some(Stance::Boss {
                 name: "Sarah".into(),
                 level: Level::Watch,
                 takes_questions: true,
+                merging: None,
             })
         );
         let ask = d
@@ -4286,6 +4399,164 @@ async fn a_session_is_told_its_bosss_level_as_it_joins_and_again_when_it_changes
             .as_str()
             .unwrap()
             .starts_with("Desk's boss, Sarah, is on Act"));
+    })
+    .await;
+}
+
+/// VEL-88 (26 Dec): at Act fully the line told a session on hold to merge
+/// with no review, over the person's own rule. It follows the hold, then
+/// the strictest of their rules, and says so as either changes.
+#[tokio::test]
+async fn at_act_fully_a_session_is_told_of_merging_as_its_hold_and_the_persons_rules_say() {
+    use crate::hold_store::{Hold, Until};
+    use crate::merging::Merging;
+    use crate::open_item::{ClosedBy, NewItem, OpenKind};
+    use crate::preference::{PrefScope, PrefSource, PrefState, Preference, MAIN};
+    use crate::rooms::YOU;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let _crew = sarah_at(&d, "full", true);
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        let now_said = || {
+            let d = d.clone();
+            async move {
+                let r = d.line_call(s.id, "inbox", &json!({}), None).await.unwrap();
+                r["desk_now"].as_str().map(str::to_string)
+            }
+        };
+
+        // No hold, no rule: it may merge its own.
+        let free = d.line_stance_told(s.id).await.unwrap().said();
+        assert!(
+            free.contains("Merge your own pull request yourself once its checks pass"),
+            "{free}"
+        );
+        assert!(
+            free.contains("any review the person's rules ask for is done"),
+            "{free}"
+        );
+        assert!(!free.contains("no review needs"), "{free}");
+        assert_eq!(now_said().await, None, "told as it joined");
+
+        // One in words Desk doesn't look for isn't found, and isn't denied.
+        let store = d.store();
+        let missed = Preference::new(
+            MAIN,
+            "a PR is ready",
+            "it needs a second pair of eyes",
+            PrefScope::All,
+            PrefSource::Said,
+        );
+        store.preference_put(&missed).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+
+        // The pair that was live: the starter answer asks for checks alone, a
+        // preference for the review too. The stricter wins.
+        store
+            .directive_answer(YOU, MAIN, "merge", Some("checks"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        let rule = Preference::new(
+            MAIN,
+            "a session's pull request is ready to merge",
+            "merge only once CI is green and any review is done",
+            PrefScope::All,
+            PrefSource::Said,
+        );
+        store.preference_put(&rule).await.unwrap();
+        let ruled = now_said().await.expect("said as it changed");
+        assert!(ruled.contains("any review included"), "{ruled}");
+        assert!(!ruled.contains("no review needs"), "{ruled}");
+        assert_eq!(now_said().await, None, "said once");
+
+        // On hold, over any rule, until the hold ends.
+        let directive = store
+            .directive_own(YOU, MAIN, "Releases need my OK")
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .hold_put(&Hold {
+                session: s.id,
+                boss: "sarah".into(),
+                owner: YOU.into(),
+                directive_id: directive.id,
+                question: Uuid::new_v4(),
+                until: Until::Condition("the release is out".into()),
+            })
+            .await
+            .unwrap();
+        let held = now_said().await.expect("its hold said");
+        assert!(held.contains("You are on hold: don't merge"), "{held}");
+        assert!(!held.contains("Merge your own pull request"), "{held}");
+        let peers = d.line_call(s.id, "peers", &json!({}), None).await.unwrap();
+        assert!(peers["desk"].as_str().unwrap().contains("You are on hold"));
+        // Kept here, it holds under a boss on another computer too.
+        assert_eq!(d.merging(s.id, "home/desk").await, Merging::Held);
+        // Its directive withdrawn, the hold is over.
+        store
+            .preference_set_state(directive.id, PrefState::Retired)
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        assert_eq!(store.hold_standing(s.id).await.unwrap(), None);
+
+        // The rule forgotten, it may merge its own again; one for another
+        // repository, or of theirs alone, is read for what it covers.
+        store
+            .preference_set_state(rule.id, PrefState::Retired)
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        let elsewhere = Preference::new(
+            MAIN,
+            "a pull request is ready",
+            "have it reviewed first",
+            PrefScope::Repo("globex/api".into()),
+            PrefSource::Said,
+        );
+        store.preference_put(&elsewhere).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        // A hold its closed question ended: their answer may not have reached
+        // its boss, so it isn't told it may merge as if never held.
+        let again = store.directive_own(YOU, MAIN, "Releases need my OK").await;
+        let again = again.unwrap().unwrap();
+        let ask = NewItem::ask("sarah", OpenKind::Ask, Some(s.id), "Merge it now?");
+        let question = store.item_open(&ask).await.unwrap().item().id;
+        let answered = store.item_close(question, ClosedBy::Person, "You answered: Wait");
+        assert!(answered.await.unwrap().is_some());
+        store
+            .hold_put(&Hold {
+                session: s.id,
+                boss: "sarah".into(),
+                owner: YOU.into(),
+                directive_id: again.id,
+                question,
+                until: Until::PersonAnswers,
+            })
+            .await
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        store.hold_end(s.id).await.unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Own);
+        store
+            .directive_own(YOU, MAIN, "Every PR gets an independent review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Rules);
+        store
+            .directive_answer(YOU, MAIN, "merge", Some("no"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.merging(s.id, "sarah").await, Merging::Persons);
+        // A boss on another computer keeps the rules there.
+        assert_eq!(d.merging(s.id, "home/desk").await, Merging::Rules);
     })
     .await;
 }

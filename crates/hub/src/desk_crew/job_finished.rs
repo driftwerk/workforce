@@ -5,8 +5,8 @@
 //! what the boss says as it closes it, nor from what its order's words
 //! name:
 //! - a merge, by its pull request alone, on GitHub, as its order named it:
-//!   GitHub says it merged, read now, as the person. Only when that merge is
-//!   all its order asks for;
+//!   GitHub says it merged, read now, as the person, and its link says it is
+//!   that one on github.com. Only when that merge is all its order asks for;
 //! - a ticket's job, or any other whose order handed out a ticket, by that
 //!   ticket: it was moved to Done here since the order was sent. When one
 //!   was finished in Jira, Linear or GitHub isn't known.
@@ -25,6 +25,7 @@ use workforce_desk::charge::{repo_name, RepoName, DEFAULT_HOST};
 use workforce_desk::crew::{one_line, Event, Kind};
 
 use super::assignments::Declared;
+use super::github::in_time;
 use super::tools::Bound;
 use super::CrewHub;
 
@@ -202,6 +203,25 @@ fn pull_number(key: &str) -> Option<u64> {
     k.parse().ok().filter(|n| *n > 0)
 }
 
+/// Whether `link`, a pull request's own as the server that answered gave
+/// it, is of `repo`#`n` on GitHub ([`DEFAULT_HOST`], the one host
+/// [`pull_of`] lets a merge be checked on). The person's keys may reach a
+/// company's server too, with a repository of the same name.
+fn is_the_pull(link: &Value, repo: &str, n: u64) -> bool {
+    let Some(u) = link.as_str().and_then(|l| url::Url::parse(l).ok()) else {
+        return false;
+    };
+    let parts: Vec<&str> = u.path().split('/').collect();
+    let ["", owner, name, "pull", number] = parts[..] else {
+        return false;
+    };
+    u.scheme() == "https"
+        && u.host_str() == Some(DEFAULT_HOST)
+        && u.port().is_none()
+        && format!("{owner}/{name}").eq_ignore_ascii_case(repo)
+        && number == n.to_string()
+}
+
 /// The ticket `a` handed out, as its order was kept.
 fn handed_out(a: &Assignment) -> Option<(String, Option<Uuid>)> {
     let sent = a.action.as_ref()?;
@@ -263,11 +283,11 @@ impl CrewHub {
         }
     }
 
-    /// That GitHub says `repo`#`n` merged, read now; or why it doesn't.
+    /// That GitHub says `repo`#`n` merged, read now, within what the person
+    /// waits for ([`in_time`]); or why it doesn't.
     async fn pull_merged(&self, b: &Bound, repo: &str, n: u64) -> Result<String, String> {
         let asked = json!({ "repo": repo, "number": n, "fresh": true });
-        let pr = self
-            .pr_tool(&b.service, &asked)
+        let pr = in_time(self.pr_tool(&b.service, &asked))
             .await
             .map_err(|why| format!("{repo}#{n} couldn't be checked: {why}"))?;
         // What Desk last read, GitHub not answering now.
@@ -277,6 +297,11 @@ impl CrewHub {
             ));
         }
         if pr["merged"] == true {
+            if !is_the_pull(&pr["html_url"], repo, n) {
+                return Err(format!(
+                    "{repo}#{n} couldn't be checked: by its link, the merged pull request that was read isn't {repo}#{n} on {DEFAULT_HOST}, so it may be another server's, or its repository's name changed"
+                ));
+            }
             let at = pr["merged_at"]
                 .as_str()
                 .map(|t| format!(" at {}", one_line(t, 40)))
@@ -549,6 +574,29 @@ mod tests {
         let old = kept("merge", "acme/web", "PR 7", "crew.nudge", json!({}));
         let moved = named_as(&Declared::Unsaid, None, Some(&old)).unwrap();
         assert_eq!(moved["key"], "PR 7");
+    }
+
+    #[test]
+    fn a_pull_request_is_known_by_its_link_on_github() {
+        let is = |link: Value| is_the_pull(&link, "acme/web", 9);
+        assert!(is(json!("https://github.com/acme/web/pull/9")));
+        assert!(is(json!("https://github.com/Acme/Web/pull/9")));
+        for link in [
+            json!("https://github.example.com/acme/web/pull/9"),
+            json!("https://github.com.example.org/acme/web/pull/9"),
+            json!("https://github.com@example.org/acme/web/pull/9"),
+            json!("https://example.org/github.com/acme/web/pull/9"),
+            json!("https://github.com:8443/acme/web/pull/9"),
+            json!("http://github.com/acme/web/pull/9"),
+            json!("https://github.com/acme/api/pull/9"),
+            json!("https://github.com/acme/web/pull/90"),
+            json!("https://github.com/acme/web/issues/9"),
+            json!("github.com/acme/web/pull/9"),
+            json!(""),
+            Value::Null,
+        ] {
+            assert!(!is(link.clone()), "{link}");
+        }
     }
 
     #[test]

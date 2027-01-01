@@ -99,9 +99,9 @@ fn ran_since(h: &Held, id: Uuid, at: DateTime<Utc>) -> bool {
 }
 
 /// Waits, for at most [`KEPT_WITHIN`], until what was asked of `id` is saved.
-async fn until_kept(id: Uuid, kept: oneshot::Receiver<bool>) {
+async fn until_kept(id: Uuid, kept: oneshot::Receiver<()>) {
     match tokio::time::timeout(KEPT_WITHIN, kept).await {
-        Ok(Ok(true)) => {}
+        Ok(Ok(())) => {}
         Ok(_) => {
             tracing::warn!(session = %id, "couldn't save what was asked of a session's end; going on")
         }
@@ -114,11 +114,8 @@ async fn until_kept(id: Uuid, kept: oneshot::Receiver<bool>) {
 impl Desk {
     /// Sends every request to be saved, in the order of Desk's other saves:
     /// called with Desk's state held, so no older one is written last.
-    fn save_end_asked(&self, st: &State, done: Option<oneshot::Sender<bool>>) {
-        let _ = self
-            .0
-            .persist
-            .send(Persist::EndAsked(serde_json::json!(st.end_asked), done));
+    fn save_end_asked(&self, st: &State, done: Option<oneshot::Sender<()>>) {
+        self.persist(Persist::EndAsked(serde_json::json!(st.end_asked), done));
     }
 
     /// Keeps that session `id`, whose process runs in `terminal`, was asked
@@ -130,7 +127,7 @@ impl Desk {
         id: Uuid,
         close: bool,
         terminal: Option<Uuid>,
-    ) -> oneshot::Receiver<bool> {
+    ) -> oneshot::Receiver<()> {
         let close = close
             || st
                 .end_asked
@@ -157,7 +154,7 @@ impl Desk {
         &self,
         id: Uuid,
         pty: Arc<Pty>,
-        kept: oneshot::Receiver<bool>,
+        kept: oneshot::Receiver<()>,
     ) -> oneshot::Receiver<()> {
         let (told, waited) = oneshot::channel();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -181,7 +178,7 @@ impl Desk {
         &self,
         id: Uuid,
         terminal: Option<Uuid>,
-        kept: oneshot::Receiver<bool>,
+        kept: oneshot::Receiver<()>,
     ) -> oneshot::Receiver<()> {
         let (told, waited) = oneshot::channel();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {

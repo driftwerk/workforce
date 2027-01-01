@@ -99,6 +99,9 @@ mod machine_handoff_tests;
 mod machine_memory;
 #[cfg(test)]
 mod machine_memory_tests;
+mod persist;
+#[cfg(test)]
+mod persist_tests;
 #[cfg(test)]
 mod phone_tests;
 mod picture;
@@ -141,6 +144,9 @@ mod memory_recall;
 mod model_tests;
 mod modes;
 mod moves;
+mod mutes;
+#[cfg(test)]
+mod mutes_tests;
 mod session_account;
 #[cfg(test)]
 mod session_account_tests;
@@ -166,6 +172,7 @@ mod urgent;
 mod urgent_tests;
 mod worktree_hold;
 
+use persist::{Persist, Writer};
 use transition::Transition;
 
 pub use grants::{GrantView, GrantWritten, GrantsView, Native, Paused};
@@ -864,6 +871,8 @@ fn answerer(by: Option<&By>) -> Answerer {
 
 #[derive(Default)]
 struct State {
+    /// What the person muted ([`crate::mutes`]).
+    mutes: crate::mutes::Mutes,
     /// What Desk last saw inside each working session ([`sight`]).
     sight: HashMap<Uuid, sight::Sample>,
     /// The permission mode each Claude Code session last said it runs in
@@ -944,6 +953,9 @@ struct State {
     /// Who asked for each switch in `switches`: who it is said to be by
     /// when it is carried out later, never the person unless they asked.
     switch_by: HashMap<Uuid, By>,
+    /// Sessions whose account was found removed, on another instead: said
+    /// once one runs there, unless it was moved again before.
+    off_removed: HashSet<Uuid>,
     /// What each session's process had running when it ended, and when:
     /// told to it, by name where known, when it runs again.
     cut_off: HashMap<Uuid, CutOff>,
@@ -1048,6 +1060,11 @@ struct State {
     unchecked: HashMap<Option<Uuid>, (std::time::Instant, String)>,
     /// Desk's last read of each login's plan ([`usage_reads`]).
     usage_tries: HashMap<usage_reads::ReadOf, usage_reads::Tried>,
+    /// When the app last said its window is in front of the person
+    /// (`/api/desk/presence`); none once it said it isn't. Only Desk's main
+    /// window says so (a detached grid's window doesn't, nor does a phone),
+    /// and the last to say wins.
+    attended_at: Option<DateTime<Utc>>,
     /// This computer's Codex plan as Desk last read it.
     codex: crate::engine_accounts::Standing,
     /// What the person was last told of no login having room (kept).
@@ -1343,67 +1360,18 @@ impl Drop for Starting {
     }
 }
 
-enum Persist {
-    Terminal(Box<TerminalRecord>),
-    DeleteTerminal(Uuid),
-    /// A session's record, with what its change tells the bosses that hear
-    /// of it ([`crate::boss_notice`]).
-    Put(Box<SessionRecord>, Option<Box<SessionChange>>),
-    /// A session was closed, or runs again when not: its tickets say so
-    /// ([`DeskStore::close_session_tickets`]), and a closed one's boss's
-    /// word that its work is done goes ([`DeskStore::said_done_forget`]).
-    Closed(Uuid, bool),
-    Attention(Uuid, DateTime<Utc>),
-    /// Sessions forgotten with all Activity says of them and how far they
-    /// were read, and the CLI sessions of those removed hidden, in one
-    /// transaction; `done` hears whether it was written.
-    Forget {
-        ids: Vec<Uuid>,
-        hidden: Vec<lifecycle::Hidden>,
-        /// Whether what Desk remembers of them goes too.
-        memory: crate::memory_store::Memory,
-        done: Option<oneshot::Sender<bool>>,
-    },
-    Unhide(Engine, String),
-    Event(Box<Event>),
-    Turn(Box<TurnOp>),
-    /// Who gave a session a prompt that was typed into it.
-    Given(Uuid, Box<Given>),
-    /// A session was seen to have a prompt, by its digest.
-    Heard(Uuid, Vec<u8>, DateTime<Utc>),
-    /// Every session asked to close or stop whose process hasn't ended
-    /// ([`end_asked`]); `done` hears whether it was written.
-    EndAsked(Value, Option<oneshot::Sender<bool>>),
-    /// What a session asks the person now (nothing: it asks nothing).
-    Asks(Uuid, Vec<asks::KeptAsk>),
-    /// Told once everything sent before it is written: how a test reads
-    /// what was queued without guessing how long the write takes.
-    #[cfg(test)]
-    Barrier(oneshot::Sender<()>),
-}
-
-#[cfg(test)]
-impl Desk {
-    /// Returns once the queue has been through everything sent to be written
-    /// so far; fails the test when that takes over 30 seconds.
-    pub(super) async fn persisted(&self) {
-        let (done, wrote) = oneshot::channel();
-        self.0.persist.send(Persist::Barrier(done)).unwrap();
-        tokio::time::timeout(Duration::from_secs(30), wrote)
-            .await
-            .expect("Desk's queued saves weren't through after 30 seconds")
-            .expect("Desk's save queue ended before its saves were through");
-    }
-}
-
 struct Inner {
     opts: Options,
     /// What each phone has a speech provider asked for now.
     voiced: crate::phone::Rooms,
+    /// The sounds of each phone's held to be heard.
+    sounds: crate::phone::Rooms,
     /// What the person chose in Settings → Memory, over `opts.memory`.
     memory_choices: Mutex<crate::memory::MemoryChoices>,
     /// One change of those choices at a time: written, then cached.
     memory_choose: tokio::sync::Mutex<()>,
+    /// One change of what the person muted at a time.
+    mute_write: tokio::sync::Mutex<()>,
     /// The colours Desk draws its terminals in, which their colour queries
     /// are answered from ([`crate::vt::Palette`]).
     palette: crate::vt::Palette,
@@ -1471,6 +1439,10 @@ struct Inner {
     /// Judges where a boss acts fully, each time it is asked: the hub's
     /// crew ([`crate::charge::FullJudge`]).
     full_judge: Mutex<Option<Arc<dyn crate::charge::FullJudge>>>,
+    /// How many calls of sessions served bosses run were judged
+    /// ([`Desk::served_refuses`]).
+    #[cfg(test)]
+    served_judged: std::sync::atomic::AtomicU32,
     /// The person's timezone, which budgets' periods are in.
     budget_tz: Mutex<Option<chrono_tz::Tz>>,
     /// Held while a session's line messages are delivered: one typed in
@@ -2215,6 +2187,7 @@ impl Desk {
             .collect();
         let mut records = HashMap::new();
         let mut recovered = Vec::new();
+        let mut off_removed = HashSet::new();
         for mut r in store.all().await? {
             let ending = end_asked.contains_key(&r.id) && left_asked.ends(&r);
             let lost = !ending
@@ -2232,6 +2205,17 @@ impl Desk {
                 // One started in a terminal is started there again, not by Desk.
                 r.restore_offer = opts.restore != RestorePolicy::Off && r.terminal_id.is_none();
                 r.updated_at = Utc::now();
+            }
+            // One that runs carries on as it was started.
+            if !r.state.is_running() {
+                let account =
+                    crate::engine_accounts::still_kept(&engine_accounts, r.engine, r.account);
+                if account != r.account {
+                    off_removed.insert(r.id);
+                    r.account = account;
+                }
+            }
+            if lost {
                 recovered.push(r.clone());
             }
             records.insert(r.id, r);
@@ -2281,8 +2265,10 @@ impl Desk {
             ledger::LedgerRun::new(floor.pricer.clone(), floor.redactor.clone());
         let desk = Self(Arc::new(Inner {
             voiced: Default::default(),
+            sounds: Default::default(),
             memory_choices: Default::default(),
             memory_choose: Default::default(),
+            mute_write: Default::default(),
             palette,
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),
@@ -2308,6 +2294,7 @@ impl Desk {
                 standing,
                 own_standing,
                 moved_off,
+                off_removed,
                 limit_marks,
                 written_by,
                 auto_switch,
@@ -2349,6 +2336,8 @@ impl Desk {
             breakers: Mutex::new(breaker::BreakerRun::default()),
             agent_spend: Mutex::new(None),
             full_judge: Mutex::new(None),
+            #[cfg(test)]
+            served_judged: std::sync::atomic::AtomicU32::new(0),
             budget_tz: Mutex::new(None),
             line_pump: tokio::sync::Mutex::new(()),
             rush: Default::default(),
@@ -2383,7 +2372,9 @@ impl Desk {
         desk.grants_load().await;
         desk.lineage_load().await;
         desk.memory_choices_load().await;
-        tokio::spawn(persist_loop(store, floor.turns, persist_rx));
+        // Before anything is said of a session: a muted one stays quiet.
+        desk.mutes_load().await;
+        tokio::spawn(Writer::new(store, floor.turns).run(persist_rx));
         tokio::spawn(desk.clone().read_engines());
         tokio::spawn(desk.clone().look_for_sign_ins());
         tokio::spawn(desk.clone().ledger_loop(ledger_jobs));
@@ -2405,8 +2396,13 @@ impl Desk {
         desk.0.state.lock().lost_at_start = failed.iter().map(|(id, _)| *id).collect();
         recovered.into_iter().for_each(|r| desk.save(r));
         desk.end_left_asked(left_asked);
-        for (id, at) in failed {
-            let _ = desk.0.persist.send(Persist::Attention(id, at));
+        {
+            let st = desk.0.state.lock();
+            for (id, _) in failed {
+                if let Some(at) = st.attention.get(&id) {
+                    desk.persist(Persist::Attention(id, *at));
+                }
+            }
         }
         let running = held.running();
         // The holder outlived the last hub (it still runs some of its
@@ -2897,6 +2893,7 @@ impl Desk {
         view.waits_on_you = Self::waits_on_you(state, &view);
         view.boss_has = Self::boss_has(state, &view);
         view.waits = Self::waits_in(state, r.id);
+        view.muted = state.mutes.of(r.id, &r.cwd, Utc::now());
         view.untrusted = live
             .filter(|l| l.untrusted && r.state == SessionState::Starting)
             .map(|_| dialogs::untrusted_words(&r.cwd));
@@ -2980,28 +2977,11 @@ impl Desk {
             // When Claude Code said it resets; else what a reading says. The
             // account it stopped on, whichever credential of it it ran on.
             let raw = Self::raw_running(st, id);
-            // What Claude Code said; else what the words name, if not the
-            // plan's own window.
-            let in_words = view
-                .failure
-                .is_none()
-                .then(|| {
-                    transitions.iter().find_map(|t| match t {
-                        Transition::Finished { reply } => {
-                            Some(crate::limit::LimitHit::in_words(reply))
-                        }
-                        _ => None,
-                    })
-                })
-                .flatten();
             Self::mark_hit(
                 st,
                 id,
                 &raw,
-                view.failure
-                    .as_ref()
-                    .and_then(|f| f.limit())
-                    .or(in_words.as_ref()),
+                view.failure.as_ref().and_then(|f| f.limit()),
                 Utc::now(),
             );
             let desk = self.clone();
@@ -3043,19 +3023,16 @@ impl Desk {
                 }
             });
         }
-        let _ = self
-            .0
-            .persist
-            .send(Persist::Put(Box::new(r), change.map(Box::new)));
+        self.persist(Persist::Put(Box::new(r), change.map(Box::new)));
         let closed = view.state == SessionState::Closed;
         if before
             .as_ref()
             .is_none_or(|b| (b.state == SessionState::Closed) != closed)
         {
-            let _ = self.0.persist.send(Persist::Closed(id, closed));
+            self.persist(Persist::Closed(id, closed));
         }
         if noticed {
-            let _ = self.0.persist.send(Persist::Attention(id, view.updated_at));
+            self.persist(Persist::Attention(id, view.updated_at));
         }
         let view = match read {
             true => SessionView { deps: None, ..view },
@@ -3069,9 +3046,8 @@ impl Desk {
     }
 
     fn log_turns(&self, ops: Vec<TurnOp>) {
-        ops.into_iter().for_each(|op| {
-            let _ = self.0.persist.send(Persist::Turn(Box::new(op)));
-        });
+        ops.into_iter()
+            .for_each(|op| self.persist(Persist::Turn(Box::new(op))));
     }
 
     /// The floor's writes for a session's change, keeping its open turn and
@@ -3603,7 +3579,7 @@ impl Desk {
     /// Records `event` in Activity and tells every Desk watching.
     pub fn note(&self, mut event: Event) {
         self.stamp(&mut event);
-        let _ = self.0.persist.send(Persist::Event(Box::new(event.clone())));
+        self.persist(Persist::Event(Box::new(event.clone())));
         let _ = self.0.events.send(DeskEvent::Activity {
             event: Box::new(event),
         });
@@ -3785,6 +3761,11 @@ impl Desk {
     /// What each phone has a speech provider asked for now.
     pub(crate) fn voiced(&self) -> &crate::phone::Rooms {
         &self.0.voiced
+    }
+
+    /// The sounds of each phone's held to be heard.
+    pub(crate) fn sounds(&self) -> &crate::phone::Rooms {
+        &self.0.sounds
     }
 
     /// The registry and the crew's tables.
@@ -4033,6 +4014,7 @@ impl Desk {
                 .collect()
         };
         for change in lost {
+            // Told once, now: a boss that can't be read misses it alone.
             let Some(notices) = self
                 .0
                 .store
@@ -4256,6 +4238,13 @@ impl Desk {
             .await
     }
 
+    /// Whether session `id` is here, or was and was forgotten: nothing is
+    /// saved of a forgotten one again.
+    fn had(&self, id: Uuid) -> bool {
+        let st = self.0.state.lock();
+        st.records.contains_key(&id) || st.forgotten.contains(&id)
+    }
+
     /// Starts `new`; `deps`: its folder's dependencies are installed as it
     /// starts ([`crate::deps`]): a plan's ticket, its folder vouched for by
     /// the plan's approval, or a folder the person chose.
@@ -4274,7 +4263,7 @@ impl Desk {
         }
         let named = id.is_some();
         let id = match id {
-            Some(id) if self.0.state.lock().records.contains_key(&id) => {
+            Some(id) if self.had(id) => {
                 return Err(DeskError::Conflict(format!(
                     "the session {id} has started already"
                 )))
@@ -4284,6 +4273,17 @@ impl Desk {
         };
         let mut steps = StartSteps::new(id);
         self.breaker_refuses_start(by.as_ref())?;
+        if named {
+            self.begins(id).await?;
+            // One closed isn't loaded at the hub's start. A record of any
+            // other state that isn't here is what a failed start left.
+            let kept = self.0.store.get(id).await?;
+            if kept.is_some_and(|r| r.state == SessionState::Closed) || self.had(id) {
+                return Err(DeskError::Conflict(format!(
+                    "the session {id} has started already"
+                )));
+            }
+        }
         let group = new
             .group
             .as_deref()
@@ -4498,7 +4498,7 @@ impl Desk {
         // known, and the process the holder kept for it is adopted rather
         // than a second one started, so its first prompt goes in once.
         if placed.is_ok() && named {
-            placed = self.0.store.put(&record).await.map_err(DeskError::Internal);
+            placed = self.save_now(id).await;
         }
         // Linked before it runs, to the boss that started it: a review it
         // can't be found by is never recorded.
@@ -4539,7 +4539,10 @@ impl Desk {
         }
         steps.reached("auto");
         let launched = match placed {
-            Ok(()) => self.launch(&record, false, prompt.as_deref()).await,
+            Ok(()) => {
+                self.launch(&record, false, prompt.as_deref(), &mut None)
+                    .await
+            }
             Err(e) => Err(e),
         };
         steps.reached("launched");
@@ -4554,10 +4557,22 @@ impl Desk {
                     }
                 }
             }
-            self.0.state.lock().records.remove(&id);
+            // Written down before it failed, or late: it never ran. All of it
+            // goes under one lock, so a next start under its id comes after.
+            let (charge, deleted) = {
+                let mut st = self.0.state.lock();
+                st.records.remove(&id);
+                let charge = boss.and_then(|_| st.charges.rows.remove(&id));
+                (charge, self.send_delete(id))
+            };
+            if let Some(c) = charge {
+                self.charge_forgotten(c);
+            }
             self.not_given(id, given.as_ref()).await;
-            self.start_unplaced(id, group.is_some(), boss.is_some())
-                .await;
+            Self::removal_written(deleted).await;
+            if group.is_some() {
+                self.start_unplaced(id).await;
+            }
             return Err(e);
         }
         if let Some((at, found)) = &ready {
@@ -4662,18 +4677,11 @@ impl Desk {
         }
     }
 
-    /// Undoes [`Self::start_placed`] for a session that didn't run.
-    async fn start_unplaced(&self, id: Uuid, grouped: bool, charged: bool) {
-        if charged {
-            self.charge_forget(id);
-            if let Err(e) = self.0.store.delete(id).await {
-                tracing::warn!(%id, error = format!("{e:#}"), "a session that didn't start keeps its charge's row until it is forgotten");
-            }
-        }
-        if grouped {
-            self.born_undo(id).await;
-            self.drop_from_layout(id).await;
-        }
+    /// Takes a session that didn't run out of the group
+    /// [`Self::start_placed`] put it in.
+    async fn start_unplaced(&self, id: Uuid) {
+        self.born_undo(id).await;
+        self.drop_from_layout(id).await;
     }
 
     pub fn update(&self, id: Uuid, patch: SessionPatch) -> Result<SessionView, DeskError> {
@@ -5042,8 +5050,12 @@ impl Desk {
             let giver = Giver::of(by.as_ref().or(carrier));
             Given::around(note.as_deref().unwrap_or_default(), own, "", giver)
         });
+        let mut instead = None;
         let mut launched = match self.give(id, given.as_ref()).await {
-            Ok(()) => self.launch(&r, afresh.is_none(), told.as_deref()).await,
+            Ok(()) => {
+                self.launch(&r, afresh.is_none(), told.as_deref(), &mut instead)
+                    .await
+            }
             Err(e) => Err(e),
         };
         // A Codex thread that never ran a turn has no rollout, and Codex
@@ -5063,7 +5075,7 @@ impl Desk {
                     transcript: None,
                     ..r.clone()
                 };
-                launched = self.launch(&r, false, told.as_deref()).await;
+                launched = self.launch(&r, false, told.as_deref(), &mut instead).await;
                 Some("Started it afresh: its conversation had no turn to go on from.".to_string())
             }
             afresh => afresh,
@@ -5115,6 +5127,7 @@ impl Desk {
             }
         }
         if launched.is_ok() {
+            self.note_off_removed(id);
             self.breaker_launched(id);
             if let Some(p) = &told {
                 // Its first prompt is the resumer's, never the terminal's.
@@ -5124,9 +5137,23 @@ impl Desk {
         if let Err(e) = launched {
             self.not_given(id, given.as_ref()).await;
             self.0.state.lock().acted.remove(&id);
-            self.save(SessionRecord {
-                updated_at: Utc::now(),
-                ..r
+            // What this start changed is as it was; what anything else
+            // changed meanwhile stands.
+            self.change(id, |now, _| {
+                if now.state != SessionState::Closed {
+                    now.state = r.state;
+                }
+                now.origin = r.origin;
+                now.external_pid = r.external_pid;
+                now.terminal_id = r.terminal_id;
+                now.restore_offer = r.restore_offer;
+                now.last_prompt = r.last_prompt;
+                now.cli_session_id = r.cli_session_id;
+                now.transcript = r.transcript;
+                // Back on the CLI's own sign-in, which may work again.
+                if instead.is_some() && now.account == instead {
+                    now.account = None;
+                }
             });
             return Err(e);
         }
@@ -5298,14 +5325,14 @@ impl Desk {
 
     /// [`Self::forget`], once `may` agrees under the lock it is forgotten
     /// under, and with `hide` hidden in the same transaction that forgets
-    /// it: removed. What it returns says whether the registry wrote it.
+    /// it: removed. What it returns hears once the registry wrote it.
     async fn forget_as(
         &self,
         id: Uuid,
         hide: Option<lifecycle::Hidden>,
         memory: crate::memory_store::Memory,
         may: impl FnOnce(&State, &SessionRecord) -> Result<(), DeskError>,
-    ) -> Result<oneshot::Receiver<bool>, DeskError> {
+    ) -> Result<oneshot::Receiver<()>, DeskError> {
         self.load(id).await?;
         let gone;
         let devin;
@@ -5365,12 +5392,20 @@ impl Desk {
         self.board_forgotten(id).await;
         self.lineage_forgotten(id).await;
         let (done, written) = oneshot::channel();
-        let _ = self.0.persist.send(Persist::Forget {
-            ids: vec![id],
-            hidden: hide.into_iter().collect(),
-            memory,
-            done: Some(done),
-        });
+        {
+            // Tracked again since it was hidden, it stays so.
+            let st = self.0.state.lock();
+            let hidden = hide
+                .into_iter()
+                .filter(|h| st.hidden.contains(&(h.engine, h.cli_session_id.clone())))
+                .collect();
+            self.persist(Persist::Forget {
+                ids: vec![id],
+                hidden,
+                memory,
+                done: Some(done),
+            });
+        }
         self.log_turns(vec![TurnOp::Forget {
             subjects: vec![SubjectKey::session(id)],
         }]);
@@ -5884,7 +5919,7 @@ impl Desk {
 
     /// Keeps that `given` went into `id`, in the order of its other writes.
     pub(super) fn gave(&self, id: Uuid, given: Given) {
-        let _ = self.0.persist.send(Persist::Given(id, Box::new(given)));
+        self.persist(Persist::Given(id, Box::new(given)));
     }
 
     /// [`Self::type_prompt`], who gave it kept by its caller.
@@ -6637,11 +6672,33 @@ impl Desk {
         Ok(self.0.store.search(filters).await?)
     }
 
+    /// Says that session `id`, just started, runs on another account since
+    /// its own was removed, if it does and that wasn't said yet.
+    fn note_off_removed(&self, id: Uuid) {
+        if !self.0.state.lock().off_removed.remove(&id) {
+            return;
+        }
+        let Ok(view) = self.view(id) else { return };
+        let to = view
+            .account
+            .as_ref()
+            .map_or("this computer's sign-in", |a| a.name.as_str());
+        let text = format!("moved {} to {to}", view.label());
+        self.note(By::desk("the account it was on was removed").event(
+            Kind::Moved,
+            Some(Party::session(&view)),
+            text,
+        ));
+    }
+
+    /// Runs `r`'s CLI. `instead`: the account it is put on when the CLI's
+    /// own sign-in doesn't work, for the caller to undo if it doesn't run.
     async fn launch(
         &self,
         r: &SessionRecord,
         resume: bool,
         prompt: Option<&str>,
+        instead: &mut Option<Uuid>,
     ) -> Result<(), DeskError> {
         let token = Uuid::new_v4().simple().to_string();
         let cwd = Path::new(&r.cwd);
@@ -6663,14 +6720,23 @@ impl Desk {
         };
         let model = model.as_deref();
         let mut env = self.with_added(&self.0.state.lock().session_env.clone());
+        // Its account may have been removed while it ran on under the hub
+        // before this one, its move to another forgotten with that hub.
+        let account =
+            crate::engine_accounts::still_kept(&self.0.state.lock().accounts, r.engine, r.account);
+        if account != r.account {
+            self.0.state.lock().off_removed.insert(r.id);
+            self.change(r.id, |r, _| r.account = account);
+        }
         // Read only now; it reaches the CLI on a descriptor, never in an
         // environment ([`crate::token_pipe`]).
-        let account_token = match r.account {
-            Some(_) => self.account_token(r.engine, r.account).await?,
+        let account_token = match account {
+            Some(_) => self.account_token(r.engine, account).await?,
             // No sign-in of the CLI's own here: on an account, kept as the
             // session's so its plan readings and switches are that account's.
             None => match self.instead_of_own(r.engine).await? {
                 Some((account, token)) => {
+                    *instead = Some(account);
                     self.change(r.id, |r, _| r.account = Some(account));
                     Some(token)
                 }
@@ -6941,7 +7007,7 @@ impl Desk {
                         .await;
                 }
                 self.claude_ended(r.id);
-                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %e, "a session's CLI didn't start");
+                tracing::warn!(session = %r.id, engine = r.engine.as_str(), error = %format!("{e:#}"), "a session's CLI didn't start");
                 return Err(e);
             }
         };
@@ -7833,7 +7899,9 @@ impl Desk {
                     .ship_check(id, "Bash", &serde_json::json!({ "command": command }))
                     .await
                 {
-                    Some(charge::ServedCheck::Deny(why)) => Some(why),
+                    Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                        Some(why)
+                    }
                     Some(charge::ServedCheck::Ask(_)) | None => None,
                 },
             ),
@@ -7864,6 +7932,7 @@ impl Desk {
     /// a sub-agent's tool calls while the session's own turn is done are
     /// its background work, not the session working.
     async fn apply_hook(&self, id: Uuid, hook: Hook, inside: Option<String>) -> Value {
+        let came = tokio::time::Instant::now();
         let empty = || Value::Object(Default::default());
         // The calls each thread has running, whatever comes of its hook
         // below: what a permission it then asks for is matched to, and
@@ -7930,7 +7999,7 @@ impl Desk {
             }
         }
         // A call the person allowed for the session runs without asking.
-        let allowed = match &hook {
+        let person_allowed = || match &hook {
             Hook::ToolStart { call, .. } => self
                 .0
                 .state
@@ -7940,21 +8009,45 @@ impl Desk {
                 .is_some_and(|l| l.allowed.contains(call)),
             _ => false,
         };
+        // Its boss's home not heard from: waited for, briefly, before
+        // anything below is judged, and what is left of the hook's time then
+        // bounds all of it.
+        let waited = match (&hook, person_allowed()) {
+            (Hook::ToolStart { call, input, .. }, false) => {
+                self.wait_for_home(id, &call.tool, input, came).await
+            }
+            _ => None,
+        };
+        let allowed = person_allowed();
+        let (until, unheard) = match waited {
+            Some((until, unheard)) => (Some(until), unheard.filter(|_| !allowed)),
+            None => (None, None),
+        };
         // Desk's breaker holding it from this turn refuses the call, why
         // said, and so does a merge or push a boss acting fully holds
         // ([`Self::ship_check`]), or asks its boss of it; otherwise the call
         // is watched (when loops are).
+        let mut unread = None;
         let shipped = match &hook {
             Hook::ToolStart {
                 tool, call, input, ..
             } => match self.breaker_tool(id, tool) {
                 Some(why) => Some(charge::ServedCheck::Deny(why)),
-                None => self.ship_check(id, &call.tool, input).await,
+                None if unheard.is_some() => unheard,
+                None => match self.ship_check_by(id, &call.tool, input, until).await {
+                    charge::Shipped::Checked(checked) => checked,
+                    charge::Shipped::NotFully(boss) => {
+                        unread = Some(boss);
+                        None
+                    }
+                },
             },
             _ => None,
         };
         let (held, asked) = match shipped {
-            Some(charge::ServedCheck::Deny(why)) => (Some(why), None),
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
             Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
             None => (None, None),
         };
@@ -7965,16 +8058,42 @@ impl Desk {
         // Sub-agents' calls too.
         let served = match (&hook, held.is_some() || asked.is_some() || allowed) {
             (Hook::ToolStart { call, input, .. }, false) => {
-                let mode = self.0.state.lock().modes_seen.get(&id).copied();
-                self.served_refuses(id, &call.tool, input, None, mode)
+                self.served_check(id, &call.tool, input, until).await
             }
             _ => None,
+        };
+        // A served boss's merge or push passed over above, as that boss
+        // didn't act fully just then, and about to run all the same: checked
+        // now, within the hook's time. One the person allowed is theirs to
+        // run unchecked, unless its boss acts fully now.
+        let late = match (&hook, unread) {
+            (Hook::ToolStart { call, input, .. }, Some(boss))
+                if served.is_none()
+                    && crate::grant::is_served(&boss)
+                    && (!allowed || self.acts_fully(&boss)) =>
+            {
+                let by = came + charge::HOOK_BY;
+                self.ship_check_late(id, &call.tool, input, &boss, by).await
+            }
+            _ => None,
+        };
+        let (held, asked) = match late {
+            Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)) => {
+                (Some(why), None)
+            }
+            Some(charge::ServedCheck::Ask(why)) => (None, Some(why)),
+            None => (held, asked),
         };
         let answer = move || match (held, asked, allowed, served) {
             (Some(why), ..) => claude::deny_call(&why),
             (None, Some(why), ..) => claude::ask_call(&why),
             (None, None, true, _) => claude::allow_call(),
-            (None, None, false, Some(charge::ServedCheck::Deny(why))) => claude::deny_call(&why),
+            (
+                None,
+                None,
+                false,
+                Some(charge::ServedCheck::Deny(why) | charge::ServedCheck::Wait(why)),
+            ) => claude::deny_call(&why),
             (None, None, false, Some(charge::ServedCheck::Ask(why))) => claude::ask_call(&why),
             (None, None, false, None) => empty(),
         };
@@ -8656,10 +8775,7 @@ impl Desk {
         let said_whole = said.clone().filter(|_| unsure);
         // It ended well: a call on its sign-in succeeded, so a stop on that
         // sign-in from before is over.
-        let ended_well = !failed
-            && said
-                .as_deref()
-                .is_none_or(|s| !crate::limit::says_plan_limit(s));
+        let ended_well = !failed;
         let reader = unsure.then(|| self.reader()).flatten();
         let running = self.running_now(id).await;
         let found = self.0.state.lock().sight.get(&id).map(|s| s.found.clone());
@@ -10404,90 +10520,6 @@ fn find_transcript(home: &Path, session_id: &str) -> Option<String> {
         .map(|d| d.path().join(&file))
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
-}
-
-async fn persist_loop(
-    store: Arc<DeskStore>,
-    turns: Option<Arc<dyn TurnLog>>,
-    mut rx: mpsc::UnboundedReceiver<Persist>,
-) {
-    // What a session asks that couldn't be written: written again with the
-    // next save, until it is (or a newer write of it is).
-    let mut unwritten: HashMap<Uuid, Vec<asks::KeptAsk>> = HashMap::new();
-    while let Some(op) = rx.recv().await {
-        let result = match op {
-            Persist::Put(r, change) => {
-                let put = store.put_noticed(&r, change.as_deref()).await;
-                for (session, asks) in std::mem::take(&mut unwritten) {
-                    if let Err(e) = store.put_open_asks(session, &asks).await {
-                        tracing::warn!(%session, error = format!("{e:#}"), "couldn't keep what a session asks; trying again");
-                        unwritten.insert(session, asks);
-                    }
-                }
-                put
-            }
-            Persist::Closed(id, closed) => {
-                let tickets = store
-                    .close_session_tickets(&id.to_string(), closed)
-                    .await
-                    .map(drop);
-                match closed {
-                    true => tickets.and(store.said_done_forget(id).await),
-                    false => tickets,
-                }
-            }
-            Persist::Attention(id, at) => store.set_attention(id, at).await,
-            Persist::Forget {
-                ids,
-                hidden,
-                memory,
-                done,
-            } => {
-                let result = store.remove_sessions(&ids, &hidden, YOU, memory).await;
-                if let Some(done) = done {
-                    let _ = done.send(result.is_ok());
-                }
-                result.map(drop)
-            }
-            Persist::EndAsked(asked, done) => {
-                let put = store.put_state(end_asked::END_ASKED, &asked).await;
-                if let Some(done) = done {
-                    let _ = done.send(put.is_ok());
-                }
-                put.map(drop)
-            }
-            Persist::Unhide(engine, cli) => store.unhide(engine, &cli).await,
-            Persist::Event(e) => store.add_event(&e).await,
-            Persist::Terminal(t) => store.put_terminal(&t).await,
-            Persist::DeleteTerminal(id) => store.delete_terminal(id).await,
-            Persist::Turn(op) => {
-                if let Some(turns) = &turns {
-                    turns.send(*op);
-                }
-                Ok(())
-            }
-            Persist::Given(session, given) => store.put_given(session, &given).await,
-            Persist::Heard(session, digest, at) => store.given_heard(session, &digest, at).await,
-            Persist::Asks(session, asks) => {
-                let put = store.put_open_asks(session, &asks).await;
-                match put {
-                    Ok(()) => unwritten.remove(&session),
-                    Err(_) => unwritten.insert(session, asks),
-                };
-                put
-            }
-            #[cfg(test)]
-            Persist::Barrier(done) => {
-                let _ = done.send(());
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
-            // The whole chain: the outermost context alone ("saving desk
-            // session") never says why.
-            tracing::error!(error = format!("{e:#}"), "desk registry write failed");
-        }
-    }
 }
 
 /// The steps a session's start reached, and how long each took, said once

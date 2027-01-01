@@ -465,6 +465,7 @@ fn read_archive_messages(
             trust_level: None,
             actor: None,
             desk: None,
+            origin: e.origin,
         })
         .collect())
 }
@@ -706,6 +707,7 @@ mod tests {
                     trust_level: None,
                     actor: None,
                     desk: None,
+                    origin: None,
                 };
                 if i == 1 {
                     m.content = "x".repeat(ARCHIVE_BATCH_BYTES + 1);

@@ -55,15 +55,16 @@ use crate::postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 use crate::session::{
-    appended, compute_stats, context_usage_for, coordination_score, delete_live_message,
-    discarded_metadata_keys, format_excerpt_rows, is_searched, matches_every_term,
-    message_to_transcript_entry, owning, paginate_entries, rank_search_results, reassigned_channel,
-    replies_to, scrub_message, scrub_messages, search_terms, tool_calls_for, ArchivePage,
-    DeletedMessage, InterruptedTurn, JournalEntry, MessageRole, Reassigned, RedactionStats,
-    Session, SessionAttachment, SessionContextType, SessionContextUsage, SessionExport,
-    SessionKind, SessionMessage, SessionSearchResult, SessionStats, SessionStore, SetAside,
-    SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord,
-    TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
+    appended, assert_store_owned, compute_stats, context_usage_for, coordination_score,
+    delete_live_message, discarded_metadata_keys, format_excerpt_rows, is_searched,
+    matches_every_term, message_to_transcript_entry, owning, paginate_entries, rank_search_results,
+    reassigned_channel, replies_to, scrub_message, scrub_messages, search_terms, store_owned,
+    tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole,
+    Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
+    SessionContextUsage, SessionExport, SessionKind, SessionMessage, SessionSearchResult,
+    SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor,
+    ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY,
+    THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -997,6 +998,84 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    fn claim_store_owned(&self, session_id: &str, key: &str) -> Result<Option<serde_json::Value>> {
+        assert_store_owned(key);
+        let id = parse_uuid(session_id)?;
+        let key = key.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let claimed = scoped
+                .query_opt(
+                    "UPDATE sessions
+                        SET metadata = jsonb_set(
+                                CASE WHEN jsonb_typeof(metadata) = 'object'
+                                     THEN metadata ELSE '{}'::jsonb END,
+                                ARRAY[$1::text],
+                                CASE WHEN jsonb_typeof(metadata->($1::text)) = 'object'
+                                     THEN metadata->($1::text) ELSE '{}'::jsonb END
+                                    || jsonb_build_object('taker', $2::text))
+                      WHERE id = $3 AND agent_id = $4 AND tenant_id = $5
+                        AND (jsonb_typeof(metadata->($1::text)) IS DISTINCT FROM 'object'
+                             OR metadata->($1::text)->>'taker' = $2::text
+                             OR (metadata->($1::text)->>'taker' IS NOT NULL
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM instance_heartbeats h
+                                      WHERE h.instance_id = metadata->($1::text)->>'taker'
+                                        AND h.last_seen >= now() - make_interval(secs => $6::double precision)))
+                             OR (metadata->($1::text)->>'taker' IS NULL
+                                 AND (metadata->($1::text)->>'retry_after')::timestamptz <= now()))
+                  RETURNING metadata->($1::text)",
+                    &[
+                        &key,
+                        &self.instance_id,
+                        &id,
+                        &self.agent_id,
+                        &self.tenant_id(),
+                        &(HEARTBEAT_STALE_SECS as f64),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(claimed.map(|row| row.get(0)))
+        })
+    }
+
+    fn settle_store_owned(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<bool> {
+        assert_store_owned(key);
+        let id = parse_uuid(session_id)?;
+        let key = key.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let settled = scoped
+                .execute(
+                    "UPDATE sessions
+                        SET metadata = CASE WHEN $3::jsonb IS NULL THEN metadata - $1::text
+                                            ELSE jsonb_set(metadata, ARRAY[$1::text], $3::jsonb) END
+                      WHERE id = $4 AND agent_id = $5 AND tenant_id = $6
+                        AND jsonb_typeof(metadata) = 'object'
+                        AND metadata->($1::text)->>'taker' = $2::text",
+                    &[
+                        &key,
+                        &self.instance_id,
+                        &value,
+                        &id,
+                        &self.agent_id,
+                        &self.tenant_id(),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            Ok(settled == 1)
+        })
+    }
+
     fn live_turns(
         &self,
         session_ids: &[String],
@@ -1227,6 +1306,14 @@ impl SessionStore for PostgresSessionStore {
             let tx = conn.transaction().await?;
             self.bind_tenant(&tx).await?;
             let sealed_row = SessionRow::from_session(&sealed)?;
+            let stored: serde_json::Value = tx
+                .query_opt(
+                    "SELECT metadata FROM sessions WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+                    &[&sealed_row.id, &self.tenant_id()],
+                )
+                .await?
+                .map_or(serde_json::Value::Null, |row| row.get(0));
+            let sealed_metadata = store_owned(sealed_row.metadata.clone(), &stored);
             // Seal the predecessor first so the partial-unique index sees no
             // unsealed clash when the successor is inserted in the same tx.
             tx.execute(
@@ -1234,7 +1321,7 @@ impl SessionStore for PostgresSessionStore {
                      revision = revision + 1
                  WHERE id = $3 AND tenant_id = $4",
                 &[
-                    &sealed_row.metadata,
+                    &sealed_metadata,
                     &sealed.updated_at,
                     &sealed_row.id,
                     &self.tenant_id(),
@@ -1242,6 +1329,7 @@ impl SessionStore for PostgresSessionStore {
             )
             .await?;
             let row = SessionRow::from_session(&successor)?;
+            let successor_metadata = store_owned(row.metadata.clone(), &serde_json::Value::Null);
             tx.execute(
                 "INSERT INTO sessions
                  (id, tenant_id, agent_id, channel, owner, label, kind, context_type, created_at,
@@ -1263,7 +1351,7 @@ impl SessionStore for PostgresSessionStore {
                     &row.message_count,
                     &successor.model_override,
                     &row.compaction_history,
-                    &row.metadata,
+                    &successor_metadata,
                     &row.messages,
                     &row.sealed,
                     &row.seq,
@@ -1882,6 +1970,7 @@ impl SessionStore for PostgresSessionStore {
                     trust_level: None,
                     actor: None,
                     desk: None,
+                    origin: None,
                 };
                 if scrub_message(&mut msg).changed() {
                     redacted += 1;
@@ -1985,7 +2074,8 @@ impl SessionStore for PostgresSessionStore {
             };
             let asked = tx
                 .query_opt(
-                    "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                    "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                            external_id, origin
                      FROM session_archive
                      WHERE session_id = $1 AND tenant_id = $2 AND message_id = $3
                      ORDER BY seq ASC LIMIT 1",
@@ -2000,7 +2090,7 @@ impl SessionStore for PostgresSessionStore {
                 let later: Vec<SessionMessage> = tx
                     .query(
                         "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
-                                external_id
+                                external_id, origin
                          FROM session_archive
                          WHERE session_id = $1 AND tenant_id = $2 AND seq > $3
                          ORDER BY seq ASC LIMIT $4",
@@ -2166,7 +2256,7 @@ impl SessionStore for PostgresSessionStore {
                                            WHERE session_id = $1 AND tenant_id = $2
                                              AND message_id = $3)
                              RETURNING seq, message_id, role, content, tool_data, ts, tokens, desk,
-                                       external_id",
+                                       external_id, origin",
                             &[&id, &self.tenant_id(), &from_id, &newest_seq],
                         )
                         .await?;
@@ -2196,6 +2286,7 @@ impl SessionStore for PostgresSessionStore {
                         &self.tenant_id(),
                         &desk,
                         &replacement.external_id,
+                        &replacement.origin.map(|from| from.to_string()),
                     ],
                 )
                 .await?;
@@ -2302,6 +2393,45 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// One query over the DM's sessions, scoped to this agent, `owner` and
+    /// the store's tenant.
+    fn desk_answers(&self, owner: &str) -> Result<Vec<TranscriptEntry>> {
+        let owner = owner.to_string();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let rows = scoped
+                .query(
+                    "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts,
+                            a.tokens, a.desk, a.external_id, a.session_id,
+                            a.origin
+                     FROM sessions s
+                     JOIN session_archive a ON a.session_id = s.id
+                          AND a.tenant_id = s.tenant_id
+                     WHERE s.agent_id = $1 AND s.owner = $2 AND s.tenant_id = $3
+                       AND s.channel = $4 AND a.role = 'assistant'
+                       AND a.tool_data IS NULL
+                       AND COALESCE((a.desk->>'told')::boolean, false)
+                       AND a.desk->>'in_reply_to' IS NOT NULL
+                     ORDER BY a.ts, a.seq",
+                    &[
+                        &self.agent_id,
+                        &owner,
+                        &self.tenant_id(),
+                        &crate::channels::desk::DESK_CHANNEL,
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            let mut seen = std::collections::HashSet::new();
+            Ok(rows
+                .iter()
+                .map(|r| archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r))
+                .filter(|e| seen.insert(e.id.clone()))
+                .collect())
+        })
+    }
+
     /// One query through the archive's full-text index, scoped to this
     /// agent, `owner` and the store's tenant. A thread's first row, which
     /// repeats the DM message it is on, is found as that message alone.
@@ -2351,6 +2481,7 @@ impl SessionStore for PostgresSessionStore {
                 .map(|r| ThreadHit {
                     parent: r.get(10),
                     anchor: r.get(11),
+                    answer: r.get(15),
                     entry: archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r),
                     best: ThreadHitCursor {
                         rank: r.get(12),
@@ -2519,7 +2650,8 @@ impl SessionStore for PostgresSessionStore {
                     .query(
                         "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens,
                                 a.desk, a.external_id, a.session_id,
-                                array_position($1::uuid[], a.session_id) AS pos
+                                array_position($1::uuid[], a.session_id) AS pos,
+                                a.origin
                          FROM session_archive a
                          JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
                          WHERE a.session_id = ANY($1) AND s.agent_id = $2 AND a.tenant_id = $3
@@ -2598,6 +2730,7 @@ impl SessionStore for PostgresSessionStore {
                         &self.tenant_id(),
                         &desk,
                         &message.external_id,
+                        &message.origin.map(|from| from.to_string()),
                     ],
                 )
                 .await?;
@@ -2668,30 +2801,29 @@ impl SessionStore for PostgresSessionStore {
             let limit_i = limit as i64;
             // Fetch the newest `limit` rows below the cursor, then reverse to
             // chronological. `has_more` is whether an older row remains.
-            let rows = match cursor_seq {
-                Some(seq) => {
-                    scoped
+            let rows =
+                match cursor_seq {
+                    Some(seq) => scoped
                         .query(
-                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                                    external_id, origin
                              FROM session_archive
                              WHERE session_id = $1 AND seq < $2 AND tenant_id = $4
                              ORDER BY seq DESC LIMIT $3",
                             &[&id, &seq, &(limit_i + 1), &self.tenant_id()],
                         )
-                        .await?
-                }
-                None => {
-                    scoped
+                        .await?,
+                    None => scoped
                         .query(
-                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk, external_id
+                            "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                                    external_id, origin
                              FROM session_archive
                              WHERE session_id = $1 AND tenant_id = $3
                              ORDER BY seq DESC LIMIT $2",
                             &[&id, &(limit_i + 1), &self.tenant_id()],
                         )
-                        .await?
-                }
-            };
+                        .await?,
+                };
             scoped.finish().await?;
             let has_more = rows.len() as i64 > limit_i;
             let take = rows.len().min(limit);
@@ -2797,7 +2929,7 @@ impl SessionStore for PostgresSessionStore {
             let row = scoped
                 .query_opt(
                     "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, a.desk,
-                            a.external_id
+                            a.external_id, a.origin
                      FROM session_archive a
                      JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
                      WHERE a.session_id = $1 AND a.message_id = $2
@@ -2979,6 +3111,12 @@ impl PostgresSessionStore {
                     )
                 }
             };
+            let metadata = store_owned(
+                metadata,
+                &existing
+                    .as_ref()
+                    .map_or(serde_json::Value::Null, |cur| cur.get(7)),
+            );
 
             let saved = tx
                 .query_one(
@@ -3070,6 +3208,7 @@ impl PostgresSessionStore {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             if scrub_message(&mut msg).changed() {
                 redacted += 1;
@@ -3157,15 +3296,16 @@ fn prefix_tsquery(query: &str) -> String {
 }
 
 /// One message into the archive. Its parameters: session, message id,
-/// role, content, tool data, time, tokens, tenant, Desk mark, client id.
+/// role, content, tool data, time, tokens, tenant, Desk mark, client id, origin.
 ///
 /// DO NOTHING: a CAS-losing post-turn save can replay an archive append for
 /// a message another writer already archived. No target, for the same
 /// reason as `get_or_create`: a hub keeps the single-tenant message index
 /// beside the tenant-first one, and the primary key's `seq` never conflicts.
 const ARCHIVE_INSERT: &str = "INSERT INTO session_archive
-     (tenant_id, session_id, message_id, role, content, tool_data, ts, tokens, desk, external_id)
-     VALUES ($8, $1, $2, $3, $4, $5, $6, $7, $9, $10)
+     (tenant_id, session_id, message_id, role, content, tool_data, ts, tokens, desk, external_id,
+      origin)
+     VALUES ($8, $1, $2, $3, $4, $5, $6, $7, $9, $10, $11)
      ON CONFLICT DO NOTHING";
 
 /// A message's content, tool data and Desk mark as the archive keeps them:
@@ -3190,7 +3330,9 @@ fn archive_values(
 /// agent, `$2` the owner, `$3` the tenant, `$4` the words, `$5` the role
 /// said by, `$6` the one thread's channel, `$7`/`$8` before and after, `$9`
 /// the channels left out, `$10` asides too, `$11`-`$13` the cursor, `$14`
-/// the threads and `$15` the matches of each.
+/// the threads and `$15` the matches of each. A thread's messages are its
+/// own, the DM message it is on and the DM's answers to that
+/// ([`DeskMark::answers`](crate::channels::desk::DeskMark::answers)).
 fn thread_search_sql() -> String {
     format!(
         "WITH threads AS (
@@ -3203,7 +3345,7 @@ fn thread_search_sql() -> String {
                AND NOT channel = ANY($9::text[])
          ),
          said AS (
-             SELECT {HIT_COLUMNS}, t.parent, false AS anchor
+             SELECT {HIT_COLUMNS}, t.parent, false AS anchor, false AS answer
              FROM threads t
              JOIN sessions s ON s.channel = t.channel AND s.agent_id = $1
                   AND s.owner = $2 AND s.tenant_id = $3
@@ -3212,7 +3354,7 @@ fn thread_search_sql() -> String {
              WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
                AND (a.role <> 'user' OR a.external_id IS DISTINCT FROM t.parent)
              UNION ALL
-             SELECT {HIT_COLUMNS}, t.parent, true AS anchor
+             SELECT {HIT_COLUMNS}, t.parent, true AS anchor, false AS answer
              FROM threads t
              JOIN sessions s ON s.channel = '{DM}' AND s.agent_id = $1
                   AND s.owner = $2 AND s.tenant_id = $3
@@ -3220,6 +3362,17 @@ fn thread_search_sql() -> String {
                   AND a.tenant_id = s.tenant_id
                   AND a.message_id = t.parent
              WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+             UNION ALL
+             SELECT {HIT_COLUMNS}, t.parent, false AS anchor, true AS answer
+             FROM threads t
+             JOIN sessions s ON s.channel = '{DM}' AND s.agent_id = $1
+                  AND s.owner = $2 AND s.tenant_id = $3
+             JOIN session_archive a ON a.session_id = s.id
+                  AND a.tenant_id = s.tenant_id
+                  AND a.desk->>'in_reply_to' = t.parent
+             WHERE a.content_tsv @@ websearch_to_tsquery('english', $4)
+               AND a.role = 'assistant'
+               AND COALESCE((a.desk->>'told')::boolean, false)
          ),
          kept AS (
              SELECT DISTINCT ON (parent, message_id) * FROM said
@@ -3255,7 +3408,7 @@ fn thread_search_sql() -> String {
          )
          SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
                 r.tokens, r.desk, r.external_id, r.session_id, r.parent,
-                r.anchor, b.best_rank, b.best_ts, b.best_seq
+                r.anchor, b.best_rank, b.best_ts, b.best_seq, r.answer, r.origin
          FROM ranked r JOIN best b ON b.parent = r.parent
          WHERE r.nth <= $15
          ORDER BY b.best_rank DESC, b.best_ts DESC, b.best_seq DESC, r.nth",
@@ -3282,7 +3435,7 @@ const FULL_TEXT_MARKED: &str = "SELECT CASE WHEN to_tsvector('english', x.t) @@ 
 /// What a search of Desk threads reads of an archive row `a`, in the order
 /// [`archive_row_to_entry`] reads it, then its session and its rank.
 const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
-     a.desk, a.external_id, a.session_id, \
+     a.desk, a.external_id, a.session_id, a.origin, \
      ts_rank(a.content_tsv, websearch_to_tsquery('english', $4)) AS rank";
 
 /// Whether an archive row's Desk mark makes it an aside, as
@@ -3304,7 +3457,8 @@ fn archive_row_to_entry(session_id: &str, r: &tokio_postgres::Row) -> Transcript
 }
 
 /// An archive row (`seq, message_id, role, content, tool_data, ts, tokens,
-/// desk, external_id`) as the message it keeps.
+/// desk, external_id`, and its `origin` wherever it is read) as the message
+/// it keeps.
 fn archive_row_to_message(r: &tokio_postgres::Row) -> SessionMessage {
     SessionMessage {
         id: r.get(1),
@@ -3320,6 +3474,9 @@ fn archive_row_to_message(r: &tokio_postgres::Row) -> SessionMessage {
         desk: r
             .get::<_, Option<serde_json::Value>>(7)
             .and_then(|mark| serde_json::from_value(mark).ok()),
+        origin: r
+            .get::<_, Option<&str>>("origin")
+            .and_then(|from| from.parse().ok()),
     }
 }
 
@@ -3449,6 +3606,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_keeps_where_it_came_from() {
+        with_store(|store| async move {
+            crate::session::assert_origin_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn setting_aside_from_a_message_takes_its_archive_rows_and_live_context() {
         with_store(|store| async move {
             crate::session::assert_set_aside_contract(store.as_ref(), true);
@@ -3477,6 +3642,7 @@ pub(crate) mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -4270,6 +4436,173 @@ pub(crate) mod tests {
             assert!(
                 theirs.try_claim_turn("s2", "u1", 60).unwrap(),
                 "claims are per-session"
+            );
+        })
+        .await;
+    }
+
+    /// A thread's summary is claimed by one replica of two at once, again by
+    /// its taker alone, settled only by it, claimed by neither while it
+    /// waits to be tried again and by one once it has waited, kept by every
+    /// save of the session however stale, sealing included, and claimed by
+    /// the other once its taker dies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_owned_key_has_one_claimer_across_replicas_and_survives_saves() {
+        use crate::session::THREAD_SUMMARY_KEY as KEY;
+        with_embedded_pg_pool(|pool| async move {
+            PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("run migrations");
+            let one = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-1");
+            let two = PostgresSessionStore::with_shared_pool_as(pool.clone(), "agent-a", "hub-2");
+            one.heartbeat_instance().unwrap();
+            two.heartbeat_instance().unwrap();
+            let mut stale = one.get_or_create("desk:thread:p", "u1", "agent-a").unwrap();
+            one.save_refreshing(&mut stale).unwrap();
+
+            let (a, b) = tokio::join!(
+                tokio::task::spawn_blocking({
+                    let one = Arc::clone(&one);
+                    let id = stale.id.clone();
+                    move || one.claim_store_owned(&id, KEY).unwrap().is_some()
+                }),
+                tokio::task::spawn_blocking({
+                    let two = Arc::clone(&two);
+                    let id = stale.id.clone();
+                    move || two.claim_store_owned(&id, KEY).unwrap().is_some()
+                }),
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a ^ b, "exactly one replica claims it: {a} {b}");
+            let (taker, other, taker_id) = if a {
+                (&one, &two, "hub-1")
+            } else {
+                (&two, &one, "hub-2")
+            };
+            assert!(
+                taker.claim_store_owned(&stale.id, KEY).unwrap().is_some(),
+                "its own claim, retaken"
+            );
+            assert!(
+                other.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
+                "a live taker keeps it"
+            );
+            assert!(
+                !other.settle_store_owned(&stale.id, KEY, None).unwrap(),
+                "not its claim"
+            );
+            let after = |minutes: i64| {
+                (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339()
+            };
+            assert!(taker
+                .settle_store_owned(
+                    &stale.id,
+                    KEY,
+                    Some(serde_json::json!({ "retry_after": after(5), "tries": 1 }))
+                )
+                .unwrap());
+            for store in [&one, &two] {
+                assert!(
+                    store.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
+                    "waiting"
+                );
+            }
+            one.merge_metadata(
+                &stale.id,
+                serde_json::Map::from_iter([(
+                    KEY.to_string(),
+                    serde_json::json!({ "retry_after": after(-1), "tries": 1 }),
+                )]),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                taker.claim_store_owned(&stale.id, KEY).unwrap().is_some(),
+                "waited"
+            );
+            assert!(other.claim_store_owned(&stale.id, KEY).unwrap().is_none());
+            let claimed = &one.get(&stale.id).unwrap().unwrap().metadata[KEY];
+            assert_eq!(
+                (claimed["tries"].clone(), claimed["taker"].clone()),
+                (serde_json::json!(1), serde_json::json!(taker_id)),
+                "a claim keeps its tries"
+            );
+
+            let mut later = taker.get(&stale.id).unwrap().unwrap();
+            stale.add_user_message("said meanwhile", None);
+            stale.metadata = serde_json::json!({ "desk_thread_summary": { "taker": "someone" } });
+            one.save(&stale).unwrap();
+            assert_eq!(
+                one.get(&stale.id).unwrap().unwrap().metadata[KEY]["taker"],
+                taker_id,
+                "a stale save keeps the claim"
+            );
+            let written = serde_json::json!({ "text": "A few words" });
+            assert!(taker
+                .settle_store_owned(&stale.id, KEY, Some(written.clone()))
+                .unwrap());
+            assert!(
+                other.claim_store_owned(&stale.id, KEY).unwrap().is_none(),
+                "settled"
+            );
+
+            later.metadata = serde_json::json!({ "kept": true });
+            later.add_user_message("and a save read before both", None);
+            taker.save(&later).unwrap();
+            let mut fresh = taker.get(&stale.id).unwrap().unwrap();
+            fresh.metadata = serde_json::json!({ "kept": true });
+            fresh.add_user_message("and an uncontended save", None);
+            taker.save(&fresh).unwrap();
+            let saved = one.get(&stale.id).unwrap().unwrap();
+            assert_eq!(saved.metadata[KEY], written, "every save keeps it");
+
+            let mut sealed = saved.clone();
+            sealed.metadata = serde_json::json!({});
+            let mut successor = sealed.successor();
+            successor.metadata = serde_json::json!({ "desk_thread_summary": { "text": "copied" } });
+            sealed.seal();
+            one.seal_and_insert_successor(&sealed, &successor).unwrap();
+            assert_eq!(
+                one.get(&sealed.id).unwrap().unwrap().metadata[KEY],
+                written,
+                "sealing keeps it"
+            );
+            assert!(one
+                .get(&successor.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .get(KEY)
+                .is_none());
+
+            assert!(taker
+                .claim_store_owned(&successor.id, KEY)
+                .unwrap()
+                .is_some());
+            assert!(
+                other
+                    .claim_store_owned(&successor.id, KEY)
+                    .unwrap()
+                    .is_none(),
+                "a live taker keeps it"
+            );
+            pool.get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE instance_heartbeats
+                     SET last_seen = now() - make_interval(secs => $1::double precision)
+                     WHERE instance_id = $2",
+                    &[&((HEARTBEAT_STALE_SECS + 5) as f64), &taker_id],
+                )
+                .await
+                .unwrap();
+            assert!(
+                other
+                    .claim_store_owned(&successor.id, KEY)
+                    .unwrap()
+                    .is_some(),
+                "a dead taker gives it up"
             );
         })
         .await;
@@ -5188,13 +5521,27 @@ pub(crate) mod tests {
 
     #[test]
     fn discarded_metadata_keys_names_additions_changes_and_removals() {
-        let incoming = serde_json::json!({"kept": 1, "changed": "new", "added": true});
-        let stored = serde_json::json!({"kept": 1, "changed": "old", "removed": true});
+        let incoming = serde_json::json!({
+            "kept": 1, "changed": "new", "added": true,
+            "desk_thread_summary": { "taker": "a-copy" },
+        });
+        let stored = serde_json::json!({
+            "kept": 1, "changed": "old", "removed": true,
+            "desk_thread_summary": { "text": "A few words" },
+        });
         assert_eq!(
             discarded_metadata_keys(&incoming, &stored),
             vec!["added", "changed", "removed"]
         );
         assert!(discarded_metadata_keys(&incoming, &incoming).is_empty());
+        assert!(
+            discarded_metadata_keys(
+                &serde_json::json!({}),
+                &serde_json::json!({ "desk_thread_summary": { "text": "A few words" } })
+            )
+            .is_empty(),
+            "the store's own keys are no save's to lose"
+        );
         assert!(
             discarded_metadata_keys(&serde_json::Value::Null, &serde_json::Value::Null).is_empty()
         );
@@ -6068,6 +6415,151 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>(),
                 [theirs]
             );
+        })
+        .await;
+    }
+
+    /// What a DM may hold that names its message `parent`, said by the
+    /// agent or the person: first the agent's one answer to it, then what
+    /// is none.
+    fn naming(parent: &str) -> [SessionMessage; 8] {
+        use crate::channels::desk::{DeliveryKind, DeskMark};
+        let told = |mark: DeskMark| DeskMark {
+            told: true,
+            in_reply_to: Some(parent.parse().unwrap()),
+            ..mark
+        };
+        [
+            marked("the quarry is open", told(DeskMark::default())),
+            marked(
+                "quarry aside",
+                told(DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry notice",
+                told(DeskMark {
+                    delivery: Some(DeliveryKind::Notice),
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry failed",
+                told(DeskMark {
+                    failed: true,
+                    ..DeskMark::default()
+                }),
+            ),
+            marked(
+                "quarry reply",
+                DeskMark {
+                    told: false,
+                    ..told(DeskMark::default())
+                },
+            ),
+            said_as(
+                MessageRole::User,
+                "quarry from them",
+                Some(told(DeskMark::default())),
+            ),
+            SessionMessage {
+                tool_data: Some(serde_json::json!({ "ok": true })),
+                ..marked("quarry tool output", told(DeskMark::default()))
+            },
+            marked(
+                "quarry on no row",
+                DeskMark {
+                    in_reply_to: None,
+                    ..told(DeskMark::default())
+                },
+            ),
+        ]
+    }
+
+    /// What the agent told the person in the DM in answer to the message a
+    /// thread is on is found as a reply of that thread; nothing else there
+    /// that names the message is: an aside, a notice, a failure, a tool row,
+    /// a plain reply, the person's own words, or another person's or agent's
+    /// answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_search_finds_the_dms_answer_to_its_parent_alone() {
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            let other_agent: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "agent-b");
+            let s = s.as_ref();
+            let parent = in_dm(s, "u1", "an unrelated question");
+            in_thread(s, "u1", &parent, &[]);
+            let dm = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            for m in &naming(&parent) {
+                s.append_to_archive(&dm.id, m).unwrap();
+            }
+            for (store, owner, agent) in [
+                (s, "u2", "agent-a"),
+                (other_agent.as_ref(), "u1", "agent-b"),
+            ] {
+                let theirs = store.get_or_create(DESK_CHANNEL, owner, agent).unwrap();
+                let [answer, ..] = naming(&parent);
+                store.append_to_archive(&theirs.id, &answer).unwrap();
+            }
+
+            let hits = s.search_desk_threads("u1", &search_for("quarry")).unwrap();
+            assert_eq!(
+                grouped(&hits),
+                [(parent, set(&[("the quarry is open", false)]))]
+            );
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].entry.session_id, dm.id);
+        })
+        .await;
+    }
+
+    /// The DM's answers are what its agent told the person in reply to a
+    /// message there, in whichever of its sessions, oldest first: never a
+    /// tool row, a plain reply, the person's own words, or another person's
+    /// or agent's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_dms_answers_are_what_its_agent_told_in_reply() {
+        with_embedded_pg_pool(|pool| async move {
+            let s: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool.clone(), "agent-a")
+                .await
+                .expect("store");
+            let other_agent: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "agent-b");
+            let s = s.as_ref();
+            let parent = in_dm(s, "u1", "a question");
+            let mut first = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            for m in &naming(&parent) {
+                s.append_to_archive(&first.id, m).unwrap();
+            }
+            first.seal();
+            s.save(&first).unwrap();
+            let next = s.get_or_create(DESK_CHANNEL, "u1", "agent-a").unwrap();
+            assert_ne!(next.id, first.id);
+            let [later, ..] = naming(&parent);
+            s.append_to_archive(&next.id, &later).unwrap();
+
+            let answers = s.desk_answers("u1").unwrap();
+            assert_eq!(
+                answers
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.session_id.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("the quarry is open", first.id.as_str()),
+                    ("quarry aside", first.id.as_str()),
+                    ("quarry notice", first.id.as_str()),
+                    ("quarry failed", first.id.as_str()),
+                    ("the quarry is open", next.id.as_str()),
+                ],
+                "with those told that are no conversation, which the list leaves out"
+            );
+            assert!(s.desk_answers("u2").unwrap().is_empty());
+            assert!(other_agent.desk_answers("u1").unwrap().is_empty());
         })
         .await;
     }
