@@ -51,8 +51,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // `malloc_conf`. Apple targets are always built with the `_rjem_` prefix and
 // read `_rjem_malloc_conf`.
 //
-// Both return dirty and muzzy pages to the OS within ~1s of being freed. Linux
-// does it on background threads. macOS has none in jemalloc, and asking for
+// Both are set to return dirty and muzzy pages to the OS ~1s after they are
+// freed. Linux does it on background threads. macOS has none in jemalloc, and asking for
 // them there makes start-up fail part-way, after which every allocation takes
 // the start-up lock. Without them, an arena's decay advances only as threads
 // allocate and free in it, so an idle process can hold freed pages past 1s,
@@ -66,46 +66,6 @@ pub static MALLOC_CONF: &[u8] = b"background_thread:true,dirty_decay_ms:1000,muz
 #[allow(non_upper_case_globals)]
 #[export_name = "_rjem_malloc_conf"]
 pub static MALLOC_CONF: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000\0";
-
-#[cfg(all(test, not(target_env = "msvc")))]
-mod allocator_tests {
-    /// Reads one jemalloc control. `T` must be the control's C type.
-    fn read<T: Copy + Default>(name: &std::ffi::CStr) -> T {
-        let mut value = T::default();
-        let mut len = std::mem::size_of::<T>();
-        // SAFETY: `name` is NUL-terminated, `value` is `len` writable bytes,
-        // and nothing is written to jemalloc.
-        let err = unsafe {
-            tikv_jemalloc_sys::mallctl(
-                name.as_ptr(),
-                (&mut value as *mut T).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        assert_eq!(err, 0, "mallctl {name:?}");
-        assert_eq!(len, std::mem::size_of::<T>(), "size of {name:?}");
-        value
-    }
-
-    #[test]
-    fn the_settings_in_force_are_ours() {
-        assert_eq!(read::<isize>(c"opt.dirty_decay_ms"), 1000);
-        assert_eq!(read::<isize>(c"opt.muzzy_decay_ms"), 1000);
-        assert_eq!(
-            read::<bool>(c"opt.background_thread"),
-            cfg!(not(target_vendor = "apple"))
-        );
-    }
-
-    /// jemalloc picks the arena count in the part of its start-up that follows
-    /// the background thread check, so it is still 0 if start-up gave up there.
-    #[test]
-    fn start_up_got_past_the_background_thread_check() {
-        assert!(read::<std::ffi::c_uint>(c"opt.narenas") > 0);
-    }
-}
 
 #[derive(Parser)]
 #[command(name = "workforce")]
@@ -14091,5 +14051,45 @@ rules:
         let resolved = resolve_extract_model(Some("   "), "standard", "google");
         let id = resolved.expect("must return Some");
         assert!(!id.is_empty());
+    }
+}
+
+#[cfg(all(test, not(target_env = "msvc")))]
+mod allocator_tests {
+    /// Reads one jemalloc control. `T` must be the control's C type.
+    fn read<T: Copy + Default>(name: &std::ffi::CStr) -> T {
+        let mut value = T::default();
+        let mut len = std::mem::size_of::<T>();
+        // SAFETY: `name` is NUL-terminated, `value` is `len` writable bytes,
+        // and nothing is written to jemalloc.
+        let err = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                name.as_ptr(),
+                (&mut value as *mut T).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(err, 0, "mallctl {name:?}");
+        assert_eq!(len, std::mem::size_of::<T>(), "size of {name:?}");
+        value
+    }
+
+    #[test]
+    fn the_settings_in_force_are_ours() {
+        assert_eq!(read::<isize>(c"opt.dirty_decay_ms"), 1000);
+        assert_eq!(read::<isize>(c"opt.muzzy_decay_ms"), 1000);
+        assert_eq!(
+            read::<bool>(c"opt.background_thread"),
+            cfg!(not(target_vendor = "apple"))
+        );
+    }
+
+    /// jemalloc picks the arena count in the part of its start-up that follows
+    /// the background thread check, so it is still 0 if start-up gave up there.
+    #[test]
+    fn start_up_got_past_the_background_thread_check() {
+        assert!(read::<std::ffi::c_uint>(c"opt.narenas") > 0);
     }
 }
