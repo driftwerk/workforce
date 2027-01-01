@@ -862,7 +862,7 @@ async fn a_retired_row_with_an_answer_in_the_dm_stays_hidden() {
                 .into_iter()
                 .map(|t| t.parent)
                 .collect();
-            assert_eq!(listed, [shown.clone()]);
+            assert_eq!(listed, std::slice::from_ref(&shown));
 
             let retired = retired_left(store.as_ref(), ME, &r.retired).unwrap();
             assert_eq!(retired, [hidden]);
