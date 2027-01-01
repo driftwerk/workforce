@@ -1,6 +1,6 @@
 //! The hub's side of [`workforce_desk::voices`]: what a speech provider says
-//! of a voice id and of a refusal, and telling the person's phones when how
-//! their agents sound changed.
+//! of a voice id and of a refusal, what OpenAI hears a learner say, and
+//! telling the person's phones when how their agents sound changed.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -16,12 +16,15 @@ use workforce_common::channels::desk::DeskSignal;
 use workforce_common::secret::scrub;
 use workforce_desk::model::DeskEvent;
 use workforce_desk::voices::PREFIX;
-use workforce_desk::{Lookup, SpeechProvider, Unspoken};
+use workforce_desk::{Hear, Language, Lookup, SpeakError, SpeechProvider, Unspoken};
 
 use crate::broadcast::BroadcastMessage;
 use crate::desk_driver::VaultKeys;
 
 const LOOK_UP_WITHIN: Duration = Duration::from_secs(15);
+const CONNECT_WITHIN: Duration = Duration::from_secs(3);
+/// What a learner is heard with.
+const HEARS_WITH: &str = "gpt-transcribe";
 /// How often the keys are looked at: every way of changing one ends in the
 /// vault, whose copy here follows the hub's other copies.
 const KEYS_EVERY: Duration = Duration::from_secs(2);
@@ -31,9 +34,14 @@ const TOGETHER: Duration = Duration::from_millis(300);
 /// Why a provider didn't speak: by its status, and by its words where one
 /// status says several things.
 pub(crate) fn why_unspoken(error: &eyre::Report) -> Unspoken {
-    let Some(Said { status, said }) = error.downcast_ref::<Said>() else {
-        return Unspoken::Unavailable;
-    };
+    error
+        .downcast_ref::<Said>()
+        .map_or(Unspoken::Unavailable, |why| {
+            why_refused(why.status, &why.said)
+        })
+}
+
+fn why_refused(status: u16, said: &str) -> Unspoken {
     let said = said.to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|w| said.contains(w));
     if says(&["quota_exceeded", "insufficient_quota"]) {
@@ -54,6 +62,70 @@ pub(crate) fn why_unspoken(error: &eyre::Report) -> Unspoken {
         429 => Unspoken::Busy,
         _ => Unspoken::Unavailable,
     }
+}
+
+/// What OpenAI is told of who is talking: the prompt Desk gives it. It hears
+/// far more right with the language named.
+fn learner_of(language: Language) -> String {
+    let name = language.name();
+    format!(
+        "Someone learning {name}, talking to their tutor. They speak mostly {name}, \
+         with a strong English accent and beginner mistakes, and sometimes ask \
+         questions in English."
+    )
+}
+
+/// The words OpenAI hears in `sound`, asked with `key`.
+pub(crate) async fn hear(sound: Hear, key: &str) -> Result<String, SpeakError> {
+    hear_at("https://api.openai.com", sound, key).await
+}
+
+async fn hear_at(base: &str, sound: Hear, key: &str) -> Result<String, SpeakError> {
+    #[derive(Deserialize)]
+    struct Heard {
+        text: String,
+    }
+    // Nothing OpenAI says goes on from here: it may quote the key.
+    let unheard = |why: Unspoken| SpeakError::Upstream {
+        why,
+        said: "OpenAI didn't hear it".into(),
+    };
+    let asked = async {
+        // A redirect would take the key and the sound to wherever it points.
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_WITHIN)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let wav = reqwest::multipart::Part::bytes(sound.wav)
+            .file_name("speech.wav")
+            .mime_str("audio/wav")?;
+        let form = reqwest::multipart::Form::new()
+            .text("model", HEARS_WITH)
+            .text("prompt", learner_of(sound.learning))
+            .text("response_format", "json")
+            .part("file", wav);
+        let answer = client
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .bearer_auth(key)
+            .multipart(form)
+            .send()
+            .await?;
+        Ok::<_, reqwest::Error>((answer.status(), answer.text().await?))
+    };
+    let (status, said) = asked.await.map_err(|e| {
+        tracing::warn!(error = %e.without_url(), "a learner couldn't be heard");
+        unheard(Unspoken::Unavailable)
+    })?;
+    if !status.is_success() {
+        // There is no voice in this: what isn't there is the model, for this key.
+        return Err(unheard(match why_refused(status.as_u16(), &said) {
+            Unspoken::VoiceGone => Unspoken::NoAccess,
+            why => why,
+        }));
+    }
+    serde_json::from_str::<Heard>(&said)
+        .map(|heard| heard.text.trim().to_owned())
+        .map_err(|_| unheard(Unspoken::Unavailable))
 }
 
 /// Asks `provider` for the voice `id` with `key`.
@@ -224,6 +296,7 @@ pub(crate) async fn tell(
 mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+    use workforce_desk::Speech as _;
 
     use super::*;
 
@@ -260,6 +333,107 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    fn a_learner() -> Hear {
+        Hear {
+            wav: b"RIFF the sound".to_vec(),
+            learning: Language::BrazilianPortuguese,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_learner_is_heard_as_one_and_no_language_is_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(header("authorization", "Bearer the-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"text":" Eu não vou. "}"#))
+            .mount(&server)
+            .await;
+        let heard = hear_at(&server.uri(), a_learner(), "the-key").await;
+        assert_eq!(heard.unwrap(), "Eu não vou.");
+        let sent = &server.received_requests().await.unwrap()[0];
+        let sent = String::from_utf8_lossy(&sent.body);
+        for (field, value) in [
+            ("model", "gpt-transcribe"),
+            ("response_format", "json"),
+            (
+                "prompt",
+                "Someone learning Brazilian Portuguese, talking to their tutor. They speak \
+                 mostly Brazilian Portuguese, with a strong English accent and beginner \
+                 mistakes, and sometimes ask questions in English.",
+            ),
+        ] {
+            let part = format!("name=\"{field}\"\r\n\r\n{value}\r\n");
+            assert!(sent.contains(&part), "{field}: {sent}");
+        }
+        assert!(sent.contains("filename=\"speech.wav\"") && sent.contains("RIFF the sound"));
+        assert!(!sent.contains("name=\"language"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_learner_that_isnt_heard_is_told_why_and_nothing_openai_says() {
+        let (log, _logging, _others) = crate::log_testing::Lines::capture();
+        for (status, said, why) in [
+            (
+                401,
+                "Incorrect API key provided: the-key",
+                Unspoken::NoAccess,
+            ),
+            (404, "the-key has no such model", Unspoken::NoAccess),
+            (429, r#"{"code":"insufficient_quota"}"#, Unspoken::NoCredit),
+            (429, "Rate limit reached for the-key", Unspoken::Busy),
+            (400, "the-key", Unspoken::Unavailable),
+            (503, "the-key", Unspoken::Unavailable),
+            (200, r#"{"words":"purple giraffes"}"#, Unspoken::Unavailable),
+            (200, "purple giraffes", Unspoken::Unavailable),
+        ] {
+            let server = answers(status, said).await;
+            let refused = hear_at(&server.uri(), a_learner(), "the-key").await;
+            let told = SpeakError::Upstream {
+                why,
+                said: "OpenAI didn't hear it".into(),
+            };
+            assert_eq!(refused, Err(told), "{status} {said}");
+        }
+        let nobody = hear_at("http://127.0.0.1:9", a_learner(), "the-key").await;
+        assert!(matches!(
+            nobody,
+            Err(SpeakError::Upstream {
+                why: Unspoken::Unavailable,
+                ..
+            })
+        ));
+        let logged = log.text();
+        assert!(logged.contains("a learner couldn't be heard"), "{logged}");
+        for never in ["the-key", "giraffes", "RIFF", "Someone learning"] {
+            assert!(!logged.contains(never), "{never}: {logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_learners_sound_never_goes_to_another_address() {
+        let elsewhere = answers(200, r#"{"text":"hello"}"#).await;
+        for status in [302, 307, 308] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("location", elsewhere.uri().as_str()),
+                )
+                .mount(&server)
+                .await;
+            let refused = hear_at(&server.uri(), a_learner(), "the-key").await;
+            assert!(refused.is_err(), "{status}");
+        }
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_learner_isnt_heard_without_a_key() {
+        let heard = VaultKeys::new(None).hear(a_learner()).await;
+        assert_eq!(heard, Err(SpeakError::NoKey(SpeechProvider::OpenAi)));
     }
 
     #[tokio::test]

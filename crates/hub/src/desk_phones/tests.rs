@@ -280,7 +280,7 @@ pub(super) async fn ask(
 
 #[tokio::test(start_paused = true)]
 async fn a_phones_body_is_small_and_comes_in_time() {
-    let sized = |size| received(Body::from(vec![7; size]));
+    let sized = |size| received(Body::from(vec![7; size]), BODY_MAX);
     assert_eq!(sized(BODY_MAX).await.unwrap().len(), BODY_MAX);
     let large = sized(BODY_MAX + 1).await.unwrap_err();
     assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -288,7 +288,9 @@ async fn a_phones_body_is_small_and_comes_in_time() {
     let begun = tokio::time::Instant::now();
     let first = futures::stream::once(async { Ok::<_, std::io::Error>(Bytes::from("{")) });
     let never = futures::StreamExt::chain(first, futures::stream::pending());
-    let late = received(Body::from_stream(never)).await.unwrap_err();
+    let late = received(Body::from_stream(never), BODY_MAX)
+        .await
+        .unwrap_err();
     assert_eq!(late.status(), StatusCode::REQUEST_TIMEOUT);
     assert!(begun.elapsed() >= BODY_WITHIN);
 }
@@ -444,7 +446,9 @@ async fn a_phone_reads_what_was_said_in_a_session_its_secrets_hidden() {
         let desk = desk_at_home(pool.clone(), dir.path()).await;
         crate::desk_driver::install_desk_for_test(desk.clone());
         let offered = crate::gateway::desk_features(true);
-        assert!(offered.iter().any(|f| f == "desk.conversation"));
+        for feature in ["desk.conversation", "desk.phone_hearing"] {
+            assert!(offered.iter().any(|f| f == feature), "{feature}");
+        }
         let hub = hub_on(desk, pool, dir.path(), "", CancellationToken::new()).await;
         let id = hub.paired(true).await;
         let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
@@ -2354,6 +2358,55 @@ async fn a_phone_is_told_when_voices_or_their_keys_change() {
         );
         stop.cancel();
         telling.await.unwrap();
+    })
+    .await;
+}
+
+/// A minute of sound is far more than any other body of a phone's, which
+/// stay small.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sends_a_minute_of_sound_to_be_heard_and_nothing_else_as_large() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let kept = json!({ "more": true, "learning": "pt-BR" });
+        let key = "voice.hearing.computer/scout";
+        hub.phones.desk.put_state(key, kept).await.unwrap();
+
+        let sends = async |path: &str, samples: usize| {
+            let size = samples as u32 * 2;
+            let mut wav = [b"RIFF".as_slice(), &(36 + size).to_le_bytes(), b"WAVEfmt "].concat();
+            wav.extend([16, 0, 0, 0, 1, 0, 1, 0]);
+            wav.extend(16_000u32.to_le_bytes());
+            wav.extend(32_000u32.to_le_bytes());
+            wav.extend([2, 0, 16, 0]);
+            wav.extend(b"data");
+            wav.extend(size.to_le_bytes());
+            wav.resize(wav.len() + samples * 2, 0);
+            let request = Request::post(path)
+                .header("content-type", "audio/wav")
+                .body(Body::from(wav))
+                .unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let status = answer.status().as_u16();
+            let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let said: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, said["code"].as_str().unwrap_or("").to_string())
+        };
+        let told = |status: u16, code: &str| (status, code.to_string());
+        let minute = 60 * 16_000;
+        let hear = "/api/desk/voices/hear?place=computer&agent=scout";
+        // The hub has no key, which is looked for once the sound is read.
+        assert_eq!(sends(hear, minute).await, told(409, "no_key"));
+        assert_eq!(sends(hear, minute + 1).await, told(413, "too_long"));
+        assert_eq!(sends(hear, minute * 2).await, told(413, ""));
+        assert_eq!(
+            sends("/api/desk/voices/say", minute).await,
+            told(413, ""),
+            "only there"
+        );
     })
     .await;
 }

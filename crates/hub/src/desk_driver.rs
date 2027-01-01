@@ -28,9 +28,9 @@ use workforce_desk::engine::Engine;
 use workforce_desk::local::{self, Server};
 use workforce_desk::providers::Group;
 use workforce_desk::{
-    AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, HolderOptions, HubInternal,
-    KeySource, Lookup, Options, Provider, Realtime, RestorePolicy, Serving, Signed, Speak,
-    SpeakError, Spec, Speech, SpeechProvider, Standing, VoiceKey,
+    AccountError, Accounts, Audio, Authorize, Desk, DeskStore, Fields, Hear, HolderOptions,
+    HubInternal, KeySource, Lookup, Options, Provider, Realtime, RestorePolicy, Serving, Signed,
+    Speak, SpeakError, Spec, Speech, SpeechProvider, Standing, VoiceKey,
 };
 
 use crate::agent_llm::vault_provider_name;
@@ -375,6 +375,14 @@ impl Speech for VaultKeys {
             Some(key) => crate::desk_voices::look_up(provider, id, &key).await,
             None => Lookup::NoKey,
         }
+    }
+
+    async fn hear(&self, sound: Hear) -> Result<String, SpeakError> {
+        let openai = SpeechProvider::OpenAi;
+        let key = self
+            .speech_key(openai.name())
+            .ok_or(SpeakError::NoKey(openai))?;
+        crate::desk_voices::hear(sound, &key).await
     }
 
     async fn save_key(&self, key: VoiceKey, value: &str) -> Result<(), SpeakError> {
