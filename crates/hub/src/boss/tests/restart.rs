@@ -6,9 +6,29 @@
 use serde_json::json;
 
 use super::*;
+use crate::boss::store::PauseWhy;
+use crate::boss::work::asks;
+
+/// What the person said last before the hub went.
+const SAID: &str = "Keep ticket B small.";
+/// What only a request of main's says: it alone is given the person's
+/// words as theirs, which Watch may read on the work list.
+const TO_MAIN: &str = "the person wrote to you";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_with_the_hub() {
+    restarted_mid_plan(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_mid_plan_goes_on_the_same_when_watch_asks_its_model_first() {
+    restarted_mid_plan(true).await;
+}
+
+/// The scenario, main and Watch woken side by side once the hub is back; or,
+/// when `watch_first`, main only once Watch's model was sent a request that
+/// shows the person's words too.
+async fn restarted_mid_plan(watch_first: bool) {
     on_postgres(|pool, kept| async move {
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let hub = Hub::start(first.path(), pool.clone(), &kept, &conversing("")).await;
@@ -50,9 +70,7 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
         // ticket A's session ends its turn while it is away, and ticket B's
         // is working when it is gone.
         hub.cancel.cancel();
-        let said = hub
-            .record(&c, NoticeKind::Person, "Keep ticket B small.")
-            .await;
+        let said = hub.record(&c, NoticeKind::Person, SAID).await;
         let running = format!("{}:{}", c.id, store.begin_turn(c.id).await.unwrap());
         assert_eq!(store.give(c.id, &[said], &running).await.unwrap(), [said]);
         opens_pr(&hub, first.path(), "A", 10).await;
@@ -90,7 +108,24 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             work("update", json!({ "id": b.id, "state": "doing", "holder": "boss" })),
         )
         .await;
+        if watch_first {
+            // The lost turn had put the words on the work list, as a turn does
+            // with those it is given. This pause, unlike a Stop, holds main
+            // alone.
+            let given = store.noticed(c.id, SAID).await.unwrap().unwrap();
+            asks::track(store, &c, &[given]).await.unwrap();
+            store.pause(c.id, PauseWhy::Failing, None).await.unwrap();
+        }
         let hub = hub.again(second.path(), pool, &kept).await;
+        if watch_first {
+            let request = eventually("Watch's request with the words", async || {
+                hub.sent().await.into_iter().find(|b| b.contains(SAID))
+            })
+            .await;
+            assert!(!request.contains(TO_MAIN), "Watch's, not main's: {request}");
+            store.resume(c.id, &[PauseWhy::Failing]).await.unwrap();
+            hub.bosses.bus.kick(c.id).await;
+        }
 
         item_in(store, c.id, "Ticket A", ItemState::Waiting).await;
         item_in(store, c.id, "Ticket B", ItemState::Doing).await;
@@ -98,11 +133,11 @@ async fn a_restart_mid_plan_goes_on_where_it_was_and_tells_of_a_session_lost_wit
             hub.sent()
                 .await
                 .into_iter()
-                .find(|body| body.contains("Keep ticket B small."))
+                .find(|body| body.contains(TO_MAIN) && body.contains(SAID))
         })
         .await;
         assert!(
-            resumed.contains(&format!("the person wrote to you {AGAIN}:\\nKeep ticket B small.")),
+            resumed.contains(&format!("{TO_MAIN} {AGAIN}:\\n{SAID}")),
             "what the lost turn was given, said maybe seen: {resumed}"
         );
         assert_eq!(
