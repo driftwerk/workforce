@@ -153,7 +153,7 @@ async fn a_sessions_question_is_one_item_one_card_and_one_popup() {
 }
 
 /// Waits until `crew`'s loop over the open items, stopped, has ended.
-async fn looks_ended(crew: &CrewHub) {
+pub(crate) async fn looks_ended(crew: &CrewHub) {
     eventually("its last look at the items ended", async || {
         crew.items_looped
             .load(std::sync::atomic::Ordering::SeqCst)

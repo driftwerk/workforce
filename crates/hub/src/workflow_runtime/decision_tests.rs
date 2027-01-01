@@ -12,7 +12,10 @@ use workforce_orchestrator::workflow::decision::{
 };
 use workforce_orchestrator::workflow::instance::{Actor, InstanceStatus, WorkflowInstance};
 
-use super::testing::{decision_steps, hub, member, Hub, RecordingSurface};
+use super::testing::{
+    assert_held, decision_steps, gate_steps, hub, in_a_talk, member, talk_refusal, Hub,
+    RecordingSurface,
+};
 use super::{
     decision::{DecisionAsk, DecisionRefused, ResumeAsk, ResumeRefused, Resumed},
     OwnedDefinition, Steer, WorkflowRuntime,
@@ -1581,6 +1584,60 @@ async fn resuming_with_feedback_at_an_input_decision_settles_with_it() {
 
     assert!(matches!(resumed, Ok(Resumed::Decided(ref made)) if made.outcome == "revise"));
     assert_eq!(desk.drafted(&run).await, "Drafted. Notes: lead with totals");
+}
+
+#[tokio::test]
+async fn a_talk_settles_no_decision() {
+    let desk = Desk::new(|hub| hub.bob.clone(), "").await;
+    let run = desk.waiting().await;
+    let before = serde_json::to_value(desk.instance(&run)).unwrap();
+    let bob = desk.bob();
+
+    let pressed = in_a_talk(desk.press(&run, &bob, "send")).await;
+    let refused = pressed.expect_err("settle: a talk's press").to_string();
+    assert!(refused.contains(talk_refusal().await), "{refused}");
+    assert!(run_decision::open_in(&desk.instance(&run)).is_some());
+    let kept = serde_json::to_value(desk.instance(&run)).unwrap();
+    assert_eq!(kept, before);
+
+    let made = desk.press(&run, &bob, "send").await.unwrap();
+    assert_eq!(made.outcome, "send");
+}
+
+/// Nothing of the feedback is written to the run either.
+#[tokio::test]
+async fn a_talk_resumes_no_run_with_feedback() {
+    let hub = hub().await;
+    let steps = gate_steps("waiting").replace("Shipped.", "Shipped: {{ _human_feedback }}.");
+    let key = hub.define_steps(Visibility::Private, false, &steps).await;
+    let run = hub.run_to_wait(&key, Some(&hub.alice)).await;
+    let before = serde_json::to_value(hub.instance(&run)).unwrap();
+    let alice = member(&hub.alice);
+    let resume = || {
+        let ask = ResumeAsk {
+            outcome: Some("approved".into()),
+            gate: None,
+            feedback: Some("ship it".into()),
+            channel_id: None,
+            thread_id: None,
+            originating_agent_id: None,
+        };
+        hub.runtime.resume_as(&run, ask, &alice)
+    };
+
+    assert_held("resume_as", in_a_talk(resume()).await).await;
+    let kept = serde_json::to_value(hub.instance(&run)).unwrap();
+    assert_eq!(kept, before, "nothing of it is written");
+
+    assert!(matches!(
+        resume().await,
+        Ok(Resumed::Moved {
+            applied: Some(true)
+        })
+    ));
+    assert_eq!(hub.ran(&run).await, ["gate", "ship"]);
+    let shipped = hub.instance(&run).last_record_of("ship").cloned().unwrap();
+    assert_eq!(shipped.report.as_deref(), Some("Shipped: ship it."));
 }
 
 #[tokio::test]

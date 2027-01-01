@@ -24,9 +24,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use sha2::Digest;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -49,7 +51,11 @@ use super::answers::{does, goes_to_boss, Does};
 use super::conversing::Untold;
 use super::decisions::Done;
 use super::deliver::{phone_of, theirs_mark};
+use super::left_words::{TAKEN_BACK, UNREAD_AGAIN, UNREAD_WITHIN};
+use crate::boss::channels::{answered_at, answered_key, answered_key_undated, child_of, own_key};
+use crate::boss::conversation::HANDED_BACK;
 use crate::boss::deliver::{card_about, Subject};
+use crate::boss::store::{Notice, NoticeState};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::phone::{speaker, speaking};
 use workforce_desk::questions::{self, Question};
@@ -61,6 +67,7 @@ use super::tools::Bound;
 use super::waiting;
 use super::CrewHub;
 use crate::boss::deliver::{card_said, unsent_answer, Delivered, CARD_SHOWN};
+use crate::desk_phones::reach::Unreached;
 use crate::hub_core::live_turns::TurnBusy;
 
 pub const ASK: &str = "crew.ask_person";
@@ -78,7 +85,7 @@ const ACT_FULLY_ASK: &str = "At Act fully you decide and act yourself, by the pe
 const CHECK_ORDERS: &str = "Not asked yet: check this against the person's own instructions below, in their words. Where they cover it, act on them (refuse what they forbid, with what to do instead; do what they want done, and have the session check nothing broke) and say \"✓ did X — why\" in your update. Ask again, the same, only if they truly don't cover it (a destructive or irreversible step outside them, or something only the person can physically do), saying in cant_decide why they don't.";
 /// How long an ask of a matter checked against the person's instructions
 /// may be asked again without being checked anew.
-const CHECKED_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+const CHECKED_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub const CLOSE_DESCRIPTION: &str = "Close one of your open items (item_id from crew.open_items or the open items Desk gives you): with answer when the person answered it in their own words (for a session's question, their answer goes on to the session), or with why when it no longer applies or you decided it yourself. A why is never said to the person. For a promise or one of their orders that ended in a real result they would want, say what was done in done (at most 12 words, e.g. \"Cufflink migration: 18 of 20 tables moved\"): it reaches them once as \"✓ <done>\". One that simply ended (its time or condition passed, the person came back or checked in, the morning came) or duplicated another item takes why only: nothing is said of it.";
 pub const PROMISE_DESCRIPTION: &str = "Keep a promise you made the person about a session (session_id): what you promised (text, in full) and when it is kept (done_when: \"merged\", \"in production\", \"PR open\", or your own words). Desk tracks it until the session's account shows it done, then reports it once; it lapses if the session ends or nothing changes for 3 days. For something you'll bring the person, set due_minutes; if not kept by then you're woken to fetch it, then they're told it's owed, and it doesn't lapse before that. To check on it, look inside the session (crew.inside); crew.ask_session keeps its own promise to report back.";
@@ -653,7 +660,7 @@ impl CrewHub {
                     Some(s) => format!("{boss}\u{1f}{s}"),
                     None => format!("{boss}\u{1f}{}", open_item::normalised(text)),
                 };
-                if !standing.is_empty() && self.first_ask_at_full(&matter) {
+                if !standing.is_empty() && self.first_ask_at_full(&matter).await {
                     return Err(words(CHECK_ORDERS));
                 }
             }
@@ -680,6 +687,7 @@ impl CrewHub {
             Some(s) => Some(workforce_desk::preference::PrefScope::parse(&s)?.text()),
             None => None,
         };
+
         // The person is in that session themselves: it's theirs.
         if let Some(s) = session {
             // Only while they are at it (the wheel's hold): a later ask is
@@ -835,8 +843,8 @@ impl CrewHub {
         let asking = match classic {
             true => None,
             false => {
-                self.asked_in_turn(opened.item().id, &opened.item().text)
-                    .await
+                let i = opened.item();
+                self.asked_in_turn(i.id, &i.text, self.item_muted(i)).await
             }
         };
         let tz = self.desk.timezone();
@@ -853,8 +861,11 @@ impl CrewHub {
                     None => i,
                 };
                 let delivered = self.post_item(boss, &i, needs_you(&i), Vec::new()).await;
+                // Its session muted: held for that alone, and nowhere else.
+                let muted = self.item_muted(&i) && !delivered.is_some_and(Delivered::reaches);
                 let card = crate::boss::slack::Post::Card(&i);
                 let slack = match (classic, delivered, &asking) {
+                    _ if muted => None,
                     (true, ..) | (false, Some(Delivered::Held(_) | Delivered::Kept), _) => None,
                     (false, _, Some(c)) => crate::boss::slack::post(self, c, card).await,
                     (false, _, None) => crate::boss::slack::post_as(self, boss, card).await,
@@ -864,8 +875,10 @@ impl CrewHub {
                     (None | Some(Delivered::AfterTyping(_)), Some(Ok(()))) => Some(Delivered::Now),
                     (d, _) => d,
                 };
-                let (shown, on_card) =
-                    card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz);
+                let (shown, on_card) = match muted {
+                    true => (super::mutes::HELD.to_string(), false),
+                    false => card_said(in_chat, &answered_with(&i, self.acts_fully(boss)), tz),
+                };
                 let asked = crate::boss::slack::said_with(
                     &format!("Asked, as item {}. {shown}", i.id),
                     slack,
@@ -1205,22 +1218,25 @@ impl CrewHub {
                 .view(session)
                 .map_or(true, |v| v.state == SessionState::Closed),
         };
-        self.say_of_session(&closed.boss, text, ids, link, m.at)
+        self.say_of_session(&closed, session, text, ids, link, m.at)
             .await;
     }
 
-    /// Says `text`, about the session `link` opens, in `boss`'s DM as a
-    /// notice: one item, its `ids` in brackets, with the session's link
-    /// beside it. At once, as the reply comes: not yet by the cadence.
+    /// Says `text`, about `session`, which `link` opens, that replied to
+    /// `promise`, in its boss's DM as a notice: one item, its `ids` in
+    /// brackets, with the session's link beside it. At once, as the reply
+    /// comes: not yet by the cadence; while the person has it muted, only
+    /// there to read.
     async fn say_of_session(
         &self,
-        boss: &str,
+        promise: &OpenItem,
+        session: Uuid,
         text: String,
         ids: Vec<String>,
         link: workforce_desk::update_write::SessionLink,
         at: DateTime<Utc>,
     ) {
-        let Some((service, _)) = self.overseer_named(boss) else {
+        let Some((service, _)) = self.overseer_named(&promise.boss) else {
             return;
         };
         let Some(owner) = self.person(Some(&service)) else {
@@ -1253,6 +1269,7 @@ impl CrewHub {
             false => format!("{text} ({})", ids_said.join(", ")),
         };
         let delivery = crate::desk_surface::Delivery::text(DeliveryKind::Notice, plain);
+        let delivery = self.quiet_if_muted(delivery, Some(session));
         if let Err(e) = self
             .deliver_with_extras(&service, &owner, delivery, &extras)
             .await
@@ -1261,14 +1278,24 @@ impl CrewHub {
         }
     }
 
-    /// Says `text` in `boss`'s DM, as a notice: weighed as `saying` when it
-    /// runs as one conversation ([`Self::said_in_conversation`]); else in
-    /// the person's conversation with `boss` off Desk, when a turn of theirs
-    /// there is what says it ([`crate::desk_surface::notice`]). Never one
-    /// that says nothing: blank, or only a session's marks.
-    async fn say(&self, boss: &str, text: String, saying: Saying) {
+    /// Says `text`, about the item `i`, in its boss's DM, as a notice:
+    /// weighed as `saying` when it runs as one conversation
+    /// ([`Self::said_in_conversation`]); else in the person's conversation
+    /// with it off Desk, when a turn of theirs there is what says it
+    /// ([`crate::desk_surface::notice`]). Of a session they muted, only
+    /// there to read ([`Self::item_quiet`]). Never one that says nothing:
+    /// blank, or only a session's marks.
+    async fn say(&self, i: &OpenItem, text: String, saying: Saying) {
+        let boss = i.boss.as_str();
         let text = workforce_desk::line::without_marks(&text);
-        if text.trim().is_empty() || self.said_in_conversation(boss, &text, saying).await {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.item_quiet(i) {
+            self.say_quietly(boss, &text).await;
+            return;
+        }
+        if self.said_in_conversation(boss, &text, saying).await {
             return;
         }
         let Some((service, _)) = self.overseer_named(boss) else {
@@ -1374,7 +1401,7 @@ impl CrewHub {
                         tracing::warn!(error = %e, "an owed promise couldn't be closed");
                     }
                     self.say(
-                        &i.boss,
+                        i,
                         format!("Still owed to you: {what}. It isn't in yet, and its session ended, so I'm no longer tracking it."),
                         Saying::Report(EventKind::Progress),
                     )
@@ -1382,7 +1409,7 @@ impl CrewHub {
                 }
                 None => {
                     self.say(
-                        &i.boss,
+                        i,
                         format!("Still owed to you: {what}. It isn't in yet."),
                         Saying::Report(EventKind::Progress),
                     )
@@ -1481,7 +1508,7 @@ impl CrewHub {
                 .is_some_and(|(_, o)| o.updates.enabled);
             if let (Some(closed), false) = (closed, composed) {
                 if let Some(text) = kept_line(&closed) {
-                    self.say(boss, text, Saying::Report(EventKind::Finished))
+                    self.say(&closed, text, Saying::Report(EventKind::Finished))
                         .await;
                 }
             }
@@ -1791,10 +1818,8 @@ impl CrewHub {
         let conversing = !self.runs_classic(&closed.boss);
         if conversing && does == Does::TellsBoss {
             let said = answer_said(&closed, answer);
-            // Keyed by a digest: a form's answers outgrow what the key holds.
-            let how = workforce_desk::needs_you::digest(&json!(answer));
-            self.closed_noticed(&closed, &format!("answered:{how}"), said)
-                .await?;
+            let key = answered_key(closed.id, answer, closed.closed_at);
+            self.closed_noticed_as(&closed, key, said).await?;
         }
         let done = match does {
             Does::Limits { .. } => self.plan_limit_answer(&closed, answer).await,
@@ -1845,12 +1870,23 @@ impl CrewHub {
         how: &str,
         text: String,
     ) -> Result<(), ItemRefused> {
+        self.closed_noticed_as(closed, format!("item:{}:{how}", closed.id), text)
+            .await
+    }
+
+    /// [`Self::closed_noticed`], the notice known by `key`.
+    async fn closed_noticed_as(
+        &self,
+        closed: &OpenItem,
+        key: String,
+        text: String,
+    ) -> Result<(), ItemRefused> {
         let untold = match self
             .notice_conversing(
                 &closed.boss,
                 Some(closed.id),
                 closed.session.map(|s| format!("session:{s}")),
-                format!("item:{}:{how}", closed.id),
+                key,
                 text,
             )
             .await
@@ -1887,8 +1923,10 @@ impl CrewHub {
     /// into the turn running in its DM, as their follow-ups do, else as the
     /// DM's next turn once any other turn there lets go, and is noted on
     /// the item as delivered (a turn of its own, once it has kept it). One already in the DM, before the offer or
-    /// after it (taken in by a turn whose reply was late), isn't said again. One that can't get there is
-    /// [`Self::answer_lost`]; one settled meanwhile goes no further.
+    /// after it (taken in by a turn whose reply was late), isn't said again.
+    /// Given from a phone, it is said only while that phone reaches the boss,
+    /// as a message of its is. One that can't get there is
+    /// [`Self::answer_unsaid`]; one settled meanwhile goes no further.
     pub(super) async fn answer_delivered(
         &self,
         service: &Arc<crate::serve::AgentService>,
@@ -1911,13 +1949,14 @@ impl CrewHub {
                 // their own: the turn is what holds a boss to what they may
                 // have done.
                 let phone = speaker();
+                let origin = Some(crate::message_origin::of_card(phone.is_some()));
                 let steers = match phone {
-                    Some(phone) => me.phone_runs(phone).await == Ok(true),
+                    Some(phone) => me.phone_reaches(service, phone).await?.may_run,
                     None => true,
                 };
                 let id = answer_id(closed).to_string();
                 let id = phone.map_or_else(|| id.clone(), |p| theirs_mark(Some(p), &id));
-                if steers && me.offered(service, owner, &id, message).await {
+                if steers && me.offered(service, owner, &id, message, origin).await {
                     // Left unread by that turn, a phone's words are said
                     // again here, never by a turn that isn't held to them.
                     return match phone {
@@ -1929,10 +1968,19 @@ impl CrewHub {
                     return Ok(true);
                 }
                 let (asked, kept) = tokio::sync::oneshot::channel();
-                let turn = super::deliver::told_when_asked(
-                    asked,
-                    me.run_dm_turn(service, owner, message, 0, None, Some(Speaker::you())),
-                );
+                let turn = crate::message_origin::came_from(origin, async {
+                    match phone {
+                        Some(_) => {
+                            let id = answer_id(closed).to_string();
+                            me.run_dm_turn_as(service, owner, message, id, false).await
+                        }
+                        None => {
+                            let you = Some(Speaker::you());
+                            me.run_dm_turn(service, owner, message, 0, None, you).await
+                        }
+                    }
+                });
+                let turn = super::deliver::told_when_asked(asked, turn);
                 let noted = async {
                     if kept.await.is_ok() {
                         me.noted_delivered(closed).await;
@@ -1945,7 +1993,8 @@ impl CrewHub {
             Ok(true) => self.noted_delivered(closed).await,
             Err(e) if !super::deliver::stopped(&e) => {
                 tracing::warn!(agent_id = %service.agent_id, error = %e, "the person's answer didn't reach the boss");
-                self.answer_lost(service, owner, closed).await;
+                let refused = e.downcast_ref::<Unreached>();
+                self.answer_unsaid(service, owner, closed, refused).await;
             }
             Ok(false) | Err(_) => {}
         }
@@ -1960,13 +2009,16 @@ impl CrewHub {
 
     /// Offers `message`, the person's own, to the turn running in
     /// `service`'s DM with `owner`, as a follow-up they type there is, under
-    /// `id`: whether it took it in.
+    /// `id`: whether it has it. A phone's is looked at again as that turn's
+    /// run takes it in ([`super::phone_intake`]), and is in a boss's picture
+    /// only then.
     pub(super) async fn offered(
         &self,
         service: &crate::serve::AgentService,
         owner: &str,
         id: &str,
         message: &str,
+        origin: Option<workforce_core::origin::MessageOrigin>,
     ) -> bool {
         let Some(dm) = service.sessions.find(DESK_CHANNEL, owner).ok().flatten() else {
             return false;
@@ -1977,12 +2029,13 @@ impl CrewHub {
             place: Some(DeskPlace::Dm { thread: None }),
             queue: false,
             id: Some(id.to_string()),
+            origin,
         };
         let taken = crate::gateway::steer(service.nats().as_ref(), service, &dm.id, follow_up)
             .await
             .applied();
         let agent = service.agent_id.as_str();
-        if taken && self.overseer_named(agent).is_some() {
+        if taken && phone_of(id).is_none() && self.overseer_named(agent).is_some() {
             self.picture_person_told(agent, message);
         }
         taken
@@ -2006,7 +2059,7 @@ impl CrewHub {
     /// The person's answers given before `before` (this process's start),
     /// within the longest an answer waits for its boss, that never reached
     /// it: the hub stopped while they waited. Each is [`Self::answer_lost`].
-    pub(super) async fn answers_lost_before(&self, before: DateTime<Utc>) {
+    pub(crate) async fn answers_lost_before(&self, before: DateTime<Utc>) {
         let since = before - chrono::Duration::from_std(self.mind_wait_max()).unwrap_or_default();
         let answered = match self
             .desk
@@ -2035,12 +2088,111 @@ impl CrewHub {
                     && goes_to_boss(&item, &answer)
                     && !DELIVERING.lock().contains(&answer_id(&item))
                     && !reached(&service, &owner, &item, &answer).unwrap_or(true))
-                .then_some((service, owner, item))
+                .then_some((service, owner, item, answer))
             })
             .collect();
-        for (service, owner, item) in lost {
-            self.answer_lost(&service, &owner, &item).await;
+        for (service, owner, item, answer) in lost {
+            match self.answer_kept(&owner, &item, &answer).await {
+                Ok(kept) => self.answer_became(&service, &owner, &item, kept).await,
+                Err(e) => {
+                    tracing::warn!(item = %item.id, error = %format!("{e:#}"), "whether the person's answer is kept for its boss couldn't be read: tried again");
+                    let crew = self.me();
+                    tokio::spawn(async move {
+                        crew.answer_looked_for(&service, &owner, &item, &answer, UNREAD_WITHIN)
+                            .await
+                    });
+                }
+            }
         }
+    }
+
+    /// Reads what became of the person's `answer` to `closed` until it can be
+    /// read, for `within`: nothing is asked again before that. Past it the
+    /// person is told that Desk can't say; a hub that stops leaves it to the
+    /// next one's start, while that looks back far enough.
+    pub(crate) async fn answer_looked_for(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        closed: &OpenItem,
+        answer: &str,
+        within: Duration,
+    ) {
+        let until = Instant::now() + within;
+        let kept = loop {
+            let read = async {
+                let kept = self.answer_kept(owner, closed, answer).await?;
+                // Said to its boss in the DM meanwhile.
+                eyre::Ok(match reached(service, owner, closed, answer)? {
+                    true => Kept::Yes,
+                    false => kept,
+                })
+            };
+            match read.await {
+                Ok(kept) => break Some(kept),
+                Err(e) if Instant::now() >= until => {
+                    tracing::error!(item = %closed.id, error = %format!("{e:#}"), "whether the person's answer is kept for its boss was never read: they are told so");
+                    break None;
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                () = self.stopping().cancelled() => return,
+                () = tokio::time::sleep(UNREAD_AGAIN) => {}
+            }
+        };
+        // Settled meanwhile.
+        if !self.still_owed(closed).await {
+            return;
+        }
+        match kept {
+            Some(kept) => self.answer_became(service, owner, closed, kept).await,
+            None => {
+                let (asked, name) = (crew::one_line(&closed.text, 200), super::name_of(service));
+                let text = format!(
+                    "I couldn't check whether your answer to “{asked}” reached {name}, which may have acted on it. The question stays closed: check before you say it again in this chat."
+                );
+                self.say_of_answer(service, owner, text).await;
+            }
+        }
+    }
+
+    /// Does what is due for the person's answer to `closed` that is `kept`:
+    /// nothing, a line about it, or its question asked again.
+    async fn answer_became(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        closed: &OpenItem,
+        kept: Kept,
+    ) {
+        match kept {
+            Kept::Yes => {}
+            Kept::Had(n) => {
+                let (crew, service, closed) = (self.me(), Arc::clone(service), closed.clone());
+                tokio::spawn(async move { crew.tell_had(&service, &closed, &n).await });
+            }
+            Kept::No => self.answer_lost(service, owner, closed).await,
+        }
+    }
+
+    /// What became of the person's `answer` to `closed` in the conversations
+    /// its boss has with `owner`.
+    async fn answer_kept(
+        &self,
+        owner: &str,
+        closed: &OpenItem,
+        answer: &str,
+    ) -> eyre::Result<Kept> {
+        let Some(bosses) = self.bosses() else {
+            return Ok(Kept::No);
+        };
+        let (store, boss) = (bosses.store.as_ref(), closed.boss.as_str());
+        let key = answered_key(closed.id, answer, closed.closed_at);
+        let mut rows = store.words_known(boss, owner, &key).await?;
+        let undated = answered_key_undated(&key);
+        rows.extend(store.words_known(boss, owner, undated).await?);
+        Ok(kept_in(&rows, closed.closed_at))
     }
 
     /// The person's answer to `closed` didn't reach its boss: never lost,
@@ -2050,6 +2202,18 @@ impl CrewHub {
         service: &Arc<crate::serve::AgentService>,
         owner: &str,
         closed: &OpenItem,
+    ) {
+        self.answer_unsaid(service, owner, closed, None).await;
+    }
+
+    /// [`Self::answer_lost`], telling the person it was `refused`, when the
+    /// phone they gave it from didn't reach the boss.
+    async fn answer_unsaid(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        closed: &OpenItem,
+        refused: Option<&Unreached>,
     ) {
         if !self.still_owed(closed).await {
             tracing::info!(item = %closed.id, "an answer that didn't reach its boss was settled meanwhile");
@@ -2061,18 +2225,32 @@ impl CrewHub {
             .item_reopen(closed.id)
             .await
             .unwrap_or(false);
-        let text = match reopened {
-            true => format!(
-                "Your answer to “{}” didn't reach {} just now, so it is still open: answer it again.",
-                crew::one_line(&closed.text, 200),
-                super::name_of(service)
+        let (asked, name) = (crew::one_line(&closed.text, 200), super::name_of(service));
+        let text = match (refused, reopened) {
+            (Some(why), true) => format!(
+                "Your answer to “{asked}” from your phone wasn't given to {name}, so it is still open. {why}"
             ),
-            false => format!(
-                "Your answer to “{}” didn't reach {} just now: say it again in this chat.",
-                crew::one_line(&closed.text, 200),
-                super::name_of(service)
+            (Some(why), false) => format!(
+                "Your answer to “{asked}” from your phone wasn't given to {name}. {why}"
+            ),
+            (None, true) => format!(
+                "Your answer to “{asked}” didn't reach {name} just now, so it is still open: answer it again."
+            ),
+            (None, false) => format!(
+                "Your answer to “{asked}” didn't reach {name} just now: say it again in this chat."
             ),
         };
+        self.say_of_answer(service, owner, text).await;
+    }
+
+    /// Says `text`, of an answer of theirs, to the person in their DM with
+    /// the boss.
+    async fn say_of_answer(
+        &self,
+        service: &Arc<crate::serve::AgentService>,
+        owner: &str,
+        text: String,
+    ) {
         let target =
             DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
         if let Err(e) = crate::desk_surface::deliver(
@@ -2083,7 +2261,7 @@ impl CrewHub {
         )
         .await
         {
-            tracing::warn!(error = %e, "saying an answer didn't reach the boss failed");
+            tracing::warn!(error = %e, "saying what became of an answer failed");
         }
     }
 
@@ -2235,12 +2413,31 @@ impl CrewHub {
     /// Whether `matter` (a boss's ask, by its session, or by its words when
     /// about none) is asked at Act fully
     /// for the first time in [`CHECKED_FOR`]: then it is noted, and checked
-    /// against the person's instructions before it may be asked.
-    fn first_ask_at_full(&self, matter: &str) -> bool {
-        let now = Utc::now();
-        let mut checked = self.asks_checked.lock();
-        checked.retain(|_, at| now - *at < CHECKED_FOR);
-        checked.insert(matter.to_string(), now).is_none()
+    /// against the person's instructions before it may be asked. Noted in
+    /// the bosses' store, by its hash, so an ask again on another replica
+    /// is not checked twice; in this hub's memory alone when it runs no
+    /// bosses, or their store failed.
+    async fn first_ask_at_full(&self, matter: &str) -> bool {
+        let key = hex::encode(sha2::Sha256::digest(matter.as_bytes()));
+        let kept = match self.bosses() {
+            Some(bosses) => bosses
+                .store
+                .check_ask(&key, CHECKED_FOR)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %format!("{e:#}"), "an ask at Act fully wasn't noted as checked: noted in this hub only");
+                })
+                .ok(),
+            None => None,
+        };
+        kept.unwrap_or_else(|| {
+            crate::boss::store::check_ask_in(
+                &mut self.asks_checked.lock(),
+                &key,
+                CHECKED_FOR,
+                Utc::now(),
+            )
+        })
     }
 
     /// The person's standing orders to `boss` that bear on `session`, as a
@@ -2414,6 +2611,9 @@ impl CrewHub {
         if let Some(past) = self.runaway_ask_past(i) {
             return past;
         }
+        if let Some(past) = self.unasked_past(i).await {
+            return Some(past);
+        }
         // Parked, it waits for the person to answer or drop it: never
         // closed under them.
         if i.state == OpenState::Parked {
@@ -2445,6 +2645,16 @@ impl CrewHub {
         if let Some(ask) = i.line_message {
             let name = view.as_ref().map_or("The session", |v| v.label());
             return match self.desk.store().line_message(ask).await {
+                // Asked while its session was muted, the person hadn't
+                // seen it when its call stopped waiting: it stays theirs,
+                // to answer late or drop.
+                Ok(Some(q))
+                    if q.kind == LineKind::Ask
+                        && q.asked == Some(Asked::Lapsed)
+                        && self.item_hushed(i) =>
+                {
+                    None
+                }
                 Ok(Some(q)) if q.kind == LineKind::Ask => self.question_closed(&q, name).await,
                 Ok(_) => Some((ClosedBy::Session, "Its question is gone.".into())),
                 Err(e) => {
@@ -2511,7 +2721,7 @@ impl CrewHub {
                             if !o.as_ref().is_some_and(|o| o.updates.enabled) =>
                         {
                             if let Some(text) = kept_line(&closed) {
-                                self.say(&closed.boss, text, Saying::Report(EventKind::Finished))
+                                self.say(&closed, text, Saying::Report(EventKind::Finished))
                                     .await;
                             }
                         }
@@ -2519,7 +2729,7 @@ impl CrewHub {
                         // news, said once in its own words.
                         (OpenKind::Promise, ClosedBy::Lapsed) => {
                             self.say(
-                                &closed.boss,
+                                &closed,
                                 format!(
                                     "I'm no longer tracking “{}”: {why}.",
                                     crew::one_line(&closed.text, 200)
@@ -2535,12 +2745,8 @@ impl CrewHub {
                         // What a session waited on, settled elsewhere: one
                         // line, which says how.
                         _ if waiting::is_waiting(&closed.dedupe_key) && closed.said() => {
-                            self.say(
-                                &closed.boss,
-                                why.clone(),
-                                Saying::Report(EventKind::Routine),
-                            )
-                            .await;
+                            self.say(&closed, why.clone(), Saying::Report(EventKind::Routine))
+                                .await;
                         }
                         // A session's question shows its own end where it is.
                         _ if closed.said()
@@ -2562,24 +2768,12 @@ impl CrewHub {
     /// their conversation with it off Desk instead, when a turn of theirs
     /// there closed it: [`crate::desk_surface::notice`]).
     async fn say_closed(&self, i: &OpenItem, why: &str) {
-        let Some((service, _)) = self.overseer_named(&i.boss) else {
-            return;
-        };
-        let Some(owner) = self.person(Some(&service)) else {
-            return;
-        };
         let text = format!(
             "No longer waiting on you: {} ({})",
             crew::one_line(&i.text, 300),
             why.trim_end_matches('.')
         );
-        let routine = Saying::Report(EventKind::Routine);
-        if self.said_in_conversation(&i.boss, &text, routine).await {
-            return;
-        }
-        if let Err(e) = crate::desk_surface::notice(&service, &owner, text).await {
-            tracing::info!(error = %e, "saying an open item closed failed");
-        }
+        self.say(i, text, Saying::Report(EventKind::Routine)).await;
     }
 
     /// Says again what has waited on the person past its time, for each
@@ -2727,8 +2921,16 @@ impl CrewHub {
         };
         self.desk.set_asked_of_you(asks_of_sessions(&items));
         let sources = self.needs_sources_now().await;
-        self.resurface(&items, &sources).await;
-        self.remind_waiting(&items, &sources).await;
+        // What is about a session the person muted isn't said again, nor
+        // before the card that mute still holds.
+        let held = self.held_by_mute(&items).await;
+        let heard: Vec<OpenItem> = items
+            .iter()
+            .filter(|i| !self.item_muted(i) && !held.contains(&i.id))
+            .cloned()
+            .collect();
+        self.resurface(&heard, &sources).await;
+        self.remind_waiting(&heard, &sources).await;
         self.look_at_rechecks(&items).await;
         self.chase_owed().await;
         self.post_held_questions().await;
@@ -2783,6 +2985,11 @@ pub(super) fn items_loop(
                                 Err(e) => tracing::warn!(error = %e, "closing a question's open item failed"),
                             }
                         }
+                    }
+                    // Muted, a session's popups go and it leaves their list;
+                    // turned back on, it is listed again.
+                    Ok(DeskEvent::Setting { key }) if key == workforce_desk::mutes::CHANGED => {
+                        crew.needs_moved().await;
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
@@ -2852,6 +3059,51 @@ pub(super) fn answer_id(item: &OpenItem) -> Uuid {
     Uuid::new_v5(&item.id, &at.to_be_bytes())
 }
 
+/// What became of an answer among its boss's conversations.
+enum Kept {
+    /// One has it, or is done with it.
+    Yes,
+    /// A round had it, known by this notice, and may have acted on it: it is
+    /// told of, never asked for again.
+    Had(Box<Notice>),
+    /// No round ever had it.
+    No,
+}
+
+/// What `rows`, the notices of an answer that closed its item `closed_at`,
+/// say became of it. One that doesn't say when it was given, kept before
+/// that, may be of an earlier answer.
+fn kept_in(rows: &[Notice], closed_at: Option<DateTime<Utc>>) -> Kept {
+    /// The child's own row, of its copy `n` in main; else `n`.
+    fn first<'n>(rows: &'n [Notice], n: &'n Notice) -> &'n Notice {
+        rows.iter().find(|f| copies(n, f)).unwrap_or(n)
+    }
+    /// Whether `n` is main's copy of `f`, a child's row.
+    fn copies(n: &Notice, f: &Notice) -> bool {
+        child_of(&n.notice.dedupe) == Some(f.notice.conversation)
+            && own_key(&n.notice.dedupe) == f.notice.dedupe
+    }
+    let passed = |n: &Notice| rows.iter().any(|c| copies(c, n));
+    let its_own = |n: &Notice| {
+        answered_at(own_key(&n.notice.dedupe)).is_some()
+            || closed_at.is_none_or(|at| first(rows, n).recorded_at >= at)
+    };
+    // Its item closed as this one says, it wasn't taken back after all.
+    let back = |n: &Notice| {
+        n.state == NoticeState::Done && matches!(n.note.as_deref(), Some(HANDED_BACK | TAKEN_BACK))
+    };
+    // Main's copy says what became of one a child passed on.
+    let last: Vec<&Notice> = rows.iter().filter(|n| !passed(n)).collect();
+    if last.iter().any(|n| its_own(n) && !back(n)) {
+        return Kept::Yes;
+    }
+    let had = |n: &Notice| n.gives > 0 || first(rows, n).gives > 0;
+    match last.into_iter().find(|n| had(n)) {
+        Some(n) => Kept::Had(Box::new(n.clone())),
+        None => Kept::No,
+    }
+}
+
 /// Whether the person's `answer` to `item` is in `service`'s DM with
 /// `owner` since they gave it: under its [`answer_id`], or in its words.
 fn reached(
@@ -2909,6 +3161,81 @@ fn asks(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A notice of an answer in `conversation`, known by `dedupe`, done with
+    /// `note` after `gives` rounds had it, and recorded `at`.
+    fn answer_row(
+        conversation: Uuid,
+        dedupe: String,
+        note: Option<&str>,
+        gives: i32,
+        at: DateTime<Utc>,
+    ) -> Notice {
+        Notice {
+            seq: 1,
+            notice: crate::boss::store::NewNotice {
+                conversation,
+                kind: crate::boss::store::NoticeKind::PersonElsewhere,
+                source: "desk".into(),
+                about: None,
+                dedupe,
+                text: String::new(),
+                at,
+                digest: None,
+            },
+            recorded_at: at,
+            state: NoticeState::Done,
+            given_turn: None,
+            given_at: None,
+            gives,
+            done_at: Some(at),
+            note: note.map(str::to_string),
+            waited_at: None,
+            wait_claimed_at: None,
+            ended_well: None,
+            phone: None,
+        }
+    }
+
+    #[test]
+    fn an_answer_closed_again_as_it_was_is_not_kept_as_taken_back() {
+        let (main, item, at) = (Uuid::new_v4(), Uuid::new_v4(), Utc::now());
+        let key = answered_key(item, "Yes", Some(at));
+        let row = |note, gives| [answer_row(main, key.clone(), note, gives, at)];
+        let kept = |rows: &[Notice]| kept_in(rows, Some(at));
+        assert!(matches!(kept(&row(None, 1)), Kept::Yes));
+        assert!(matches!(kept(&row(Some(TAKEN_BACK), 0)), Kept::No));
+        assert!(matches!(kept(&row(Some(TAKEN_BACK), 1)), Kept::Had(_)));
+
+        // Really taken back, the same answer closed it anew: its own row says.
+        let anew = at + chrono::Duration::seconds(1);
+        let mut rows = row(Some(TAKEN_BACK), 1).to_vec();
+        rows[0].notice.dedupe = answered_key_undated(&key).to_string();
+        let own = answered_key(item, "Yes", Some(anew));
+        rows.push(answer_row(main, own, None, 1, anew));
+        assert!(matches!(kept_in(&rows, Some(anew)), Kept::Yes));
+    }
+
+    #[test]
+    fn a_copy_in_main_is_of_the_child_s_row_of_its_own_key() {
+        let (main, child, item, at) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Utc::now());
+        let key = answered_key(item, "Yes", Some(at));
+        let undated = answered_key_undated(&key).to_string();
+        let copy = format!("channel:{child}:wrote:{key}");
+        // The child had an earlier answer, never the one it passed on.
+        let earlier = answer_row(child, undated, None, 1, at - chrono::Duration::seconds(9));
+        let passed = answer_row(child, key, Some("its channel was retired"), 0, at);
+        let copy = answer_row(main, copy, Some(HANDED_BACK), 0, at);
+        let rows = [earlier, passed.clone(), copy.clone()];
+        let Kept::Had(n) = kept_in(&rows, Some(at)) else {
+            panic!("the earlier one was had");
+        };
+        assert_eq!(
+            n.notice.dedupe, rows[0].notice.dedupe,
+            "known by its own row"
+        );
+        assert!(matches!(kept_in(&[passed, copy], Some(at)), Kept::No));
+    }
 
     #[test]
     fn a_mail_s_words_reach_its_boss_as_data_and_never_as_the_person_s() {

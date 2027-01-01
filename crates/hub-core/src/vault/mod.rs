@@ -29,7 +29,7 @@ use crate::hub_core::vault_audit::{value_fingerprint, AuditAction, AuditEntry};
 pub use file::FileVault;
 #[cfg(feature = "postgres")]
 pub use open::uses_postgres;
-pub use open::{open_agent, open_configured_agent, open_global, open_readers};
+pub use open::{open_agent, open_configured_agent, open_global, open_readers, read_agent, Unread};
 
 const MASTER_KEY_LEN: usize = 32;
 
@@ -60,6 +60,12 @@ pub enum VaultOp<'a> {
         path: &'a str,
         value: &'a str,
     },
+    /// [`VaultOp::Insert`] that the ops after it for the same vault turn on:
+    /// where the path holds something already, none of them is done.
+    Claim {
+        path: &'a str,
+        value: &'a str,
+    },
     Delete {
         path: &'a str,
     },
@@ -68,9 +74,10 @@ pub enum VaultOp<'a> {
 impl<'a> VaultOp<'a> {
     pub fn path(&self) -> &'a str {
         match *self {
-            VaultOp::Set { path, .. } | VaultOp::Insert { path, .. } | VaultOp::Delete { path } => {
-                path
-            }
+            VaultOp::Set { path, .. }
+            | VaultOp::Insert { path, .. }
+            | VaultOp::Claim { path, .. }
+            | VaultOp::Delete { path } => path,
         }
     }
 }
@@ -499,6 +506,8 @@ struct Plan {
     entries: HashMap<String, VaultEntry>,
     existed: Vec<bool>,
     audit: Vec<AuditEntry<'static>>,
+    /// A [`VaultOp::Claim`] found its path taken: nothing more is done.
+    refused: bool,
 }
 
 /// Fold `ops` in order over `entries`, so later ops see earlier ones.
@@ -513,6 +522,7 @@ fn plan(
         entries,
         existed: Vec::with_capacity(ops.len()),
         audit: Vec::new(),
+        refused: false,
     };
     ops.iter()
         .fold(empty, |plan, &op| plan.step(op, actor, now))
@@ -521,10 +531,19 @@ fn plan(
 impl Plan {
     fn step(mut self, op: VaultOp<'_>, actor: &str, now: DateTime<Utc>) -> Self {
         match op {
+            _ if self.refused => {
+                self.existed.push(self.entries.contains_key(op.path()));
+            }
+            VaultOp::Claim { path, .. } if self.entries.contains_key(path) => {
+                self.existed.push(true);
+                self.refused = true;
+            }
             VaultOp::Insert { path, .. } if self.entries.contains_key(path) => {
                 self.existed.push(true);
             }
-            VaultOp::Set { path, value } | VaultOp::Insert { path, value } => {
+            VaultOp::Set { path, value }
+            | VaultOp::Insert { path, value }
+            | VaultOp::Claim { path, value } => {
                 let prev = self.entries.get(path);
                 let entry = match prev {
                     Some(prev) => VaultEntry {
@@ -1005,6 +1024,34 @@ mod tests {
 
         assert_eq!(existed, vec![false, true, true, false]);
         assert!(vault.list(None).is_empty());
+    }
+
+    #[test]
+    fn a_claim_that_finds_its_path_taken_stops_what_goes_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = open_vault(tmp.path(), "vault.enc");
+        let claim = |key, region| {
+            let ops = [
+                VaultOp::Claim {
+                    path: "a/key",
+                    value: key,
+                },
+                VaultOp::Set {
+                    path: "a/region",
+                    value: region,
+                },
+            ];
+            vault.apply(&ops, VaultActor::Cli).unwrap()
+        };
+        // One left behind with no key is replaced with the key's own.
+        vault.set("a/region", "old").unwrap();
+        assert_eq!(claim("one", "eu"), [false, true]);
+        assert_eq!(vault.get("a/region").as_deref(), Some("eu"));
+
+        vault.delete("a/region").unwrap();
+        assert_eq!(claim("two", "us"), [true, false]);
+        assert_eq!(vault.get("a/key").as_deref(), Some("one"));
+        assert_eq!(vault.get("a/region"), None);
     }
 
     #[test]

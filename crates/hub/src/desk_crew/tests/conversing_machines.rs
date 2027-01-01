@@ -745,7 +745,9 @@ async fn a_take_whose_notices_werent_kept_is_read_again_and_its_reports_left_una
 async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
-        let b = Boss::new(
+        // Its loops stopped: no runner hands main's notices to Watch, or gives
+        // them to a turn, while they are counted.
+        let b = Boss::stopped(
             dir.path(),
             pool,
             store,
@@ -756,12 +758,6 @@ async fn a_ticket_whose_session_runs_on_a_machine_is_no_orphan() {
         b.overseer
             .sessions
             .get_or_create(DESK_CHANNEL, PERSON, "desk")
-            .unwrap();
-        // Held, as main's Stop holds Watch too, no turn takes the notices
-        // Watch is told before they are counted.
-        b.store
-            .pause(b.conversation, crate::boss::store::PauseWhy::Stop, None)
-            .await
             .unwrap();
         crate::boss::notices::install(&b.crew, b.crew.bosses().unwrap());
         let (_, o) = b

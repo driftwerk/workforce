@@ -261,6 +261,7 @@ impl Hub {
                     rx,
                     self_serve: workforce_agent::tools::approval::SelfServe::Answerable,
                     heard: None,
+                    reply_id: None,
                 }),
                 None,
                 None,
@@ -1349,6 +1350,39 @@ async fn a_follow_up_is_written_into_the_running_claude_turn_and_answered_there(
         .messages
         .iter()
         .any(|m| m.content == "also check staging"));
+}
+
+/// A phone's words that may not go into the turn, as when no crew here knows
+/// the phone, aren't given to the CLI; what is typed beside them is.
+#[tokio::test]
+async fn a_phones_words_the_turn_may_not_have_arent_given_to_claude() {
+    let hub = hub(claude_first).await;
+    hub.claude_login(ALICE);
+    hub.claude
+        .script(Some(1), &print(&answer("Prod and staging are fine.")));
+    hub.claude.reply(Some(2), &answer("Staging too."));
+    let phone = Some(uuid::Uuid::new_v4());
+    let mark = crate::desk_crew::deliver::theirs_mark(phone, "m-1");
+    let (tx, rx) = mpsc::channel(8);
+    for (text, external_id) in [("stop", Some(mark)), ("also check staging", None)] {
+        let said = InjectedMessage::UserMessage {
+            text: text.into(),
+            user: ALICE.into(),
+            external_id,
+        };
+        tx.send(said).await.unwrap();
+    }
+
+    let (_, result) = hub.stream(ALICE, "check prod", Some(rx), None).await;
+    drop(tx);
+
+    let given: Vec<String> = result
+        .unwrap()
+        .injected_user_messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(given, ["also check staging"]);
 }
 
 #[tokio::test]
@@ -2552,7 +2586,10 @@ async fn a_boss_turn_on_claude_code_answers_the_person_by_its_tell_not_by_what_i
             hub.stream(ALICE, message, None, None).await.1.unwrap();
         })
     };
-    let waiting = || turn.waiting_words(ALICE, &[], chrono::Utc::now()).len();
+    let waiting = || {
+        turn.waiting_words(ALICE, None, &[], chrono::Utc::now())
+            .len()
+    };
 
     hub.claude.script(None, &print(&answer("Looking into it.")));
     round("What's the status?").await;

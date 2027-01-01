@@ -800,13 +800,12 @@ async fn a_retired_channels_question_stays_in_needs_you_and_its_answer_goes_to_m
         crew.answer_item(asked, "Yes, ship it").await.unwrap(),
         "Answered."
     );
+    let item = crew.desk().store().open_item(asked).await.unwrap().unwrap();
+    let closed = Some(item.closed_at.expect("closed by the answer"));
     let answered = store
         .noticed(
             main.id,
-            &format!(
-                "item:{asked}:answered:{}",
-                workforce_desk::needs_you::digest(&json!("Yes, ship it"))
-            ),
+            &crate::boss::channels::answered_key(asked, "Yes, ship it", closed),
         )
         .await
         .unwrap()

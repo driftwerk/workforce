@@ -21,8 +21,8 @@ use workforce_desk::model::{PendingApproval, SessionView};
 use workforce_desk::sees::{self, Part};
 
 use super::{
-    about_session, charge_draft, line_draft, session_about, session_drafts, ticket, Draft,
-    LineStanding, Standing, Telling,
+    about_session, charge_draft, line_draft, session_about, session_drafts, ticket, unpassed,
+    Draft, LineStanding, Standing, Telling,
 };
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::served::request_line;
@@ -228,6 +228,7 @@ async fn standing(crew: &CrewHub, change: &SessionChange, l: &Linked) -> Standin
         persons: crew.person_has_questions(view, &l.party),
         ticket: ticket(crew, change).await,
         status_only: status_only(l),
+        unpassed: unpassed(crew, change).await,
     }
 }
 

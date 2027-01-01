@@ -177,16 +177,21 @@ impl Boss {
     }
 
     /// [`Self::notices`], and those pending for its Watch: what of Watch's
-    /// lane the family heard, wherever it waits.
+    /// lane the family heard, wherever it waits. One handed to Watch between
+    /// the two reads is in both, by the one `seq` it keeps: it counts once.
+    /// Main is read before its Watch is looked for, so one handed to a Watch
+    /// made meanwhile isn't missed.
     pub(super) async fn heard(&self) -> Vec<NewNotice> {
+        let mut heard = self.store.pending(self.conversation, 100).await.unwrap();
         let watch = crate::boss::channels::watching(self.store.as_ref(), self.conversation)
             .await
             .unwrap();
-        let mut heard = self.notices().await;
         if let Some(watch) = watch {
-            heard.extend(self.pending_in(watch.id).await);
+            let handed = self.store.pending(watch.id, 100).await.unwrap();
+            heard.retain(|n| handed.iter().all(|h| h.seq != n.seq));
+            heard.extend(handed);
         }
-        heard
+        heard.into_iter().map(|n| n.notice).collect()
     }
 
     pub(super) async fn pending_in(&self, conversation: Uuid) -> Vec<NewNotice> {
@@ -456,6 +461,230 @@ async fn what_it_sends_names_the_conversation_it_was_sent_from() {
             let read = workforce_desk::line::render(&row, None);
             assert!(read.contains(&turn.said()), "{read}");
         }
+    })
+    .await;
+}
+
+/// DW-1308: the person's request a turn sends a session work for waits on
+/// that work from the moment the send is done, so no reply of a turn
+/// closes it while the work runs, however the session's end comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_on_the_work_sent_for_it_from_the_moment_it_is_sent() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Rerun the tests.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let t = b.overseer.tools.get("crew.send").unwrap();
+        let sent = workforce_agent::runner::CURRENT_SESSION_ID
+            .scope(
+                main.id.to_string(),
+                t.execute(json!({ "session_id": s.id, "message": "Rerun the tests.", "reason": "They asked." })),
+            )
+            .await
+            .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask)
+                && sessions == [s.id.to_string()]
+                && !crate::boss::work::asks::closed_by_reply(&main, &ask),
+            "{ask:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1308: a turn given two requests sets a session going for both, and
+/// holds the person off with a word about the first by its handle. That
+/// work is the first's alone; the second, given no words, is let go of it
+/// to come back to be answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_about_one_of_two_requests_by_its_handle_ties_their_work_to_it() {
+    use crate::boss::closing::BossTurn;
+    use crate::boss::work::{asks, waits};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let s = new_session(&b.d, dir.path(), "acme-web").await;
+        let mut seqs = Vec::new();
+        for (dedupe, text) in [("dm:m1", "Rerun the tests."), ("dm:m2", "And the docs build.")] {
+            let seq = b
+                .store
+                .record(&NewNotice {
+                    conversation: main.id,
+                    kind: NoticeKind::Person,
+                    source: "desk".into(),
+                    about: None,
+                    dedupe: dedupe.into(),
+                    text: text.into(),
+                    at: Utc::now(),
+                    digest: None,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            seqs.push(seq);
+        }
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| seqs.contains(&n.seq))
+            .collect();
+        asks::track(b.store.as_ref(), &main, &given).await.unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let id = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &seqs, &id).await.unwrap();
+        let turn = BossTurn::new(id, &given);
+        let [first, second] = ["dm:m1", "dm:m2"].map(|d| asks::ask_id(main.id, d));
+        let call = |tool: &str, input: serde_json::Value| {
+            let tool = b.overseer.tools.get(tool).unwrap();
+            let calling = workforce_agent::runner::CURRENT_SESSION_ID
+                .scope(main.id.to_string(), async move { tool.execute(input).await });
+            crate::boss::hands::within_boss_turn(Some(Arc::clone(&turn)), calling)
+        };
+        let sent = call(
+            "crew.send",
+            json!({ "session_id": s.id, "message": "Rerun the tests and the docs build.", "reason": "They asked." }),
+        )
+        .await
+        .unwrap();
+        assert!(sent.success, "{sent:?}");
+        let held = call(
+            "crew.tell_person",
+            json!({
+                "text": "On it: checking the test run now.",
+                "kind": "problem",
+                "about": crate::boss::work::handle(first),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(held.success, "{held:?}");
+        waits::turn_left(b.store.as_ref(), &turn, true).await.unwrap();
+        let first = b.store.item(first).await.unwrap().unwrap();
+        let second = b.store.item(second).await.unwrap().unwrap();
+        assert!(
+            waits::work_waited(&first)
+                && first.work.len() == 1
+                && first.work.iter().all(|w| w.tied),
+            "the work is the one named's: {first:?}"
+        );
+        assert!(
+            !waits::work_waited(&second) && second.carry_at.is_some(),
+            "given no words, let go of it: {second:?}"
+        );
+    })
+    .await;
+}
+
+/// DW-1308: a held job its boss lets go goes to its new holder, so the
+/// person's request the turn letting it go was given waits on that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_job_let_go_sets_its_new_holder_to_work_for_the_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Boss::stopped(dir.path(), pool, store, &conversing("act", "nudge = true")).await;
+        b.open_dm();
+        assert!(b.d.picture_load().await, "the picture is read back");
+        let main = b.store.conversation(b.conversation).await.unwrap().unwrap();
+        let in_folder = |name| super::assignments::session_in(&b.d, dir.path(), "harbor", name);
+        let (old, new) = (
+            in_folder("harbor-release-3").await,
+            in_folder("harbor-auth-reset").await,
+        );
+        let held = super::assignments::moved_and_held(&b.crew, &b.d, old.id, new.id).await;
+        let seq = b
+            .store
+            .record(&NewNotice {
+                conversation: main.id,
+                kind: NoticeKind::Person,
+                source: "desk".into(),
+                about: None,
+                dedupe: "dm:m1".into(),
+                text: "Ship release 4.".into(),
+                at: Utc::now(),
+                digest: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let given: Vec<_> = b
+            .store
+            .pending(main.id, 40)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.seq == seq)
+            .collect();
+        crate::boss::work::asks::track(b.store.as_ref(), &main, &given)
+            .await
+            .unwrap();
+        let begun = b.store.begin_turn(main.id).await.unwrap();
+        let turn = crate::boss::newer_word::turn_id(main.id, begun);
+        b.store.give(main.id, &[seq], &turn).await.unwrap();
+        let release = json!({
+            "action": "close",
+            "id": workforce_desk::assignment::short(held.id),
+            "state": "release",
+            "note": "Its old holder never started it.",
+        });
+        let let_go = workforce_agent::runner::CURRENT_USER_ID
+            .scope(PERSON.to_string(), b.call("crew.assignments", release))
+            .await
+            .unwrap();
+        assert!(let_go.to_string().contains("let a:"), "{let_go}");
+        let ask = b
+            .store
+            .item(crate::boss::work::asks::ask_id(main.id, "dm:m1"))
+            .await
+            .unwrap()
+            .unwrap();
+        let sessions: Vec<&str> = ask.work.iter().map(|w| w.session.as_str()).collect();
+        assert!(
+            crate::boss::work::waits::work_waited(&ask) && sessions == [new.id.to_string()],
+            "{ask:?}"
+        );
     })
     .await;
 }
@@ -949,6 +1178,72 @@ async fn past_the_plan_limit_a_new_session_is_refused_in_words_and_recorded() {
                 .is_none_or(|e| !e.starts_with("Not started:")),
             "{taken:?}"
         );
+    })
+    .await;
+}
+
+/// A boss's turn on words said aloud is asked for an answer that is heard, as
+/// any agent's spoken turn is, and the typed one after it isn't, though it
+/// has read the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_answers_to_be_heard_only_the_words_that_were_spoken() {
+    use crate::boss::runner::{Ended, Hands as _};
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let level = conversing("act", "");
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let d = desk(pool, dir.path()).await;
+        let (overseer, crew, _d, llm) =
+            overseeing_conversing_on(dir.path(), d, &level, Arc::clone(&store), stop).await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let bosses = crate::boss::Bosses::local(Arc::clone(&store));
+        let hands = crate::boss::hands::HubHands::new(&crew, bosses);
+        hands.ready().await;
+        let key = BossKey::main("desk", PERSON);
+        let id = store.find(&key).await.unwrap().unwrap().id;
+        let spoken = crate::boss::person::SPOKEN;
+        for (source, words) in [
+            (spoken, "Is the export out?"),
+            ("desk", "Are the docs out?"),
+        ] {
+            let said = NewNotice {
+                conversation: id,
+                kind: NoticeKind::Person,
+                source: source.into(),
+                about: None,
+                dedupe: format!("dm:{words}"),
+                text: words.into(),
+                at: Utc::now(),
+                digest: None,
+            };
+            let seq = store.record(&said).await.unwrap().unwrap();
+            store.begin_turn(id).await.unwrap();
+            let c = store.conversation(id).await.unwrap().unwrap();
+            let batch = store.pending(id, 10).await.unwrap();
+            let round = hands.before_round(&c).await.unwrap();
+            let crate::boss::limit::Round::Run(work) = round else {
+                panic!("nothing holds it");
+            };
+            let (input, _) = crate::boss::inbox::laid_out(None, &batch, chrono_tz::UTC);
+            let turn = crate::boss::closing::BossTurn::new(c.latest_turn(), &batch);
+            store.give(id, &[seq], turn.id()).await.unwrap();
+            let ended = hands.run(&c, &input, &turn, work).await;
+            assert!(matches!(ended, Ended::Kept { .. }), "{ended:?}");
+            store.settle(id, turn.id()).await.unwrap();
+
+            let sent = llm.received_requests().await.unwrap();
+            let asked = sent
+                .iter()
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+                .find(|b| b.contains("\"stream\":true") && b.contains(words))
+                .expect("the model asked");
+            assert_eq!(asked.contains("[VOICE MODE ACTIVE"), source == spoken);
+        }
     })
     .await;
 }
@@ -1462,6 +1757,7 @@ async fn a_reply_in_a_thread_of_the_dm_starts_its_helper_that_acts_and_answers_u
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given =
             crate::boss::person::given(&crew.state, &overseer, &thread.id, PERSON, &context, words)
@@ -1669,6 +1965,7 @@ async fn a_message_starting_its_thread_is_mains_once_and_answered_there() {
                     files: attached,
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 };
                 crate::boss::person::given(
                     &crew.state,
@@ -1840,6 +2137,7 @@ async fn words_in_a_retired_channels_thread_make_it_their_helper() {
             files: &[],
             unseen: None,
             spoken: false,
+            origin: None,
         };
         let given = crate::boss::person::given(
             &crew.state,
@@ -2021,6 +2319,7 @@ async fn a_retired_channels_thread_is_listed_once_the_person_writes_in_it(
         files: &[],
         unseen: None,
         spoken: false,
+        origin: None,
     };
     let given = crate::boss::person::given(
         &crew.state,
@@ -2539,6 +2838,7 @@ async fn the_persons_go_on_in_the_dm_lifts_a_limits_pause_once() {
                     files: &[],
                     unseen: None,
                     spoken: false,
+                    origin: None,
                 },
             )
         };

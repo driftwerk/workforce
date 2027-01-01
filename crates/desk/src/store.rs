@@ -14,6 +14,7 @@ use workforce_postgres::{
 
 use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, SessionChange};
 use crate::model::{Approvals, Engine, Origin, SessionRecord, SessionState, View};
+use crate::pool::DeskPool;
 use crate::reads::ReadPlace;
 
 mod embedded {
@@ -87,8 +88,14 @@ impl DeskStore {
         })
     }
 
-    pub(crate) fn pool(&self) -> &PostgresPool {
-        &self.pool
+    pub(crate) fn pool(&self) -> DeskPool<'_> {
+        DeskPool::new(&self.pool)
+    }
+
+    /// Another store on this one's pool, with nothing of what it remembers.
+    #[cfg(test)]
+    pub(crate) fn afresh(&self) -> Self {
+        Self::from_pool(self.pool.clone())
     }
 
     #[cfg(test)]
@@ -102,7 +109,7 @@ impl DeskStore {
     }
 
     pub async fn all(&self) -> Result<Vec<SessionRecord>> {
-        let client = self.pool.get().await?;
+        let client = self.pool().get().await?;
         let rows = client
             .query(
                 "SELECT * FROM sessions WHERE state <> 'closed' ORDER BY updated_at DESC",
@@ -113,7 +120,7 @@ impl DeskStore {
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<SessionRecord>> {
-        let client = self.pool.get().await?;
+        let client = self.pool().get().await?;
         client
             .query_opt("SELECT * FROM sessions WHERE id = $1", &[&id])
             .await?
@@ -127,7 +134,7 @@ impl DeskStore {
         engine: Engine,
         cli_session_id: &str,
     ) -> Result<Option<SessionRecord>> {
-        let client = self.pool.get().await?;
+        let client = self.pool().get().await?;
         client
             .query_opt(
                 "SELECT * FROM sessions WHERE engine = $1 AND cli_session_id = $2",
@@ -151,10 +158,34 @@ impl DeskStore {
         change: Option<&SessionChange>,
     ) -> Result<()> {
         match self.addressed(change.map(Noticed::Session)).await {
-            None => put_on(&**self.pool.get().await?, r).await,
+            None => put_on(&**self.pool().get().await?, r).await,
             Some(notices) => {
                 self.with_notices(&*notices, async |tx| put_on(tx, r).await)
                     .await
+            }
+        }
+    }
+
+    /// Records the notices `change` makes, apart from the change itself:
+    /// ones that can't be written are an error here, as nothing else is, and
+    /// so is a boss that can't be looked up now but may be later
+    /// ([`BossNotices::all_listening`]).
+    pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
+        let Some(bosses) = self.notices.get() else {
+            return Ok(());
+        };
+        let Some(listening) = bosses.all_listening().await? else {
+            return Ok(());
+        };
+        match listening.address(Noticed::Session(change)).await {
+            None => Ok(()),
+            Some(notices) => {
+                let mut client = self.pool().get().await?;
+                let tx = client.transaction().await?;
+                notices.record(&tx).await?;
+                tx.commit().await?;
+                notices.committed().await;
+                Ok(())
             }
         }
     }
@@ -192,7 +223,7 @@ impl DeskStore {
         notices: &dyn Addressed,
         write: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut client = self.pool.get().await?;
+        let mut client = self.pool().get().await?;
         let mut tx = client.transaction().await?;
         let written = write(&tx).await?;
         record_notices(&mut tx, notices).await?;
@@ -202,7 +233,7 @@ impl DeskStore {
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<()> {
-        let client = self.pool.get().await?;
+        let client = self.pool().get().await?;
         client
             .execute("DELETE FROM sessions WHERE id = $1", &[&id])
             .await?;
@@ -218,7 +249,7 @@ impl DeskStore {
     /// Every session found running in another terminal, closed ones too:
     /// its id and the folder it ran in.
     pub async fn external_places(&self) -> Result<Vec<(Uuid, String)>> {
-        let client = self.pool.get().await?;
+        let client = self.pool().get().await?;
         let rows = client
             .query(
                 "SELECT id, cwd FROM sessions WHERE origin = $1",
@@ -237,7 +268,7 @@ impl DeskStore {
     /// ledger read their transcripts (what they spent is kept). How many
     /// records went.
     pub async fn forget_sessions(&self, ids: &[Uuid], owner: &str) -> Result<u64> {
-        let mut client = self.pool.get().await?;
+        let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
         let gone = forget_in(&tx, ids, owner, crate::memory_store::Memory::Forget).await?;
         tx.commit().await?;
@@ -390,6 +421,18 @@ pub(crate) fn record(row: &Row) -> Result<SessionRecord> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// Whether a notice refused with `e` may be told later: for a moment's
+/// reason, or once a server out of room (class `53`, a full disk) has some
+/// again. Only a notice waits for that: a write that did would hold the
+/// queue.
+pub fn told_later(e: &eyre::Report) -> bool {
+    workforce_postgres::passes(e)
+        || e.chain()
+            .filter_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+            .filter_map(tokio_postgres::Error::code)
+            .any(|state| state.code().starts_with("53"))
 }
 
 /// Records `notices` on `tx`, the transaction of the change they report.

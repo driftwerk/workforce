@@ -474,7 +474,7 @@ impl Desk {
     async fn start_again(&self, id: Uuid) -> Result<SessionView, DeskError> {
         self.0.state.lock().modes_seen.remove(&id);
         self.0.state.lock().acted.insert(id);
-        self.stop(id, None)?;
+        self.stop_to_start_again(id)?;
         let until = tokio::time::Instant::now() + STOP_WITHIN;
         while self.0.state.lock().live.contains_key(&id) {
             if tokio::time::Instant::now() >= until {

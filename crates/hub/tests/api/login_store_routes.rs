@@ -308,6 +308,65 @@ async fn generic_user_secret_write_of_duplicate_sign_in_is_refused() {
     assert!(hub.vault.get(&own).is_some());
 }
 
+/// The app a connected Slack workspace signs in on is changed in Connections
+/// alone: a person can't set, move or delete it by hand, only clear away what
+/// a workspace whose token is gone left.
+#[tokio::test]
+async fn a_connected_workspaces_app_is_not_a_persons_to_write() {
+    let hub = Hub::new().await;
+    let logical = "skills/slack/workspaces/acme/client_secret";
+    let at = |sub: &str| format!("users/{}/skills/slack/workspaces/acme/{sub}", hub.member.id);
+    hub.vault.set(&at("user_token"), "xoxp-acme").unwrap();
+    hub.vault.set(&at("client_secret"), "kept").unwrap();
+    let moved = |path: &str, to_path: &str| {
+        serde_json::json!({
+            "path": path, "to_path": to_path, "overwrite": true,
+            "from_tier": "global_per_user", "to_tier": "agent_per_user", "agent_id": "scout",
+        })
+    };
+    for (uri, body) in [
+        (
+            format!("/api/me/vault/{logical}"),
+            serde_json::json!({"value": "mine"}),
+        ),
+        (
+            "/api/me/secret".to_string(),
+            serde_json::json!({"path": logical, "value": "mine", "tier": "global_per_user"}),
+        ),
+        (
+            "/api/me/vault/move".to_string(),
+            moved(logical, "skills/slack/elsewhere"),
+        ),
+        (
+            "/api/me/vault/move".to_string(),
+            moved("skills/slack/workspaces/acme/user_token", logical),
+        ),
+    ] {
+        let (status, text) = hub.post(&hub.member, &uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {text}");
+    }
+    let by_path = format!("/api/me/vault/{logical}");
+    let by_query = format!("/api/me/secret?path={logical}&tier=global_per_user");
+    for uri in [&by_path, &by_query] {
+        let (status, text) = hub.delete(&hub.member, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {text}");
+    }
+    assert_eq!(hub.vault.get(&at("client_secret")).as_deref(), Some("kept"));
+    assert_eq!(
+        hub.vault.get(&at("user_token")).as_deref(),
+        Some("xoxp-acme")
+    );
+    assert!(hub.agent.list(None).iter().all(|p| !p.contains("slack")));
+
+    hub.vault.delete(&at("user_token")).unwrap();
+    for uri in [&by_path, &by_query] {
+        hub.vault.set(&at("client_secret"), "left").unwrap();
+        let (status, text) = hub.delete(&hub.member, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+        assert!(hub.vault.get(&at("client_secret")).is_none());
+    }
+}
+
 #[tokio::test]
 async fn agent_vault_copy_of_chatgpt_login_is_refused() {
     let hub = Hub::new().await;

@@ -10,6 +10,7 @@ pub mod home_secrets;
 pub mod instances;
 pub mod message;
 pub mod never;
+pub mod origin;
 pub mod participant;
 pub mod policy;
 pub mod scope;

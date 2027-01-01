@@ -427,6 +427,7 @@ impl CrewHub {
                     .await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::Unanswered {
                         session: label.to_string(),
                         ask: shown,
@@ -440,6 +441,7 @@ impl CrewHub {
                 self.record_question_left(boss, view, q, &ask).await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::Asks {
                         session: label.to_string(),
                         ask,
@@ -485,6 +487,7 @@ impl CrewHub {
                         .await;
                         self.leave(
                             boss,
+                            Some(view.id),
                             Left::AnswerRefused {
                                 session: label.to_string(),
                                 ask: shown,
@@ -607,6 +610,7 @@ impl CrewHub {
                     .await;
                     self.leave(
                         boss,
+                        Some(view.id),
                         Left::AnswerRefused {
                             session: label.to_string(),
                             ask: shown,
@@ -621,6 +625,7 @@ impl CrewHub {
                 self.record_question_left(boss, view, &ask, &question).await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::Asks {
                         session: label.to_string(),
                         ask: question,
@@ -635,6 +640,7 @@ impl CrewHub {
                     .await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::Unanswered {
                         session: label.to_string(),
                         ask: shown,
@@ -732,6 +738,7 @@ impl CrewHub {
                 self.record_question_left(boss, view, &ask, &question).await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::PlanAsks {
                         session: label.to_string(),
                         plan: heading,
@@ -753,6 +760,7 @@ impl CrewHub {
                 .await;
                 self.leave(
                     boss,
+                    Some(view.id),
                     Left::PlanUnreviewed {
                         session: label.to_string(),
                         plan: heading,
@@ -785,6 +793,7 @@ impl CrewHub {
             .await;
             self.leave(
                 boss,
+                Some(view.id),
                 Left::PlanRefused {
                     session: label.to_string(),
                     plan: heading,

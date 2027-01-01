@@ -15,6 +15,7 @@ use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
 use workforce_core::alarm::DeskAlarm;
+use workforce_core::origin::MessageOrigin;
 
 use crate::desk_attachments::{into_desk_conversation, DeskConversation, StagedFile};
 use crate::serve::AgentService;
@@ -73,6 +74,8 @@ pub(crate) struct Delivery {
     pub draft: Option<Uuid>,
     /// The message of the person's it answers ([`DeskMark::in_reply_to`]).
     pub in_reply_to: Option<Uuid>,
+    /// Where the words of the person's it answers came from.
+    pub origin: Option<MessageOrigin>,
     /// What the turn that said it heard, as a boss's reply
     /// ([`DeskMark::heard`]).
     pub heard: Option<String>,
@@ -100,6 +103,13 @@ impl Stamp {
         notify: false,
         said: None,
     };
+
+    /// What a session the person had muted asked meanwhile, now that the
+    /// mute is over: there to read, never notified of nor read aloud.
+    pub(crate) const MUTED: Self = Self {
+        notify: false,
+        said: Some("muted"),
+    };
 }
 
 impl Delivery {
@@ -119,6 +129,7 @@ impl Delivery {
             talk: None,
             draft: None,
             in_reply_to: None,
+            origin: None,
             heard: None,
             finishes: false,
         }
@@ -190,10 +201,12 @@ impl Delivery {
         }
     }
 
-    /// It, the answer to the person's message `row`, when it names one.
-    pub(crate) fn replying_to(self, row: Option<Uuid>) -> Self {
+    /// It, the reply to the message `row`, when it names one, answering
+    /// words of the person's come from `origin`.
+    pub(crate) fn replying_to(self, row: Option<Uuid>, origin: Option<MessageOrigin>) -> Self {
         Self {
             in_reply_to: row,
+            origin,
             ..self
         }
     }
@@ -243,7 +256,7 @@ impl<'a> Once<'a> {
     /// the reply of the turn lost before, however worded, that heard the
     /// same in the same start of the same conversation and finished what it
     /// answers.
-    fn is(&self, message: &SessionMessage) -> bool {
+    pub(crate) fn is(&self, message: &SessionMessage) -> bool {
         message.id == self.id
             || (self.regiven
                 && self.heard.is_some()
@@ -340,21 +353,22 @@ pub(crate) fn post_id(once: Option<&str>) -> String {
     once.map_or_else(|| Uuid::new_v4().to_string(), str::to_string)
 }
 
-/// Whether `owner`'s conversation with the agent of `outbox` at `target`
-/// holds the message `once` already: one posted once as it, made again.
+/// The id of the message `once` that `owner`'s conversation with the agent
+/// of `outbox` at `target` holds already: one posted once as it, made again.
 pub(crate) fn posted<'a>(
     outbox: impl Into<Outbox<'a>>,
     owner: &str,
     target: &DeskTarget,
     once: Once<'_>,
-) -> eyre::Result<bool> {
+) -> eyre::Result<Option<String>> {
     let sessions = outbox.into().sessions;
-    Ok(match sessions.find(&target.channel, owner)? {
-        Some(head) => sessions
-            .get(&head.id)?
-            .is_some_and(|s| s.messages.iter().any(|m| once.is(m))),
-        None => false,
-    })
+    let Some(head) = sessions.find(&target.channel, owner)? else {
+        return Ok(None);
+    };
+    Ok(sessions
+        .get(&head.id)?
+        .and_then(|s| s.messages.into_iter().find(|m| once.is(m)))
+        .map(|m| m.id))
 }
 
 /// [`deliver`], the message saved as `message_id`: what the caller keeps by
@@ -407,6 +421,7 @@ pub(crate) async fn deliver_as<'a>(
             finishes: delivery.finishes,
             ..place_mark
         }),
+        origin: delivery.origin,
     };
     let session_id = save_on_head(
         sessions,
@@ -653,21 +668,17 @@ mod tests {
             sessions: &store,
         };
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
-        assert!(
-            !posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap(),
-            "no conversation yet"
-        );
+        let is_posted =
+            |owner, id| posted(outbox, owner, &dm, Once::of(id)).unwrap().as_deref() == Some(id);
+        assert!(!is_posted("p1", "reply-1"), "no conversation yet");
         let id = post_id(Some("reply-1"));
         assert_eq!(id, "reply-1");
         deliver_as(outbox, "p1", &dm, Delivery::told("Merged.", None), id)
             .await
             .unwrap();
-        assert!(posted(outbox, "p1", &dm, Once::of("reply-1")).unwrap());
-        assert!(!posted(outbox, "p1", &dm, Once::of("reply-2")).unwrap());
-        assert!(
-            !posted(outbox, "p2", &dm, Once::of("reply-1")).unwrap(),
-            "another's"
-        );
+        assert!(is_posted("p1", "reply-1"));
+        assert!(!is_posted("p1", "reply-2"));
+        assert!(!is_posted("p2", "reply-1"), "another's");
         assert_ne!(post_id(None), post_id(None));
     }
 
@@ -700,8 +711,9 @@ mod tests {
             .await
             .unwrap();
         for finishes in [false, true] {
-            assert!(
-                !posted(reply("reply-2", "heard-1", true, finishes)),
+            assert_eq!(
+                posted(reply("reply-2", "heard-1", true, finishes)),
+                None,
                 "a reply that finished nothing stands for none"
             );
         }
@@ -711,17 +723,20 @@ mod tests {
             .await
             .unwrap();
         for finishes in [false, true] {
-            assert!(posted(reply("reply-4", "heard-2", true, finishes)));
+            let found = posted(reply("reply-4", "heard-2", true, finishes));
+            assert_eq!(found.as_deref(), Some("reply-3"), "the one there is");
         }
-        assert!(
-            !posted(reply("reply-4", "heard-2", false, true)),
+        assert_eq!(
+            posted(reply("reply-4", "heard-2", false, true)),
+            None,
             "an answer to words given for the first time"
         );
-        assert!(
-            !posted(reply("reply-4", "heard-3", true, true)),
+        assert_eq!(
+            posted(reply("reply-4", "heard-3", true, true)),
+            None,
             "the reply of what another turn heard"
         );
-        assert!(!posted(Once::of("reply-4")));
+        assert_eq!(posted(Once::of("reply-4")), None);
     }
 
     /// A delivery saved to a session a rollover sealed as it saved lands in

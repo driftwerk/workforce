@@ -215,6 +215,26 @@ impl DeskStore {
             .transpose()
     }
 
+    /// The sessions kept as working on `pr`: each started to fix or merge
+    /// it, and each a review of it was started for.
+    pub async fn sessions_of_pull(&self, pr: &PrRef) -> Result<Vec<Uuid>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT session_id FROM session_pulls \
+                 WHERE lower(owner) = lower($1) AND lower(repo) = lower($2) AND number = $3 \
+                 UNION \
+                 SELECT for_session FROM pr_review_sessions \
+                 WHERE lower(owner) = lower($1) AND lower(repo) = lower($2) AND number = $3 \
+                   AND for_session IS NOT NULL",
+                &[&pr.owner, &pr.repo, &pr.number],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok(r.try_get(0)?))
+            .collect()
+    }
+
     /// Keeps `r`: at a head its boss already reviewed, its verdict replaces
     /// the one kept.
     pub async fn pr_review_put(&self, r: &PrReview) -> Result<()> {
@@ -431,6 +451,34 @@ mod tests {
 
             store.pr_review_unlink(session).await.unwrap();
             assert_eq!(store.pr_review_of(session).await.unwrap(), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_pull_requests_sessions_are_those_started_for_it_and_those_its_reviews_are_for() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let (fix, work, review) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+            assert!(store.sessions_of_pull(&pr(42)).await.unwrap().is_empty());
+            store
+                .session_pull_link(fix, "sarah", &pr(42))
+                .await
+                .unwrap();
+            store
+                .pr_review_link(review, "sarah", &of(42, 'a', Some(work)))
+                .await
+                .unwrap();
+            store
+                .pr_review_link(Uuid::new_v4(), "sarah", &of(42, 'b', None))
+                .await
+                .unwrap();
+            let mut kept = store.sessions_of_pull(&pr(42)).await.unwrap();
+            kept.sort();
+            let mut both = vec![fix, work];
+            both.sort();
+            assert_eq!(kept, both, "never the review itself");
+            assert!(store.sessions_of_pull(&pr(43)).await.unwrap().is_empty());
         })
         .await;
     }

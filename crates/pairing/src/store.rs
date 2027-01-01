@@ -84,6 +84,10 @@ pub trait PairingStore: Send + Sync {
     /// reads it: of callers racing, one alone gets it.
     fn take_device_pending_token(&self, id: &str) -> Result<Option<String>>;
     fn find_device_by_client_id(&self, client_id: &str) -> Result<Option<ApprovedDevice>>;
+    /// The kind device `id` said it was when it last paired, as it said it.
+    /// None when it named none: what it is then recorded as is a default,
+    /// and proves nothing.
+    fn stated_device_kind(&self, id: &str) -> Result<Option<String>>;
     /// Re-scope every non-revoked device and every pending pairing request
     /// whose scopes differ from `canonical` to exactly `canonical`, returning
     /// the number of rows changed. Device tokens are server-authoritative, so
@@ -272,6 +276,67 @@ pub(crate) fn settled_requests_forget_their_requester(
         .unwrap();
     store.expire_stale_requests(now).unwrap();
     assert_eq!(kept(), 1, "only the request still waiting keeps it");
+}
+
+/// What every backend must tell of the kind a device said it was: what it
+/// said when it last paired, and nothing when it said nothing, though it is
+/// recorded as a default kind elsewhere.
+#[cfg(test)]
+pub(crate) fn stated_kind_contract(store: &dyn PairingStore) {
+    let now = workforce_postgres::test_support::now_micros();
+    let paired = |code: &str, client: &str, kind: Option<&str>, minute: i64, approved: bool| {
+        let request = DevicePairingRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            code: code.to_string(),
+            device_name: code.to_string(),
+            client_id: Some(client.to_string()),
+            public_key: None,
+            scopes: vec!["chat".to_string()],
+            status: PairingStatus::Pending,
+            created_at: now + chrono::Duration::minutes(minute),
+            expires_at: now + chrono::Duration::minutes(minute + 5),
+            approved_by: None,
+            approved_at: None,
+            pending_token: None,
+            identity_hint: None,
+            device_kind: kind.map(str::to_string),
+        };
+        store.create_device_request(&request).unwrap();
+        if approved {
+            assert!(store.claim_device_request(&request.id, "admin").unwrap());
+        }
+        request.id
+    };
+    let device = |id: &str, client: &str| {
+        store
+            .register_device(&ApprovedDevice {
+                id: id.to_string(),
+                device_name: client.to_string(),
+                client_id: Some(client.to_string()),
+                scopes: vec!["chat".to_string()],
+                token_hash: format!("hash-{client}"),
+                created_at: now,
+                last_used: None,
+                revoked: false,
+                expires_at: None,
+            })
+            .unwrap();
+    };
+    let phone = paired("PHONE001", "phone", Some("ios_device"), 0, true);
+    device(&phone, "phone");
+    let silent = paired("SILENT01", "silent", None, 0, true);
+    device(&silent, "silent");
+    let kind = |id: &str| store.stated_device_kind(id).unwrap();
+    assert_eq!(kind(&phone).as_deref(), Some("ios_device"));
+    assert_eq!(kind(&silent), None, "a default is not what it said");
+    assert_eq!(kind("no-such-device"), None);
+
+    // Paired again it keeps its id, and what it says then counts once it is
+    // let in.
+    paired("SILENT02", "silent", Some("desktop_device"), 1, false);
+    assert_eq!(kind(&silent), None);
+    paired("SILENT03", "silent", Some("desktop_device"), 2, true);
+    assert_eq!(kind(&silent).as_deref(), Some("desktop_device"));
 }
 
 /// What every backend must keep of a device request: the hint and kind the
@@ -1104,6 +1169,22 @@ impl PairingStore for SqlitePairingStore {
         Ok(token.filter(|_| cleared == 1))
     }
 
+    fn stated_device_kind(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock()?;
+        let kind = conn
+            .query_row(
+                "SELECT device_kind FROM device_pairing_requests
+                 WHERE status = 'approved'
+                   AND (id = ?1 OR client_id = (SELECT client_id FROM approved_devices
+                                                WHERE id = ?1))
+                 ORDER BY created_at DESC LIMIT 1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(kind.flatten())
+    }
+
     fn find_device_by_client_id(&self, client_id: &str) -> Result<Option<ApprovedDevice>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -1269,6 +1350,11 @@ mod tests {
     #[test]
     fn device_requests_keep_their_identity_hint_and_kind() {
         device_request_contract(&SqlitePairingStore::in_memory().unwrap());
+    }
+
+    #[test]
+    fn a_device_is_the_kind_it_said_it_was() {
+        stated_kind_contract(&SqlitePairingStore::in_memory().unwrap());
     }
 
     #[test]

@@ -13,9 +13,14 @@ use super::{
     HeldKind, Holder, ItemState, LineWaits, NewDigest, NewNotice, NewSlackLine, Notice, NoticeKind,
     NoticeState, Opened, Pause, PauseWhy, Pausing, RoundupSlot, RoundupState, SameEvent, SetBy,
     SlackLine, SlackThread, Tally, Transcript, TurnDigest, UpdateSettings, Watch, WorkItem,
-    CLOSING_LINE, DIGEST_ATTEMPTS, STOPPED_WAITS_ON,
+    WorkWait, CLOSING_LINE, DIGEST_ATTEMPTS, LEFT, STOPPED_WAITS_ON,
 };
+use crate::boss::channels::persons_words;
 use crate::boss::channels::MAX_OPEN;
+use crate::boss::helpers::is_ended;
+use crate::boss::newer_word::given_to_turn;
+use crate::boss::work::asks;
+use crate::boss::work::waits::WORK_WAIT;
 use crate::boss::BossKey;
 use crate::hub_core::subscriptions::CliKind;
 
@@ -27,6 +32,9 @@ pub struct MemoryBossStore {
     /// written to would.
     #[cfg(test)]
     failing: std::sync::atomic::AtomicUsize,
+    /// The start of the keys whose records go unanswered, and how.
+    #[cfg(test)]
+    unanswered: Mutex<Option<(String, Unanswered)>>,
     /// Whether a person's conversations can't be read, as a store that is
     /// down can't.
     #[cfg(test)]
@@ -115,9 +123,12 @@ impl Rows {
 }
 
 impl Rows {
-    /// Leaves every notice of `id`'s not done done with `note` at `now`,
+    /// Leaves every notice of `id`'s not done nor [`LEFT`] done with `note` at `now`,
     /// recording first, oldest first, each one `told` words for its main,
-    /// from the phone it came from: whether any was.
+    /// from the phone it came from, the person's words an ask of main's
+    /// unless they have one, but for those no longer owed
+    /// ([`asks::no_longer_owed`]): whether any was. An ask of theirs `id`
+    /// marked done and never answered whole is opened again, unreplied.
     fn left(
         &mut self,
         id: Uuid,
@@ -125,14 +136,43 @@ impl Rows {
         now: DateTime<Utc>,
         told: impl Fn(&Notice) -> Option<NewNotice>,
     ) -> Result<bool> {
-        let left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = self
+        let open = |n: &Notice| n.state != NoticeState::Done && !n.left();
+        let mut left: Vec<(NewNotice, Option<bool>, Option<Uuid>)> = Vec::new();
+        let (mut asked, mut unanswered) = (Vec::<WorkItem>::new(), Vec::new());
+        for n in self
             .inbox
             .values()
-            .filter(|n| n.notice.conversation == id && n.state != NoticeState::Done)
-            .filter_map(|n| told(n).map(|notice| (notice, n.ended_well, n.phone)))
-            .collect();
+            .filter(|n| n.notice.conversation == id && open(n))
+        {
+            let ask = (n.notice.kind == NoticeKind::Person)
+                .then(|| self.items.get(&asks::ask_id(id, &n.notice.dedupe)))
+                .flatten();
+            if let Some(notice) =
+                told(n).filter(|_| !ask.is_some_and(|a| asks::no_longer_owed(a, id)))
+            {
+                unanswered.extend(ask.filter(|a| !a.state.is_open()).map(|a| a.id));
+                asked.extend(asks::asked(id, notice.conversation, &n.notice, now));
+                left.push((notice, n.ended_well, n.phone));
+            }
+        }
         let said = self.copied(&left)?;
-        for n in self.notices(id).filter(|n| n.state != NoticeState::Done) {
+        for id in unanswered {
+            if let Some(ask) = self.items.get_mut(&id) {
+                ask.state = ItemState::Open;
+                (ask.evidence, ask.done_at, ask.replied_at) = (None, None, None);
+                ask.work_rev += 1;
+                ask.updated_at = now;
+            }
+        }
+        for ask in asked {
+            let there = self.items.values().any(|i| {
+                i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)
+            });
+            if !there {
+                self.items.insert(ask.id, ask);
+            }
+        }
+        for n in self.notices(id).filter(|n| open(n)) {
             n.state = NoticeState::Done;
             n.done_at = Some(now);
             n.note = Some(note.into());
@@ -220,7 +260,8 @@ impl Rows {
                     || k.state != ChannelState::Archived
                     || self.inbox.values().any(|n| {
                         n.notice.conversation == c.id
-                            && (n.state != NoticeState::Done || n.asked_open(lapsed_before))
+                            && ((n.state != NoticeState::Done && !n.left())
+                                || n.asked_open(lapsed_before))
                     })
                     || self
                         .items
@@ -237,6 +278,18 @@ impl MemoryBossStore {
         spend(&self.failing)?;
         Ok(())
     }
+}
+
+/// What becomes of a record whose reply never comes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// It is kept.
+    Kept,
+    /// It is kept, and can't be read back.
+    KeptUnread,
+    /// It isn't kept.
+    Lost,
 }
 
 /// Fails a write while `failing` counts any down, one each time.
@@ -266,6 +319,18 @@ impl MemoryBossStore {
     /// Fails the next `n` records.
     pub(crate) fn fail_records(&self, n: usize) {
         self.failing.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Leaves the records of keys that start with `prefix` unanswered from
+    /// now on, as `how` says.
+    pub(crate) fn unanswer(&self, prefix: &str, how: Unanswered) {
+        *self.unanswered.lock() = Some((prefix.to_string(), how));
+    }
+
+    fn unanswered(&self, dedupe: &str) -> Option<Unanswered> {
+        let unanswered = self.unanswered.lock();
+        let (prefix, how) = unanswered.as_ref()?;
+        dedupe.starts_with(prefix.as_str()).then_some(*how)
     }
 
     /// Fails the next `n` settles.
@@ -317,6 +382,7 @@ struct Rows {
     fetches: HashMap<i64, i32>,
     update_settings: HashMap<Uuid, UpdateSettings>,
     owed: HashSet<(Uuid, String)>,
+    asks_checked: HashMap<String, DateTime<Utc>>,
     held: BTreeMap<Uuid, Held>,
     roundups: BTreeMap<Uuid, RoundupSlot>,
     digests: BTreeMap<Uuid, TurnDigest>,
@@ -562,6 +628,35 @@ fn after(lease: Duration) -> Result<DateTime<Utc>> {
     Ok(Utc::now() + chrono::Duration::from_std(lease)?)
 }
 
+/// Pauses `c` for `why` until then ([`BossStore::pause`]).
+fn pause(c: &mut Conversation, why: PauseWhy, until: Option<DateTime<Utc>>) -> Pausing {
+    let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
+    let held = match under {
+        true => &mut c.beneath,
+        false => &mut c.pause,
+    };
+    let pausing = why.over(held.as_ref().map(|p| p.why));
+    match pausing {
+        Pausing::Paused => {
+            *held = Some(Pause {
+                why,
+                at: Utc::now(),
+                until,
+            })
+        }
+        Pausing::Renewed => {
+            if let Some(pause) = held.as_mut() {
+                pause.until = until;
+            }
+        }
+        Pausing::Outranked => {}
+    }
+    match under {
+        true => Pausing::Outranked,
+        false => pausing,
+    }
+}
+
 #[async_trait]
 impl BossStore for MemoryBossStore {
     async fn now(&self) -> Result<DateTime<Utc>> {
@@ -745,7 +840,7 @@ impl BossStore for MemoryBossStore {
         let busy = rows
             .inbox
             .values()
-            .any(|n| n.notice.conversation == id && n.state != NoticeState::Done);
+            .any(|n| n.notice.conversation == id && n.state != NoticeState::Done && !n.left());
         if state == ChannelState::Open && busy && held.is_some_and(|(_, by)| by == Some(id)) {
             return Ok(None);
         }
@@ -1099,33 +1194,38 @@ impl BossStore for MemoryBossStore {
         why: PauseWhy,
         until: Option<DateTime<Utc>>,
     ) -> Result<Pausing> {
+        Ok(pause(self.rows.lock().conversation(id)?, why, until))
+    }
+
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let said = rows.inbox.values().any(|n| {
+            n.notice.conversation == id
+                && n.notice.kind == NoticeKind::Person
+                && n.state == NoticeState::Pending
+                && !n.left()
+                && n.seq > seq
+        });
+        let c = rows.conversation(id)?;
+        let stopped = c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Stop);
+        if said && !stopped {
+            return Ok(false);
+        }
+        pause(c, PauseWhy::Stop, None);
+        Ok(true)
+    }
+
+    async fn stop_helper(&self, id: Uuid, starts: i64) -> Result<bool> {
         let mut rows = self.rows.lock();
         let c = rows.conversation(id)?;
-        let under = why.goes_beneath(c.pause.as_ref().map(|p| p.why));
-        let held = match under {
-            true => &mut c.beneath,
-            false => &mut c.pause,
-        };
-        let pausing = why.over(held.as_ref().map(|p| p.why));
-        match pausing {
-            Pausing::Paused => {
-                *held = Some(Pause {
-                    why,
-                    at: Utc::now(),
-                    until,
-                })
-            }
-            Pausing::Renewed => {
-                if let Some(pause) = held.as_mut() {
-                    pause.until = until;
-                }
-            }
-            Pausing::Outranked => {}
+        let at_work = c
+            .child
+            .as_ref()
+            .is_some_and(|k| k.helper && k.starts == starts && k.state == ChannelState::Open);
+        if at_work {
+            pause(c, PauseWhy::Stop, None);
         }
-        Ok(match under {
-            true => Pausing::Outranked,
-            false => pausing,
-        })
+        Ok(at_work)
     }
 
     async fn resume(&self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
@@ -1288,6 +1388,13 @@ impl BossStore for MemoryBossStore {
 
     async fn record(&self, notice: &NewNotice) -> Result<Option<i64>> {
         self.recordable()?;
+        #[cfg(test)]
+        if let Some(how) = self.unanswered(&notice.dedupe) {
+            if how != Unanswered::Lost {
+                self.rows.lock().record(notice)?;
+            }
+            return Err(eyre!("no reply came"));
+        }
         self.rows.lock().record(notice)
     }
 
@@ -1308,6 +1415,10 @@ impl BossStore for MemoryBossStore {
     }
 
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>> {
+        #[cfg(test)]
+        if self.unanswered(dedupe) == Some(Unanswered::KeptUnread) {
+            return Err(eyre!("the store can't be read"));
+        }
         Ok(self
             .rows
             .lock()
@@ -1315,6 +1426,25 @@ impl BossStore for MemoryBossStore {
             .values()
             .find(|n| n.notice.conversation == conversation && n.notice.dedupe == dedupe)
             .cloned())
+    }
+
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>> {
+        let rows = self.rows.lock();
+        let theirs = |c: &Uuid| {
+            let c = rows.conversations.get(c);
+            c.is_some_and(|c| c.key.agent == agent && c.key.person == person)
+        };
+        let known = |dedupe: &str| {
+            let before = dedupe.strip_suffix(id);
+            before.is_some_and(|before| before.is_empty() || before.ends_with(':'))
+        };
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| known(&n.notice.dedupe) && persons_words(&n.notice))
+            .filter(|n| theirs(&n.notice.conversation))
+            .cloned()
+            .collect())
     }
 
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>> {
@@ -1358,6 +1488,7 @@ impl BossStore for MemoryBossStore {
             .inbox
             .values()
             .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| !n.left())
             .filter(|n| kinds.is_none_or(|kinds| kinds.contains(&n.notice.kind)))
             .take(limit)
             .cloned()
@@ -1376,6 +1507,7 @@ impl BossStore for MemoryBossStore {
             .inbox
             .values()
             .filter(|n| n.notice.conversation == conversation && n.state == NoticeState::Pending)
+            .filter(|n| !n.left())
             .filter(|n| heard.of(&n.notice))
             .take(limit)
             .cloned()
@@ -1414,7 +1546,7 @@ impl BossStore for MemoryBossStore {
             .rows
             .lock()
             .notices(conversation)
-            .filter(|n| n.state == NoticeState::Pending && seqs.contains(&n.seq))
+            .filter(|n| n.state == NoticeState::Pending && !n.left() && seqs.contains(&n.seq))
             .map(|n| {
                 n.state = NoticeState::Given;
                 n.given_turn = Some(turn.into());
@@ -1423,6 +1555,36 @@ impl BossStore for MemoryBossStore {
                 n.seq
             })
             .collect())
+    }
+
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>> {
+        Ok(self
+            .rows
+            .lock()
+            .inbox
+            .values()
+            .filter(|n| {
+                n.notice.conversation == conversation
+                    && n.given_turn
+                        .as_deref()
+                        .is_some_and(|given| given_to_turn(given, turn))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let pending = rows
+            .notices(conversation)
+            .find(|n| n.notice.dedupe == dedupe && n.state == NoticeState::Pending);
+        Ok(pending
+            .map(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(Utc::now());
+                n.note = Some(note.into());
+            })
+            .is_some())
     }
 
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>> {
@@ -1568,7 +1730,8 @@ impl BossStore for MemoryBossStore {
                         n.notice.kind,
                         NoticeKind::Person | NoticeKind::PersonElsewhere
                     )
-                    && (n.state == NoticeState::Pending || n.given_at.is_some_and(|at| at > since))
+                    && ((n.state == NoticeState::Pending && !n.left())
+                        || n.given_at.is_some_and(|at| at > since))
             })
             .cloned()
             .collect())
@@ -1583,7 +1746,9 @@ impl BossStore for MemoryBossStore {
                     n.notice.conversation == c.id
                         && match n.state {
                             NoticeState::Pending => {
-                                n.recorded_at < before && crate::boss::channels::wakes(&n.notice)
+                                n.recorded_at < before
+                                    && !n.left()
+                                    && crate::boss::channels::wakes(&n.notice)
                             }
                             NoticeState::Given => n.given_at.is_some_and(|at| at < before),
                             NoticeState::Done => false,
@@ -1650,20 +1815,20 @@ impl BossStore for MemoryBossStore {
 
     async fn tally(&self, conversation: Uuid) -> Result<Tally> {
         let rows = self.rows.lock();
-        let notices = |state: NoticeState, counted: fn(&NewNotice) -> bool| {
+        let notices = |state: NoticeState, counted: fn(&Notice) -> bool| {
             count(
                 rows.inbox
                     .values()
                     .filter(|n| {
-                        n.notice.conversation == conversation
-                            && n.state == state
-                            && counted(&n.notice)
+                        n.notice.conversation == conversation && n.state == state && counted(n)
                     })
                     .count(),
             )
         };
         Ok(Tally {
-            pending: notices(NoticeState::Pending, crate::boss::channels::wakes),
+            pending: notices(NoticeState::Pending, |n| {
+                !n.left() && crate::boss::channels::wakes(&n.notice)
+            }),
             given: notices(NoticeState::Given, |_| true),
             open_work: count(
                 rows.items
@@ -1689,6 +1854,102 @@ impl BossStore for MemoryBossStore {
                 })
                 .count(),
         ))
+    }
+
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let open = rows.notices(conversation);
+        for n in open.filter(|n| n.state != NoticeState::Done && !n.left()) {
+            if persons_words(&n.notice) {
+                n.note = Some(LEFT.into());
+            } else {
+                n.state = NoticeState::Done;
+                n.done_at = Some(now);
+                n.note = Some(note.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_left(&self, seq: i64) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let ungiven = rows
+            .inbox
+            .get_mut(&seq)
+            .filter(|n| n.state == NoticeState::Pending && n.gives == 0);
+        Ok(ungiven.map(|n| n.note = Some(LEFT.into())).is_some())
+    }
+
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>> {
+        let rows = self.rows.lock();
+        let family = |c: &Uuid| {
+            let c = rows.conversations.get(c);
+            c.is_some_and(|c| c.root() == main)
+        };
+        Ok(rows
+            .inbox
+            .values()
+            .filter(|n| n.left() && family(&n.notice.conversation))
+            .cloned()
+            .collect())
+    }
+
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        let open = rows
+            .inbox
+            .get_mut(&seq)
+            .filter(|n| n.state != NoticeState::Done);
+        Ok(open
+            .map(|n| {
+                n.state = NoticeState::Done;
+                n.done_at = Some(Utc::now());
+                n.note = Some(note.into());
+                n.given_turn = None;
+            })
+            .is_some())
+    }
+
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()> {
+        let now = Utc::now();
+        let mut rows = self.rows.lock();
+        let (mut unheard, mut dropped) = (Vec::new(), Vec::new());
+        for seq in seqs {
+            let open = rows.inbox.get_mut(seq);
+            let Some(n) = open.filter(|n| n.state != NoticeState::Done) else {
+                continue;
+            };
+            n.state = NoticeState::Done;
+            n.done_at = Some(now);
+            n.note = Some(note.into());
+            n.given_turn = None;
+            if n.gives == 0 {
+                unheard.extend(asks::ask_of_words(&n.notice));
+                dropped.extend(asks::dropped(main, &n.notice, note, now));
+            }
+        }
+        for ask in dropped {
+            let there = rows.items.values().any(|i| {
+                i.id == ask.id || (i.conversation == ask.conversation && i.source == ask.source)
+            });
+            if !there {
+                rows.items.insert(ask.id, ask);
+            }
+        }
+        for of in unheard {
+            let items = &rows.items;
+            let drops = items
+                .get(&of.id)
+                .is_some_and(|ask| of.untouched(ask, items.values()));
+            if let Some(ask) = rows.items.get_mut(&of.id).filter(|_| drops) {
+                ask.state = ItemState::Dropped;
+                ask.evidence = Some(note.into());
+                ask.carry_at = None;
+                ask.updated_at = now;
+            }
+        }
+        Ok(())
     }
 
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64> {
@@ -1739,7 +2000,10 @@ impl BossStore for MemoryBossStore {
         for n in rows.inbox.values_mut() {
             n.notice.digest = n.notice.digest.filter(|d| kept.contains(d));
         }
-        Ok(count(had - left + pruned + lines + digests))
+        let checked = rows.asks_checked.len();
+        rows.asks_checked.retain(|_, at| *at >= before);
+        let checked = checked - rows.asks_checked.len();
+        Ok(count(had - left + pruned + lines + digests + checked))
     }
 
     async fn record_digest(&self, digest: &NewDigest) -> Result<bool> {
@@ -2035,10 +2299,13 @@ impl BossStore for MemoryBossStore {
             return owned_by(there.clone(), item.conversation, |i| i.conversation);
         }
         rows.parent_kept(item)?;
+        let open = |by: &Uuid| !rows.conversations.get(by).is_some_and(is_ended);
         let added = WorkItem {
-            held_by: item
-                .parent
-                .map_or(item.held_by, |parent| rows.items[&parent].held_by),
+            held_by: item.parent.map_or(item.held_by.filter(open), |parent| {
+                rows.items[&parent].held_by
+            }),
+            work: Vec::new(),
+            work_rev: 0,
             ..item.clone()
         };
         rows.items.insert(item.id, added.clone());
@@ -2062,12 +2329,21 @@ impl BossStore for MemoryBossStore {
         else {
             return Ok(None);
         };
+        let worked = [kept.waits_on.as_deref(), item.waits_on.as_deref()];
+        let (waits_on, due_at) = match worked {
+            [_, Some(WORK_WAIT)] | [Some(WORK_WAIT), None] => (kept.waits_on.clone(), kept.due_at),
+            _ => (item.waits_on.clone(), item.due_at),
+        };
         *kept = WorkItem {
+            waits_on,
+            due_at,
             due_told_at: kept.due_told_at,
             source: kept.source.clone(),
             carries: kept.carries,
             carry_at: kept.carry_at,
             replied_at: kept.replied_at,
+            work: kept.work.clone(),
+            work_rev: kept.work_rev,
             created_at: kept.created_at,
             updated_at: Utc::now(),
             held_by: kept.held_by,
@@ -2170,14 +2446,59 @@ impl BossStore for MemoryBossStore {
         Ok(seq)
     }
 
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool> {
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool> {
         Ok(self
             .rows
             .lock()
             .items
             .get_mut(&id)
-            .filter(|i| i.state.is_open() && i.carry_at.is_none())
+            .filter(|i| i.state.is_open() && i.carry_at == was)
             .map(|i| i.carry_at = Some(at))
+            .is_some())
+    }
+
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&was.id)
+            .filter(|i| {
+                i.state.is_open()
+                    && i.state == was.state
+                    && i.holder == was.holder
+                    && i.watch == was.watch
+                    && i.work_rev == was.work_rev
+                    && i.work_wait() == was.work_wait()
+            })
+            .map(|i| {
+                *i = WorkItem {
+                    updated_at: Utc::now(),
+                    ..i.with_wait(to.clone())
+                }
+            })
+            .is_some())
+    }
+
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .items
+            .get_mut(&was.id)
+            .filter(|i| {
+                i.state.is_open()
+                    && i.conversation == was.conversation
+                    && i.held_by == was.held_by
+                    && i.waits_on == was.waits_on
+                    && i.work_rev == was.work_rev
+            })
+            .map(|i| {
+                i.state = ItemState::Done;
+                i.evidence = Some(evidence.into());
+                i.done_at = Some(at);
+                i.updated_at = Utc::now();
+            })
             .is_some())
     }
 
@@ -2253,6 +2574,7 @@ impl BossStore for MemoryBossStore {
         let Some(item) = rows.items.get(&id).filter(|i| i.carry_at == Some(carry_at)) else {
             return Ok(None);
         };
+        let notice = notice.filter(|_| item.state.is_open());
         if notice.is_some_and(|n| n.conversation != item.acting()) {
             return Err(eyre!("work item {id}'s notice is for another conversation"));
         }
@@ -2260,6 +2582,10 @@ impl BossStore for MemoryBossStore {
         if let Some(item) = rows.items.get_mut(&id) {
             item.carry_at = None;
             item.carries += i32::from(notice.is_some());
+            if notice.is_some() {
+                item.work.clear();
+                item.work_rev += 1;
+            }
         }
         Ok(seq)
     }
@@ -2373,6 +2699,16 @@ impl BossStore for MemoryBossStore {
             .owed
             .insert((conversation, what.to_string()));
         Ok(())
+    }
+
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool> {
+        let mut rows = self.rows.lock();
+        Ok(super::check_ask_in(
+            &mut rows.asks_checked,
+            matter,
+            within,
+            Utc::now(),
+        ))
     }
 
     async fn hold(&self, held: &Held) -> Result<bool> {

@@ -527,6 +527,14 @@ impl DeskTurn {
         };
         Some(Self {
             place,
+            ..Self::in_dm()
+        })
+    }
+
+    /// The person's, in the DM.
+    pub fn in_dm() -> Self {
+        Self {
+            place: DeskPlace::Dm { thread: None },
             speaker: DeskSpeaker::Person,
             hop: 0,
             context: Vec::new(),
@@ -536,7 +544,7 @@ impl DeskTurn {
             members: Vec::new(),
             edit: None,
             starts_thread: false,
-        })
+        }
     }
 
     /// What the message this turn carries is in its conversation: its room
@@ -987,6 +995,13 @@ impl DeskMark {
     pub fn is_working_note(&self) -> bool {
         self.note && !self.told && self.card.is_none() && self.request_id.is_none()
     }
+
+    /// The message of a DM that a row of the agent's there answers: a
+    /// helper's words to the person, told in the DM as the reply to the row
+    /// its thread is on, so one of that thread's replies too.
+    pub fn answers(&self) -> Option<Uuid> {
+        self.in_reply_to.filter(|_| self.told)
+    }
 }
 
 /// How far a person has read a place: through `at`, the item seen last
@@ -1411,6 +1426,9 @@ pub struct TurnSnapshot {
     pub since: chrono::DateTime<chrono::Utc>,
     pub status: TurnPhase,
     pub text: String,
+    /// The ids of the messages that joined the turn since it began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<String>,
     /// What the turn has done and is doing, for its card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TurnProgress>,

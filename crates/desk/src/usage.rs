@@ -79,6 +79,16 @@ pub struct LimitWindow {
     pub minutes: u32,
 }
 
+impl LimitWindow {
+    /// The window as it stands at `now`
+    /// ([`workforce_common::usage::Window::as_of`]).
+    pub fn as_of(&self, now: chrono::DateTime<chrono::Utc>) -> Self {
+        workforce_common::usage::Window::from(self)
+            .as_of(now)
+            .into()
+    }
+}
+
 impl From<&LimitWindow> for workforce_common::usage::Window {
     fn from(w: &LimitWindow) -> Self {
         Self {

@@ -173,6 +173,7 @@ impl McpServingAgent {
                 workspace.clone(),
             )
             .with_sessions(Arc::clone(&sessions))
+            .with_timezone(config.user_timezone())
             .with_decay_rate(decay_rate)
             .with_min_certainty(effective_memory.recall_min_certainty);
             if agent_config.owner_type == workforce_common::settings::OwnerType::Team {

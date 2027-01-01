@@ -455,6 +455,20 @@ impl DeskStore {
             .transpose()?)
     }
 
+    /// The person's settings whose key begins with `prefix`.
+    pub async fn settings_under(&self, prefix: &str) -> Result<Vec<(String, Value)>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT key, value FROM settings WHERE starts_with(key, $1)",
+                &[&prefix],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    }
+
     /// Sets or clears (none) each of `settings` in one transaction.
     pub async fn put_settings(&self, settings: &[(&str, Option<Value>)]) -> Result<()> {
         let mut client = self.pool().get().await?;

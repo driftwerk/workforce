@@ -667,6 +667,26 @@ impl DeskStore {
             .is_some())
     }
 
+    /// The newest item keyed `key`, whichever boss's, that the person was
+    /// ever told of, closed or not: never the watcher's mark of what it told
+    /// a boss.
+    pub async fn item_newest_said(&self, key: &str) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items \
+                     WHERE dedupe_key = $1 AND said_count > 0 \
+                     ORDER BY opened_at DESC, id LIMIT 1"
+                ),
+                &[&key],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
+    }
+
     /// When the person last closed `boss`'s item keyed `key`, and why
     /// ("You answered: …", "You dropped it."), if they did.
     pub async fn item_last_by_person(
@@ -762,15 +782,23 @@ impl DeskStore {
             .transpose()
     }
 
-    /// Closes item `id` as it was before it was opened again, from the same
-    /// phone if one closed it then: what opened it didn't take.
-    pub async fn item_close_again(&self, id: Uuid, by: ClosedBy, why: &str) -> Result<()> {
+    /// Closes item `id` as it was before it was opened again, when it was
+    /// closed `at` and from the same phone if one closed it then: what
+    /// opened it didn't take.
+    pub async fn item_close_again(
+        &self,
+        id: Uuid,
+        by: ClosedBy,
+        why: &str,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         let client = self.pool().get().await?;
         client
             .execute(
-                "UPDATE boss_open_items SET state = 'closed', closed_at = now(), changed_at = now(), \
-                 closed_by = $2, closed_why = $3 WHERE id = $1 AND state <> 'closed'",
-                &[&id, &by.as_str(), &why],
+                "UPDATE boss_open_items SET state = 'closed', closed_at = COALESCE($4, now()), \
+                 changed_at = now(), closed_by = $2, closed_why = $3 \
+                 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &by.as_str(), &why, &at],
             )
             .await?;
         Ok(())
@@ -994,6 +1022,21 @@ impl DeskStore {
         Ok(())
     }
 
+    /// Item `id`'s first card, held since it opened, was put to the person
+    /// at `at`: it is said again only once as long after that as after any
+    /// card, and this is no saying again.
+    pub async fn item_shown(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET last_said_at = $2 \
+                 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &at],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The watcher put `key` to `boss` at `at`: kept on the item of that
     /// key, opened as the watcher's mark (never said to the person) when
     /// there is none.
@@ -1204,10 +1247,10 @@ mod tests {
                 "settled before `since` drops out"
             );
             assert!(store.item_snooze(old.id, None).await.unwrap().is_none());
-            store
-                .item_close(i.id, ClosedBy::Person, "You answered: Warm runner")
-                .await
-                .unwrap();
+            let why = "You answered: Warm runner";
+            let closed = store.item_close(i.id, ClosedBy::Person, why).await;
+            let at = closed.unwrap().unwrap().closed_at;
+            assert!(at.is_some());
             let anchored = store.item_anchor(i.id, "row-1").await.unwrap().unwrap();
             assert_eq!(anchored.anchor.as_deref(), Some("row-1"));
             assert!(
@@ -1218,6 +1261,12 @@ mod tests {
             let back = store.open_item(i.id).await.unwrap().unwrap();
             assert_eq!((back.state, back.snoozed_until), (OpenState::Open, None));
             assert_eq!(back.anchor.as_deref(), Some("row-1"));
+            store
+                .item_close_again(i.id, ClosedBy::Person, why, at)
+                .await
+                .unwrap();
+            let again = store.open_item(i.id).await.unwrap().unwrap();
+            assert_eq!((again.state, again.closed_at), (OpenState::Closed, at));
         })
         .await;
     }
