@@ -902,6 +902,7 @@ fn settled_proposing(
         Default::default(),
         None,
         None,
+        None,
     );
     let mark = session.messages.last().unwrap().desk.clone()?;
     Some((
@@ -1234,6 +1235,7 @@ fn fake_session_message(
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     }
 }
 
@@ -2201,6 +2203,7 @@ async fn a_notice_turn_archives_its_answer_once_beside_anothers_notice() {
         from,
         "identity-1",
         "It is.",
+        None,
         None,
         None,
     )

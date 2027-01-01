@@ -819,7 +819,8 @@ pub(super) async fn begin_turn(
     let (inject_tx, inject_rx) = mpsc::channel(INJECT_BUFFER);
     // The person's message, sent through their own client: a chat turn.
     let progress = crate::serve::chat_turn(crate::message_origin::came_from(
-        Some(crate::message_origin::of_mcp()),
+        // Another hub's agent speaking is no person's message.
+        (start.kind == Kind::Chat).then(crate::message_origin::of_mcp),
         service.process_message_with_progress(
             &start.channel,
             &start.uid,

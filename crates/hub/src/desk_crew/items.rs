@@ -1935,13 +1935,14 @@ impl CrewHub {
                 // their own: the turn is what holds a boss to what they may
                 // have done.
                 let phone = speaker();
+                let origin = Some(crate::message_origin::of_card(phone.is_some()));
                 let steers = match phone {
                     Some(phone) => me.phone_reaches(service, phone).await?.may_run,
                     None => true,
                 };
                 let id = answer_id(closed).to_string();
                 let id = phone.map_or_else(|| id.clone(), |p| theirs_mark(Some(p), &id));
-                if steers && me.offered(service, owner, &id, message, None).await {
+                if steers && me.offered(service, owner, &id, message, origin).await {
                     // Left unread by that turn, a phone's words are said
                     // again here, never by a turn that isn't held to them.
                     return match phone {
@@ -1953,7 +1954,7 @@ impl CrewHub {
                     return Ok(true);
                 }
                 let (asked, kept) = tokio::sync::oneshot::channel();
-                let turn = super::deliver::told_when_asked(asked, async {
+                let turn = crate::message_origin::came_from(origin, async {
                     match phone {
                         Some(_) => {
                             let id = answer_id(closed).to_string();
@@ -1965,6 +1966,7 @@ impl CrewHub {
                         }
                     }
                 });
+                let turn = super::deliver::told_when_asked(asked, turn);
                 let noted = async {
                     if kept.await.is_ok() {
                         me.noted_delivered(closed).await;

@@ -1742,6 +1742,7 @@ async fn a_message_is_refused_once_its_phone_doesnt_reach_the_agent_just_before_
 /// they are told so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follow_up_typed_before_a_phones_message_is_kept_is_answered_or_refused_itself() {
+    use workforce_core::origin::{App, MessageOrigin, Mode};
     let changes = Meanwhile::each().map(|(oversight, may_run, meanwhile, why)| {
         (oversight, may_run, Some(meanwhile), Said::Refused(why))
     });
@@ -1764,6 +1765,7 @@ async fn a_follow_up_typed_before_a_phones_message_is_kept_is_answered_or_refuse
                 place: None,
                 queue: false,
                 id: Some(id.clone()),
+                origin: Some(MessageOrigin::new(App::Desk, Mode::Text)),
             };
             // Sent twice, as a client that heard nothing back does.
             for _ in 0..2 {
@@ -1803,6 +1805,26 @@ async fn a_follow_up_typed_before_a_phones_message_is_kept_is_answered_or_refuse
             assert_eq!(count("And the docs."), 1, "{meanwhile:?}");
             assert_eq!(count("Go on."), usize::from(kept), "{meanwhile:?}");
             assert!(errors().is_empty(), "{meanwhile:?}");
+            // Each has its own origin, and what answers the phone's has its:
+            // never that of what was typed while it ran.
+            let said = scout.sessions.get(&dm).unwrap().unwrap().messages;
+            let at = |text: &str| said.iter().position(|m| m.content == text);
+            let typed = at("And the docs.").unwrap();
+            assert_eq!(
+                said[typed].origin.map(|from| from.app),
+                Some(App::Desk),
+                "{meanwhile:?}"
+            );
+            if let Some(phoned) = at("Go on.") {
+                let answer = said[phoned..]
+                    .iter()
+                    .find(|m| m.role == MessageRole::Assistant)
+                    .unwrap();
+                for message in [&said[phoned], answer] {
+                    let app = message.origin.map(|from| from.app);
+                    assert_eq!(app, Some(App::Iphone), "{}", message.content);
+                }
+            }
         })
         .await;
     }

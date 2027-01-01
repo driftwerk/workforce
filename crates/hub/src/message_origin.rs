@@ -119,16 +119,36 @@ pub(crate) fn of_phone(spoken: bool) -> MessageOrigin {
 /// Where a message sent in Slack with `files` came from: typed, but for one
 /// with a recording, which may be all it says.
 pub(crate) fn of_slack(files: Option<&[SessionAttachment]>) -> MessageOrigin {
-    let recorded = files
+    match files
         .unwrap_or_default()
         .iter()
-        .any(|file| file.mime_type.starts_with("audio/") || file.mime_type.starts_with("video/"));
+        .any(|file| is_recording(&file.mime_type))
+    {
+        true => of_recording(),
+        false => MessageOrigin::new(App::Slack, Mode::Text),
+    }
+}
+
+/// Whether a file of `mime_type` may hold what someone said.
+pub(crate) fn is_recording(mime_type: &str) -> bool {
+    mime_type.starts_with("audio/") || mime_type.starts_with("video/")
+}
+
+/// Where a message sent in Slack with a recording came from.
+pub(crate) const fn of_recording() -> MessageOrigin {
+    MessageOrigin::new(App::Slack, Mode::Unknown)
+}
+
+/// Where the person's answer on a card came from, given on a phone
+/// (`from_phone`) or not: nothing says how it was put in, nor, off a phone,
+/// in which app.
+pub(crate) const fn of_card(from_phone: bool) -> MessageOrigin {
     MessageOrigin::new(
-        App::Slack,
-        match recorded {
-            true => Mode::Unknown,
-            false => Mode::Text,
+        match from_phone {
+            true => App::Iphone,
+            false => App::Unknown,
         },
+        Mode::Unknown,
     )
 }
 
@@ -161,6 +181,9 @@ pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<M
                 && !m
                     .content
                     .starts_with(crate::agent_turn::connect::CONNECTED_PROMPT)
+                && !m
+                    .content
+                    .starts_with(crate::approvals::resume::APPROVAL_DIRECTIVE)
                 && !crate::turn_loop::carry_on::continues(&m.content)
         })
     };
@@ -273,6 +296,13 @@ mod tests {
         assert_eq!(of_slack(Some(&[file("audio/mp4")])).mode, Mode::Unknown);
     }
 
+    /// A card says neither how its answer was put in nor, off a phone, where.
+    #[test]
+    fn a_cards_answer_is_known_only_as_far_as_it_is_proven() {
+        assert_eq!(of_card(true).to_string(), "iphone:unknown");
+        assert_eq!(of_card(false).to_string(), "unknown:unknown");
+    }
+
     /// The turn a message starts takes its origin once: a turn run inside
     /// it, as another agent's or a job's is, has none.
     #[tokio::test]
@@ -293,6 +323,7 @@ mod tests {
         session.add_user_message("aloud", Some(&asked.to_string()));
         session.came_from(Some(of_phone(true)));
         session.add_user_message("[System note: context was compacted.]", None);
+        session.add_user_message("[Approval] Sam approved your request", None);
         assert_eq!(answered(&session, None), Some(of_phone(true)));
         session.add_user_message("typed since", None);
         session.came_from(Some(of_phone(false)));

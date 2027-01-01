@@ -414,10 +414,22 @@ pub(crate) fn add_redacted_assistant_message(
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
     reply_id: Option<&str>,
 ) {
+    let origin = crate::message_origin::answered(session, desk.and_then(|desk| desk.turn.message));
+    add_answer(session, response, desk, reply_id, origin);
+}
+
+/// [`add_redacted_assistant_message`], in answer to the message from
+/// `origin`.
+pub(crate) fn add_answer(
+    session: &mut Session,
+    response: &str,
+    desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
+) {
     let masked = workforce_common::financial::scrubbed(response);
     let tokens = estimate_tokens(&masked);
     let (id, mark) = reply_slot(desk, &session.channel);
-    let origin = crate::message_origin::answered(session, desk.and_then(|desk| desk.turn.message));
     let round = desk.is_none() && answers_boss_round(session);
     let turn = round.then(crate::boss::hands::boss_turn).flatten();
     let mark = match round {
@@ -591,6 +603,7 @@ pub(crate) fn settle_served(
     reserved: workforce_common::session::ReservedContext,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
     reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> Option<&'static str> {
     // A spoken reply can be nothing but a direction: said, but with nothing to
     // read, and so nothing to keep. Tools it ran still need their message.
@@ -598,7 +611,7 @@ pub(crate) fn settle_served(
         && result.response.trim().is_empty()
         && result.tool_invocations.is_empty();
     if !nothing_to_read {
-        add_redacted_assistant_message(session, &result.response, desk, reply_id);
+        add_answer(session, &result.response, desk, reply_id, origin);
         crate::boss::closing::weigh(session, result);
     }
     if desk.is_some() || session.is_boss_conversation() {
@@ -779,6 +792,9 @@ pub(crate) fn keep_failed_turn(
     session: &mut Session,
     turn: FailedTurn<'_>,
 ) {
+    // Read before its follow-ups are kept: it failed the message it began on.
+    let asked = turn.desk.and_then(|desk| desk.turn.message);
+    let origin = crate::message_origin::answered(session, asked);
     let unsaved = |session: &Session| {
         session
             .messages
@@ -820,8 +836,7 @@ pub(crate) fn keep_failed_turn(
     let Some(mut failure) = failure else {
         return;
     };
-    let asked = turn.desk.and_then(|desk| desk.turn.message);
-    failure.origin = crate::message_origin::answered(session, asked);
+    failure.origin = origin;
     if let Err(e) = sessions.append_to_archive(&session.id, &failure) {
         tracing::warn!(error = %e, "Failed to archive a turn's failure");
     }
@@ -934,6 +949,7 @@ fn archive_row(
         trust_level: None,
         actor: None,
         desk: Some(mark),
+        origin: None,
     }
 }
 

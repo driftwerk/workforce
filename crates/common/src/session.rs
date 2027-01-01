@@ -1052,6 +1052,7 @@ impl SessionMessage {
             trust_level,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -1109,6 +1110,7 @@ impl SessionMessage {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

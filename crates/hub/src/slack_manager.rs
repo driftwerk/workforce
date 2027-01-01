@@ -4065,10 +4065,14 @@ pub fn spawn_slack_dispatch_loop(
                             }
                         }
 
-                        let origin = crate::message_origin::of_slack(attachments.as_deref());
+                        // One with no message in Slack is a playbook's own
+                        // step or a button's: no one wrote it.
+                        let origin = message_ts
+                            .is_some()
+                            .then(|| crate::message_origin::of_slack(attachments.as_deref()));
                         let progress_result =
                             crate::serve::chat_turn(crate::message_origin::came_from(
-                                Some(origin),
+                                origin,
                                 svc.process_message_with_progress(
                                     &session_key,
                                     &effective_user,
