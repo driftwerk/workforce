@@ -1479,7 +1479,8 @@ impl CrewHub {
 
     /// Whether something besides `v`'s folder's remote says `repo#n` is its
     /// own: Desk's link of the two, its folder on that branch now, or its
-    /// head one the folder was at.
+    /// head one the folder was at. Neither of the last two says anything of
+    /// one from a branch every checkout passes through ([`workspace::trunk`]).
     async fn confirmed(&self, v: &SessionView, repo: &str, n: u64, pull: &Pull) -> bool {
         if let Some(pr) = pr_ref(repo, n) {
             if self
@@ -1493,6 +1494,9 @@ impl CrewHub {
             }
         }
         if let Some(b) = pull.branch.as_deref() {
+            if workspace::trunk(&v.cwd, b).await {
+                return false;
+            }
             if workspace::on_branch(&v.cwd, repo, b).await {
                 return true;
             }

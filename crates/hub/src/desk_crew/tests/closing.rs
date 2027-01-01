@@ -1475,6 +1475,22 @@ async fn a_pull_request_desk_cant_read_or_place_keeps_a_session_open_however_man
         names_as(&d, guess.id, "#60").await;
         seen(&crew, 60, &sha, false, true);
 
+        // One merged from `main` (a promotion, say): being on `main` says
+        // nothing of whose number it is.
+        let trunk = finished(&d, &crew, &base, &web, "trunk", &boss, How::Started).await;
+        names_as(&d, trunk.id, "#63").await;
+        crew.pull_seen(
+            "acme/web",
+            63,
+            Pull {
+                number: 63,
+                merged: true,
+                head: Some(super::ships::head_of(&web)),
+                branch: Some("main".into()),
+                ..Default::default()
+            },
+        );
+
         // A bare number confirmed by the branch the folder is on.
         let branched = base.join("web-branched");
         repo(&branched, "git@github.com:acme/web.git");
@@ -1525,6 +1541,10 @@ async fn a_pull_request_desk_cant_read_or_place_keeps_a_session_open_however_man
             (
                 &guess,
                 "it names a PR by number alone, and nothing confirms that is acme/web#60",
+            ),
+            (
+                &trunk,
+                "it names a PR by number alone, and nothing confirms that is acme/web#63",
             ),
         ];
         for (s, why) in kept {

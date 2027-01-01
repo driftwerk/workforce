@@ -453,9 +453,24 @@ pub(crate) async fn was_at(cwd: &str, repo: &str, head: &str) -> bool {
         && origin_of(cwd)
             .await
             .is_some_and(|o| o.eq_ignore_ascii_case(repo))
-        && git(dir, &["log", "-g", "--format=%H", "HEAD"])
-            .await
-            .is_ok_and(|log| log.lines().any(|at| at == head))
+        && git(
+            dir,
+            &["log", "-g", "--no-show-signature", "--format=%H", "HEAD"],
+        )
+        .await
+        .is_ok_and(|log| log.lines().any(|at| at == head))
+}
+
+/// Whether `branch` is one any checkout like `cwd`'s passes through: its
+/// remote's default, or `main` or `master`.
+pub(crate) async fn trunk(cwd: &str, branch: &str) -> bool {
+    matches!(branch, "main" | "master")
+        || git(
+            Path::new(cwd),
+            &["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
+        )
+        .await
+        .is_ok_and(|head| head.strip_prefix("origin/") == Some(branch))
 }
 
 #[cfg(test)]
