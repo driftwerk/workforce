@@ -1613,7 +1613,7 @@ impl Runner {
         );
         match taken {
             true => {
-                turn.origins().take_in(self.hands.came_from(&c, &batch));
+                turn.followed_from(&give, self.hands.came_from(&c, &batch));
                 turn.work(|w| w.handed(&give));
                 gives.follow_ups.push(give);
             }

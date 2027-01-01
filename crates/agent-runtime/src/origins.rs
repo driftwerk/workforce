@@ -10,23 +10,57 @@ use workforce_core::origin::MessageOrigin;
 
 /// The origins of the person's messages one turn has taken in so far: the
 /// one it began on, and each follow-up once its run has it.
-#[derive(Debug, Default)]
-pub struct TurnOrigins(Mutex<BTreeSet<MessageOrigin>>);
+#[derive(Default)]
+pub struct TurnOrigins {
+    taken: Mutex<BTreeSet<MessageOrigin>>,
+    handed: Mutex<Vec<Handed>>,
+}
+
+/// Messages handed to a turn that its run may not have yet.
+struct Handed {
+    origins: Vec<MessageOrigin>,
+    /// Whether the run has them.
+    taken: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for TurnOrigins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TurnOrigins").field(&self.so_far()).finish()
+    }
+}
 
 impl TurnOrigins {
     /// Of a turn that has taken in messages from `origins`.
     pub fn of(origins: impl IntoIterator<Item = MessageOrigin>) -> Arc<Self> {
-        let origins = origins.into_iter().collect();
-        Arc::new(Self(Mutex::new(origins)))
+        Arc::new(Self {
+            taken: Mutex::new(origins.into_iter().collect()),
+            handed: Mutex::default(),
+        })
     }
 
     /// Notes that the turn took in messages from `origins`.
     pub fn take_in(&self, origins: impl IntoIterator<Item = MessageOrigin>) {
-        self.0.lock().extend(origins);
+        self.taken.lock().extend(origins);
+    }
+
+    /// Notes that the turn was handed messages from `origins`, and has them
+    /// once `taken` says so.
+    pub fn take_in_once(
+        &self,
+        origins: Vec<MessageOrigin>,
+        taken: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let taken = Box::new(taken);
+        self.handed.lock().push(Handed { origins, taken });
     }
 
     pub fn so_far(&self) -> Vec<MessageOrigin> {
-        self.0.lock().iter().copied().collect()
+        let handed = self.handed.lock();
+        let since = handed.iter().filter(|handed| (handed.taken)());
+        let since = since.flat_map(|handed| handed.origins.iter().copied());
+        let mut all = self.taken.lock().clone();
+        all.extend(since);
+        all.into_iter().collect()
     }
 }
 
@@ -65,6 +99,21 @@ mod tests {
     use super::*;
     use crate::runner::SessionContext;
     use workforce_core::origin::{App, Mode};
+
+    /// A follow-up's origin is the turn's once its run has it, not before.
+    #[test]
+    fn a_follow_up_counts_once_the_run_has_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let origins = TurnOrigins::of([typed]);
+        let read = Arc::new(AtomicBool::new(false));
+        let has = Arc::clone(&read);
+        origins.take_in_once(vec![aloud], move || has.load(Ordering::SeqCst));
+        assert_eq!(origins.so_far(), [typed]);
+        read.store(true, Ordering::SeqCst);
+        assert_eq!(origins.so_far(), [typed, aloud]);
+    }
 
     /// What a tool keeps in its own task is the turn's, follow-ups taken in
     /// since it began with it.

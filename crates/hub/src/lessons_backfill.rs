@@ -283,7 +283,7 @@ async fn scan_session(
         let session_id_clone = session_id.clone();
         let model_clone = opts.model.clone();
         let said = TurnOrigins::of(
-            std::iter::once(&turn.user)
+            std::iter::once(turn.user)
                 .chain(turn.between.iter())
                 .filter(|m| m.role == MessageRole::User)
                 .filter_map(|m| m.origin),

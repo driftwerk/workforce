@@ -268,7 +268,11 @@ pub(crate) async fn answered_origin(
 /// Where the person's words keyed `key` ([`Via::of_dedupe`]) came from, as
 /// the row they are kept in says, in the DM of `c`'s family or the thread
 /// of it they were said in.
-fn said_from(sessions: &dyn SessionStore, c: &Conversation, key: &str) -> Option<MessageOrigin> {
+pub(crate) fn said_from(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    key: &str,
+) -> Option<MessageOrigin> {
     let (via, id) = Via::of_dedupe(key)?;
     let head = match via.thread() {
         Some(parent) => sessions

@@ -6266,6 +6266,10 @@ pub(crate) async fn stream_admitted(
         &session,
         desk.and_then(|desk| desk.turn.message),
     ));
+    if next_turn::held_only() {
+        // With those left unread before it.
+        origins_for_task.take_in(crate::message_origin::unanswered(&session));
+    }
     // Whether a person's message started it, for what its runner asks.
     let chat_for_task = workforce_agent::runner::chat_origin();
     // The caller's guard (a workflow step's, a monitor's) crosses the spawn.
@@ -6573,10 +6577,14 @@ pub(crate) async fn stream_admitted(
                             // No registry feeds such an inbox: Slack alone
                             // does, and each of its messages has an id, where
                             // a button that began the turn has none.
-                            session.came_from(match follow_up.external_id {
+                            let from = match follow_up.external_id {
                                 Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
                                 None => origin,
-                            });
+                            };
+                            session.came_from(from);
+                            if let Some(origins) = workforce_agent::origins::current() {
+                                origins.take_in(from);
+                            }
                         }
                     }
                 }

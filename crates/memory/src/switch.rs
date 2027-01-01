@@ -260,6 +260,9 @@ impl MemoryStore for Switching {
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
         self.current().update_tags(id, tags).await
     }
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.current().join_tags(id, tags).await
+    }
     async fn add_tag(
         &self,
         owner: &workforce_core::types::AgentId,

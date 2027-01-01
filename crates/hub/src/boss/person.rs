@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{
-    dm_thread_channel, DeskFile, DeskMark, DeskPlace, DeskTarget, DeskTurnContext,
+    DeskFile, DeskMark, DeskPlace, DeskTarget, DeskTurnContext,
 };
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{
@@ -646,31 +646,10 @@ pub(crate) fn came_from(
     c: &Conversation,
     given: &[Notice],
 ) -> Vec<MessageOrigin> {
-    let of = |n: &Notice| -> Result<Option<MessageOrigin>> {
-        let Some((via, id)) = Via::of_dedupe(&n.notice.dedupe) else {
-            return Ok(None);
-        };
-        let kept_in = match via {
-            Via::Thread(parent) => sessions
-                .find(&dm_thread_channel(parent), &c.key.person)?
-                .map(|thread| thread.id),
-            Via::Desk | Via::Slack => Some(c.root().to_string()),
-        };
-        let Some(kept_in) = kept_in else {
-            return Ok(None);
-        };
-        let row = sessions.read_archive_message(&kept_in, &row_id(c.root(), id))?;
-        Ok(row.and_then(|row| row.origin))
-    };
     given
         .iter()
         .filter(|n| n.notice.kind == NoticeKind::Person)
-        .filter_map(|n| {
-            of(n).unwrap_or_else(|e| {
-                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where the person's words came from couldn't be read");
-                None
-            })
-        })
+        .filter_map(|n| super::dm::said_from(sessions, c, &n.notice.dedupe))
         .collect()
 }
 

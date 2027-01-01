@@ -9415,6 +9415,8 @@ mod tests {
             content_guard: Some(Arc::new(crate::security::monitor::ContentGuard::default())),
             // A bank call in the spawned task marks the run it is part of.
             personal: Some(Arc::default()),
+            // What a tool keeps says where the turn's messages came from.
+            origins: Some(Arc::default()),
             // What the turn starts is gated as the turn is.
             on_its_own: Some(Arc::new(KeptInMemory::default())),
             // What it asks says the unattended work it is part of.
@@ -9442,6 +9444,10 @@ mod tests {
         assert!(Arc::ptr_eq(
             after.personal.as_ref().unwrap(),
             original.personal.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            after.origins.as_ref().unwrap(),
+            original.origins.as_ref().unwrap()
         ));
         assert_eq!(after.memory_fence, original.memory_fence);
         assert_eq!(after.id, original.id);

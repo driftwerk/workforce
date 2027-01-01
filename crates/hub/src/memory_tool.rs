@@ -574,16 +574,18 @@ impl MemoryTool {
     }
 
     /// Gives `into`, this agent's own about the person `identity`, the
-    /// origins of the near-duplicate `id` it is kept instead of.
-    async fn join_into(&self, id: &str, into: MemoryId, identity: &str) -> Result<()> {
+    /// origins of the near-duplicate `id` it is kept instead of: whether
+    /// `into` is such a one.
+    async fn join_into(&self, id: &str, into: MemoryId, identity: &str) -> Result<bool> {
         let kept = self.store.get(&into).await?;
         if !kept.is_some_and(|kept| {
             kept.owner == self.agent_id && kept.identity_id.as_deref() == Some(identity)
         }) {
-            return Ok(());
+            return Ok(false);
         }
         let origins = self.origins_of(vec![id.to_string()], identity).await;
-        workforce_memory::origin::join(self.store.as_ref(), &into, &origins).await
+        workforce_memory::origin::join(self.store.as_ref(), &into, &origins).await?;
+        Ok(true)
     }
 
     async fn handle_recall(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
@@ -738,8 +740,15 @@ impl MemoryTool {
         if let (Some(into), Some(identity)) =
             (input.into, crate::user_config::current_identity_id())
         {
-            self.join_into(&memory_id, MemoryId(into), &identity)
-                .await?;
+            if !self
+                .join_into(&memory_id, MemoryId(into), &identity)
+                .await?
+            {
+                return Ok(ToolResult::failure(
+                    "Nothing forgotten: 'into' is no memory of yours about this person; name the one you keep, or leave it out.",
+                    start.elapsed().as_millis() as u64,
+                ));
+            }
         }
         self.store.forget(&MemoryId(memory_id.clone())).await?;
 
@@ -2026,7 +2035,8 @@ mod tests {
                     }))
                     .await
                     .unwrap();
-                assert!(done.success, "{:?}", done.error);
+                // Refused, told why, where it can't be kept instead.
+                assert_eq!(done.success, joined.len() > 1, "{:?}", done.error);
                 let kept = store.get(&MemoryId(kept.clone())).await.unwrap();
                 assert_eq!(origin::of(&kept.unwrap().tags), joined);
             }

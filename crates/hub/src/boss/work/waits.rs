@@ -263,6 +263,12 @@ impl TurnWork {
         self.untaken = Some(untaken);
     }
 
+    /// What of the follow-ups handed to its run it hasn't taken in yet,
+    /// where its run says.
+    pub(crate) fn untaken(&self) -> Option<Untaken> {
+        self.untaken.clone()
+    }
+
     /// Notes `asks`, come back to carry on, as given it.
     pub(crate) fn carried(&mut self, asks: impl IntoIterator<Item = Uuid>) {
         self.carried_on.extend(asks);
@@ -499,11 +505,7 @@ enum Told {
 fn told_in(follow_ups: &BTreeMap<String, bool>, untaken: Option<&Untaken>, give: &str) -> Told {
     let waits = || {
         let id = crate::boss::inbox::given_as(give);
-        untaken.is_some_and(|u| {
-            u.waiting()
-                .iter()
-                .any(|h| h.external_id.as_deref() == Some(id.as_str()))
-        })
+        untaken.is_some_and(|u| u.waits(&id))
     };
     match follow_ups.get(give).copied() {
         None => Told::Now,
