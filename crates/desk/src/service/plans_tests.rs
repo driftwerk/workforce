@@ -3,6 +3,8 @@
 //! dropped.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use workforce_postgres::test_support::with_test_pool;
 
@@ -3464,4 +3466,73 @@ async fn a_plans_ticket_done_as_a_machines_session_is_given_it_stays_done() {
 #[tokio::test]
 async fn a_plans_ticket_dropped_as_a_machines_session_is_given_it_stays_dropped() {
     stays_as_a_machines_session_is_given_it(TicketState::Dropped).await;
+}
+
+/// A hub whose bosses each run three sessions, counting how often it is
+/// asked how many.
+struct Limits(AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::crew::Crew for Limits {
+    fn overseer(&self) -> Option<crate::crew::Overseer> {
+        None
+    }
+    fn agents(&self) -> Vec<crate::crew::CrewAgent> {
+        Vec::new()
+    }
+    fn boss_limit(&self, _: &crate::plan::Plan) -> Option<usize> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Some(3)
+    }
+    fn midnight(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+    async fn accept(&self, _: &crate::crew::Suggestion) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A pass over the plans asks the hub once how many sessions each boss runs
+/// at once, however many plans it has; each plan's own cap still holds.
+#[tokio::test]
+async fn a_pass_over_the_plans_asks_each_bosss_limit_once() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let omar = Party::manager("omar", "Omar");
+        let by_omar = By::manager("omar", "Omar", "The person asked for the checkout.");
+        let mut ids = Vec::new();
+        for (boss, by, parallel) in [
+            (&sarah(), &by_sarah(), None),
+            (&sarah(), &by_sarah(), Some(1)),
+            (&sarah(), &by_sarah(), None),
+            (&omar, &by_omar, None),
+        ] {
+            let mut new = new_plan(dir.path(), &[("Take the payment", &[])]);
+            new.parallel = parallel;
+            let p = d.propose_plan(new, boss, by).await.unwrap();
+            ids.push(p.summary.plan.id);
+        }
+        let hub = Arc::new(Limits(AtomicUsize::new(0)));
+        let crew: Arc<dyn crate::crew::Crew> = hub.clone();
+        d.answer_lines_with(&crew);
+        let asked = || hub.0.swap(0, Ordering::SeqCst);
+
+        asked();
+        let mut limits = BossLimits::default();
+        let all = d.plans_in(None, None, &mut limits).await.unwrap();
+        assert_eq!(asked(), 2, "once for each boss");
+        for p in &all {
+            let cap = if p.plan.id == ids[1] { 1 } else { 3 };
+            assert_eq!(p.limit, Some(cap));
+        }
+        for id in &ids {
+            d.plan_in(*id, &mut limits).await.unwrap();
+        }
+        assert_eq!(asked(), 0, "the same pass");
+
+        d.plans(None, None).await.unwrap();
+        assert_eq!(asked(), 2, "the next listing asks afresh");
+    })
+    .await;
 }

@@ -133,6 +133,13 @@ mod work;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// How many times the roster ([`CrewHub::overseers`]) was worked out
+    /// by the task a test counts it in.
+    pub(crate) static ROSTER_READS: std::cell::Cell<usize>;
+}
+
 pub(crate) use tools::schema as crew_schema;
 pub(crate) use watcher::{own, reported, tracked};
 
@@ -1503,6 +1510,8 @@ impl CrewHub {
     /// The overseers and their settings ([`Self::overseeing`]), Desk told
     /// of them, so its own rules keep to the same scopes.
     pub(crate) fn overseers(&self) -> Vec<(Arc<AgentService>, Oversight)> {
+        #[cfg(test)]
+        let _ = ROSTER_READS.try_with(|n| n.set(n.get() + 1));
         // Every group any agent's config names for a boss is a boundary,
         // whether that config loads, is on, or its agent serves: it stays
         // one until the person takes the boss off it.

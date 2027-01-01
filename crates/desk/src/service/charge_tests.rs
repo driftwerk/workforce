@@ -1,6 +1,7 @@
 //! Charges end to end in the desk: taking a session on and letting it go,
 //! the person taking the wheel, and the boss's messages waiting for it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -3429,6 +3430,135 @@ async fn a_push_passed_over_is_still_asked_by_the_persons_standing_orders() {
             passed_over(&d, s, push).await,
             ("ask".into(), crate::plan::PUSH_DIRECTED.into())
         );
+    })
+    .await;
+}
+
+/// A hub that counts what a listing asks it of its bosses.
+struct Counting {
+    main: (&'static str, &'static str),
+    roster: Vec<(&'static str, &'static str)>,
+    overseers: AtomicUsize,
+    names: AtomicUsize,
+}
+
+impl Counting {
+    /// How often it was asked for its overseer and for a name, since last
+    /// read.
+    fn asked(&self) -> (usize, usize) {
+        (
+            self.overseers.swap(0, Ordering::SeqCst),
+            self.names.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crew::Crew for Counting {
+    fn overseer(&self) -> Option<crew::Overseer> {
+        self.overseers.fetch_add(1, Ordering::SeqCst);
+        Some(crew::Overseer {
+            id: self.main.0.into(),
+            name: self.main.1.into(),
+            level: "act".into(),
+            quiet_minutes: 0,
+        })
+    }
+    fn agents(&self) -> Vec<crew::CrewAgent> {
+        self.roster
+            .iter()
+            .map(|(id, name)| crew::CrewAgent {
+                id: id.to_string(),
+                name: name.to_string(),
+                live: None,
+            })
+            .collect()
+    }
+    fn agent_name(&self, id: &str) -> Option<String> {
+        self.names.fetch_add(1, Ordering::SeqCst);
+        self.roster
+            .iter()
+            .find(|(a, name)| *a == id && *name != id)
+            .map(|(_, name)| name.to_string())
+    }
+    fn midnight(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
+    async fn accept(&self, _: &crew::Suggestion) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A listing asks the hub for its overseer once, and for each boss's name
+/// once, however many sessions they run, and calls each boss what it was
+/// called when asked a session at a time.
+#[tokio::test]
+async fn a_listing_asks_the_hub_once_for_its_overseer_and_once_for_each_bosss_name() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let take = async |boss: &'static str, called: &'static str| {
+            let s = new_session(&d, dir.path()).await;
+            idle(&d, s.id).await;
+            let boss = Party::manager(boss, called);
+            d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+                .await
+                .unwrap();
+            s.id
+        };
+        // The main overseer, one with no name of its own, one gone from
+        // the hub and one Desk knows nothing of any more.
+        let mut sessions = Vec::new();
+        for (boss, called) in [
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("nameless", "nameless"),
+            ("gone", "Gus"),
+            ("ghost", "Gil"),
+        ] {
+            sessions.push(take(boss, called).await);
+        }
+        d.0.state.lock().charges.names.remove("ghost");
+        let hub = Arc::new(Counting {
+            main: ("sarah", "Sarah"),
+            roster: vec![("sarah", "Sarah"), ("nameless", "nameless")],
+            overseers: AtomicUsize::new(0),
+            names: AtomicUsize::new(0),
+        });
+        let crew: Arc<dyn crew::Crew> = hub.clone();
+        d.answer_lines_with(&crew);
+        let expected = |boss: &str| match boss {
+            "sarah" => "Sarah",
+            "gone" => "Gus",
+            _ => UNNAMED_BOSS,
+        };
+
+        for shown in [false, true] {
+            hub.asked();
+            let views = match shown {
+                true => d.charges_shown(),
+                false => d.charges(),
+            };
+            // Sarah is the overseer itself: no name of hers is asked for.
+            assert_eq!(hub.asked(), (1, 3), "shown: {shown}");
+            assert_eq!(views.len(), sessions.len());
+            for v in views {
+                assert_eq!(v.boss_name, expected(&v.boss), "{}", v.boss);
+                assert_eq!(v.boss_name, d.boss_name(&v.boss), "{}", v.boss);
+            }
+        }
+
+        // One boss's many sessions: its overseer asked once.
+        for session in &sessions[3..] {
+            d.release(*session, &By::you()).await.unwrap();
+        }
+        hub.asked();
+        assert_eq!(d.charges().len(), 3);
+        assert_eq!(hub.asked(), (1, 0));
+        assert_eq!(d.sessions_of("sarah"), sessions[..3]);
+        assert!(d.sessions_of("gone").is_empty(), "let go");
+        assert_eq!(hub.asked(), (0, 0), "no name is asked for");
     })
     .await;
 }

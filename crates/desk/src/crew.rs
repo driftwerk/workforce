@@ -1082,6 +1082,9 @@ pub trait Crew: Send + Sync {
     }
     /// How many sessions `plan`'s boss runs at once
     /// (`[oversight.work] parallel`), while it oversees the plan's scope.
+    /// The answer depends only on the plan's boss and the group it is in
+    /// now: one pass over the plans asks once for each such pair
+    /// ([`crate::BossLimits`]).
     fn boss_limit(&self, _plan: &crate::plan::Plan) -> Option<usize> {
         None
     }

@@ -38,7 +38,7 @@ use workforce_desk::open_item::{NewItem, OpenItem, OpenKind};
 use workforce_desk::open_item_store::Opened;
 use workforce_desk::plan::{self, Closing, Draft, DraftTicket, Plan, PlanState, PlanTicket};
 use workforce_desk::{
-    plan_group, Changed, NewPlan, PlanDetail, PlanEdit, PlanSummary, UNGROUPED_NAME,
+    plan_group, BossLimits, Changed, NewPlan, PlanDetail, PlanEdit, PlanSummary, UNGROUPED_NAME,
 };
 
 use super::actions::{Action, Handout};
@@ -2380,10 +2380,18 @@ impl CrewHub {
         match self.desk.plans(Some(PlanState::Paused), None).await {
             Ok(paused) => {
                 self.forget_asked(paused.iter().map(|s| &s.plan));
+                // Asked once for them all: nothing here starts a session.
+                let roster = match paused.is_empty() {
+                    true => Vec::new(),
+                    false => self.overseers(),
+                };
                 for s in paused {
-                    let passed = match self.boss_of_plan(&s.plan) {
-                        Some(_) => None,
-                        None => self.follow_group(&s.plan).await,
+                    let bossed = roster.iter().any(|(service, o)| {
+                        service.agent_id.as_str() == s.plan.boss && self.oversees_plan(o, &s.plan)
+                    });
+                    let passed = match bossed {
+                        true => None,
+                        false => self.follow_group(&s.plan).await,
                     };
                     // Closed as it stands once its hold had the chance to
                     // lift: one let go is its boss's to close, not Desk's.
@@ -2523,7 +2531,9 @@ impl CrewHub {
         let mut on: HashMap<String, Vec<Watched>> = HashMap::new();
         // What is known of the plans' sessions stays until they are read:
         // it is what their plan grants are made of.
-        let open = match self.desk.plans(None, None).await {
+        // One pass asks each boss's limit once, for the list and each plan.
+        let mut limits = BossLimits::default();
+        let open = match self.desk.plans_in(None, None, &mut limits).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "the plans' machine sessions weren't read");
@@ -2536,7 +2546,7 @@ impl CrewHub {
             .iter()
             .filter(|s| !matches!(s.plan.state, PlanState::Done | PlanState::Dropped))
         {
-            let Ok(detail) = self.desk.plan(s.plan.id).await else {
+            let Ok(detail) = self.desk.plan_in(s.plan.id, &mut limits).await else {
                 unread.insert(s.plan.id);
                 continue;
             };
@@ -2809,7 +2819,12 @@ impl CrewHub {
     /// plan is in.
     pub(super) fn boss_of_plan(&self, p: &Plan) -> Option<(Arc<AgentService>, Oversight)> {
         self.overseer_named(&p.boss)
-            .filter(|(_, o)| self.desk.seen_by(&o.scope).sees(self.desk.live_group(p)))
+            .filter(|(_, o)| self.oversees_plan(o, p))
+    }
+
+    /// Whether a boss overseeing as `o` sees the group `p` is in now.
+    fn oversees_plan(&self, o: &Oversight, p: &Plan) -> bool {
+        self.desk.seen_by(&o.scope).sees(self.desk.live_group(p))
     }
 
     /// `p`, whose boss no longer runs its group, passes to the boss that
