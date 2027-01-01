@@ -16,7 +16,7 @@ use crate::admin::{
 };
 pub use crate::admin::{RecoveryOutcome, SyncMode, SyncReport};
 use crate::shape::{self, decode_memory, layer_to_string, visibility_to_string};
-use crate::store::{apply_pollution_default, post_filtered, MemoryStore};
+use crate::store::{apply_pollution_default, asked_for, post_filtered, MemoryStore};
 use crate::types::{Memory, MemoryFilter, MemoryId, MemorySearchResult, Visibility};
 use workforce_core::types::AgentId;
 
@@ -305,6 +305,13 @@ impl WeaviateStore {
             })
             .collect();
         let results: Vec<MemorySearchResult> = if embedded {
+            // No more are reranked than without the overfetch, and none that
+            // wasn't asked for in the place of one that was.
+            let mut results: Vec<MemorySearchResult> = results;
+            results.retain(|found| asked_for(&filter, &found.memory));
+            if self.reranker.is_some() {
+                results.truncate(limit.max(self.rerank_candidates));
+            }
             crate::embedding::rank_embedded(
                 self.reranker.as_deref(),
                 query.as_str(),
@@ -1565,16 +1572,15 @@ fn build_get_by_id_query(id: &MemoryId, collection: &str) -> String {
 /// where-clause admits token cross-matches (see `build_where_filter`), and
 /// those are dropped only AFTER Weaviate applied `limit` — a page crowded
 /// with cross-matched cousins could starve genuine rows. Overfetch 3×
-/// (capped) when tags are requested, and 10× when event dates are, which the
-/// `where` only roughly meets; callers still get at most `limit`.
+/// (capped) when tags are requested, or event dates, which the `where` only
+/// roughly meets; callers still get at most `limit`.
 fn fetch_limit_for(filter: &MemoryFilter, limit: usize) -> usize {
     let dated = filter.event_after.is_some() || filter.event_before.is_some();
-    let over = match filter.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        _ if dated => 10,
-        true => 3,
-        false => 1,
-    };
-    limit.saturating_mul(over).min(500).max(limit)
+    let tagged = filter.tags.as_ref().is_some_and(|t| !t.is_empty());
+    match dated || tagged {
+        true => limit.saturating_mul(3).min(500).max(limit),
+        false => limit,
+    }
 }
 
 fn build_list_query(filter: &MemoryFilter, limit: usize, collection: &str) -> String {

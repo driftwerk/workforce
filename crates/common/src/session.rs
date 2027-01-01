@@ -3311,8 +3311,9 @@ pub struct MessageFind {
     pub words: Option<String>,
     /// Those from any of these; empty for any.
     pub origins: Vec<MessageOrigin>,
-    /// With `origins`, the person's messages too that nothing says the
-    /// origin of.
+    /// What nothing says the origin of and may be the person's, whether or
+    /// not it is known to be: with `origins`, beside those; with none, that
+    /// alone which isn't known to be.
     pub unrecorded: bool,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
@@ -3325,10 +3326,14 @@ impl MessageFind {
     fn finds(&self, entry: &TranscriptEntry, terms: &[String]) -> bool {
         let asked = persons(entry);
         let origin = recorded_origin(entry);
+        let unlabelled = self.unrecorded
+            && origin.is_none()
+            && entry.role == MessageRole::User
+            && !anothers(entry);
         let from_there = match origin {
             _ if self.origins.is_empty() && !self.unrecorded => true,
             Some(origin) => self.origins.contains(&origin),
-            None => self.unrecorded && asked,
+            None => unlabelled && (!self.origins.is_empty() || !asked),
         };
         let text = entry.content.to_lowercase();
         !entry.is_failure()
@@ -3337,7 +3342,7 @@ impl MessageFind {
             && self.to.is_none_or(|to| entry.timestamp <= to)
             && match self.words {
                 Some(_) => terms.iter().all(|term| text.contains(term)),
-                None => asked,
+                None => asked || unlabelled,
             }
     }
 }
@@ -3357,19 +3362,24 @@ pub fn recorded_origin(entry: &TranscriptEntry) -> Option<MessageOrigin> {
 /// conversation (a job, a notice, a hand-off) is kept under the same role,
 /// with neither or marked as theirs.
 fn persons(entry: &TranscriptEntry) -> bool {
-    use crate::channels::desk::DeskSpeaker;
     let sent = entry
         .external_id
         .as_deref()
         .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok());
-    let anothers = entry.desk.as_ref().is_some_and(|mark| {
+    entry.role == MessageRole::User
+        && (recorded_origin(entry).is_some() || (sent && !anothers(entry)))
+}
+
+/// Whether `entry` is marked as a notice, or as another agent's.
+fn anothers(entry: &TranscriptEntry) -> bool {
+    use crate::channels::desk::DeskSpeaker;
+    entry.desk.as_ref().is_some_and(|mark| {
         mark.notice.is_some()
             || mark
                 .speaker
                 .as_ref()
                 .is_some_and(|s| *s != DeskSpeaker::Person)
-    });
-    entry.role == MessageRole::User && (recorded_origin(entry).is_some() || (sent && !anothers))
+    })
 }
 
 /// Who said a message a search of Desk threads asks for: the person, or the
@@ -8168,7 +8178,14 @@ pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
         unrecorded: true,
         ..week.clone()
     };
-    assert_eq!(found(&unproven), ["unlabelled plan", "relayed plan"]);
+    assert_eq!(
+        found(&unproven),
+        [
+            "the plan is due: no one's words",
+            "unlabelled plan",
+            "relayed plan"
+        ]
+    );
     let on_iphone = MessageFind {
         origins: OriginFilter {
             app: Some(App::Iphone),
@@ -8185,6 +8202,11 @@ pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
         ..week.clone()
     };
     assert_eq!(found(&by_date), ["old plan"]);
+    let no_ones = MessageFind {
+        unrecorded: true,
+        ..by_date
+    };
+    assert_eq!(found(&no_ones), ["no one's old words"]);
     let elsewhere = MessageFind {
         left_out: vec![mine.id.clone()],
         ..week

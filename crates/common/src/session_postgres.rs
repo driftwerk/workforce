@@ -50,7 +50,7 @@ use deadpool_postgres::{Object, Transaction};
 use eyre::{Context, Result};
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
-use workforce_core::origin::MessageOrigin;
+use workforce_core::origin::{App, MessageOrigin, Mode};
 
 use crate::postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -2399,8 +2399,9 @@ impl SessionStore for PostgresSessionStore {
     fn find_messages(&self, find: &MessageFind) -> Result<Vec<SessionSearchResult>> {
         let words = match find.words.as_deref() {
             Some(_) => "a.content_tsv @@ plainto_tsquery('english', $4)".to_string(),
-            None => format!("$4::text IS NULL AND {PERSONS}"),
+            None => format!("$4::text IS NULL AND ({PERSONS} OR ($6 AND {UNLABELLED}))"),
         };
+        let read_origin = read_origin();
         let sql = format!(
             "SELECT a.session_id, a.seq, a.message_id, a.role, a.ts, s.label,
                     {RECORDED_ORIGIN} AS origin
@@ -2410,8 +2411,9 @@ impl SessionStore for PostgresSessionStore {
                AND {words}
                AND NOT COALESCE((a.desk->>'failed')::boolean, false)
                AND ((cardinality($5::text[]) = 0 AND NOT $6)
-                    OR {RECORDED_ORIGIN} = ANY($5)
-                    OR ($6 AND {PERSONS} AND {RECORDED_ORIGIN} IS NULL))
+                    OR {read_origin} = ANY($5)
+                    OR ($6 AND {UNLABELLED}
+                        AND (cardinality($5::text[]) > 0 OR ({PERSONS}) IS NOT TRUE)))
                AND ($7::timestamptz IS NULL OR a.ts >= $7)
                AND ($8::timestamptz IS NULL OR a.ts <= $8)
                AND NOT (a.session_id = ANY($9::uuid[]))
@@ -3603,12 +3605,33 @@ const RECORDED_ORIGIN: &str = "COALESCE(a.origin, CASE
 /// Whether the archive row `a` is a person's message, as
 /// [`persons`](crate::session) has it: with an origin, or the id their app
 /// gave it and no mark that it is a notice or another agent's.
-const PERSONS: &str = "a.role = 'user' AND (a.origin IS NOT NULL
+const PERSONS: &str = "(a.role = 'user' AND (a.origin IS NOT NULL
     OR a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:'
     OR a.external_id ~ '^[0-9]{10}[.][0-9]{6}$'
     OR (a.external_id ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
         AND COALESCE(a.desk->'speaker'->>'kind', 'person') = 'person'
-        AND a.desk->'notice' IS NULL))";
+        AND a.desk->'notice' IS NULL)))";
+
+/// Whether nothing says where the archive row `a` came from and nothing
+/// marks it as no person's.
+const UNLABELLED: &str = "(a.role = 'user' AND a.origin IS NULL
+    AND (a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:') IS NOT TRUE
+    AND (a.external_id ~ '^[0-9]{10}[.][0-9]{6}$') IS NOT TRUE
+    AND COALESCE(a.desk->'speaker'->>'kind', 'person') = 'person'
+    AND a.desk->'notice' IS NULL)";
+
+/// [`RECORDED_ORIGIN`] as this build reads it: an app or mode it doesn't
+/// know (a newer hub's) is unknown.
+fn read_origin() -> String {
+    let part = |n: u8, known: Vec<&str>| {
+        let part = format!("split_part({RECORDED_ORIGIN}, ':', {n})");
+        let known = known.join("', '");
+        format!("CASE WHEN {part} IN ('{known}') THEN {part} ELSE 'unknown' END")
+    };
+    let app = part(1, App::ALL.map(App::as_str).to_vec());
+    let mode = part(2, Mode::ALL.map(Mode::as_str).to_vec());
+    format!("CASE WHEN {RECORDED_ORIGIN} IS NOT NULL THEN ({app}) || ':' || ({mode}) END")
+}
 
 /// A row's `origin`.
 fn origin_of(r: &tokio_postgres::Row) -> Option<MessageOrigin> {

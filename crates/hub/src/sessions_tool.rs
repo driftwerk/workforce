@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use crate::message_origin::{apps, modes, Asked};
 use async_trait::async_trait;
+use chrono_tz::Tz;
 use eyre::Result;
 use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
@@ -41,11 +42,22 @@ const OVERFETCH_MAX: usize = 200;
 
 pub struct SessionsTool {
     sessions: Arc<dyn SessionStore>,
+    /// Whose days are asked for.
+    timezone: Tz,
 }
 
 impl SessionsTool {
     pub fn new(sessions: Arc<dyn SessionStore>) -> Self {
-        Self { sessions }
+        Self {
+            sessions,
+            timezone: Tz::UTC,
+        }
+    }
+
+    /// The days asked for are those of `timezone`, the person's.
+    pub fn with_timezone(mut self, timezone: Tz) -> Self {
+        self.timezone = timezone;
+        self
     }
 }
 
@@ -78,6 +90,8 @@ struct Found {
     scopes: std::collections::HashMap<String, Scopes>,
     /// Whether it gave up looking past sessions the caller may not read.
     gave_up: bool,
+    /// Those sessions.
+    left_out: Vec<String>,
 }
 
 /// How many times a search by app, mode or date leaves out the sessions it
@@ -90,8 +104,8 @@ const MOST_LOOKED_AT: usize = 200;
 /// Told when a search stopped before it had looked at every message.
 const INCOMPLETE: &str = "There may be more: search again with words or fewer days.";
 
-/// Told beside what was found by app or mode, when more might be.
-const UNRECORDED: &str = "Some other messages match but nothing records which app they came from or how they were put in, so they are left out.";
+/// Told beside what was found, when more might be.
+const UNRECORDED: &str = "Some other messages match but nothing records where they came from, so they are left out. Some may be the person's.";
 
 /// Whether the caller may read a session.
 enum Scope {
@@ -163,11 +177,11 @@ impl Tool for SessionsTool {
                 },
                 "from": {
                     "type": "string",
-                    "description": "For `search`: first day, YYYY-MM-DD (UTC)."
+                    "description": "For `search`: first day, YYYY-MM-DD, in the person's time zone."
                 },
                 "to": {
                     "type": "string",
-                    "description": "For `search`: last day, YYYY-MM-DD (UTC)."
+                    "description": "For `search`: last day, YYYY-MM-DD, in the person's time zone."
                 },
                 "limit": {
                     "type": "integer",
@@ -215,6 +229,7 @@ impl SessionsTool {
             input.mode.as_deref(),
             input.from.as_deref(),
             input.to.as_deref(),
+            self.timezone,
         ) {
             Ok(asked) => asked,
             Err(why) => {
@@ -331,14 +346,19 @@ impl SessionsTool {
             limit: input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
             ..MessageFind::default()
         };
-        let unrecorded = (!asked.origin.is_any()).then(|| MessageFind {
+        // By words and dates alone, whoever's they are is found.
+        let leaves_out = !asked.origin.is_any() || words.is_none();
+        let unrecorded = leaves_out.then(|| MessageFind {
             origins: asked.origin.may_be(),
             unrecorded: true,
             limit: 1,
             ..find.clone()
         });
         let found = self.find(identity_id, find).and_then(|found| {
-            let more = unrecorded.map(|find| self.find(identity_id, find));
+            let more = unrecorded.map(|find| {
+                let left_out = found.left_out.clone();
+                self.find(identity_id, MessageFind { left_out, ..find })
+            });
             Ok((found, more.transpose()?))
         });
         let elapsed = start.elapsed().as_millis() as u64;
@@ -356,10 +376,11 @@ impl SessionsTool {
             PERSONAL_READ_KEY: !scopes.is_empty(),
             SEALED_SCOPES_KEY: scopes,
         });
-        if more.is_some_and(|more| !more.hits.is_empty()) {
+        let more = more.unwrap_or_default();
+        if !more.hits.is_empty() {
             output["unrecorded"] = UNRECORDED.into();
         }
-        if found.gave_up {
+        if found.gave_up || (more.gave_up && more.hits.is_empty()) {
             output["incomplete"] = INCOMPLETE.into();
         }
         ToolResult::success(output, elapsed)
@@ -402,6 +423,7 @@ impl SessionsTool {
             }
             find.limit = (find.limit * 2).min(MOST_LOOKED_AT);
         }
+        found.left_out = find.left_out;
         found.hits.truncate(wanted);
         for hit in &mut found.hits {
             hit.excerpt = self.sessions.excerpt(&hit.session_id, &hit.message_id)?;
@@ -863,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn a_search_by_mode_finds_all_the_caller_may_read_and_says_what_it_leaves_out() {
         use workforce_core::origin::{App, MessageOrigin, Mode};
-        let store = InMemorySessionStore::new();
+        let store = Arc::new(InMemorySessionStore::new());
         let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
         let keep = |channel: &str, owner: &str, text: &str, origin| {
             let mut session = store.get_or_create(channel, owner, "agent").unwrap();
@@ -888,7 +910,7 @@ mod tests {
             left.mark_read_personal();
             store.save(&left).unwrap();
         }
-        let tool = SessionsTool::new(Arc::new(store));
+        let tool = SessionsTool::new(store.clone());
         let search = |input: serde_json::Value| run_as(&tool, "sam", input);
         let found = search(serde_json::json!({
             "action": "search", "mode": "voice", "limit": 1,
@@ -901,6 +923,18 @@ mod tests {
         let origin = serde_json::json!({ "app": "iphone", "mode": "voice" });
         assert_eq!(hit["origin"], origin);
         assert_eq!(hit["session_origins"], serde_json::json!([origin]));
+        assert_eq!(found.output["unrecorded"], UNRECORDED);
+
+        // By date alone, one that may be theirs isn't left out unsaid.
+        let today = chrono::Utc::now().date_naive().to_string();
+        let by_date = serde_json::json!({ "action": "search", "from": today });
+        let found = search(by_date.clone()).await;
+        assert!(found.output["unrecorded"].is_null(), "{}", found.output);
+        let mut older = store.get_or_create("slack:D2", "sam", "agent").unwrap();
+        older.add_user_message("sent before its id was kept", None);
+        store.save(&older).unwrap();
+        let found = search(by_date).await;
+        assert_eq!(found.output["count"], 2, "{}", found.output);
         assert_eq!(found.output["unrecorded"], UNRECORDED);
 
         let refused = search(serde_json::json!({ "action": "search", "app": "fax" })).await;

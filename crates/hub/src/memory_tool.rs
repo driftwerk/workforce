@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use chrono_tz::Tz;
 use eyre::Result;
 use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
@@ -48,6 +49,8 @@ pub struct MemoryTool {
     min_certainty: Option<f32>,
     /// Sealed memory ([`crate::sealed`]); the hub's installed one when unset.
     sealed: Option<Arc<SealedMemory>>,
+    /// Whose days are asked for and shown.
+    timezone: Tz,
 }
 
 impl MemoryTool {
@@ -61,6 +64,7 @@ impl MemoryTool {
             team_id: None,
             min_certainty: None,
             sealed: None,
+            timezone: Tz::UTC,
         }
     }
 
@@ -95,6 +99,12 @@ impl MemoryTool {
         sessions: Arc<dyn workforce_common::session::SessionStore>,
     ) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    /// The days asked for and shown are those of `timezone`, the person's.
+    pub fn with_timezone(mut self, timezone: Tz) -> Self {
+        self.timezone = timezone;
         self
     }
 
@@ -169,11 +179,19 @@ struct MemoryInput {
 /// Told beside the memories found by app or mode, when more might be.
 const UNRECORDED: &str = "Some other memories don't say which app or how their messages were put in, so they are left out.";
 
+/// Told whenever memories are recalled by app or mode, whatever there is.
+const NOT_SEARCHED: &str = "Notes in files and sealed memory don't say where anything was said, so a recall by app or mode never searches them.";
+
+/// The most memories looked at for one whose origin nothing says: a store
+/// may leave out another person's only after its limit.
+const MOST_PROBED: usize = 50;
+
 /// The most entries a timeline shows.
 const TIMELINE_ENTRIES: usize = 50;
 
 /// The most memories a timeline by app or mode takes its newest from, as a
-/// store lists them in its own order.
+/// store lists them in its own order. A store that meets the dates only
+/// after its own limit (Weaviate) may have had more than it gives here.
 const MOST_SORTED: usize = 500;
 
 /// The most memories one may say it merges.
@@ -268,11 +286,11 @@ impl Tool for MemoryTool {
                 },
                 "from": {
                     "type": "string",
-                    "description": "Start date for recall or timeline (YYYY-MM-DD, timeline default: 7 days before `to`)"
+                    "description": "Start date for recall or timeline (YYYY-MM-DD in the person's time zone, timeline default: 7 days before `to`)"
                 },
                 "to": {
                     "type": "string",
-                    "description": "End date for recall or timeline (YYYY-MM-DD, timeline default: today)"
+                    "description": "End date for recall or timeline (YYYY-MM-DD in the person's time zone, timeline default: today)"
                 },
                 "scope": {
                     "type": "string",
@@ -640,6 +658,7 @@ impl MemoryTool {
             input.mode.as_deref(),
             input.from.as_deref(),
             input.to.as_deref(),
+            self.timezone,
         ) {
             Ok(asked) => asked,
             Err(why) => {
@@ -734,7 +753,9 @@ impl MemoryTool {
         if unrecorded {
             output["unrecorded"] = UNRECORDED.into();
         }
-        // Sealed memory doesn't say where it was said.
+        if !asked.origin.is_any() {
+            output["not_searched"] = NOT_SEARCHED.into();
+        }
         let sealed = match asked.origin.is_any() {
             true => self.recall_sealed(&query, &asked, input.max_results).await,
             false => Ok(Vec::new()),
@@ -768,7 +789,7 @@ impl MemoryTool {
         }
         let one = MemoryFilter {
             origins: Vec::new(),
-            limit: Some(1),
+            limit: Some(MOST_PROBED),
             ..filter.clone()
         };
         let mut none_kept = one.clone();
@@ -945,14 +966,18 @@ impl MemoryTool {
     }
 
     async fn handle_timeline(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
-        let to = input
-            .to
-            .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        let given = |day: Option<String>| day.filter(|day| !day.trim().is_empty());
+        let today = || chrono::Utc::now().with_timezone(&self.timezone);
+        let to = given(input.to).unwrap_or_else(|| today().format("%Y-%m-%d").to_string());
         // The week up to then; a `to` that is no date is refused below.
-        let from = input.from.unwrap_or_else(|| {
-            chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d").map_or_else(
+        let from = given(input.from).unwrap_or_else(|| {
+            chrono::NaiveDate::parse_from_str(to.trim(), "%Y-%m-%d").map_or_else(
                 |_| to.clone(),
-                |to| (to - chrono::Duration::days(7)).to_string(),
+                |to| {
+                    to.checked_sub_days(chrono::Days::new(7))
+                        .unwrap_or(to)
+                        .to_string()
+                },
             )
         });
 
@@ -966,6 +991,7 @@ impl MemoryTool {
             input.mode.as_deref(),
             Some(&from),
             Some(&to),
+            self.timezone,
         ) {
             Ok(asked) => asked,
             Err(why) => {
@@ -1015,7 +1041,11 @@ impl MemoryTool {
             .iter()
             .map(|memory| {
                 serde_json::json!({
-                    "date": memory.event_time.format("%Y-%m-%d %H:%M").to_string(),
+                    "date": memory
+                        .event_time
+                        .with_timezone(&self.timezone)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
                     "content": memory.content,
                     "source": memory.source.as_str(),
                     "recurrence_count": memory.recurrence_count,

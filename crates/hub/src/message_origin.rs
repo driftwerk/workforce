@@ -5,7 +5,8 @@ use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
 use workforce_agent::origins::TurnOrigins;
 use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
 use workforce_common::session::{MessageRole, Session};
@@ -214,20 +215,21 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    /// Reads what a tool's call says; what is wrong with it when it asks for
-    /// nothing there is, rather than finding everything.
+    /// Reads what a tool's call says, its days being those of `tz`; what is
+    /// wrong with it when it asks for nothing there is, rather than finding
+    /// everything. One left blank isn't asked for.
     pub(crate) fn of(
         app: Option<&str>,
         mode: Option<&str>,
         from: Option<&str>,
         to: Option<&str>,
+        tz: Tz,
     ) -> Result<Self, String> {
-        let day = |day: &str, (h, m, s)| {
+        let [app, mode, from, to] =
+            [app, mode, from, to].map(|said| said.map(str::trim).filter(|s| !s.is_empty()));
+        let day = |day: &str| {
             NaiveDate::parse_from_str(day, "%Y-%m-%d")
-                .ok()
-                .and_then(|day| day.and_hms_opt(h, m, s))
-                .map(|at| at.and_utc())
-                .ok_or_else(|| format!("'{day}' is not a date: use YYYY-MM-DD"))
+                .map_err(|_| format!("'{day}' is not a date: use YYYY-MM-DD"))
         };
         let app = app
             .map(|name| {
@@ -243,12 +245,12 @@ impl Asked {
                     .ok_or_else(|| format!("No mode '{name}'. Use: {}", modes().join(", ")))
             })
             .transpose()?;
-        let from = from.map(|from| day(from, (0, 0, 0))).transpose()?;
+        let from = from.map(day).transpose()?.map(|from| starts(from, tz));
         // To the start of the next day, but for its first instant.
         let to = to
-            .map(|to| day(to, (23, 59, 59)))
+            .map(day)
             .transpose()?
-            .map(|to| to + chrono::TimeDelta::microseconds(999_999));
+            .map(|to| starts(to.succ_opt().unwrap_or(to), tz) - TimeDelta::microseconds(1));
         if from.zip(to).is_some_and(|(from, to)| from > to) {
             return Err("'from' is after 'to'".into());
         }
@@ -263,6 +265,15 @@ impl Asked {
     pub(crate) fn is_any(&self) -> bool {
         self.origin.is_any() && self.from.is_none() && self.to.is_none()
     }
+}
+
+/// When `day` starts in `tz`: an hour in, where the clocks skip midnight.
+fn starts(day: NaiveDate, tz: Tz) -> DateTime<Utc> {
+    let midnight = day.and_time(chrono::NaiveTime::MIN);
+    [midnight, midnight + TimeDelta::hours(1)]
+        .into_iter()
+        .find_map(|at| tz.from_local_datetime(&at).earliest())
+        .map_or_else(|| midnight.and_utc(), |at| at.to_utc())
 }
 
 /// The names of the apps and modes that can be asked for.
@@ -428,8 +439,11 @@ mod tests {
 
     #[test]
     fn what_cannot_be_asked_for_is_refused() {
-        let of = |app, mode, from, to| Asked::of(app, mode, from, to);
+        let of = |app, mode, from, to| Asked::of(app, mode, from, to, Tz::UTC);
         assert!(of(None, None, None, None).unwrap().is_any());
+        assert!(of(Some(""), Some(" "), Some(""), Some(""))
+            .unwrap()
+            .is_any());
         let day = of(None, Some("voice"), Some("2026-01-05"), Some("2026-01-05")).unwrap();
         assert!(!day.is_any());
         assert_eq!(day.from.unwrap().to_rfc3339(), "2026-01-05T00:00:00+00:00");
@@ -443,6 +457,26 @@ mod tests {
         ] {
             assert!(wrong.is_err(), "{wrong:?}");
         }
+    }
+
+    /// A day is the person's own, as long as it is where they are.
+    #[test]
+    fn a_day_asked_for_is_the_persons() {
+        let bounds = |day: &str, tz| {
+            let asked = Asked::of(None, None, Some(day), Some(day), tz).unwrap();
+            let to = asked.to.unwrap() + TimeDelta::microseconds(1);
+            (asked.from.unwrap().to_rfc3339(), to.to_rfc3339())
+        };
+        let utc = |from: &str, to: &str| (format!("{from}:00+00:00"), format!("{to}:00+00:00"));
+        assert_eq!(
+            bounds("2026-07-01", Tz::Asia__Tokyo),
+            utc("2026-06-30T15:00", "2026-07-01T15:00")
+        );
+        // The day the clocks go forward has 23 hours.
+        assert_eq!(
+            bounds("2026-03-29", Tz::Europe__London),
+            utc("2026-03-29T00:00", "2026-03-29T23:00")
+        );
     }
 
     #[test]

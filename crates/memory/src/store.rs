@@ -210,6 +210,19 @@ pub(crate) fn dedup_by_memory_id<M: AsMemory>(results: Vec<M>) -> Vec<M> {
         .collect()
 }
 
+/// Whether `memory` meets the exact tag, origin and event-time filters.
+pub(crate) fn asked_for(filter: &MemoryFilter, memory: &Memory) -> bool {
+    passes_excluded_tags(memory, &filter.excluded_tags)
+        && passes_required_tags(memory, filter.tags.as_deref())
+        && passes_origins(memory, &filter.origins)
+        && filter
+            .event_after
+            .is_none_or(|after| memory.event_time >= after)
+        && filter
+            .event_before
+            .is_none_or(|before| memory.event_time <= before)
+}
+
 /// What a raw-object backend's `recall` and `list` apply to what its query
 /// returned, whatever the query already filtered: each memory once, the
 /// exact tag and event-time filters, access control, and at most `limit`.
@@ -219,18 +232,9 @@ pub(crate) fn post_filtered<M: AsMemory>(
     results: Vec<M>,
     limit: usize,
 ) -> Vec<M> {
-    let kept = dedup_by_memory_id(results).into_iter().filter(|m| {
-        let memory = m.as_memory();
-        passes_excluded_tags(memory, &filter.excluded_tags)
-            && passes_required_tags(memory, filter.tags.as_deref())
-            && passes_origins(memory, &filter.origins)
-            && filter
-                .event_after
-                .is_none_or(|after| memory.event_time >= after)
-            && filter
-                .event_before
-                .is_none_or(|before| memory.event_time <= before)
-    });
+    let kept = dedup_by_memory_id(results)
+        .into_iter()
+        .filter(|m| asked_for(filter, m.as_memory()));
     enforce_access_control(filter, operation, kept)
         .into_iter()
         .take(limit)
@@ -721,6 +725,80 @@ pub(crate) async fn add_tag_contract(store: &dyn MemoryStore) {
     );
 }
 
+/// Memories are found by where the messages they were made from came from
+/// and by when, whatever else there is more of than the limit.
+#[cfg(test)]
+pub(crate) async fn origins_contract(store: &dyn MemoryStore) {
+    use crate::types::MemoryLayer;
+    use workforce_core::origin::{App, Mode, OriginFilter};
+    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+    let typed = MessageOrigin::new(App::Desk, Mode::Text);
+    let now = chrono::Utc::now();
+    let keep = |content: String, origins: Vec<MessageOrigin>, days_ago: i64| {
+        let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("robin"))
+            .with_identity_id("sam")
+            .with_tags(crate::origin::tags(origins));
+        memory.event_time = now - chrono::Duration::days(days_ago);
+        store.remember(memory)
+    };
+    keep("plan spoken".into(), vec![aloud], 1).await.unwrap();
+    keep("plan both ways".into(), vec![aloud, typed], 1)
+        .await
+        .unwrap();
+    keep("plan long ago".into(), vec![aloud], 40).await.unwrap();
+    keep("plan unlabelled".into(), Vec::new(), 1).await.unwrap();
+    for i in 0..6 {
+        keep(format!("plan typed {i}"), vec![typed], 1)
+            .await
+            .unwrap();
+    }
+    let voice = OriginFilter {
+        mode: Some(Mode::Voice),
+        ..OriginFilter::default()
+    };
+    let week = MemoryFilter {
+        owner: Some(AgentId::new("robin")),
+        identity_id: Some("sam".into()),
+        origins: voice.asked(),
+        event_after: Some(now - chrono::Duration::days(7)),
+        limit: Some(2),
+        ..MemoryFilter::default()
+    };
+    let sorted = |mut found: Vec<String>| {
+        found.sort();
+        found
+    };
+    let recalled = store.recall("plan", week.clone()).await.unwrap();
+    let recalled = recalled.into_iter().map(|r| r.memory.content).collect();
+    assert_eq!(sorted(recalled), ["plan both ways", "plan spoken"]);
+    let listed = store.list(week.clone()).await.unwrap();
+    let listed = listed.into_iter().map(|m| m.content).collect();
+    assert_eq!(sorted(listed), ["plan both ways", "plan spoken"]);
+
+    let typed_ones = MemoryFilter {
+        origins: vec![typed],
+        limit: Some(20),
+        ..week.clone()
+    };
+    let found = store.list(typed_ones).await.unwrap();
+    assert_eq!(found.len(), 7, "a memory made from both is found by either");
+
+    let unlabelled = MemoryFilter {
+        origins: Vec::new(),
+        excluded_tags: crate::origin::tags(crate::origin::every()),
+        limit: Some(1),
+        ..week.clone()
+    };
+    let found = store.list(unlabelled).await.unwrap();
+    assert_eq!(found[0].content, "plan unlabelled");
+
+    let someone_else = MemoryFilter {
+        identity_id: Some("alex".into()),
+        ..week
+    };
+    assert!(store.list(someone_else).await.unwrap().is_empty());
+}
+
 #[cfg(test)]
 mod recall_scope_tests {
     use super::*;
@@ -817,78 +895,4 @@ mod recall_scope_tests {
             Some(&["date:2026-07-05".to_string()])
         ));
     }
-}
-
-/// Memories are found by where the messages they were made from came from
-/// and by when, whatever else there is more of than the limit.
-#[cfg(test)]
-pub(crate) async fn origins_contract(store: &dyn MemoryStore) {
-    use crate::types::MemoryLayer;
-    use workforce_core::origin::{App, Mode, OriginFilter};
-    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
-    let typed = MessageOrigin::new(App::Desk, Mode::Text);
-    let now = chrono::Utc::now();
-    let keep = |content: String, origins: Vec<MessageOrigin>, days_ago: i64| {
-        let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("robin"))
-            .with_identity_id("sam")
-            .with_tags(crate::origin::tags(origins));
-        memory.event_time = now - chrono::Duration::days(days_ago);
-        store.remember(memory)
-    };
-    keep("plan spoken".into(), vec![aloud], 1).await.unwrap();
-    keep("plan both ways".into(), vec![aloud, typed], 1)
-        .await
-        .unwrap();
-    keep("plan long ago".into(), vec![aloud], 40).await.unwrap();
-    keep("plan unlabelled".into(), Vec::new(), 1).await.unwrap();
-    for i in 0..6 {
-        keep(format!("plan typed {i}"), vec![typed], 1)
-            .await
-            .unwrap();
-    }
-    let voice = OriginFilter {
-        mode: Some(Mode::Voice),
-        ..OriginFilter::default()
-    };
-    let week = MemoryFilter {
-        owner: Some(AgentId::new("robin")),
-        identity_id: Some("sam".into()),
-        origins: voice.asked(),
-        event_after: Some(now - chrono::Duration::days(7)),
-        limit: Some(2),
-        ..MemoryFilter::default()
-    };
-    let sorted = |mut found: Vec<String>| {
-        found.sort();
-        found
-    };
-    let recalled = store.recall("plan", week.clone()).await.unwrap();
-    let recalled = recalled.into_iter().map(|r| r.memory.content).collect();
-    assert_eq!(sorted(recalled), ["plan both ways", "plan spoken"]);
-    let listed = store.list(week.clone()).await.unwrap();
-    let listed = listed.into_iter().map(|m| m.content).collect();
-    assert_eq!(sorted(listed), ["plan both ways", "plan spoken"]);
-
-    let typed_ones = MemoryFilter {
-        origins: vec![typed],
-        limit: Some(20),
-        ..week.clone()
-    };
-    let found = store.list(typed_ones).await.unwrap();
-    assert_eq!(found.len(), 7, "a memory made from both is found by either");
-
-    let unlabelled = MemoryFilter {
-        origins: Vec::new(),
-        excluded_tags: crate::origin::tags(crate::origin::every()),
-        limit: Some(1),
-        ..week.clone()
-    };
-    let found = store.list(unlabelled).await.unwrap();
-    assert_eq!(found[0].content, "plan unlabelled");
-
-    let someone_else = MemoryFilter {
-        identity_id: Some("alex".into()),
-        ..week
-    };
-    assert!(store.list(someone_else).await.unwrap().is_empty());
 }
