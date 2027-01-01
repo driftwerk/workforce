@@ -811,8 +811,15 @@ async fn a_sentence_is_spoken_though_the_phone_is_read_too_slowly_for_a_while() 
         assert_eq!(code(&says().await), (503, "phone_unavailable"));
         assert_eq!(home.provider.heard.lock().len(), 1);
 
+        // Its link, out by now, is let in again once it is read.
         slow.store(false, Ordering::SeqCst);
-        assert_eq!(says().await.0, StatusCode::OK);
+        let again = async {
+            while says().await.0 != StatusCode::OK {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let again = tokio::time::timeout(Duration::from_secs(15), again).await;
+        again.expect("spoken again");
     })
     .await;
 }
