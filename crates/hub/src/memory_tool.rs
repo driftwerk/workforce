@@ -152,7 +152,13 @@ struct MemoryInput {
     /// For `remember`: keep it sealed to the person.
     #[serde(default)]
     sealed: bool,
+    /// For `remember`: the memories this one replaces.
+    #[serde(default)]
+    merges: Option<Vec<String>>,
 }
+
+/// The most memories one may say it merges.
+const MOST_MERGED: usize = 50;
 
 #[async_trait]
 impl Tool for MemoryTool {
@@ -212,6 +218,11 @@ impl Tool for MemoryTool {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Required when `source=lesson` on `remember`. 1-5 short kebab-case handles describing when this lesson applies (e.g. `bedrock-provider-switch`)."
+                },
+                "merges": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For remember: ids of the memories it replaces"
                 },
                 "visibility": {
                     "type": "string",
@@ -489,19 +500,27 @@ impl MemoryTool {
 
         let mut memory = Memory::new(content.clone(), layer.clone(), self.agent_id.clone())
             .with_visibility(visibility)
-            .with_identity_id(identity_id)
+            .with_identity_id(identity_id.clone())
             .with_source(source);
+        let merging = identity_id;
 
         if let Some(importance) = input.importance {
             memory = memory.with_importance(importance);
         }
 
+        let merged = self
+            .origins_of(input.merges.unwrap_or_default(), &merging)
+            .await;
         // Where a memory came from is said by the turn that kept it, never
         // by the agent's own tags.
         let tags: Vec<String> = tags
             .into_iter()
             .flatten()
-            .filter(|tag| !tag.starts_with(workforce_agent::security::monitor::PROVENANCE_TAG))
+            .filter(|tag| {
+                !tag.starts_with(workforce_agent::security::monitor::PROVENANCE_TAG)
+                    && !workforce_memory::origin::is_tag(tag)
+            })
+            .chain(merged)
             .chain(workforce_agent::security::monitor::provenance_tag())
             .collect();
         if !tags.is_empty() {
@@ -520,6 +539,31 @@ impl MemoryTool {
             }),
             start.elapsed().as_millis() as u64,
         ))
+    }
+
+    /// The tags saying where the memories `ids`, merged into one, came from:
+    /// of this agent's own about the person `identity` or no one.
+    async fn origins_of(&self, ids: Vec<String>, identity: &str) -> Vec<String> {
+        let mut origins = std::collections::BTreeSet::new();
+        for id in ids.into_iter().take(MOST_MERGED) {
+            match self.store.get(&MemoryId(id)).await {
+                Ok(Some(memory))
+                    if memory.owner == self.agent_id
+                        && memory
+                            .identity_id
+                            .as_deref()
+                            .is_none_or(|of| of == identity) =>
+                {
+                    let tags = memory.tags.into_iter();
+                    origins.extend(tags.filter(|tag| workforce_memory::origin::is_tag(tag)));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "where a merged memory came from couldn't be read");
+                }
+            }
+        }
+        origins.into_iter().collect()
     }
 
     async fn handle_recall(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
@@ -585,7 +629,7 @@ impl MemoryTool {
                         "layer": format!("{:?}", r.memory.layer).to_lowercase(),
                         "source": r.memory.source.as_str(),
                         "importance": r.memory.importance,
-                        "tags": r.memory.tags,
+                        "tags": workforce_memory::origin::without(r.memory.tags.clone()),
                         "score": r.score,
                         "created_at": r.memory.created_at.to_rfc3339(),
                         "age": r.memory.age_label(),
@@ -1893,5 +1937,46 @@ mod tests {
             String::new()
         );
         assert_eq!(extract_excerpt(&entries, &[]), String::new());
+    }
+
+    /// A memory merged from others says where they came from, never where the
+    /// agent says itself, nor where another person's did.
+    #[tokio::test]
+    async fn a_merged_memory_joins_the_origins_of_those_it_replaces() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        use workforce_memory::origin;
+        let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let slack = MessageOrigin::new(App::Slack, Mode::Text);
+        let store: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+        let agent = AgentId::new("test-agent");
+        let dir = tempfile::tempdir().unwrap();
+        let tool = MemoryTool::new(Arc::clone(&store), agent.clone(), dir.path().to_path_buf());
+        with_test_user(|| async {
+            let me = crate::user_config::current_identity_id().unwrap();
+            let mut ids = Vec::new();
+            for (from, who) in [(aloud, me.as_str()), (typed, me.as_str()), (slack, "other")] {
+                let memory = Memory::new("tea at four", MemoryLayer::Episodic, agent.clone())
+                    .with_identity_id(who.to_string())
+                    .with_tags(vec![origin::tag(from), "drinks".into()]);
+                ids.push(store.remember(memory).await.unwrap().0);
+            }
+            let said = MessageOrigin::new(App::Web, Mode::Text);
+            let kept = tool
+                .execute(serde_json::json!({
+                    "action": "remember",
+                    "content": "They take tea at four every day",
+                    "tags": ["habit", origin::tag(said)],
+                    "merges": ids,
+                }))
+                .await
+                .unwrap();
+            assert!(kept.success, "{:?}", kept.error);
+            let id = kept.output["memory_id"].as_str().unwrap().to_string();
+            let memory = store.get(&MemoryId(id)).await.unwrap().unwrap();
+            assert_eq!(origin::of(&memory.tags), [typed, aloud]);
+            assert_eq!(origin::without(memory.tags), ["habit"]);
+        })
+        .await;
     }
 }

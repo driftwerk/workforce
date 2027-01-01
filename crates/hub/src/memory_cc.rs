@@ -25,6 +25,7 @@ use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::subscription::Origin;
 
 use workforce_core::types::AgentId;
+use workforce_memory::origin;
 use workforce_memory::store::MemoryStore;
 use workforce_memory::types::{Memory, MemoryFilter, MemoryId, MemoryLayer, MemorySource};
 
@@ -215,13 +216,19 @@ async fn apply_plan(
     for op in ops {
         match op.get("op").and_then(Value::as_str) {
             Some("remember") => match remember_from(&op, agent_id, identity) {
-                Some(memory) => match store.remember(memory).await {
-                    Ok(_) => applied.remembered += 1,
-                    Err(e) => {
-                        warn!(error = %e, "Consolidation remember failed");
-                        applied.rejected += 1;
+                Some(mut memory) => {
+                    let merged = merged_origins(store, &op, known_ids).await;
+                    if let Some(tags) = origin::joined(&memory.tags, &merged) {
+                        memory.tags = tags;
                     }
-                },
+                    match store.remember(memory).await {
+                        Ok(_) => applied.remembered += 1,
+                        Err(e) => {
+                            warn!(error = %e, "Consolidation remember failed");
+                            applied.rejected += 1;
+                        }
+                    }
+                }
                 None => applied.rejected += 1,
             },
             Some("forget") => {
@@ -268,6 +275,28 @@ async fn apply_plan(
     applied
 }
 
+/// The tags saying where the memories a `remember` op says it `merges` came
+/// from, of those the plan was made on.
+async fn merged_origins(
+    store: &dyn MemoryStore,
+    op: &Value,
+    known_ids: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let ids = op.get("merges").and_then(Value::as_array);
+    let ids = ids.into_iter().flatten().filter_map(Value::as_str);
+    let mut origins = Vec::new();
+    for id in ids.filter(|id| known_ids.contains(*id)) {
+        match store.get(&MemoryId(id.to_string())).await {
+            Ok(memory) => origins.extend(memory.into_iter().flat_map(|m| m.tags)),
+            Err(e) => {
+                warn!(error = %e, memory_id = id, "Where a merged memory came from couldn't be read")
+            }
+        }
+    }
+    origins.retain(|tag| origin::is_tag(tag));
+    origins
+}
+
 /// Build a `Memory` from a `remember` op, mirroring the `memory` tool's
 /// semantics (agent-owned, private, identity-scoped, `source:consolidation`
 /// tagged). `None` when the op is malformed.
@@ -286,7 +315,7 @@ fn remember_from(op: &Value, agent_id: &AgentId, identity: &str) -> Option<Memor
         .and_then(Value::as_f64)
         .unwrap_or(0.6)
         .clamp(0.0, 1.0) as f32;
-    let mut tags: Vec<String> = op
+    let tags: Vec<String> = op
         .get("tags")
         .and_then(Value::as_array)
         .map(|a| {
@@ -296,6 +325,7 @@ fn remember_from(op: &Value, agent_id: &AgentId, identity: &str) -> Option<Memor
                 .collect()
         })
         .unwrap_or_default();
+    let mut tags = origin::without(tags);
     if !tags.iter().any(|t| t == "source:consolidation") {
         tags.push("source:consolidation".to_string());
     }
@@ -323,7 +353,8 @@ fn cc_consolidation_system_prompt(include_profile: bool) -> String {
          Output a SINGLE JSON array and NOTHING ELSE — no prose, no markdown fences. Allowed \
          elements:\n\
          - {{\"op\": \"remember\", \"content\": string, \"layer\": \"semantic\", \"importance\": \
-         number 0.6-0.9, \"tags\": [string]}} — one consolidated memory replacing a cluster.\n\
+         number 0.6-0.9, \"tags\": [string], \"merges\": [string]}} — one consolidated memory \
+         replacing a cluster, whose ids are its `merges`.\n\
          - {{\"op\": \"forget\", \"memory_id\": string}} — an episodic fragment merged into a \
          consolidated memory, or a near-duplicate. Only ids from the list are valid.{profile_op}\n\n\
          Never forget a memory whose content is not covered by a consolidated memory you emit in \
@@ -342,7 +373,7 @@ fn consolidation_task(memories: &[Memory], include_profile: bool) -> String {
                 "content": m.content,
                 "created_at": m.created_at.to_rfc3339(),
                 "importance": m.importance,
-                "tags": m.tags,
+                "tags": origin::without(m.tags.clone()),
             })
         })
         .collect();
@@ -531,5 +562,35 @@ mod tests {
 
         let applied = apply_plan(&store, &agent, dir.path(), ops, &known, "user-1", true).await;
         assert!(applied.profile_written);
+    }
+
+    #[tokio::test]
+    async fn a_plans_merged_memory_joins_the_origins_of_those_it_names() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let store = workforce_memory::in_memory::InMemoryStore::new();
+        for (id, from) in [("m1", aloud), ("m2", typed)] {
+            let fragment = memory(id, "tea").with_tags(vec![origin::tag(from)]);
+            store.remember(fragment).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ops = vec![serde_json::json!({
+            "op": "remember", "content": "drinks tea", "merges": ["m1", "m2"],
+        })];
+        // The plan was made on the first alone.
+        let known = std::collections::HashSet::from(["m1".to_string()]);
+        let agent = AgentId::new("test-agent");
+        apply_plan(&store, &agent, dir.path(), ops, &known, "user-1", false).await;
+        let kept = store
+            .list(MemoryFilter {
+                layer: Some(MemoryLayer::Semantic),
+                identity_id: Some("user-1".to_string()),
+                ..MemoryFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(origin::of(&kept[0].tags), [aloud]);
     }
 }

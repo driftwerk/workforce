@@ -23,6 +23,7 @@ use workforce_common::session::{
 };
 use workforce_common::trust::TrustLevel;
 use workforce_common::work_use::{self, Work};
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::crew::Extras;
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::{OpenItem, OpenState};
@@ -508,6 +509,12 @@ impl Hands for HubHands {
             .boss(c)
             .ok_or_else(|| eyre!("the boss {} is gone", c.key.agent))?;
         super::dm::show(service.sessions.as_ref(), c.id, given)
+    }
+
+    fn came_from(&self, c: &Conversation, given: &[Notice]) -> Vec<MessageOrigin> {
+        self.boss(c)
+            .map(|(_, service, _)| super::person::came_from(service.sessions.as_ref(), c, given))
+            .unwrap_or_default()
     }
 
     async fn watch(&self, c: &Conversation) -> Result<Option<Conversation>> {

@@ -16,6 +16,7 @@ use uuid::Uuid;
 use workforce_common::oversight::{Cadence, Wake, COMPACT_PERCENT};
 use workforce_common::session::Session;
 use workforce_common::work_use::Work;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::update::MentionedUpdate;
 use workforce_desk::update_write::SessionLink;
 
@@ -203,6 +204,12 @@ impl Hands for RemoteHands {
 
     async fn show(&self, c: &Conversation, given: &[Notice]) -> Result<()> {
         crate::boss::dm::show(self.session(c)?.0.sessions.as_ref(), c.id, given)
+    }
+
+    fn came_from(&self, c: &Conversation, given: &[Notice]) -> Vec<MessageOrigin> {
+        self.session(c)
+            .map(|(service, _)| crate::boss::person::came_from(service.sessions.as_ref(), c, given))
+            .unwrap_or_default()
     }
 
     async fn watch(&self, _: &Conversation) -> Result<Option<Conversation>> {

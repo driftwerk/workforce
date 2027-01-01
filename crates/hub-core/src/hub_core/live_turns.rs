@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use workforce_agent::origins::TurnOrigins;
 use workforce_agent::runner::{InjectedMessage, ProgressEvent, RunResult};
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::cost::CostTracker;
@@ -258,7 +259,11 @@ impl Heard {
 /// oldest first, each the person's words or the hub's own (none): each goes
 /// once the run says it took it in ([`ProgressEvent::InjectedMessage`]).
 #[derive(Debug, Clone, Default)]
-pub struct Untaken(Arc<Mutex<VecDeque<Option<Heard>>>>);
+pub struct Untaken(
+    Arc<Mutex<VecDeque<Option<Heard>>>>,
+    /// Where those it has taken in, and the one it began on, came from.
+    Arc<TurnOrigins>,
+);
 
 impl Untaken {
     fn handed(&self, heard: Option<Heard>) {
@@ -273,7 +278,8 @@ impl Untaken {
     fn took(&self, count: usize) {
         let mut waiting = self.0.lock();
         let taken = count.min(waiting.len());
-        waiting.drain(..taken);
+        let origins = waiting.drain(..taken).flatten().filter_map(|h| h.origin);
+        self.1.take_in(origins);
     }
 
     fn without(&self, id: &str) {
@@ -376,6 +382,11 @@ impl HeardLog {
             cancel.cancel();
         }
         Some(all_known)
+    }
+
+    /// Where what the turn has taken in came from, as it does.
+    pub fn origins(&self) -> Arc<TurnOrigins> {
+        Arc::clone(&self.untaken.1)
     }
 
     /// What has arrived so far.
@@ -1562,6 +1573,25 @@ mod tests {
         turn.watch()
             .note(&ProgressEvent::InjectedMessage { count: 5 });
         assert!(untaken.waiting().is_empty(), "never more than waits");
+    }
+
+    /// A follow-up is among where the turn's messages came from once its run
+    /// has it, not before.
+    #[test]
+    fn a_follow_ups_origin_is_the_turns_once_it_is_taken_in() {
+        use workforce_core::origin::{App, Mode};
+        let typed = MessageOrigin::new(App::Desk, Mode::Text);
+        let log = HeardLog::default();
+        let said = InjectedMessage::UserMessage {
+            text: "and the docs?".into(),
+            user: "robin".into(),
+            external_id: None,
+        };
+        let origins = log.origins();
+        log.untaken.handed(Heard::of(&said, Some(typed)));
+        assert!(origins.so_far().is_empty());
+        log.untaken.took(1);
+        assert_eq!(origins.so_far(), [typed]);
     }
 
     /// The session's turn is held until what a turn left of its follow-ups

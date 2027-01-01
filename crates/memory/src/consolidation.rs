@@ -193,7 +193,8 @@ impl ConsolidationEngine {
             if memory.layer != MemoryLayer::Episodic || memory.deleted {
                 continue;
             }
-            for tag in &memory.tags {
+            // Two said the same way are no more alike for it.
+            for tag in memory.tags.iter().filter(|t| !crate::origin::is_tag(t)) {
                 tag_groups
                     .entry(tag.clone())
                     .or_default()
@@ -251,6 +252,13 @@ impl ConsolidationEngine {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        let origins: std::collections::BTreeSet<String> = cluster
+            .source_memories
+            .iter()
+            .flat_map(|m| m.tags.iter())
+            .filter(|tag| crate::origin::is_tag(tag))
+            .cloned()
+            .collect();
 
         Memory {
             id: MemoryId::new(),
@@ -259,7 +267,10 @@ impl ConsolidationEngine {
             owner: owner.clone(),
             visibility: Visibility::Private,
             importance: cluster.importance.min(1.0),
-            tags: vec![cluster.topic.clone(), "consolidated".to_string()],
+            tags: [cluster.topic.clone(), "consolidated".to_string()]
+                .into_iter()
+                .chain(origins)
+                .collect(),
             source: crate::types::MemorySource::Agent,
             identity_id,
             source_session_id,
@@ -565,5 +576,25 @@ mod tests {
 
         // Ran long ago → due
         assert!(engine.is_due(Some(Utc::now() - Duration::hours(48))));
+    }
+
+    /// Consolidating joins where the sources came from, and two memories
+    /// only said the same way aren't put together for it.
+    #[test]
+    fn a_consolidated_memory_joins_its_sources_origins() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        let aloud = crate::origin::tag(MessageOrigin::new(App::Iphone, Mode::Voice));
+        let typed = crate::origin::tag(MessageOrigin::new(App::Desk, Mode::Text));
+        let of = |content: &str, tags: Vec<&str>| {
+            make_memory(content, MemoryLayer::Episodic, 0.5, 1, tags)
+        };
+        let engine = ConsolidationEngine::new(ConsolidationConfig::default());
+        let cluster = cluster_from(vec![
+            of("one", vec!["rust", &aloud]),
+            of("two", vec!["rust", &typed]),
+            of("three", vec!["rust", &typed]),
+        ]);
+        let joined = engine.consolidate_cluster(&cluster, &AgentId::new("test-agent"));
+        assert_eq!(joined.tags, ["rust", "consolidated", &typed, &aloud]);
     }
 }

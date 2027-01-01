@@ -12,17 +12,18 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use uuid::Uuid;
 use workforce_common::channels::desk::{
-    DeskFile, DeskMark, DeskPlace, DeskTarget, DeskTurnContext,
+    dm_thread_channel, DeskFile, DeskMark, DeskPlace, DeskTarget, DeskTurnContext,
 };
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{
     MessageRole, SessionAttachment, SessionMessage, SessionStore, TranscriptEntry,
 };
 use workforce_common::trust::TrustLevel;
+use workforce_core::origin::MessageOrigin;
 use workforce_desk::attachments::MAX_PER_MESSAGE;
 use workforce_desk::phone::{speaker, PhoneRefused};
 
-use super::store::{Conversation, NewNotice, NoticeKind, PauseWhy};
+use super::store::{Conversation, NewNotice, Notice, NoticeKind, PauseWhy};
 use super::{conversation, notices, Bosses};
 use crate::desk_crew::CrewHub;
 use crate::gateway::GatewayState;
@@ -178,7 +179,7 @@ pub(crate) struct Words<'a> {
     /// Said aloud, its answer heard.
     pub spoken: bool,
     /// Where it came from.
-    pub origin: Option<workforce_core::origin::MessageOrigin>,
+    pub origin: Option<MessageOrigin>,
 }
 
 impl Words<'_> {
@@ -636,6 +637,41 @@ pub(crate) fn kept(
         .into_iter()
         .find(|m| m.id == row)
         .map(|m| m.attachments.unwrap_or_default())
+}
+
+/// Where the person's words among `given` came from, as the DM of `c` or
+/// the thread of it they were said in keeps them.
+pub(crate) fn came_from(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    given: &[Notice],
+) -> Vec<MessageOrigin> {
+    let of = |n: &Notice| -> Result<Option<MessageOrigin>> {
+        let Some((via, id)) = Via::of_dedupe(&n.notice.dedupe) else {
+            return Ok(None);
+        };
+        let kept_in = match via {
+            Via::Thread(parent) => sessions
+                .find(&dm_thread_channel(parent), &c.key.person)?
+                .map(|thread| thread.id),
+            Via::Desk | Via::Slack => Some(c.root().to_string()),
+        };
+        let Some(kept_in) = kept_in else {
+            return Ok(None);
+        };
+        let row = sessions.read_archive_message(&kept_in, &row_id(c.root(), id))?;
+        Ok(row.and_then(|row| row.origin))
+    };
+    given
+        .iter()
+        .filter(|n| n.notice.kind == NoticeKind::Person)
+        .filter_map(|n| {
+            of(n).unwrap_or_else(|e| {
+                tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where the person's words came from couldn't be read");
+                None
+            })
+        })
+        .collect()
 }
 
 /// The thread of the DM the person's words whose notice is keyed `dedupe`
