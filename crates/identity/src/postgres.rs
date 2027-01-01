@@ -1197,7 +1197,7 @@ mod tests {
             };
             std::thread::scope(|scope| {
                 move_link(&first, alex.id, &mut || {
-                    scope.spawn(&moving);
+                    scope.spawn(moving);
                     let since = std::time::Instant::now();
                     while !waiting() {
                         assert!(since.elapsed().as_secs() < 30, "the second never waited");
@@ -1235,7 +1235,7 @@ mod tests {
             };
             std::thread::scope(|scope| {
                 move_link(&store, sam.id, &mut || {
-                    let waiting = scope.spawn(&waits);
+                    let waiting = scope.spawn(waits);
                     let since = std::time::Instant::now();
                     while !waiting.is_finished() {
                         assert!(since.elapsed().as_secs() < 15, "it still waits");
