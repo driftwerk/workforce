@@ -382,6 +382,64 @@ pub fn global_skills_list(
     skills
 }
 
+/// The catalogue entry of a connector that makes media: an API key, and the
+/// settings beside it, on each of several accounts.
+macro_rules! media_skill {
+    ($id:literal, $name:literal, $about:literal, $keys:literal, [$(($field:literal, $what:literal)),* $(,)?]) => {
+        BuiltinSkillMeta {
+            name: $id,
+            description: $about,
+            required_credentials: &[
+                CredentialMeta {
+                    vault_path: concat!("skills/", $id, "/api_key"),
+                    description: concat!($name, " API key"),
+                    required: true,
+                },
+                $(CredentialMeta {
+                    vault_path: concat!("skills/", $id, "/", $field),
+                    description: $what,
+                    required: false,
+                },)*
+            ],
+            tool_prefix: $id,
+            default_scope: CredScope::Either,
+            managed_by: CredManaged::Manual,
+            setup_hint: concat!(
+                "The person makes a key at ", $keys, " and adds it themselves: on Desk in ",
+                "Settings > Connections, elsewhere in My Settings, or with `cmd: secret`. ",
+                "Never ask them to paste a key into the chat.\n\n",
+                "Each account has a name, and adding one never replaces another:\n",
+                "  skills/", $id, "/workspaces/<name>/api_key\n",
+                $("  skills/", $id, "/workspaces/<name>/", $field, "   -- ", $what, "\n",)*
+                "  skills/", $id, "/default_workspace   -- the account a call naming none uses ",
+                "(scope='agent_specific'), only with several\n\n",
+                "By default vault.set keeps a value for the active person alone; pass ",
+                "scope='agent_shared' only when they said the account is shared with everyone ",
+                "who uses this agent.\n",
+                "Making anything is charged to the account. After adding or changing a key, call ",
+                "system.enable_skill('", $id, "') to reload."
+            ),
+            workspace_vault_prefix: concat!("skills/", $id, "/workspaces/"),
+            workspace_credentials: &[
+                WorkspaceCredentialMeta {
+                    key: "api_key",
+                    description: concat!($name, " API key"),
+                    required: true,
+                    addable: true,
+                },
+                $(WorkspaceCredentialMeta {
+                    key: $field,
+                    description: $what,
+                    required: false,
+                    addable: true,
+                },)*
+            ],
+            supports_config: false,
+            default_config_template: "",
+        }
+    };
+}
+
 /// Return metadata for all known built-in skills.
 pub fn builtin_skill_catalog() -> Vec<BuiltinSkillMeta> {
     vec![
@@ -1499,6 +1557,45 @@ After adding or changing credentials, call system.enable_skill('sendgrid') to re
             supports_config: false,
             default_config_template: "",
         },
+        media_skill!(
+            "elevenlabs",
+            "ElevenLabs",
+            "Make speech, sound effects and music with ElevenLabs, on several accounts",
+            "https://elevenlabs.io/app/settings/api-keys",
+            [
+                ("region", "Where the account lives, for a data-residency account: us, eu, in or sg"),
+                ("speech_model", "Default speech model (an id from elevenlabs.models)"),
+                ("sound_effects_model", "Default sound-effects model"),
+                ("music_model", "Default music model"),
+            ]
+        ),
+        media_skill!(
+            "fish_audio",
+            "Fish Audio",
+            "Make speech with Fish Audio, on several accounts",
+            "https://fish.audio/app/api-keys",
+            [("speech_model", "Default speech model (an id from fish_audio.models)")]
+        ),
+        media_skill!(
+            "seedance",
+            "Seedance",
+            "Make video from words and images with ByteDance's Seedance, on several accounts",
+            "https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey",
+            [
+                ("region", "Where the key was made: asia (the usual), eu or china"),
+                ("video_model", "Default video model (an id from seedance.models)"),
+            ]
+        ),
+        media_skill!(
+            "seedream",
+            "Seedream",
+            "Make and edit images with ByteDance's Seedream, on several accounts",
+            "https://ai.byteplus.com/ark/region:ap-southeast-1/apiKey",
+            [
+                ("region", "Where the key was made: asia (the usual), eu or china"),
+                ("image_model", "Default image model (an id from seedream.models)"),
+            ]
+        ),
         BuiltinSkillMeta {
             name: "hubspot",
             description: "Manage HubSpot CRM contacts, companies, deals, tickets and custom objects; notes, tasks, calls, emails and meetings; associations, pipelines, owners and properties; plus any other endpoint through hubspot.api — across multiple portals",
@@ -1785,8 +1882,9 @@ fn workspace_variable(prefix: &str) -> (&'static str, &'static str) {
 }
 
 /// What a Slack sign-in on Desk keeps: each workspace's person's token and
-/// who they are there, per user, by connection; and the person's own Slack
-/// app. The adapter's
+/// who they are there and that workspace's own Slack app, per user, by
+/// connection; and the one app an earlier Desk kept for the hub, until its
+/// connections take it. The adapter's
 /// pasted `slack.<workspace>.*` tokens are its manifest's.
 fn slack_sign_in_entries() -> Vec<CatalogEntry> {
     let variable = |name: &str, label: &str| CatalogVariable {
@@ -1819,11 +1917,16 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
         ("user_token", "Your Slack token from signing in (xoxp-...)"),
         ("scopes", "What your Slack sign-in allows"),
         ("team", "The workspace's name"),
+        ("team_before", "The workspace's name before it was renamed"),
         ("team_id", "The workspace's team id"),
         ("user", "Your name in the workspace"),
         ("user_id", "Your user id in the workspace"),
         ("url", "The workspace's address"),
-        ("client_id", "The Slack app signed in with"),
+        ("client_id", "This workspace's own Slack app's client id"),
+        (
+            "client_secret",
+            "This workspace's own Slack app's client secret",
+        ),
         ("label", "The name Desk shows for this connection"),
     ]
     .into_iter()
@@ -1837,8 +1940,14 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
         )
     });
     let app = [
-        ("client_id", "Your Slack app's client id"),
-        ("client_secret", "Your Slack app's client secret"),
+        (
+            "client_id",
+            "The one Slack app an earlier Desk kept: its client id",
+        ),
+        (
+            "client_secret",
+            "The one Slack app an earlier Desk kept: its client secret",
+        ),
     ]
     .into_iter()
     .map(|(key, description)| {
@@ -1847,7 +1956,7 @@ fn slack_sign_in_entries() -> Vec<CatalogEntry> {
             description,
             Vec::new(),
             CredScope::Shared,
-            true,
+            false,
         )
     });
     per_workspace.chain(app).collect()
@@ -2081,6 +2190,26 @@ const DEFAULT_SELECTORS: &[(&str, &str, &str)] = &[
         "sendgrid",
         "skills/sendgrid/default_workspace",
         "Default workspace name",
+    ),
+    (
+        "elevenlabs",
+        "skills/elevenlabs/default_workspace",
+        "Default account name",
+    ),
+    (
+        "fish_audio",
+        "skills/fish_audio/default_workspace",
+        "Default account name",
+    ),
+    (
+        "seedance",
+        "skills/seedance/default_workspace",
+        "Default account name",
+    ),
+    (
+        "seedream",
+        "skills/seedream/default_workspace",
+        "Default account name",
     ),
     (
         "hubspot",
@@ -2648,7 +2777,9 @@ pub fn static_skill_tool_names(skill_name: &str) -> Vec<&'static str> {
         }
         "obscura" => adapters::obscura::ObscuraSkill::tool_names(),
         "email" => adapters::email::EmailSkill::tool_names(),
-        _ => Vec::new(),
+        other => adapters::media_connector(other)
+            .map(adapters::media::tools::tool_names)
+            .unwrap_or_default(),
     }
 }
 
@@ -2700,7 +2831,10 @@ pub fn load_skill_from_vault(
         "browser" => load_browser_from_vault(vault, global_vault, config, registry),
         "obscura" => load_obscura_from_vault(vault, global_vault, config, registry),
         "email" => load_email_from_vault(vault, global_vault, config, registry),
-        _ => Err(eyre::eyre!("Unknown built-in skill: {}", skill_name)),
+        other => match workforce_skills::adapters::media_connector(other) {
+            Some(connector) => load_media_from_vault(connector, vault, global_vault, registry),
+            None => Err(eyre::eyre!("Unknown built-in skill: {}", skill_name)),
+        },
     };
     loaded.map(|mut loaded| {
         if let Some(names) = names_store
@@ -3587,6 +3721,60 @@ fn load_cloudflare_from_vault(
     );
     Ok(SkillLoadResult {
         tool_names: names,
+        context_hint,
+    })
+}
+
+/// Any connector that makes media ([`workforce_skills::adapters::media`]).
+fn load_media_from_vault(
+    connector: &'static workforce_skills::adapters::media::tools::Connector,
+    vault: Arc<Vault>,
+    global_vault: Option<Arc<Vault>>,
+    registry: &ToolRegistry,
+) -> eyre::Result<SkillLoadResult> {
+    use workforce_skills::adapters::media::{account::Net, tools::MediaSkill};
+    let service = connector.service;
+    let store = layered_user_store(vault, global_vault);
+    let paths = service.instance_paths();
+    if paths.names(store.as_ref()).is_empty() {
+        eyre::bail!(
+            "No {} API key. The person adds one in Settings, or with \
+             vault.set('skills/{}/workspaces/<name>/api_key', '<key>').",
+            service.name,
+            service.id
+        );
+    }
+    let selector_path = format!("skills/{}/default_workspace", service.id);
+    let selector = selector(store.as_ref(), service.id, &selector_path);
+    let context_hint = shared_hint(
+        store.as_ref(),
+        &paths,
+        &selector_path,
+        &format!("{} accounts", service.name),
+        &format!(
+            "Use the `workspace` parameter on {} tools to select one.",
+            service.name
+        ),
+        None,
+    );
+    let skill = MediaSkill::with_store(connector, store, selector, Net::live()?);
+    registry.set_instance_source(service.id, skill.instance_source());
+    let tool_names: Vec<String> = skill
+        .tools()
+        .into_iter()
+        .map(|tool| {
+            let name = tool.name().to_string();
+            registry.register(tool);
+            name
+        })
+        .collect();
+    info!(
+        skill = service.id,
+        count = tool_names.len(),
+        "Loaded skill from vault"
+    );
+    Ok(SkillLoadResult {
+        tool_names,
         context_hint,
     })
 }
@@ -5522,6 +5710,10 @@ mod tests {
             ("metabase", "instances"),
             ("postmark", "workspaces"),
             ("sendgrid", "workspaces"),
+            ("elevenlabs", "workspaces"),
+            ("fish_audio", "workspaces"),
+            ("seedance", "workspaces"),
+            ("seedream", "workspaces"),
             ("hubspot", "portals"),
             ("notion", "workspaces"),
         ];
@@ -6315,6 +6507,10 @@ mod tests {
             ("google", "google."),
             ("postmark", "postmark."),
             ("sendgrid", "sendgrid."),
+            ("elevenlabs", "elevenlabs."),
+            ("fish_audio", "fish_audio."),
+            ("seedance", "seedance."),
+            ("seedream", "seedream."),
             ("hubspot", "hubspot."),
             ("notion", "notion."),
             ("browser", "browser."),

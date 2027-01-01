@@ -7,6 +7,7 @@ use uuid::Uuid;
 use workforce_common::session::reassigned_channel;
 
 use super::*;
+use crate::boss::work::asks;
 
 /// A time a store keeps exactly: Postgres keeps microseconds.
 fn exact(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -100,6 +101,8 @@ fn item(conversation: Uuid, title: &str, position: i32) -> WorkItem {
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
+        work_rev: 0,
         created_at: now,
         updated_at: now,
         done_at: None,
@@ -283,6 +286,40 @@ pub(super) async fn phones_in(store: &dyn BossStore) {
     assert!(store.phones_in(c).await.unwrap().is_empty(), "it is over");
     store.release(c, None).await.unwrap();
     assert!(store.phones_in(c).await.unwrap().is_empty());
+}
+
+pub(super) async fn taken_back(store: &dyn BossStore) {
+    let c = conversation(store, &unique("the-person"), "main").await.id;
+    let record = async |dedupe: &str| {
+        let n = notice(c, NoticeKind::Person, dedupe);
+        store.record(&n).await.unwrap().unwrap()
+    };
+    let (first, joined, waits) = (
+        record("dm:1").await,
+        record("dm:2").await,
+        record("dm:3").await,
+    );
+    store.give(c, &[first], "c:1").await.unwrap();
+    store.give(c, &[joined], "c:1:1").await.unwrap();
+    let given = async |turn: &str| -> Vec<i64> {
+        let given = store.given(c, turn).await.unwrap();
+        given.iter().map(|n| n.seq).collect()
+    };
+    let take = async |dedupe: &str| store.take_back(c, dedupe, "Stopped.").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined]);
+    assert!(given("c:11").await.is_empty());
+    assert!(!take("dm:1").await, "a turn has it");
+    assert!(take("dm:3").await);
+    assert!(!take("dm:3").await, "once");
+    assert!(!take("dm:4").await, "never said");
+    let kept = store.noticed(c, "dm:3").await.unwrap().unwrap();
+    assert_eq!(
+        (kept.seq, kept.state, kept.note.as_deref()),
+        (waits, NoticeState::Done, Some("Stopped."))
+    );
+    assert!(store.pending(c, 10).await.unwrap().is_empty());
+    store.settle(c, "c:1").await.unwrap();
+    assert_eq!(given("c:1").await, [first, joined], "settled since too");
 }
 
 pub(super) async fn heard(store: &dyn BossStore) {
@@ -1058,14 +1095,14 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     let past = exact(Utc::now() - minutes(1));
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert!(
-        !store.carry(ask.id, exact(Utc::now())).await.unwrap(),
+        !store.carry(ask.id, None, exact(Utc::now())).await.unwrap(),
         "owed once until taken"
     );
     let later = store.add_item(&item(c, "Later", 1)).await.unwrap();
     store
-        .carry(later.id, exact(Utc::now() + minutes(30)))
+        .carry(later.id, None, exact(Utc::now() + minutes(30)))
         .await
         .unwrap();
     let owed = store.carried_items(10).await.unwrap();
@@ -1099,7 +1136,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         "the boss's edits never touch how often it came back"
     );
 
-    assert!(store.carry(ask.id, past).await.unwrap());
+    assert!(store.carry(ask.id, None, past).await.unwrap());
     assert_eq!(store.fire_carry(ask.id, past, None).await.unwrap(), None);
     let let_be = store.item(ask.id).await.unwrap().unwrap();
     assert_eq!(
@@ -1109,7 +1146,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
     );
 
     let left = store.add_item(&item(c, "Left", 2)).await.unwrap();
-    assert!(store.carry(left.id, past).await.unwrap());
+    assert!(store.carry(left.id, None, past).await.unwrap());
     let (at, why) = (exact(Utc::now()), "the person: they were told");
     assert!(
         !store.leave_to_person(left.id, at, why).await.unwrap(),
@@ -1141,7 +1178,7 @@ pub(super) async fn carries(store: &dyn BossStore) {
         .await
         .unwrap();
     assert!(
-        !store.carry(ask.id, past).await.unwrap(),
+        !store.carry(ask.id, None, past).await.unwrap(),
         "a closed item never comes back"
     );
     let elsewhere = conversation(store, &unique("sam"), "main").await.id;
@@ -1277,6 +1314,39 @@ pub(super) async fn people(store: &dyn BossStore) {
     );
     assert_eq!(store.of_person(&sam).await.unwrap(), [sams]);
     assert_eq!(store.people().await.unwrap(), [(sam, 1)]);
+}
+
+/// Stopped for a message, a conversation is paused unless the person said
+/// more since; one they stopped already stays so.
+async fn stops_unless_said_since(store: &dyn BossStore) {
+    let c = conversation(store, &Uuid::new_v4().to_string(), "")
+        .await
+        .id;
+    let records = async |kind, dedupe: &str| {
+        let recorded = store.record(&notice(c, kind, dedupe)).await;
+        recorded.unwrap().unwrap()
+    };
+    let stops = async |seq| store.stop_unless_said_since(c, seq).await.unwrap();
+    let paused = async || {
+        let now = store.conversation(c).await.unwrap().unwrap();
+        now.pause.map(|p| p.why)
+    };
+    let on = records(NoticeKind::Person, "m1").await;
+    records(NoticeKind::TurnEnd, "e1").await;
+    assert!(stops(on).await, "nothing of theirs since");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    let since = records(NoticeKind::Person, "m2").await;
+    assert!(!stops(on).await);
+    assert_eq!(paused().await, None);
+    assert!(stops(since).await, "they said no more than that");
+    assert!(stops(on).await, "it is stopped already");
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+    store.resume(c, &[PauseWhy::Stop]).await.unwrap();
+
+    store.give(c, &[since], "t1").await.unwrap();
+    assert!(stops(on).await, "a turn has what they said");
 }
 
 pub(super) async fn stops(store: &dyn BossStore) {
@@ -3716,6 +3786,108 @@ async fn watch_children(store: &dyn BossStore) {
         .contains(&watch));
 }
 
+/// A request's work wait changes only from the read it was last changed
+/// to: a write, or a close, made from a read before that changes nothing,
+/// a jsonb read back as written or not; one made from it does.
+async fn rewaits(store: &dyn BossStore) {
+    let c = conversation(store, &unique("sam"), "main").await.id;
+    let ask = store.add_item(&item(c, "Rerun", 0)).await.unwrap();
+    let session = Uuid::new_v4().to_string();
+    let waiting = WorkWait {
+        waits_on: Some("the sessions at work for it".into()),
+        due_at: Some(exact(Utc::now() + minutes(60))),
+        due_told_at: None,
+        carry_at: None,
+        work: vec![Waited {
+            session: session.clone(),
+            since: exact(Utc::now()),
+            ended: None,
+            told: None,
+            told_end: None,
+            behind: None,
+            tied: true,
+            unclear: false,
+            line: Some(Uuid::new_v4()),
+        }],
+    };
+    assert!(store.rewait(&ask, &waiting).await.unwrap());
+    let read = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (read.work_wait(), read.work_rev),
+        (waiting.clone(), ask.work_rev + 1)
+    );
+    let ended = WorkWait {
+        work: vec![Waited {
+            ended: Some("end:1".into()),
+            ..waiting.work[0].clone()
+        }],
+        ..waiting.clone()
+    };
+    assert!(
+        !store.rewait(&ask, &ended).await.unwrap(),
+        "a stale read changes nothing"
+    );
+    assert!(
+        !store
+            .close_item(&ask, "done", exact(Utc::now()))
+            .await
+            .unwrap(),
+        "nor closes it"
+    );
+    assert!(store.rewait(&read, &ended).await.unwrap());
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(store.rewait(&back, &waiting).await.unwrap());
+    assert!(
+        !store.rewait(&read, &ended).await.unwrap(),
+        "a read from before the last change is stale, though its wait reads alike"
+    );
+    let now = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (now.work_wait(), now.work_rev),
+        (waiting.clone(), read.work_rev + 2)
+    );
+    let at = exact(Utc::now());
+    assert!(store.close_item(&now, "done", at).await.unwrap());
+    let closed = store.item(ask.id).await.unwrap().unwrap();
+    assert_eq!(
+        (closed.state, closed.evidence.as_deref(), closed.done_at),
+        (ItemState::Done, Some("done"), Some(at))
+    );
+    assert!(
+        !store.rewait(&closed, &waiting).await.unwrap(),
+        "a closed one waits on nothing"
+    );
+}
+
+/// An ask at Act fully is checked once while it is asked again within its
+/// window, the window running from its last ask; anew once that passed,
+/// or once pruned.
+async fn asks_checked(store: &dyn BossStore) {
+    let hour = Duration::from_secs(60 * 60);
+    let matter = unique("matter");
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "first asked");
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again"
+    );
+    let other = unique("matter");
+    assert!(
+        store.check_ask(&other, hour).await.unwrap(),
+        "another matter"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        store.check_ask(&matter, Duration::ZERO).await.unwrap(),
+        "its window passed"
+    );
+    assert!(
+        !store.check_ask(&matter, hour).await.unwrap(),
+        "asked again since"
+    );
+    store.prune(Utc::now() + minutes(1)).await.unwrap();
+    assert!(store.check_ask(&matter, hour).await.unwrap(), "pruned");
+}
+
 async fn work_names(store: &dyn BossStore) {
     let main = conversation(store, &unique("ann"), "main").await;
     let added = store
@@ -4345,6 +4517,149 @@ fn told_main(main: Uuid) -> impl Fn(&Notice) -> Option<NewNotice> + Send + Sync 
     }
 }
 
+/// A helper of `main`'s started on a request of its own.
+async fn started_helper(store: &dyn BossStore, main: &Conversation) -> (Conversation, WorkItem) {
+    let ask = item(main.id, "Audit the migrations", 0);
+    let ask = store.add_item(&ask).await.unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let brief = notice(helper.id, NoticeKind::Handed, "brief:1");
+    let started = store
+        .start_helper(helper.id, 0, ask.id, std::slice::from_ref(&brief))
+        .await
+        .unwrap()
+        .unwrap();
+    (started, ask)
+}
+
+/// The person's words a helper leaves as it ends, or that come after, are
+/// each an ask of main's, once: one answered or dropped is told main no
+/// more, nor one main took back and closed, and one the helper marked done
+/// with no answer that reached them is open again.
+async fn words_an_ended_helper_left_are_asks_of_mains(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let (helper, _) = started_helper(store, &main).await;
+    let ask_of = |dedupe: &str| asks::ask_id(helper.id, dedupe);
+    let seq = |dedupe: &'static str| async move {
+        store
+            .record(&notice(helper.id, NoticeKind::Person, dedupe))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    for (dedupe, state, shown) in [
+        ("dm:taken", ItemState::Done, asks::ANSWERED),
+        ("dm:worked", ItemState::Done, "PR 12 merged"),
+        ("dm:dropped", ItemState::Dropped, "they took it back"),
+        ("dm:moved", ItemState::Done, "PR 12 merged"),
+    ] {
+        let taken = seq(dedupe).await;
+        store.give(helper.id, &[taken], "turn-1").await.unwrap();
+        let given = store.noticed(helper.id, dedupe).await.unwrap().unwrap();
+        asks::track(store, &helper, &[given]).await.unwrap();
+        let ask = ask_of(dedupe);
+        store.replied(&[ask], Utc::now()).await.unwrap();
+        if dedupe == "dm:moved" {
+            assert!(store.hand(ask, main.id).await.unwrap(), "main took it back");
+        }
+        let open = store.item(ask).await.unwrap().unwrap();
+        store
+            .save_item(&WorkItem {
+                state,
+                evidence: Some(shown.into()),
+                done_at: Some(exact(Utc::now())),
+                ..open
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    seq("dm:left").await;
+
+    let told = told_main(main.id);
+    let end = || store.end_helper(helper.id, 1, "ended", &[], claims_lapsed(), &told);
+    end().await.unwrap().unwrap();
+    let left = store.item(ask_of("dm:left")).await.unwrap().unwrap();
+    assert_eq!(
+        (left.conversation, left.held_by, left.kind, left.state),
+        (main.id, None, ItemKind::Ask, ItemState::Open),
+        "main's to answer"
+    );
+    assert_eq!(left.title, "notice dm:left");
+    assert_eq!(left.source.as_deref(), Some("asked:dm:left"));
+    assert_eq!(left.replied_at, None);
+    let kept = store.item(ask_of("dm:taken")).await.unwrap().unwrap();
+    assert_eq!(kept.state, ItemState::Done, "answered already");
+    let dropped = store.item(ask_of("dm:dropped")).await.unwrap().unwrap();
+    assert_eq!(dropped.state, ItemState::Dropped, "closed on purpose");
+    let moved = store.item(ask_of("dm:moved")).await.unwrap().unwrap();
+    assert_eq!(moved.state, ItemState::Done, "main closed it itself");
+    let worked = store.item(ask_of("dm:worked")).await.unwrap().unwrap();
+    assert!(asks::unreplied(&worked), "owed its answer: {worked:?}");
+    assert_eq!(
+        (worked.held_by, worked.evidence, worked.done_at),
+        (None, None, None)
+    );
+    for (dedupe, is_told) in [
+        ("dm:taken", false),
+        ("dm:dropped", false),
+        ("dm:moved", false),
+        ("dm:worked", true),
+        ("dm:left", true),
+    ] {
+        let to_main = store.noticed(main.id, &format!("wrote:{dedupe}")).await;
+        assert_eq!(
+            to_main.unwrap().is_some(),
+            is_told,
+            "main is told only of words still owed: {dedupe}"
+        );
+    }
+
+    seq("dm:late").await;
+    end().await.unwrap().unwrap();
+    end().await.unwrap().unwrap();
+    let open = store.items(main.id, true).await.unwrap();
+    let open: HashSet<Uuid> = open
+        .iter()
+        .filter(|i| asks::is_ask(i))
+        .map(|i| i.id)
+        .collect();
+    let owed = ["dm:worked", "dm:left", "dm:late"].map(ask_of);
+    assert_eq!(open, HashSet::from(owed));
+}
+
+/// A turn that runs on past the end of its helper leaves the work it adds
+/// to main: nothing hands back what a helper that ended is given later.
+async fn work_added_for_an_ended_helper_is_mains(store: &dyn BossStore) {
+    let main = conversation(store, &unique("person"), "main").await;
+    let (helper, ask) = started_helper(store, &main).await;
+    let its = |title: &str| WorkItem {
+        held_by: Some(helper.id),
+        ..item(main.id, title, 1)
+    };
+    let before = store.add_item(&its("Count the rows")).await.unwrap();
+    assert_eq!(before.held_by, Some(helper.id), "its own while it runs");
+
+    let told = told_main(main.id);
+    store
+        .end_helper(helper.id, 1, "ended", &[], claims_lapsed(), &told)
+        .await
+        .unwrap()
+        .unwrap();
+    let goal = store.add_item(&its("List the tables")).await.unwrap();
+    assert_eq!(goal.held_by, None, "main's once it ended");
+    let step = WorkItem {
+        parent: Some(goal.id),
+        ..its("List the indexes")
+    };
+    store.add_item(&step).await.unwrap();
+    for id in [ask.id, before.id, goal.id, step.id] {
+        assert_eq!(held_by(store, id).await, None);
+    }
+}
+
 async fn helper_starts_and_ends(store: &dyn BossStore) {
     let main = conversation(store, &unique("kingsley"), "main").await;
     let ask = store
@@ -4581,6 +4896,54 @@ async fn helper_starts_and_ends(store: &dyn BossStore) {
     );
 }
 
+/// The turn of a helper that was stopped pauses it as it stood then: one
+/// ended or started again since is left as it is, the person's own Stop of
+/// it too.
+async fn stops_a_helper_as_started(store: &dyn BossStore) {
+    let main = conversation(store, &unique("kingsley"), "main").await;
+    let ask = store
+        .add_item(&item(main.id, "Audit the migrations", 0))
+        .await
+        .unwrap();
+    let helper = store
+        .ensure_helper(Uuid::new_v4(), &main, ask.id, "row-1")
+        .await
+        .unwrap();
+    let id = helper.id;
+    let starts = async |seen: i64| {
+        let brief = notice(id, NoticeKind::Handed, &format!("brief:{seen}"));
+        let started = store
+            .start_helper(id, seen, ask.id, std::slice::from_ref(&brief))
+            .await;
+        assert!(started.unwrap().is_some());
+    };
+    let paused = async || {
+        let now = store.conversation(id).await.unwrap().unwrap();
+        now.pause.map(|p| p.why)
+    };
+    starts(0).await;
+    assert!(store.stop_helper(id, 1).await.unwrap());
+    assert_eq!(paused().await, Some(PauseWhy::Stop));
+
+    let told = told_main(main.id);
+    let ended = store
+        .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
+        .await
+        .unwrap();
+    assert!(ended.is_some());
+    store.resume(id, &[PauseWhy::Stop]).await.unwrap();
+    assert!(!store.stop_helper(id, 1).await.unwrap(), "it has ended");
+    assert_eq!(paused().await, None);
+
+    starts(1).await;
+    assert!(!store.stop_helper(id, 1).await.unwrap(), "started again");
+    assert_eq!(paused().await, None);
+    store.pause(id, PauseWhy::Stop, None).await.unwrap();
+    assert!(!store.stop_helper(id, 1).await.unwrap());
+    assert_eq!(paused().await, Some(PauseWhy::Stop), "the person's own");
+    assert!(!store.stop_helper(main.id, 0).await.unwrap(), "no helper");
+}
+
 /// The person's words recorded for one helper are given no other of its
 /// family, nor start one that never started, which is put by for no ask.
 async fn words_heard_beside_reach_no_other_helper(store: &dyn BossStore) {
@@ -4710,11 +5073,13 @@ mod memory {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,
@@ -4728,15 +5093,20 @@ mod memory {
         archiving,
         charges,
         digests,
+        work_added_for_an_ended_helper_is_mains,
+        words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
         watch_lanes,
         helper_children,
         helper_threads,
         unheld_items_forgotten,
         helper_starts_and_ends,
+        stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test]
@@ -4821,6 +5191,21 @@ mod postgres {
                 on_postgres(|store, _, _, _| async move { super::$name(&*store).await }).await;
             }
         )+};
+    }
+
+    /// Two replicas asked the same ask at Act fully at once check it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replicas_asked_at_once_check_an_ask_once() {
+        on_postgres(|a, b, _, _| async move {
+            let hour = Duration::from_secs(60 * 60);
+            for _ in 0..20 {
+                let matter = unique("matter");
+                let (one, two) =
+                    tokio::join!(a.check_ask(&matter, hour), b.check_ask(&matter, hour));
+                assert!(one.unwrap() ^ two.unwrap(), "one of them checks it");
+            }
+        })
+        .await;
     }
 
     /// Two replicas taking at once the person's reply sent again, once the
@@ -5047,11 +5432,13 @@ mod postgres {
         tally,
         running_sessions,
         stops,
+        stops_unless_said_since,
         slack_threads,
         slack_line,
         update_settings,
         heard,
         phones_in,
+        taken_back,
         holds,
         roundups,
         owing_roundups,
@@ -5065,15 +5452,20 @@ mod postgres {
         archiving,
         charges,
         digests,
+        work_added_for_an_ended_helper_is_mains,
+        words_an_ended_helper_left_are_asks_of_mains,
         watch_children,
         watch_lanes,
         helper_children,
         helper_threads,
         unheld_items_forgotten,
         helper_starts_and_ends,
+        stops_a_helper_as_started,
         helper_starts_and_ends_racing,
         words_heard_beside_reach_no_other_helper,
-        work_names
+        work_names,
+        asks_checked,
+        rewaits
     );
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5301,6 +5693,44 @@ mod postgres {
         .await;
     }
 
+    /// Work added to a helper once its end has read what it holds, and
+    /// before that end is kept, waits for it, and is main's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_added_to_a_helper_as_it_ends_is_never_left_with_it() {
+        on_postgres(|a, b, pool, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            let (helper, ask) = started_helper(&*a, &main).await;
+            let step = WorkItem {
+                held_by: Some(helper.id),
+                ..item(main.id, "Count the rows", 1)
+            };
+
+            // Its end has read what it holds and waits to hand back the ask.
+            let mut client = pool.get().await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            let lock = "SELECT 1 FROM boss.work_items WHERE id = $1 FOR UPDATE";
+            tx.execute(lock, &[&ask.id]).await.unwrap();
+            let (store, id, told) = (Arc::clone(&a), helper.id, told_main(main.id));
+            let ending = tokio::spawn(async move {
+                store
+                    .end_helper(id, 1, "ended", &[], claims_lapsed(), &told)
+                    .await
+            });
+            waits_on_a_lock(&pool, 1, || false).await;
+            let (store, its) = (Arc::clone(&b), step.clone());
+            let adding = tokio::spawn(async move { store.add_item(&its).await });
+            waits_on_a_lock(&pool, 2, || adding.is_finished()).await;
+            tx.commit().await.unwrap();
+
+            assert!(ending.await.unwrap().unwrap().is_some());
+            adding.await.unwrap().unwrap();
+            for id in [ask.id, step.id] {
+                assert_eq!(held_by(&*a, id).await, None);
+            }
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_asked_of_a_helper_as_it_ends_reaches_main() {
         on_postgres(|a, b, _, _| async move {
@@ -5345,6 +5775,73 @@ mod postgres {
                     Vec::new(),
                     "round {n}"
                 );
+            }
+        })
+        .await;
+    }
+
+    /// Waits until `n` statements wait on a lock of the database `on` is
+    /// on, or `done` says there is nothing more to wait for.
+    async fn waits_on_a_lock(on: &PostgresPool, n: i64, done: impl Fn() -> bool) {
+        let watching = on.get().await.unwrap();
+        for _ in 0..1000 {
+            let waiting: i64 = watching
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting >= n || done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} never waited on a lock");
+    }
+
+    /// Replies on several requests lock them by id, however they lie in the
+    /// table: one that waits for the first holds none after it, so another
+    /// can't wait on it in turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_on_several_requests_lock_them_in_one_order() {
+        on_postgres(|a, _, pool, _| async move {
+            let main = conversation(&*a, &unique("person"), "main").await;
+            for unreplied in [false, true] {
+                // The later one by id lies first in the table.
+                let mut ids = Vec::new();
+                for first in [0xff, 0] {
+                    let ask = WorkItem {
+                        id: sorted(first),
+                        ..item(main.id, "Audit the migrations", 0)
+                    };
+                    ids.push(a.add_item(&ask).await.unwrap().id);
+                }
+                let [later, earlier] = ids[..] else {
+                    panic!("two requests")
+                };
+                let mut client = pool.get().await.unwrap();
+                let tx = client.transaction().await.unwrap();
+                let lock = "SELECT 1 FROM boss.work_items WHERE id = $1 FOR UPDATE";
+                tx.execute(lock, &[&earlier]).await.unwrap();
+                let (store, both) = (Arc::clone(&a), [later, earlier]);
+                let replying = tokio::spawn(async move {
+                    match unreplied {
+                        false => store.replied(&both, Utc::now()).await,
+                        true => store.unreplied(&both).await,
+                    }
+                });
+                waits_on_a_lock(&pool, 1, || false).await;
+                let free = tx.execute(&format!("{lock} NOWAIT"), &[&later]).await;
+                assert!(free.is_ok(), "the later one is locked first: {free:?}");
+                tx.commit().await.unwrap();
+                replying.await.unwrap().unwrap();
+                for id in [later, earlier] {
+                    let kept = a.item(id).await.unwrap().unwrap();
+                    assert_eq!(kept.replied_at.is_none(), unreplied);
+                }
             }
         })
         .await;

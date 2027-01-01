@@ -833,6 +833,7 @@ pub(super) async fn begin_turn(
             rx: inject_rx,
             self_serve: start.self_serve,
             heard: None,
+            reply_id: None,
         }),
         None,
         None,

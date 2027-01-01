@@ -12,6 +12,7 @@
 //! stop cut off, starting the same session, never a second one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -356,14 +357,23 @@ pub(crate) struct PlanWrite<'a> {
 
 impl Desk {
     /// Waits for any plan write here or on another hub, and holds plan
-    /// writes until the [`PlanWrite`] returned drops.
-    pub(crate) async fn plan_write(&self) -> Result<PlanWrite<'_>, DeskError> {
-        let here = self.0.plan_write.lock().await;
-        let hubs = self.0.store.hold_plan_writes().await.map_err(internal)?;
-        Ok(PlanWrite {
-            _here: here,
-            _hubs: hubs,
-        })
+    /// writes until the [`PlanWrite`] returned drops. Its connection is
+    /// logged, if held for long, by the caller of this.
+    // Not an `async fn`, which would know only itself as its caller.
+    #[track_caller]
+    pub(crate) fn plan_write(
+        &self,
+    ) -> impl Future<Output = Result<PlanWrite<'_>, DeskError>> + Send + '_ {
+        // Made here to know the caller; it asks for nothing until awaited.
+        let hubs = self.0.store.hold_plan_writes();
+        async move {
+            let here = self.0.plan_write.lock().await;
+            let hubs = hubs.await.map_err(internal)?;
+            Ok(PlanWrite {
+                _here: here,
+                _hubs: hubs,
+            })
+        }
     }
 
     // ── Reading ─────────────────────────────────────────────────────────

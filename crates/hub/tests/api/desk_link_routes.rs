@@ -244,6 +244,10 @@ async fn a_read_moved_is_heard_by_every_link_of_its_person_and_no_one_elses() {
             next(desk).await,
             json!({"type": "read_changed", "agent_id": "scout", "channel": "desk"})
         );
+        assert_eq!(
+            next(desk).await,
+            json!({"type": "threads_changed", "agent_id": "scout", "channel": "desk"})
+        );
     }
     quiet(&mut theirs).await;
 }

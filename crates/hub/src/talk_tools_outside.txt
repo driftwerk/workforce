@@ -15,6 +15,8 @@ datadog reads: metrics_list metrics_metadata metrics_query metrics_scalar monito
 datadog reads: monitors_list monitors_search slos_get slos_list synthetics_list
 datadog writes: dashboards_create downtimes_cancel hosts_mute hosts_unmute
 datadog writes: monitors_delete monitors_mute monitors_unmute
+elevenlabs reads: models voices workspaces
+fish_audio reads: models voices workspaces
 freeagent reads: accounting_transactions_list attachment_get balance_sheet_get
 freeagent reads: bank_account_get bank_accounts_list
 freeagent reads: bank_transaction_explanation_attachments_list
@@ -131,6 +133,8 @@ postmark reads: message_streams_list messages_inbound_search messages_outbound_c
 postmark reads: messages_outbound_opens messages_outbound_search servers_list
 postmark reads: stats_bounces stats_clicks stats_opens stats_outbound suppressions_dump
 postmark reads: template_get templates_list
+seedance reads: models status workspaces
+seedream reads: models workspaces
 sendgrid fields: message_get.event template_get.version
 sendgrid reads: domains_list message_get messages_search senders_list stats_categories
 sendgrid reads: stats_global suppression_get suppressions_list template_get

@@ -797,6 +797,8 @@ impl DeskStore {
                 created: true,
             });
         }
+        // Not held while the message kept is read on another.
+        drop(client);
         let kept = match once(m) {
             Some(Once::Source(source)) => self.by_source(source).await?,
             Some(Once::Copy(original)) => self.copy_of(original).await?,
@@ -931,9 +933,11 @@ impl DeskStore {
                  ORDER BY created_at, id LIMIT {limit}"
             )
         };
-        let client = self.pool().get().await?;
+        // Taken once the bound is found, which is read on another: never one
+        // held while waiting for the other.
         let rows = match page.span {
             Span::Newest => {
+                let client = self.pool().get().await?;
                 client
                     .query(
                         &format!(
@@ -948,6 +952,7 @@ impl DeskStore {
                 let Some((at, id)) = self.key(room_id, bound, Side::Before).await? else {
                     return Ok(None);
                 };
+                let client = self.pool().get().await?;
                 client
                     .query(
                         &format!("SELECT * FROM ({}) m ORDER BY created_at, id", older("<")),
@@ -959,6 +964,7 @@ impl DeskStore {
                 let Some((at, id)) = self.key(room_id, bound, Side::After).await? else {
                     return Ok(None);
                 };
+                let client = self.pool().get().await?;
                 client
                     .query(
                         &newer(">", "$5"),
@@ -974,6 +980,7 @@ impl DeskStore {
                     return Ok(None);
                 }
                 let (before, after) = Span::split(page.limit);
+                let client = self.pool().get().await?;
                 client
                     .query(
                         &format!(

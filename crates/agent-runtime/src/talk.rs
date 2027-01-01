@@ -216,6 +216,12 @@ const NEVER: &[&str] = &[
     "generate_image",
     "generate_speech",
     "generate_video",
+    "elevenlabs.music",
+    "elevenlabs.sound_effect",
+    "elevenlabs.speech",
+    "fish_audio.speech",
+    "seedance.video",
+    "seedream.image",
     // Leave something running: a job, a promise, an environment, an index
     // pass, a rule or a feed that refreshes by itself.
     "dashboard.*",
@@ -584,6 +590,10 @@ mod tests {
             "bank.transactions",
             "browser.navigate",
             "generate_video",
+            "elevenlabs.music",
+            "fish_audio.speech",
+            "seedance.video",
+            "seedream.image",
             "activity_history",
             "database.execute",
             "sessions",

@@ -12,6 +12,12 @@
 //!   the directive is withdrawn (`directive_withdrawn`; a withdrawn
 //!   directive ends every hold of its), or the boss records its condition
 //!   met (`crew.nudge` with `hold_met`), which closes its question too.
+//!   An answer that didn't reach the boss opens its question again, and the
+//!   hold stands again with it.
+//! - **Said to be over** by Desk to its session when its directive was
+//!   withdrawn, by the plan watch ([`CrewHub::sweep_holds`]), which closes
+//!   its question too; what the person's answer means for it, and a
+//!   condition met, its boss says.
 //! - **Kept** in Postgres (`boss_holds`), so a restart never drops one.
 
 use serde_json::Value;
@@ -157,30 +163,13 @@ impl CrewHub {
         }
     }
 
-    /// The hold `session` is under now, if any: one whose directive was
-    /// withdrawn, or whose question the person answered when that ends it,
-    /// is over and ended. Why it can't be said, when its hold can't be read.
+    /// The hold `session` is under now, if any
+    /// ([`workforce_desk::store::DeskStore::hold_standing`]). Why it can't
+    /// be said, when its hold can't be read.
     pub(crate) async fn hold_on(&self, session: Uuid) -> Result<Option<Hold>, String> {
-        let store = self.desk.store();
-        let Some(h) = store.hold_of(session).await.map_err(|e| {
+        self.desk.store().hold_standing(session).await.map_err(|e| {
             tracing::warn!(%session, error = %format!("{e:#}"), "a session's hold couldn't be read");
             "Whether it is held couldn't be read, so it stays as it is for now.".to_string()
-        })?
-        else {
-            return Ok(None);
-        };
-        let withdrawn = matches!(store.directive_of(&h.owner, h.directive_id).await, Ok(None));
-        let answered = h.until == Until::PersonAnswers
-            && store
-                .items_not_closed(Some(&h.boss))
-                .await
-                .is_ok_and(|items| !items.iter().any(|i| i.id == h.question));
-        if withdrawn || answered {
-            if let Err(e) = store.hold_end(session).await {
-                tracing::warn!(%session, error = %format!("{e:#}"), "an ended hold wasn't dropped");
-            }
-            return Ok(None);
-        }
-        Ok(Some(h))
+        })
     }
 }

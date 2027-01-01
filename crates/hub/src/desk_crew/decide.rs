@@ -101,9 +101,13 @@ never cut short, with what the session is for and where it stands, and the class
 A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
 are DENY: a session merges its own pull request with gh pr merge pinned to its head \
-(--match-head-commit) once every check passed there, which Desk checks itself; no review needs to \
-approve it first. Such a merge comes to you only when the person has standing directives: ALLOW it \
-unless one holds it. \
+(--match-head-commit), whose checks Desk reads itself. ",
+    super::watcher::who_merges!(),
+    ". Such a merge \
+comes to you when the person has standing directives, or when its session runs on another computer \
+than yours, whether they have any or not: ALLOW it unless one holds it, the \
+session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
+is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \
@@ -185,7 +189,13 @@ pub(crate) enum Outcome {
     Waits(String),
     /// Its decision call failed: it is decided again soon, said once, and
     /// how it failed.
-    Retry { why: String, failed: String },
+    Retry {
+        why: String,
+        failed: String,
+        /// Only its home's word lapsed: no failure, and asked again soon
+        /// after it is back.
+        lapsed: bool,
+    },
     /// The boss decided it but Desk refused it for now (its breaker, its
     /// hold, its own settings): why, and the decision, done again each
     /// sweep until Desk takes it or the person answers.
@@ -207,6 +217,8 @@ struct Said {
     answerable: bool,
     /// Its decision call failed: it is decided again soon.
     retry: bool,
+    /// Its home's word lapsed, which is none of its failures.
+    lapsed: bool,
 }
 
 /// When each session's prompts that only its terminal answered were
@@ -342,7 +354,10 @@ pub(super) fn decide_loop(
                     // Its decision call failed: decided again, each wait
                     // longer, the person told once.
                     if s.retry {
-                        let failures = crew.undecided.lock().get(&s.approval).copied().unwrap_or(1);
+                        let failures = match s.lapsed {
+                            true => 1,
+                            false => crew.undecided.lock().get(&s.approval).copied().unwrap_or(1),
+                        };
                         again_at.insert(s.approval, tokio::time::Instant::now() + crew.retry_after(failures));
                     }
                     let refused = match s.again.take() {
@@ -406,9 +421,16 @@ pub(super) fn decide_loop(
                     };
                     if !crew.still_decides(view, &by.party.id) {
                         taken.push(*approval);
+                        // Only its home's word is missing: asked of it anew
+                        // once that is back, as what it decided is old then.
+                        if crew.word_lapsed(view, &by.party.id) {
+                            again_at.insert(*approval, tokio::time::Instant::now());
+                            continue;
+                        }
                         crew.left_by_served(&by.party.id, view.id, *approval);
                         crew.leave(
                             &by.party.id,
+                            Some(view.id),
                             Left::YoursAgain {
                                 session: view.label().to_string(),
                                 of: view.pending.as_ref().map(|p| of_request(view, p, None)),
@@ -429,7 +451,12 @@ pub(super) fn decide_loop(
                 }
             }
             // A relayed boss bound while what it failed to decide waits to be
-            // decided again: the person's.
+            // decided again: the person's, unless only its home's word is
+            // missing: then it waits for that, however long.
+            let unheard = match swept && !again_at.is_empty() {
+                true => crew.word_lapsed_of(&again_at),
+                false => HashSet::new(),
+            };
             if swept && !again_at.is_empty() {
                 for (view, p, boss) in crew.retries_lapsed(&again_at) {
                     again_at.remove(&p.id);
@@ -443,7 +470,7 @@ pub(super) fn decide_loop(
             if swept {
                 let now = tokio::time::Instant::now();
                 again_at.retain(|a, at| {
-                    let due = *at <= now;
+                    let due = *at <= now && !unheard.contains(a);
                     if due {
                         asked.remove(a);
                     }
@@ -650,6 +677,7 @@ impl CrewHub {
                 again: None,
                 answerable: p.answerable,
                 retry: false,
+                lapsed: false,
             });
             Outcome::Waits(why)
         };
@@ -780,9 +808,10 @@ impl CrewHub {
         if !matches!(decided, Outcome::Retry { .. }) {
             self.undecided.lock().remove(&p.id);
         }
+        let lapsed = matches!(decided, Outcome::Retry { lapsed: true, .. });
         let (why, again, failed) = match decided {
             Outcome::Waits(why) => (why, None, None),
-            Outcome::Retry { why, failed } => (why, None, Some(failed)),
+            Outcome::Retry { why, failed, .. } => (why, None, Some(failed)),
             Outcome::Refused(why, again) => (why, Some(*again), None),
             Outcome::Handed => {
                 let _ = tx.send(Said {
@@ -794,6 +823,7 @@ impl CrewHub {
                     again: None,
                     answerable: p.answerable,
                     retry: false,
+                    lapsed: false,
                 });
                 return;
             }
@@ -827,6 +857,7 @@ impl CrewHub {
             again,
             answerable: p.answerable,
             retry,
+            lapsed,
         });
     }
 
@@ -842,11 +873,52 @@ impl CrewHub {
             .filter_map(|v| {
                 let p = v.pending.clone().filter(|p| again_at.contains_key(&p.id))?;
                 let boss = self.boss_over(&v).filter(|b| {
-                    super::relayed_decide::relayed_party(b) && !self.desk.boss_unbound(b)
+                    super::relayed_decide::relayed_party(b)
+                        && !self.desk.boss_unbound(b)
+                        && !self.word_lapsed(&v, b)
                 })?;
                 Some((v, p, boss))
             })
             .collect()
+    }
+
+    /// Whether `boss`, relayed from its home, is over `view` and lacks only
+    /// its home's word to decide its request ([`Self::held_back`]), or had
+    /// it back a moment ago: the request stays its own and is asked of it
+    /// again, never allowed meanwhile and never the person's for that alone.
+    fn word_lapsed(&self, view: &SessionView, boss: &str) -> bool {
+        self.boss_over(view).as_deref() == Some(boss) && self.held_back(boss, view.id).is_some()
+    }
+
+    /// The requests of `again_at` whose boss doesn't act fully now for want
+    /// of its home's word alone ([`Self::word_lapsed`]).
+    fn word_lapsed_of(&self, again_at: &HashMap<Uuid, tokio::time::Instant>) -> HashSet<Uuid> {
+        self.desk
+            .list()
+            .into_iter()
+            .filter_map(|v| {
+                let p = v
+                    .pending
+                    .as_ref()
+                    .filter(|p| again_at.contains_key(&p.id))?;
+                let boss = self.boss_over(&v)?;
+                (!self.desk.boss_unbound(&boss) && self.word_lapsed(&v, &boss)).then_some(p.id)
+            })
+            .collect()
+    }
+
+    /// Request `p` is asked of its boss again once its home is heard from
+    /// ([`Self::word_lapsed`]): still its decision call's, and none of the
+    /// failures it is given up after ([`RETRIES`]).
+    fn asked_when_heard(&self, view: &SessionView, p: &PendingApproval, boss: &str) -> Outcome {
+        self.undecided.lock().entry(p.id).or_default();
+        let failed = super::relayed_decide::not_heard().said();
+        tracing::warn!(session = %view.id, request = %p.id, %boss, failed, "a boss's decision wasn't done: asked of it again");
+        Outcome::Retry {
+            why: slow("its session goes on without it and you're told why"),
+            failed,
+            lapsed: true,
+        }
     }
 
     /// Leaves `view`'s request `p` to the person: Act fully isn't in force
@@ -890,18 +962,22 @@ impl CrewHub {
         if !refused && s.answerable && !s.retry {
             self.served_waits(&s.boss, s.approval);
         }
+        // One said of a muted session's request reached nobody: it never
+        // stands for another session's.
+        let quiet = self.muted_requests();
         let said = told
-            .values()
-            .any(|(b, w)| *b == s.boss && w.last() == Some(&s.why));
+            .iter()
+            .any(|(id, (b, w))| *b == s.boss && w.last() == Some(&s.why) && !quiet.contains(id));
         let reasons = before.into_iter().chain([s.why.clone()]).collect();
         told.insert(s.approval, (s.boss.clone(), reasons));
         if !s.retry {
             tracing::warn!(session = %s.session, request = %s.approval, boss = %s.boss, why = %s.why, "a request waits, and no decision call is deciding it");
         }
         match s.left {
-            Some(left) if !said => self.leave(&s.boss, left).await,
+            Some(left) if !said => self.leave(&s.boss, Some(s.session), left).await,
             Some(left) if left.of().is_some() && super::relayed_decide::relayed_party(&s.boss) => {
-                self.leave(&s.boss, left.told_already()).await;
+                self.leave(&s.boss, Some(s.session), left.told_already())
+                    .await;
             }
             _ => {}
         }
@@ -1101,12 +1177,16 @@ impl CrewHub {
             // session as this began: tried again, each wait longer, both its
             // boss and the person told, then the person's.
             if super::relayed_decide::relayed_party(boss) {
+                if self.word_lapsed(view, boss) {
+                    return self.asked_when_heard(view, p, boss);
+                }
                 let failed = super::relayed_decide::not_in_force().said();
                 if self.failed_again(p.id) < RETRIES {
                     tracing::warn!(session = %view.id, request = %p.id, %boss, "a request's boss lapsed as it was to be decided: tried again");
                     return Outcome::Retry {
                         why: slow("it's yours to answer"),
                         failed,
+                        lapsed: false,
                     };
                 }
                 return self.left_not_in_force(boss, view, p, &failed).await;
@@ -1201,7 +1281,9 @@ impl CrewHub {
                 if let Some(why) = &checked {
                     prompt.push_str(&format!(
                         "\n\nDesk checked it already and would allow it ({why}). It is asked of you \
-                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it."
+                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it, or a \
+                         rule of the person's asks for a review, or anything else, first that \
+                         nothing here shows is done."
                     ));
                 }
                 Some(prompt)
@@ -1212,6 +1294,8 @@ impl CrewHub {
         let mut called = None;
         // The jobs its home said with the answer that decided it.
         let mut jobs = None;
+        // Whether the last try failed only for want of its home's word.
+        let mut unheard = false;
         // Asked at most twice.
         for prompt in std::iter::repeat_n(prompt.as_deref(), 2).flatten() {
             match tokio::time::timeout(WITHIN, self.decide_by(&decider, prompt, Some(&asking)))
@@ -1225,6 +1309,7 @@ impl CrewHub {
                         break;
                     }
                     None => {
+                        unheard = false;
                         failed = format!(
                             "its answer was none of allow, deny or ask (“{}”)",
                             workforce_desk::crew::one_line(&c.text, 120)
@@ -1235,12 +1320,17 @@ impl CrewHub {
                 // pace, its budget), as its code says: asking again at once
                 // changes nothing.
                 Ok(Err(e)) if !e.again() => {
+                    unheard = false;
                     failed = e.said();
                     undecided = e.undecided();
                     break;
                 }
-                Ok(Err(e)) => failed = e.said(),
+                Ok(Err(e)) => {
+                    unheard = e.code == Some(crate::boss_links::decide::Code::Link);
+                    failed = e.said();
+                }
                 Err(_) => {
+                    unheard = !self.desk.boss_unbound(boss) && self.word_lapsed(view, boss);
                     failed = format!(
                         "its model didn't answer within {} seconds",
                         WITHIN.as_secs()
@@ -1264,6 +1354,9 @@ impl CrewHub {
         let verdict = match decided {
             Some(v) => v,
             None if !still() => return Outcome::NotOurs,
+            None if unheard && super::relayed_decide::relayed_party(boss) => {
+                return self.asked_when_heard(view, p, boss);
+            }
             None => {
                 // A boss whose calls already keep failing, or that is down,
                 // isn't waited on again for each new request: one round,
@@ -1288,6 +1381,7 @@ impl CrewHub {
                             false => "its session goes on without it and you're told why",
                         }),
                         failed,
+                        lapsed: false,
                     };
                 }
                 if undecided == Undecided::NotInForce || remote {
@@ -1369,6 +1463,10 @@ impl CrewHub {
             {
                 return Outcome::Handed;
             }
+            // Only its home's word lapsed since: not done, and asked again.
+            if now.as_ref().is_some_and(|v| self.word_lapsed(v, boss)) {
+                return self.asked_when_heard(view, p, boss);
+            }
             self.desk.let_go(view.id, p.id);
             return Outcome::Waits(
                 "Act fully isn't in force for it now, so I didn't do what I decided; it's yours to answer"
@@ -1428,6 +1526,10 @@ impl CrewHub {
                 Outcome::Done
             }
             Err(_) if !still() => Outcome::NotOurs,
+            // Its home's word lapsed as it was done: refused, and asked again.
+            Err(_) if !self.still_decides(view, boss) && self.word_lapsed(view, boss) => {
+                self.asked_when_heard(view, p, boss)
+            }
             // Desk is only starting: decided again, each wait longer, as
             // when its decision call fails, and only after the last try is
             // it refused as below, for the person.
@@ -1436,6 +1538,7 @@ impl CrewHub {
                 Outcome::Retry {
                     why: slow("its session goes on without it and you're told why"),
                     failed: refused,
+                    lapsed: false,
                 }
             }
             Err(refused) => {
@@ -1568,14 +1671,91 @@ impl CrewHub {
             .push_kind(view.id, p.id, boss)
             .map(|k| format!("Desk read its push as: {} (own_branch is the session's own branch to origin).\n\n", k.as_str()))
             .unwrap_or_default();
+        let merges = class == Class::GhPrMerge;
         let class = format!(
             "Desk read its class as: {} (the riskiest step in it; other is what Desk can't read for certain).\n\n",
             class.as_str()
         );
+        let merge = match merges {
+            true => self.merge_facts(boss, view.id).await,
+            false => String::new(),
+        };
         format!(
-            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{}\n\n{}{prefs}",
+            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{merge}{}\n\n{}{prefs}",
             super::watcher::reported(&session.to_string(), "the session"),
             super::watcher::reported(&request.to_string(), "its request, whole"),
+        )
+    }
+
+    /// What Desk itself knows that bears on `session`'s merge under `boss`:
+    /// the hold it keeps on it, and the newest review it recorded of each
+    /// pull request reviewed for the session's work, at which head.
+    pub(super) async fn merge_facts(&self, boss: &str, session: Uuid) -> String {
+        let store = self.desk.store();
+        let hold = match self.hold_on(session).await {
+            Ok(Some(_)) => "the session is on hold".to_string(),
+            Ok(None) => match store.hold_closed(session).await {
+                Ok(Some(h)) => {
+                    let closed = store.open_item(h.question).await.ok().flatten();
+                    let how = closed
+                        .and_then(|i| i.closed_why)
+                        .map(|w| format!(" (“{}”)", workforce_desk::crew::one_line(&w, 200)))
+                        .unwrap_or_default();
+                    format!("the session was on hold until the person answered, and that question is closed now{how}: unless their answer reached you and lets it merge, it is still held")
+                }
+                Ok(None) => {
+                    "no hold on the session is kept (one given only in words isn't known here)"
+                        .into()
+                }
+                Err(e) => {
+                    tracing::info!(%session, error = %format!("{e:#}"), "a session's ended hold couldn't be read for its merge");
+                    "whether the session was held couldn't be read".into()
+                }
+            },
+            Err(why) => why,
+        };
+        let unread = |e: eyre::Report| {
+            tracing::info!(%session, error = %format!("{e:#}"), "the reviews of a session's work couldn't be read for its merge");
+            "its reviews couldn't be read".to_string()
+        };
+        let mut reviews: Vec<String> = Vec::new();
+        match store.pr_reviews_for(session).await {
+            Ok(links) => {
+                let mut seen = HashSet::new();
+                for l in links.iter().filter(|l| l.boss == boss) {
+                    if !seen.insert(l.pr.to_string()) {
+                        continue;
+                    }
+                    reviews.push(match store.pr_review_newest(boss, &l.pr).await {
+                        Ok(Some(r)) => format!(
+                            "the newest review recorded of {} is {}, at head {}",
+                            l.pr,
+                            if r.clean {
+                                "clean"
+                            } else {
+                                "asking for changes"
+                            },
+                            r.head_sha
+                        ),
+                        Ok(None) => format!("no review of {} is recorded", l.pr),
+                        Err(e) => unread(e),
+                    });
+                }
+            }
+            Err(e) => reviews.push(unread(e)),
+        }
+        if reviews.is_empty() {
+            reviews.push("no review of its work is recorded".into());
+        }
+        if workforce_desk::grant::is_served(boss) {
+            reviews.push(
+                "that is what this computer has: a review you recorded on yours isn't known here"
+                    .into(),
+            );
+        }
+        format!(
+            "Desk's own facts of this merge: {hold}; {}.\n\n",
+            reviews.join("; ")
         )
     }
 
@@ -1646,7 +1826,8 @@ impl CrewHub {
     /// without it: here as one needs-you item a boss, kept current and
     /// closed once a decision goes through ([`Self::decides_again`]); at
     /// home for a boss relayed from there. One no call could decide
-    /// ([`Undecided::Never`]) is an item of its own.
+    /// ([`Undecided::Never`]) is an item of its own. Of a session the person
+    /// muted it is one line in the DM, never the item, which would pop up.
     async fn say_undecided(
         &self,
         boss: &str,
@@ -1662,10 +1843,11 @@ impl CrewHub {
         }
         let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
         let fix = undecided_fix(name, &session, undecided);
-        if super::relayed_decide::relayed_party(boss) {
+        if super::relayed_decide::relayed_party(boss) || self.desk.muted(view.id).is_some() {
             let why = format!("{failed}. To fix it: {fix}");
             self.leave(
                 boss,
+                Some(view.id),
                 Left::Slow {
                     session,
                     ask,
@@ -1722,11 +1904,16 @@ impl CrewHub {
 
     /// Says what `boss` leaves to the person in its DM: here, or at home
     /// for the home's own boss of a machine's sessions, whose home's next
-    /// take says it in its DM there ([`super::relayed_decide`]).
-    pub(super) async fn leave(&self, boss: &str, left: Left) {
+    /// take says it in its DM there ([`super::relayed_decide`]). It is of
+    /// the session `about`: while the person has that muted, it is there to
+    /// read and no more ([`Self::say_quietly`]).
+    pub(super) async fn leave(&self, boss: &str, about: Option<Uuid>, left: Left) {
         match super::relayed_decide::relayed_party(boss) {
-            true => self.relayed_note(boss, left),
-            false => self.tell_dm(boss, &left.words(), Saying::NeedsYou).await,
+            true => self.relayed_note(boss, left, self.about_muted(about)),
+            false => {
+                self.tell_dm(boss, about, &left.words(), Saying::NeedsYou)
+                    .await
+            }
         }
     }
 
@@ -1735,8 +1922,16 @@ impl CrewHub {
     /// ([`Self::said_in_conversation`]); else in the person's conversation
     /// with `boss` off Desk, when a turn of theirs there is what says it
     /// ([`crate::desk_surface::notice`]). A boss relayed from its home hears
-    /// only what it leaves ([`Self::leave`]).
-    pub(super) async fn tell_dm(&self, boss: &str, text: &str, saying: Saying) {
+    /// only what it leaves ([`Self::leave`]). Of the session `about`, when
+    /// it is about one: while the person has that muted, it is only there to
+    /// read ([`Self::say_quietly`]).
+    pub(crate) async fn tell_dm(
+        &self,
+        boss: &str,
+        about: Option<Uuid>,
+        text: &str,
+        saying: Saying,
+    ) {
         if super::relayed_decide::relayed_party(boss) {
             tracing::info!(%boss, "only what a boss relayed from its home leaves to the person is said there");
             return;
@@ -1745,6 +1940,10 @@ impl CrewHub {
         // leaves to the person goes up as an ask ([`Self::left_by_served`]).
         if workforce_desk::grant::is_served(boss) {
             tracing::info!(%boss, text, "a remote boss's request waits on the person");
+            return;
+        }
+        if self.about_muted(about) {
+            self.say_quietly(boss, text).await;
             return;
         }
         if self.said_in_conversation(boss, text, saying).await {

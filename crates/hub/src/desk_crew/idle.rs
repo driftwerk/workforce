@@ -47,6 +47,7 @@ use workforce_desk::update_cadence::Saying;
 use super::actions::{Action, Target};
 use super::decide::{MARK, WITHIN};
 use super::refusal::{Refusal, Refused};
+use super::review::UNPASSED;
 use super::{name_of, CrewHub};
 
 /// How often every finished session is looked at again.
@@ -447,8 +448,12 @@ impl CrewHub {
         };
         let name = name_of(&service);
         let (session, prefs) = self.session_brief(boss, view, &o).await;
+        let unpassed = match self.ended_unpassed(view.id).await {
+            true => format!("\n\n{UNPASSED}"),
+            false => String::new(),
+        };
         let prompt = format!(
-            "{MARK} A session you oversee finished its turn without asking anything. Decide what happens next, now.\n\n{}{prefs}",
+            "{MARK} A session you oversee finished its turn without asking anything. Decide what happens next, now.\n\n{}{prefs}{unpassed}",
             super::watcher::reported(&session.to_string(), "the session"),
         );
         let mut failed = String::new();
@@ -523,6 +528,7 @@ impl CrewHub {
                 self.record_turn_left(boss, view, &ask).await;
                 self.tell_dm(
                     boss,
+                    Some(view.id),
                     &format!("{label} finished its turn: {ask}"),
                     Saying::NeedsYou,
                 )
@@ -554,7 +560,7 @@ impl CrewHub {
                 .await
                 {
                     Ok(done) => {
-                        tracing::info!(session = %view.id, %boss, %done, "the boss told a finished session its next step");
+                        tracing::info!(session = %view.id, %boss, done = %done.said, "the boss told a finished session its next step");
                     }
                     Err(r) => return self.next_step_refused(boss, view, &text, r, seen).await,
                 }
@@ -628,6 +634,7 @@ impl CrewHub {
         .await;
         self.tell_dm(
             boss,
+            Some(view.id),
             &format!(
                 "{} finished its turn, and I couldn't give it its next step (“{step}”): {why}. What should it do next?",
                 view.label()

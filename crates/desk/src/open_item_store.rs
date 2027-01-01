@@ -667,6 +667,26 @@ impl DeskStore {
             .is_some())
     }
 
+    /// The newest item keyed `key`, whichever boss's, that the person was
+    /// ever told of, closed or not: never the watcher's mark of what it told
+    /// a boss.
+    pub async fn item_newest_said(&self, key: &str) -> Result<Option<OpenItem>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "SELECT {COLUMNS} FROM boss_open_items \
+                     WHERE dedupe_key = $1 AND said_count > 0 \
+                     ORDER BY opened_at DESC, id LIMIT 1"
+                ),
+                &[&key],
+            )
+            .await?
+            .as_ref()
+            .map(item)
+            .transpose()
+    }
+
     /// When the person last closed `boss`'s item keyed `key`, and why
     /// ("You answered: …", "You dropped it."), if they did.
     pub async fn item_last_by_person(
@@ -989,6 +1009,21 @@ impl DeskStore {
                  changed_at = CASE WHEN $3 THEN $2 ELSE changed_at END \
                  WHERE id = $1 AND state <> 'closed'",
                 &[&id, &at, &park],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Item `id`'s first card, held since it opened, was put to the person
+    /// at `at`: it is said again only once as long after that as after any
+    /// card, and this is no saying again.
+    pub async fn item_shown(&self, id: Uuid, at: DateTime<Utc>) -> Result<()> {
+        let client = self.pool().get().await?;
+        client
+            .execute(
+                "UPDATE boss_open_items SET last_said_at = $2 \
+                 WHERE id = $1 AND state <> 'closed'",
+                &[&id, &at],
             )
             .await?;
         Ok(())

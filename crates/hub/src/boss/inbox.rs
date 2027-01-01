@@ -8,6 +8,7 @@ use uuid::Uuid;
 use workforce_common::session::WordsAt;
 
 use super::channels::{event_of, Event};
+use super::person::SPOKEN;
 use super::store::{NewNotice, Notice, NoticeKind};
 use super::work::asks::ask_handle;
 use crate::desk_surface::CHECK_IN;
@@ -131,6 +132,16 @@ pub const ROUND_NOTICES: usize = 40;
 pub const ROUND_CHARS: usize = 48_000;
 
 const HEAD: &str = "[Notices since your last look, oldest first]";
+/// What is said beside the person's words said aloud, and of no others: how a
+/// turn that starts on them answers is said to it apart
+/// ([`crate::turn_loop::voice_mode_directive`]). Which of its words reach
+/// them is said first of the round ([`REPLYING`], [`TELLING`]). Their phone
+/// says of a fenced block or a table only that it is in the chat, and nothing
+/// of an image.
+const ALOUD: &str = "\n(They hear your answer to this: every word of yours that reaches them \
+     is read to them, so tell them nothing twice. A code block, a table, a diagram or an image \
+     isn't read out, at most that it is in the chat: write each whole all the same, and say in a \
+     sentence what matters in it.)";
 /// What a round carrying the person's own words alone tells the boss
 /// first.
 pub const REPLYING: &str = "[The person wrote to you] The words you end this turn with reach them \
@@ -156,6 +167,12 @@ const GIVEN: &str = "boss:";
 /// What notices given to a running turn under `give` are known by in it.
 pub fn given_as(give: &str) -> String {
     format!("{GIVEN}{give}")
+}
+
+/// What the notice `seq`, given to a running turn in the result of a call,
+/// is known by in it.
+pub fn heard_as(seq: i64) -> String {
+    format!("{GIVEN}heard:{seq}")
 }
 
 /// Whether `external_id` is of notices a boss's runner gave a running turn:
@@ -275,6 +292,11 @@ pub fn followed_up(
     (text, words)
 }
 
+/// Whether `n` is the person's words, said aloud.
+fn aloud(n: &Notice) -> bool {
+    n.notice.kind == NoticeKind::Person && n.notice.source == SPOKEN
+}
+
 /// Notice `n` as entry `number`: the person's own words said as theirs,
 /// with the handle of their ask, and how many bytes of the entry follow
 /// those words.
@@ -286,15 +308,17 @@ fn entry(number: usize, n: &Notice, tz: Tz) -> (String, Option<usize>) {
     };
     match n.notice.kind {
         NoticeKind::Person => {
+            let (said, aloud) = match aloud(n) {
+                true => ("spoke", ALOUD),
+                false => ("wrote", ""),
+            };
             let handle = ask_handle(n)
                 .map(|h| format!("\n(On your work list as ask {h}.)"))
                 .unwrap_or_default();
+            let text = &n.notice.text;
             (
-                format!(
-                    "{number}. {at} · the person wrote to you{again}:\n{}{handle}",
-                    n.notice.text
-                ),
-                Some(handle.len()),
+                format!("{number}. {at} · the person {said} to you{again}:\n{text}{aloud}{handle}"),
+                Some(aloud.len() + handle.len()),
             )
         }
         kind => (
@@ -359,6 +383,43 @@ mod tests {
         let huge = [notice(0, NoticeKind::TurnEnd, &"x".repeat(200_000), 0)];
         assert_eq!(next_batch(&huge), 1, "one too long for a round still goes");
         assert_eq!(next_batch(&[]), 0);
+    }
+
+    #[test]
+    fn a_round_says_which_words_were_said_aloud() {
+        let mut spoken = notice(1, NoticeKind::Person, "Is it out?", 0);
+        spoken.notice.source = SPOKEN.into();
+        let typed = notice(2, NoticeKind::Person, "And the docs?", 0);
+        let (said, words) = laid_out(None, &[spoken.clone(), typed], chrono_tz::UTC);
+        let aloud = format!("the person spoke to you:\nIs it out?{ALOUD}");
+        assert!(said.contains(&aloud), "{said}");
+        assert!(
+            said.contains("the person wrote to you:\nAnd the docs?"),
+            "{said}"
+        );
+        assert_eq!(said.matches(ALOUD).count(), 1);
+        for told in [
+            "every word of yours that reaches them is read to them, so tell them nothing twice",
+            "an image isn't read out, at most that it is in the chat",
+        ] {
+            assert!(said.contains(told), "{told}");
+        }
+        let placed: Vec<&str> = words
+            .iter()
+            .map(|w| &said[w.within(&said).unwrap()])
+            .collect();
+        assert_eq!(
+            placed,
+            ["And the docs?", "Is it out?"],
+            "what is said beside them is none of their words"
+        );
+        let ended = notice(3, NoticeKind::TurnEnd, "Ticket 3 finished.", 0);
+        let (mixed, _) = laid_out(None, &[spoken, ended], chrono_tz::UTC);
+        assert!(mixed.contains(TELLING) && mixed.contains(ALOUD), "{mixed}");
+        assert!(
+            !ALOUD.contains("end this turn"),
+            "what reaches them is said first of the round alone"
+        );
     }
 
     #[test]

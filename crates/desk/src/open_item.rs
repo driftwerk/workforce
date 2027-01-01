@@ -486,6 +486,29 @@ pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")
 }
 
+/// `text` without `line` where the first of its paragraphs to open with
+/// it, up to a word's end, does: a card's line, shown whole, is not said
+/// again behind "more".
+fn without_line(text: &str, line: &str) -> String {
+    fn after<'a>(p: &'a str, line: &str) -> Option<&'a str> {
+        p.strip_prefix(line)
+            .filter(|after| !after.starts_with(char::is_alphanumeric))
+            .map(str::trim_start)
+    }
+    let paragraphs: Vec<&str> = text.trim().split("\n\n").collect();
+    let at = paragraphs.iter().position(|p| after(p, line).is_some());
+    paragraphs
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| match Some(i) == at {
+            true => after(p, line).unwrap_or(p),
+            false => p,
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The key of a session's question on its line.
 pub fn line_key(message: Uuid) -> String {
     format!("line:{message}")
@@ -766,17 +789,21 @@ impl OpenItem {
     }
 
     /// What it says beyond its one line, behind "more": a form's questions
-    /// in words, first so a cut keeps them, its full text when longer, and
-    /// what it holds up. None when there is nothing more.
+    /// in words, first so a cut keeps them, its full text when longer, its
+    /// line not again, and what it holds up. None when there is nothing
+    /// more.
     pub fn detail(&self) -> Option<String> {
         let head = self.headline();
         let mut parts: Vec<String> = Vec::new();
         if !self.layout.questions.is_empty() {
             parts.push(crate::questions::listed(&self.layout.questions));
         }
-        let text = self.text.trim();
-        if crate::open_item::normalised(text) != crate::open_item::normalised(&head) {
-            parts.push(text.to_string());
+        let text = match self.layout.question.as_deref().map(str::trim) {
+            Some(q) if q == head => without_line(&self.text, q),
+            _ => self.text.trim().to_string(),
+        };
+        if !text.is_empty() && normalised(&text) != normalised(&head) {
+            parts.push(text);
         }
         if let Some(h) = self
             .holding_up
@@ -977,6 +1004,31 @@ pub fn listed(items: &[OpenItem], now: DateTime<Utc>, tz: chrono_tz::Tz) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_left_out_of_the_first_paragraph_opening_with_it_and_only_whole() {
+        let line = "Ship the release?";
+        assert_eq!(
+            without_line(
+                "Ship the release? It waits on QA.\n\nShip the release? Again.",
+                line
+            ),
+            "It waits on QA.\n\nShip the release? Again."
+        );
+        assert_eq!(without_line("Ship the release?", line), "");
+        assert_eq!(
+            without_line(
+                "web, in folder /w.\n\nShip the release? It waits on QA.",
+                line
+            ),
+            "web, in folder /w.\n\nIt waits on QA."
+        );
+        let line = "Ship the release";
+        assert_eq!(
+            without_line("Ship the releases now.", line),
+            "Ship the releases now."
+        );
+    }
 
     #[test]
     fn an_answer_wherever_given_settles_and_a_drop_does_not() {

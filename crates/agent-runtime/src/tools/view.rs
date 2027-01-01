@@ -472,6 +472,8 @@ const SERVICE_NAMES: &[(&str, &str)] = &[
     ("gdrive", "Google Drive"),
     ("gcal", "Google Calendar"),
     ("sendgrid", "SendGrid"),
+    ("elevenlabs", "ElevenLabs"),
+    ("fish_audio", "Fish Audio"),
     ("aws", "AWS"),
 ];
 
