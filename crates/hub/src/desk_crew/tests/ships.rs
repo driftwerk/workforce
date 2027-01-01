@@ -1568,7 +1568,6 @@ async fn a_read_that_failed_before_the_verdict_was_kept_stays_counted() {
         );
         let (overseer, crew, d, _llm) =
             shipping_with(&base, pool.clone(), &gh.server, &budgeted).await;
-        *crew.close_settle.lock() = chrono::Duration::zero();
         implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
         crew.pin_spent_today("desk", 500.0);
@@ -1587,6 +1586,9 @@ async fn a_read_that_failed_before_the_verdict_was_kept_stays_counted() {
         })
         .await;
         claude.asked(&asked).await;
+        // Only now: looked at while it rested unasked, a prompt arriving under
+        // the read would count a try of its own.
+        *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
