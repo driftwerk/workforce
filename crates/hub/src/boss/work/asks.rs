@@ -27,6 +27,7 @@ use super::{beyond_title, blank, clip, fenced, first_line, handle, line, Told, T
 use crate::boss::channels::{child_of, event_of, own_key, told_by, Event};
 use crate::boss::closing::{goes_on_from, OUT_OF_ROUNDS_MOST};
 use crate::boss::person::{self, Via};
+use crate::boss::resent::{RESENT, TOLD};
 use crate::boss::store::{
     BossStore, Conversation, Holder, ItemKind, ItemState, NewNotice, Notice, NoticeKind,
     NoticeState, Waited, WorkItem,
@@ -379,15 +380,17 @@ pub(crate) async fn left_to_main(store: &dyn BossStore, ask: &WorkItem, id: Uuid
 }
 
 /// Whether the words `ask` is of, said to the child `id` or to its main, are
-/// marked [`LEFT`](crate::boss::store::LEFT): their person is told of them so,
-/// and none of them is answered.
+/// marked [`LEFT`](crate::boss::store::LEFT), or were and their person was
+/// told of them or sent them again since: none of them is answered then.
 pub(crate) async fn words_left(store: &dyn BossStore, ask: &WorkItem, id: Uuid) -> Result<bool> {
     let Some(key) = words_key(ask) else {
         return Ok(false);
     };
     for to in [id, ask.conversation] {
         if ask.id == ask_id(to, key) {
-            return Ok(store.noticed(to, key).await?.is_some_and(|n| n.left()));
+            let over = |n: &Notice| matches!(n.note.as_deref(), Some(TOLD | RESENT));
+            let words = store.noticed(to, key).await?;
+            return Ok(words.is_some_and(|n| n.left() || over(&n)));
         }
     }
     Ok(false)

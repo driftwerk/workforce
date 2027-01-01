@@ -964,8 +964,43 @@ async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_t
     }
 }
 
-/// The same of one whose work still goes on: opened again, it waits on that
-/// work as before, and what read it before it closed closes nothing.
+/// A request marked done unanswered whose words were marked left stays closed
+/// as its helper fails, whether or not their person was told of them or sent
+/// them again yet: they aren't answered twice.
+#[tokio::test]
+async fn a_request_whose_words_were_left_stays_closed_as_its_helper_fails() {
+    use crate::boss::resent::{RESENT, TOLD};
+    for over in [None, Some(TOLD), Some(RESENT)] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        f.gives_all(&helper, "turn-1").await;
+        let ask = f.ask_of("row-1", "m1");
+        f.on_it_then(&helper, ask, ItemState::Done, Some("PR 12 merged"))
+            .await;
+        store.leave(helper.id, "switched over").await.unwrap();
+        let left = store.words_left(f.main.id).await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        if let Some(note) = over {
+            assert!(store.close_words(left[0].seq, note).await.unwrap());
+        }
+
+        let told = f.told_once_failed(&helper, "turn-1").await;
+
+        assert!(
+            matches!(told.as_slice(), [(Event::Answered, _)]),
+            "{over:?}: {told:?}"
+        );
+        let closed = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(closed.state, ItemState::Done, "{over:?}: {closed:?}");
+    }
+}
+
+/// A request marked done unanswered whose work still goes on waits on that
+/// work as before once opened again, and what read it before it closed closes nothing.
 #[tokio::test]
 async fn a_request_whose_work_goes_on_waits_on_it_still_once_opened_again() {
     let f = family().await;
