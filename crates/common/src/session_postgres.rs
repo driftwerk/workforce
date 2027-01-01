@@ -56,16 +56,16 @@ use crate::postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 use crate::session::{
-    appended, assert_store_owned, compute_stats, context_usage_for, coordination_score,
-    delete_live_message, discarded_metadata_keys, format_excerpt_rows, is_searched,
-    matches_every_term, message_to_transcript_entry, owning, paginate_entries, rank_search_results,
-    reassigned_channel, replies_to, scrub_message, scrub_messages, search_terms, store_owned,
-    tool_calls_for, user_rows_after, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry,
-    MessageFind, MessageRole, Reassigned, RedactionStats, Session, SessionAttachment,
-    SessionContextType, SessionContextUsage, SessionExport, SessionKind, SessionMessage,
-    SessionSearchResult, SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale,
-    ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal,
-    UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
+    any_user_row_after, appended, assert_store_owned, compute_stats, context_usage_for,
+    coordination_score, delete_live_message, discarded_metadata_keys, format_excerpt_rows,
+    is_searched, matches_every_term, message_to_transcript_entry, owning, paginate_entries,
+    rank_search_results, reassigned_channel, replies_to, scrub_message, scrub_messages,
+    search_terms, store_owned, tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn,
+    JournalEntry, MessageFind, MessageRole, Reassigned, RedactionStats, RowTest, Session,
+    SessionAttachment, SessionContextType, SessionContextUsage, SessionExport, SessionKind,
+    SessionMessage, SessionSearchResult, SessionStats, SessionStore, SetAside, SetAsideRows,
+    SetAsideStale, ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord, TranscriptEntry,
+    TurnPrincipal, UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -2957,15 +2957,15 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
-    /// The chain's user rows after `since` alone: nothing else of it is
-    /// read or decoded.
-    fn user_rows_since(
+    /// Only the chain's user rows after `since` are read and decoded.
+    fn has_user_row_since(
         &self,
         start_session_id: &str,
         since: DateTime<Utc>,
-    ) -> Result<Vec<TranscriptEntry>> {
+        test: RowTest,
+    ) -> Result<bool> {
         let head = parse_uuid(start_session_id)?;
-        let (mut rows, unarchived) = self.block_on(async move {
+        let (rows, unarchived) = self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
             let chain = scoped
@@ -2994,15 +2994,20 @@ impl SessionStore for PostgresSessionStore {
                 .iter()
                 .map(|r| archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r))
                 .collect();
-            Ok((user_rows_after(rows, since), unarchived))
+            Ok((rows, unarchived))
         })?;
+        if any_user_row_after(&rows, since, test) {
+            return Ok(true);
+        }
         // One with no archive yet reads its live messages, as a page of it
         // does.
         for id in unarchived {
             let page = self.read_archive_page(&id, None, usize::MAX)?;
-            rows.extend(user_rows_after(page.messages, since));
+            if any_user_row_after(&page.messages, since, test) {
+                return Ok(true);
+            }
         }
-        Ok(rows)
+        Ok(false)
     }
 
     /// From the live blob, as the archive holds no attachments. Selected
@@ -5385,7 +5390,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn user_rows_after_a_time_are_read_across_a_chain() {
+    async fn a_user_row_after_a_time_is_found_across_a_chain() {
         with_store(|store| async move {
             let s: Arc<dyn SessionStore> = store;
             let since = Utc::now() - chrono::Duration::seconds(1);
@@ -5398,36 +5403,33 @@ pub(crate) mod tests {
 
             let early = SessionMessage {
                 timestamp: since - chrono::Duration::seconds(1),
-                ..user_msg("early")
+                ..user_msg("said early")
             };
             s.append_to_archive(&older.id, &early).unwrap();
-            s.append_to_archive(&older.id, &user_msg("in the older one"))
+            s.append_to_archive(&older.id, &user_msg("said in the older one"))
                 .unwrap();
-            s.append_to_archive(&head.id, &user_msg("in the head"))
-                .unwrap();
-            s.append_to_archive(&head.id, &assistant_msg("reply"))
+            s.append_to_archive(&head.id, &assistant_msg("said in reply"))
                 .unwrap();
             // Another chain's rows are none of this one's.
             let other = s.get_or_create("cli", "v", "agent-a").unwrap();
-            s.append_to_archive(&other.id, &user_msg("someone else's"))
+            s.append_to_archive(&other.id, &user_msg("another chain's"))
                 .unwrap();
 
-            let mut texts: Vec<String> = s
-                .user_rows_since(&head.id, since)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.content)
-                .collect();
-            texts.sort();
-            assert_eq!(texts, ["in the head", "in the older one"]);
+            let wrote = |head: &str, text: &'static str| {
+                let test = RowTest {
+                    name: text,
+                    is: |e| e.content.starts_with("said"),
+                };
+                s.has_user_row_since(head, since, test).unwrap()
+            };
+            assert!(wrote(&head.id, "a"), "in the older session");
+            assert!(!wrote(&other.id, "a"), "nothing said there");
 
             // No archive yet: its live messages are read.
             let mut live = s.get_or_create("cli", "w", "agent-a").unwrap();
-            live.add_user_message("only live", None);
+            live.add_user_message("said, only live", None);
             s.save(&live).unwrap();
-            let rows = s.user_rows_since(&live.id, since).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].content, "only live");
+            assert!(wrote(&live.id, "a"));
         })
         .await;
     }

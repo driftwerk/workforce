@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 use workforce_core::origin::MessageOrigin;
 
-use crate::session_user_rows::{KeptRows, Stamp};
+use crate::session_user_rows::{KeptAnswers, Stamp};
 use crate::subscription::Payer;
 
 /// The transcript a CLI keeps for an agent's turns in one session: which
@@ -4591,21 +4591,19 @@ pub trait SessionStore: Send + Sync {
         Ok(ArchivePage { messages, has_more })
     }
 
-    /// The user-role rows stamped after `since` in the thread whose newest
-    /// session is `start_session_id`, every session of its chain, in no
-    /// order: what [`Self::read_thread_page`] would read back through, less
-    /// the rows no person could have written. Some are still no person's (a
-    /// note the hub wrote, another agent's hand-off): the caller judges
-    /// each.
+    /// Whether a user-role row stamped after `since` that passes `test` is
+    /// in the thread whose newest session is `start_session_id`, in any
+    /// session of its chain: what [`Self::read_thread_page`] would read back
+    /// through, asked without reading it a page at a time.
     ///
     /// This one reads each session's whole archive; a store that can ask for
-    /// less, or keep what it read, overrides it.
-    fn user_rows_since(
+    /// less, or keep what it answered, overrides it.
+    fn has_user_row_since(
         &self,
         start_session_id: &str,
         since: DateTime<Utc>,
-    ) -> eyre::Result<Vec<TranscriptEntry>> {
-        let mut rows = Vec::new();
+        test: RowTest,
+    ) -> eyre::Result<bool> {
         let mut seen = HashSet::new();
         let mut next = Some(start_session_id.to_string());
         while let Some(id) = next.take() {
@@ -4613,7 +4611,9 @@ pub trait SessionStore: Send + Sync {
                 break;
             }
             let page = self.read_archive_page(&id, None, usize::MAX)?;
-            rows.extend(user_rows_after(page.messages, since));
+            if any_user_row_after(&page.messages, since, test) {
+                return Ok(true);
+            }
             let prev = self
                 .get(&id)?
                 .and_then(|s| s.prev_session_id().map(str::to_string));
@@ -4623,7 +4623,7 @@ pub trait SessionStore: Send + Sync {
                 }
             }
         }
-        Ok(rows)
+        Ok(false)
     }
 
     /// The answers in `owner`'s Desk DM with this store's agent, whatever
@@ -5909,7 +5909,7 @@ pub struct JsonlSessionStore {
     writing: std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
     instance_id: String,
     /// This store's alone, so never another agent's.
-    user_rows: KeptRows,
+    user_rows: KeptAnswers,
     /// How many times a session's archive was read a page at a time.
     pages_read: AtomicU64,
 }
@@ -5946,7 +5946,7 @@ impl JsonlSessionStore {
             cache: std::sync::Mutex::new(HashMap::new()),
             writing: std::sync::Mutex::new(HashMap::new()),
             instance_id: instance_id.into(),
-            user_rows: KeptRows::default(),
+            user_rows: KeptAnswers::default(),
             pages_read: AtomicU64::new(0),
         };
 
@@ -5960,33 +5960,35 @@ impl JsonlSessionStore {
         self.pages_read.load(Ordering::Relaxed)
     }
 
-    /// [`SessionStore::user_rows_since`] of one session, kept while the file
-    /// it is read from is unchanged.
-    fn user_rows_of(
+    /// [`SessionStore::has_user_row_since`] of one session, kept while the
+    /// file it is read from is unchanged.
+    fn session_has_user_row(
         &self,
         session_id: &str,
         since: DateTime<Utc>,
-    ) -> eyre::Result<Vec<TranscriptEntry>> {
+        test: RowTest,
+    ) -> eyre::Result<bool> {
         let archive = self.archive_path(session_id);
         let archived = archive.exists();
         let path = match archived {
             true => archive,
             false => self.messages_path(session_id),
         };
+        let asked = (session_id.to_string(), since, test.name);
         // Taken before the read: a write during it moves the stamp past what
         // is kept, so the next call reads again.
         let stamp = Stamp::of(&path, archived);
         if let Some(stamp) = &stamp {
-            if let Some(rows) = self.user_rows.get(session_id, since, stamp) {
-                return Ok(rows);
+            if let Some(answer) = self.user_rows.get(&asked, stamp) {
+                return Ok(answer);
             }
         }
         let page = self.read_archive_page(session_id, None, usize::MAX)?;
-        let rows = user_rows_after(page.messages, since);
+        let answer = any_user_row_after(&page.messages, since, test);
         if let Some(stamp) = stamp {
-            self.user_rows.keep(session_id, since, stamp, &rows);
+            self.user_rows.keep(asked, stamp, answer);
         }
-        Ok(rows)
+        Ok(answer)
     }
 
     /// Snapshot the in-memory cache for memory observability. Walks every
@@ -7191,19 +7193,21 @@ impl SessionStore for JsonlSessionStore {
         })
     }
 
-    fn user_rows_since(
+    fn has_user_row_since(
         &self,
         start_session_id: &str,
         since: DateTime<Utc>,
-    ) -> eyre::Result<Vec<TranscriptEntry>> {
-        let mut rows = Vec::new();
+        test: RowTest,
+    ) -> eyre::Result<bool> {
         let mut seen = HashSet::new();
         let mut next = Some(start_session_id.to_string());
         while let Some(id) = next.take() {
             if !seen.insert(id.clone()) {
                 break;
             }
-            rows.extend(self.user_rows_of(&id, since)?);
+            if self.session_has_user_row(&id, since, test)? {
+                return Ok(true);
+            }
             // From the cached metadata alone: `get` would copy every message.
             let cache = self
                 .cache
@@ -7215,7 +7219,7 @@ impl SessionStore for JsonlSessionStore {
                 .filter(|prev| cache.contains_key(*prev))
                 .map(str::to_string);
         }
-        Ok(rows)
+        Ok(false)
     }
 
     fn read_archive_page(
@@ -7396,16 +7400,25 @@ pub fn message_to_transcript_entry(session_id: &str, msg: &SessionMessage) -> Tr
     }
 }
 
-/// Of `entries`, the user-role ones stamped after `since` that are no
-/// tool's: every row a person could have written since.
-pub(crate) fn user_rows_after(
-    entries: Vec<TranscriptEntry>,
+/// A test of a transcript row, for
+/// [`SessionStore::has_user_row_since`]. A store may keep an answer under
+/// `name`, so two tests that answer differently need two names.
+#[derive(Clone, Copy)]
+pub struct RowTest {
+    pub name: &'static str,
+    pub is: fn(&TranscriptEntry) -> bool,
+}
+
+/// Whether one of `entries` is a user-role row stamped after `since` that
+/// passes `test`.
+pub(crate) fn any_user_row_after(
+    entries: &[TranscriptEntry],
     since: DateTime<Utc>,
-) -> Vec<TranscriptEntry> {
+    test: RowTest,
+) -> bool {
     entries
-        .into_iter()
-        .filter(|e| e.role == MessageRole::User && e.timestamp > since && e.tool_metadata.is_none())
-        .collect()
+        .iter()
+        .any(|e| e.role == MessageRole::User && e.timestamp > since && (test.is)(e))
 }
 
 /// Paginate transcript entries: return `limit` entries before `before_id` (reverse-chronological).
@@ -11075,19 +11088,21 @@ mod tests {
         store.append_to_archive(session, message).expect("archive");
     }
 
-    fn row_texts(store: &dyn SessionStore, head: &str, since: DateTime<Utc>) -> Vec<String> {
-        let rows = store.user_rows_since(head, since).expect("rows");
-        let mut texts: Vec<String> = rows.into_iter().map(|r| r.content).collect();
-        texts.sort();
-        texts
+    const NAMED: RowTest = RowTest {
+        name: "named",
+        is: |e| e.content.starts_with("said"),
+    };
+
+    fn wrote(store: &dyn SessionStore, head: &str, since: DateTime<Utc>) -> bool {
+        store.has_user_row_since(head, since, NAMED).expect("asked")
     }
 
-    /// The user rows after a time, of every session of a chain, and what is
-    /// kept of them never answers for a file since changed, whoever changed
-    /// it: another store on the same files, an append to a sealed session,
-    /// a rewrite.
+    /// A user row after a time is found in any session of a chain, and what
+    /// is kept never answers for a file since changed, whoever changed it:
+    /// another store on the same files, an append to a sealed session, a
+    /// rewrite.
     #[test]
-    fn user_rows_are_kept_only_while_their_session_s_file_is_unchanged() {
+    fn a_kept_answer_lasts_only_while_its_session_s_file_is_unchanged() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = JsonlSessionStore::new(dir.path()).expect("store");
         let older = chain_member(&store, 0, None);
@@ -11095,69 +11110,49 @@ mod tests {
         let since = Utc::now() - chrono::TimeDelta::seconds(1);
         let early = SessionMessage {
             timestamp: since - chrono::TimeDelta::seconds(1),
-            ..SessionMessage::user("early", None, None, None)
+            ..SessionMessage::user("said early", None, None, None)
         };
         said(&store, &older.id, &early);
-        said(
-            &store,
-            &head.id,
-            &SessionMessage {
-                role: MessageRole::Assistant,
-                ..SessionMessage::user("reply", None, None, None)
-            },
-        );
-        assert!(row_texts(&store, &head.id, since).is_empty());
+        let reply = SessionMessage {
+            role: MessageRole::Assistant,
+            ..SessionMessage::user("said in reply", None, None, None)
+        };
+        said(&store, &head.id, &reply);
+        assert!(!wrote(&store, &head.id, since));
 
         let read = store.archive_pages_read();
-        assert!(row_texts(&store, &head.id, since).is_empty());
+        assert!(!wrote(&store, &head.id, since));
         assert_eq!(store.archive_pages_read(), read, "nothing changed");
 
         let other = JsonlSessionStore::new(dir.path()).expect("another store");
-        let late = SessionMessage::user("late, in the older one", None, None, None);
+        let late = SessionMessage::user("said late, in the older one", None, None, None);
         said(&other, &older.id, &late);
-        assert_eq!(
-            row_texts(&store, &head.id, since),
-            ["late, in the older one"]
-        );
-
-        let next = SessionMessage::user("in the head", None, None, None);
-        said(&store, &head.id, &next);
-        assert_eq!(
-            row_texts(&store, &head.id, since),
-            ["in the head", "late, in the older one"]
-        );
+        assert!(wrote(&store, &head.id, since));
 
         other
-            .delete_person_message(&head.id, &next.id)
+            .delete_person_message(&older.id, &late.id)
             .expect("delete");
-        assert_eq!(
-            row_texts(&store, &head.id, since),
-            ["late, in the older one"]
-        );
+        assert!(!wrote(&store, &head.id, since), "rewritten without it");
     }
 
     #[test]
-    fn a_full_store_of_user_rows_drops_the_oldest_and_still_answers() {
+    fn a_full_store_of_answers_drops_the_oldest_and_still_answers() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut store = JsonlSessionStore::new(dir.path()).expect("store");
-        store.user_rows = KeptRows::holding(2);
+        store.user_rows = KeptAnswers::holding(2);
         let since = Utc::now() - chrono::TimeDelta::seconds(1);
         let sessions: Vec<Session> = (0..3).map(|n| chain_member(&store, n, None)).collect();
-        for (n, session) in sessions.iter().enumerate() {
-            let text = format!("said {n}");
-            said(
-                &store,
-                &session.id,
-                &SessionMessage::user(&text, None, None, None),
-            );
-            assert_eq!(row_texts(&store, &session.id, since), [text]);
+        for session in &sessions {
+            let row = SessionMessage::user("said", None, None, None);
+            said(&store, &session.id, &row);
+            assert!(wrote(&store, &session.id, since));
         }
         assert_eq!(store.user_rows.len(), 2);
 
         let read = store.archive_pages_read();
-        assert_eq!(row_texts(&store, &sessions[2].id, since), ["said 2"]);
+        assert!(wrote(&store, &sessions[2].id, since));
         assert_eq!(store.archive_pages_read(), read, "the newest is kept");
-        assert_eq!(row_texts(&store, &sessions[0].id, since), ["said 0"]);
+        assert!(wrote(&store, &sessions[0].id, since));
         assert_eq!(
             store.archive_pages_read(),
             read + 1,

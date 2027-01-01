@@ -1,7 +1,7 @@
 //! What a [`JsonlSessionStore`](crate::session::JsonlSessionStore) keeps of
-//! [`user_rows_since`](crate::session::SessionStore::user_rows_since): one
-//! session's rows after one time, for as long as the file they were read
-//! from stays as it was.
+//! [`has_user_row_since`](crate::session::SessionStore::has_user_row_since):
+//! its answer for one session, for as long as the file it was read from
+//! stays as it was.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -10,14 +10,9 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
-use crate::session::TranscriptEntry;
-
-/// How many answers are kept; the oldest kept goes first.
-const KEPT: usize = 2048;
-/// The most rows an answer may hold, and bytes of text among them, to be
-/// kept: a longer one is read again each time.
-const KEPT_ROWS: usize = 32;
-const KEPT_BYTES: usize = 8 * 1024;
+/// How many answers are kept, each a few hundred bytes; the oldest kept goes
+/// first.
+const KEPT: usize = 16 * 1024;
 
 /// A session's file as it was: any append lengthens it, and any rewrite
 /// replaces it with another. Read from the file system, so a write by
@@ -49,28 +44,28 @@ impl Stamp {
     }
 }
 
-/// A session's id and the time its rows are after.
-type Asked = (String, DateTime<Utc>);
+/// A session's id, the time its rows are after, and the test's name.
+type Asked = (String, DateTime<Utc>, &'static str);
 
 #[derive(Default)]
 struct Answers {
-    by: HashMap<Asked, (Stamp, Vec<TranscriptEntry>)>,
+    by: HashMap<Asked, (Stamp, bool)>,
     /// The keys of `by`, the oldest kept first.
     order: VecDeque<Asked>,
 }
 
-pub(crate) struct KeptRows {
+pub(crate) struct KeptAnswers {
     limit: usize,
     answers: Mutex<Answers>,
 }
 
-impl Default for KeptRows {
+impl Default for KeptAnswers {
     fn default() -> Self {
         Self::holding(KEPT)
     }
 }
 
-impl KeptRows {
+impl KeptAnswers {
     /// One that keeps at most `limit` answers.
     pub(crate) fn holding(limit: usize) -> Self {
         Self {
@@ -85,44 +80,23 @@ impl KeptRows {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The rows kept of `session` after `since`, when its file is still as
-    /// `stamp` says.
-    pub(crate) fn get(
-        &self,
-        session: &str,
-        since: DateTime<Utc>,
-        stamp: &Stamp,
-    ) -> Option<Vec<TranscriptEntry>> {
+    /// The answer kept for `asked`, when its file is still as `stamp` says.
+    pub(crate) fn get(&self, asked: &Asked, stamp: &Stamp) -> Option<bool> {
         self.answers()
             .by
-            .get(&(session.to_string(), since))
+            .get(asked)
             .filter(|(kept, _)| kept == stamp)
-            .map(|(_, rows)| rows.clone())
+            .map(|(_, answer)| *answer)
     }
 
-    /// Keeps `rows`, read of `session` after `since` from the file as it was
-    /// at `stamp`, taken before the read.
-    pub(crate) fn keep(
-        &self,
-        session: &str,
-        since: DateTime<Utc>,
-        stamp: Stamp,
-        rows: &[TranscriptEntry],
-    ) {
-        let bytes: usize = rows.iter().map(|row| row.content.len()).sum();
-        if rows.len() > KEPT_ROWS || bytes > KEPT_BYTES {
-            return;
-        }
-        let key = (session.to_string(), since);
+    /// Keeps `answer` to `asked`, read from the file as it was at `stamp`,
+    /// taken before the read.
+    pub(crate) fn keep(&self, asked: Asked, stamp: Stamp, answer: bool) {
         let mut answers = self.answers();
-        if answers
-            .by
-            .insert(key.clone(), (stamp, rows.to_vec()))
-            .is_some()
-        {
+        if answers.by.insert(asked.clone(), (stamp, answer)).is_some() {
             return;
         }
-        answers.order.push_back(key);
+        answers.order.push_back(asked);
         while answers.order.len() > self.limit {
             if let Some(oldest) = answers.order.pop_front() {
                 answers.by.remove(&oldest);

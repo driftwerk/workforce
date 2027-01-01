@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use workforce_common::channels::desk::{DeskMark, Mark, ReadPoint};
 use workforce_common::channels::{is_desk_boss_channel, is_desk_conversation, DESK_CHANNEL};
 use workforce_common::session::{
-    MessageRole, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
+    MessageRole, RowTest, Session, SessionAttachment, SessionStore, TranscriptEntry, UnknownCursor,
 };
 use workforce_desk::attachments::{Attachment, MAX_PER_MESSAGE};
 use workforce_desk::phone::Phone;
@@ -844,9 +844,9 @@ const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
 /// Whether the thread on `channel`, its newest session `session` last
 /// changed `updated_at`, is on one of the `retired` rows and the person
 /// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
-/// kept, but no thread to list. The store is asked for its chain's user rows
-/// since the retirement alone
-/// ([`user_rows_since`](SessionStore::user_rows_since)).
+/// kept, but no thread to list. The store is asked only whether its chain
+/// holds such a row since the retirement
+/// ([`has_user_row_since`](SessionStore::has_user_row_since)).
 pub(crate) fn left_retired(
     store: &dyn SessionStore,
     retired: &HashMap<String, DateTime<Utc>>,
@@ -863,10 +863,14 @@ pub(crate) fn left_retired(
     if updated_at <= since {
         return Ok(true);
     }
-    let rows = store
-        .user_rows_since(session, since)
+    let test = RowTest {
+        name: "persons",
+        is: crate::desk_surface::persons,
+    };
+    let written = store
+        .has_user_row_since(session, since, test)
         .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
-    Ok(!rows.iter().any(crate::desk_surface::persons))
+    Ok(!written)
 }
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
@@ -1929,6 +1933,10 @@ mod tests {
             })
         };
         assert_eq!(left(), [[true, true], [true, true]]);
+        let read = || stores.each_ref().map(|store| store.archive_pages_read());
+        let first = read();
+        assert_eq!(left(), [[true, true], [true, true]]);
+        assert_eq!(read(), first, "each is kept");
         written(&stores[1], "identity-2", &row, "is it out?", true);
         assert_eq!(left(), [[true, true], [true, false]]);
         assert_eq!(left(), [[true, true], [true, false]], "and as kept");
