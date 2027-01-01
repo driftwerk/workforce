@@ -16,6 +16,7 @@ use workforce_common::identity::AgentIdentity;
 use workforce_core::types::AgentId;
 use workforce_policy::engine::PolicyEngine;
 
+mod close;
 mod decide;
 mod docs;
 mod evals;
@@ -3655,10 +3656,11 @@ fn main() -> Result<()> {
     // removed, so nothing the hub starts inherits them (see
     // `workforce_common::inherited_secrets`).
     workforce_common::inherited_secrets::take_from_env()?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    // Whatever ends the command, its runtime closes within a fixed time.
+    close::run(runtime, close::WITHIN, run())
 }
 
 async fn run() -> Result<()> {
