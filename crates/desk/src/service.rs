@@ -121,8 +121,8 @@ mod codex_resume_tests;
 mod ledger;
 mod plans;
 pub use plans::{
-    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
-    StartRefused, Started,
+    BossLimits, Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView,
+    Regrouped, StartRefused, Started,
 };
 mod end_asked;
 #[cfg(test)]

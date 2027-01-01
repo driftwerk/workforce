@@ -38,6 +38,16 @@ pub struct DialogAnswerer {
     pub gap: chrono::Duration,
 }
 
+/// What one listing has asked the hub of its bosses' names: its overseer at
+/// most once, and each boss's name once. Asking for the overseer reads every
+/// agent's config, so it is never asked once a session. Kept no longer than
+/// the listing: the next one reads them afresh.
+#[derive(Default)]
+struct BossNames {
+    overseer: Option<Option<crew::Overseer>>,
+    names: HashMap<String, String>,
+}
+
 /// What the desk keeps of charges in memory: every row, and when the
 /// person last gave each session input Desk doesn't see in its terminal.
 #[derive(Default)]
@@ -178,6 +188,24 @@ impl Desk {
     /// outlives a restart, else as it was when it took a session on. Never
     /// its id: one with no name of its own is [`crate::crew::UNNAMED_BOSS`].
     pub(super) fn boss_name(&self, id: &str) -> String {
+        self.boss_name_in(id, &mut BossNames::default())
+    }
+
+    /// [`Self::boss_name`] as one of a listing's, which `asked` is.
+    fn boss_name_in(&self, id: &str, asked: &mut BossNames) -> String {
+        if let Some(n) = asked.names.get(id) {
+            return n.clone();
+        }
+        let name = self.work_out_boss_name(id, &mut asked.overseer);
+        asked.names.insert(id.to_string(), name.clone());
+        name
+    }
+
+    fn work_out_boss_name(
+        &self,
+        id: &str,
+        overseer: &mut Option<Option<crew::Overseer>>,
+    ) -> String {
         let named = |n: &str| !n.trim().is_empty() && n != id;
         let crew = self
             .0
@@ -186,10 +214,11 @@ impl Desk {
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         if let Some(crew) = crew {
-            if let Some(n) = crew
-                .overseer()
+            if let Some(n) = overseer
+                .get_or_insert_with(|| crew.overseer())
+                .as_ref()
                 .filter(|o| o.id == id && named(&o.name))
-                .map(|o| o.name)
+                .map(|o| o.name.clone())
                 .or_else(|| crew.agent_name(id).filter(|n| named(n)))
             {
                 return n;
@@ -656,11 +685,15 @@ impl Desk {
     }
 
     fn charge_view(&self, c: &Charge, wheel: Wheel) -> ChargeView {
+        self.charge_view_in(c, wheel, &mut BossNames::default())
+    }
+
+    fn charge_view_in(&self, c: &Charge, wheel: Wheel, asked: &mut BossNames) -> ChargeView {
         ChargeView {
             session: c.session,
             group: c.group.clone(),
             boss: c.boss.clone(),
-            boss_name: self.boss_name(&c.boss),
+            boss_name: self.boss_name_in(&c.boss, asked),
             how: c.how,
             wheel,
             wheel_since: c.wheel_since,
@@ -698,10 +731,7 @@ impl Desk {
                 .map(|c| (c.clone(), Self::wheel_now(&st, c)))
                 .collect()
         };
-        let mut views: Vec<ChargeView> =
-            rows.iter().map(|(c, w)| self.charge_view(c, *w)).collect();
-        views.sort_by_key(|v| v.since);
-        views
+        self.listed_views(&rows)
     }
 
     /// Every live charge, with its boss's name and who has the wheel.
@@ -715,10 +745,32 @@ impl Desk {
                 .map(|c| (c.clone(), Self::wheel_now(&st, c)))
                 .collect()
         };
-        let mut views: Vec<ChargeView> =
-            live.iter().map(|(c, w)| self.charge_view(c, *w)).collect();
+        self.listed_views(&live)
+    }
+
+    /// One listing of `rows`, oldest first.
+    fn listed_views(&self, rows: &[(Charge, Wheel)]) -> Vec<ChargeView> {
+        let mut asked = BossNames::default();
+        let mut views: Vec<ChargeView> = rows
+            .iter()
+            .map(|(c, w)| self.charge_view_in(c, *w, &mut asked))
+            .collect();
         views.sort_by_key(|v| v.since);
         views
+    }
+
+    /// The sessions `boss` runs now, oldest first: [`Self::charges`] for a
+    /// caller that shows no name, which asks the hub nothing.
+    pub fn sessions_of(&self, boss: &str) -> Vec<Uuid> {
+        let st = self.0.state.lock();
+        let mut live: Vec<&Charge> = st
+            .charges
+            .rows
+            .values()
+            .filter(|c| c.live() && c.boss == boss)
+            .collect();
+        live.sort_by_key(|c| c.since);
+        live.iter().map(|c| c.session).collect()
     }
 
     /// Who drives `id` now, while a boss runs it.

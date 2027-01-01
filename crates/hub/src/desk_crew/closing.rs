@@ -976,18 +976,18 @@ impl CrewHub {
             .filter_map(|t| t.session.as_deref()?.parse::<Uuid>().ok());
         let plan_ids: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
         let mut superseded = Vec::new();
-        for c in self.desk.charges().into_iter().filter(|c| c.boss == boss) {
-            if current.contains(&c.session.to_string()) {
+        for session in self.desk.sessions_of(boss) {
+            if current.contains(&session.to_string()) {
                 continue;
             }
             let on_plan = self
                 .desk
                 .store()
-                .linked_tickets(&[c.session])
+                .linked_tickets(&[session])
                 .await
                 .is_ok_and(|ts| ts.iter().any(|t| plan_ids.contains(&t.id)));
-            if on_plan && self.superseded(c.session).await {
-                superseded.push(c.session);
+            if on_plan && self.superseded(session).await {
+                superseded.push(session);
             }
         }
         for id in finished.chain(superseded.iter().copied()) {

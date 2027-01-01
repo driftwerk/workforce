@@ -17,6 +17,7 @@ use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
 
 use super::super::plan::UNMET_SUMMARY;
+use super::super::ROSTER_READS;
 use super::decides_at_once::said;
 use super::goals::{boss_says, run};
 use super::plans::{boss_held, hub_with, judged, person_says, proposal, proposed, ACTS};
@@ -859,6 +860,77 @@ async fn an_end_answered_as_the_plan_finishes_stays_the_persons_answer_and_isnt_
             .unwrap()
             .expect("the person's answer");
         assert_eq!(last, why);
+    })
+    .await;
+}
+
+/// How many times one runner pass works out the roster.
+async fn roster_reads(crew: &CrewHub) -> usize {
+    // Each pass measured reads the plans' machine sessions, due or not.
+    crew.machine_read.lock().clear();
+    ROSTER_READS
+        .scope(std::cell::Cell::new(0), async {
+            crew.run_plans().await;
+            ROSTER_READS.with(std::cell::Cell::get)
+        })
+        .await
+}
+
+/// A runner pass asks for the roster no more often for four paused plans of
+/// a boss than for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_works_out_the_roster_no_more_often_for_more_paused_plans() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = stopped(state, &d);
+        let paused = async || {
+            let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+            d.approve_plan(id, 1, &By::you()).await.unwrap();
+            d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+        };
+        paused().await;
+        let one = roster_reads(&crew).await;
+        for _ in 0..3 {
+            paused().await;
+        }
+        assert!(one > 0, "counted");
+        assert_eq!(roster_reads(&crew).await, one);
+    })
+    .await;
+}
+
+/// A group an agent's config comes to name is a boundary from the next
+/// listing on: no config is kept from the last one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_added_to_a_config_holds_on_the_next_listing() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let _crew = stopped(state, &d);
+        let s = super::new_session(&d, dir.path(), "acme-web").await;
+        let boss = workforce_desk::crew::Party::manager("desk", "Desk");
+        d.take_on(
+            s.id,
+            &boss,
+            workforce_desk::charge::How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.charges().len(), 1);
+        assert!(!d.bossed().contains("acme"));
+
+        let beside = overseer.workspace.parent().unwrap().join("acme-boss");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(
+            beside.join(workforce_common::config_files::WORKSPACE_CONFIG),
+            "[oversight]\ngroup = \"acme\"\n",
+        )
+        .unwrap();
+        assert_eq!(d.charges().len(), 1);
+        assert!(d.bossed().contains("acme"));
     })
     .await;
 }
