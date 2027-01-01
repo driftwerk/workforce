@@ -216,7 +216,9 @@ pub use service::{
     ProcessRow, ProcessTree, Processes, RecordInfo, Sample, SightOptions, Transcript,
     TranscriptAsk, Unshown,
 };
-pub use speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey};
+pub use speech::{
+    Audio, Hear, Language, Lookup, Speak, SpeakError, Speech, SpeechProvider, Unspoken, VoiceKey,
+};
 pub use store::DeskStore;
 pub use token_pipe::private_run_dir;
 /// The project a folder belongs to, by git (an update names a session's
