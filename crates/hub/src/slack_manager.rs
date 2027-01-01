@@ -4067,9 +4067,11 @@ pub fn spawn_slack_dispatch_loop(
 
                         // One with no message in Slack is a playbook's own
                         // step or a button's: no one wrote it.
-                        let origin = message_ts
-                            .is_some()
-                            .then(|| crate::message_origin::of_slack(attachments.as_deref()));
+                        let origin = message_ts.is_some().then(|| {
+                            crate::message_origin::of_slack(
+                                files.iter().map(|f| f.mimetype.as_str()),
+                            )
+                        });
                         let progress_result =
                             crate::serve::chat_turn(crate::message_origin::came_from(
                                 origin,
@@ -5542,7 +5544,7 @@ pub fn spawn_slack_dispatch_loop(
                             };
 
                             match crate::serve::chat_turn(crate::message_origin::came_from(
-                                Some(crate::message_origin::of_slack(None)),
+                                Some(crate::message_origin::of_slack(std::iter::empty())),
                                 svc.process_message(
                                     &session_key,
                                     &user,

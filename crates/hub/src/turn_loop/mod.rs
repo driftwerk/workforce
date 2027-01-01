@@ -4088,6 +4088,10 @@ pub(crate) async fn process_admitted(
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
     session.came_from(origin);
+    // A turn that carries on a person's request is from where that was.
+    if let Some(origins) = workforce_agent::origins::current() {
+        origins.take_in(crate::message_origin::answered(&session, None));
+    }
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
@@ -6566,9 +6570,13 @@ pub(crate) async fn stream_admitted(
                                 None,
                                 heard_trust,
                             );
-                            // No registry feeds such an inbox: its one
-                            // surface does, as it began the turn.
-                            session.came_from(origin);
+                            // No registry feeds such an inbox: Slack alone
+                            // does, and each of its messages has an id, where
+                            // a button that began the turn has none.
+                            session.came_from(match follow_up.external_id {
+                                Some(_) => Some(crate::message_origin::of_slack(std::iter::empty())),
+                                None => origin,
+                            });
                         }
                     }
                 }

@@ -213,12 +213,16 @@ async fn apply_plan(
     allow_profile: bool,
 ) -> Applied {
     let mut applied = Applied::default();
-    for op in ops {
+    // All read first: a memory forgotten may not be read again.
+    let mut origins = Vec::with_capacity(ops.len());
+    for op in &ops {
+        origins.push(origins_replaced(store, op, known_ids).await);
+    }
+    for (op, replaced) in ops.into_iter().zip(origins) {
         match op.get("op").and_then(Value::as_str) {
             Some("remember") => match remember_from(&op, agent_id, identity) {
                 Some(mut memory) => {
-                    let merged = merged_origins(store, &op, known_ids).await;
-                    if let Some(tags) = origin::joined(&memory.tags, &merged) {
+                    if let Some(tags) = origin::joined(&memory.tags, &replaced) {
                         memory.tags = tags;
                     }
                     match store.remember(memory).await {
@@ -234,7 +238,14 @@ async fn apply_plan(
             Some("forget") => {
                 let id = op.get("memory_id").and_then(Value::as_str).unwrap_or("");
                 if known_ids.contains(id) {
-                    match store.forget(&MemoryId(id.to_string())).await {
+                    let into = op.get("into").and_then(Value::as_str);
+                    let forgotten = async {
+                        if let Some(into) = into.filter(|into| known_ids.contains(*into)) {
+                            origin::join(store, &MemoryId(into.to_string()), &replaced).await?;
+                        }
+                        store.forget(&MemoryId(id.to_string())).await
+                    };
+                    match forgotten.await {
                         Ok(()) => applied.forgotten += 1,
                         Err(e) => {
                             warn!(error = %e, memory_id = id, "Consolidation forget failed");
@@ -275,15 +286,18 @@ async fn apply_plan(
     applied
 }
 
-/// The tags saying where the memories a `remember` op says it `merges` came
-/// from, of those the plan was made on.
-async fn merged_origins(
+/// The tags saying where the memories `op` replaces came from, those a
+/// `remember` says it `merges` or the one a `forget` drops `into` another,
+/// of those the plan was made on.
+async fn origins_replaced(
     store: &dyn MemoryStore,
     op: &Value,
     known_ids: &std::collections::HashSet<String>,
 ) -> Vec<String> {
-    let ids = op.get("merges").and_then(Value::as_array);
-    let ids = ids.into_iter().flatten().filter_map(Value::as_str);
+    let merges = op.get("merges").and_then(Value::as_array);
+    let dropped = op.get("into").and(op.get("memory_id"));
+    let ids = merges.into_iter().flatten().chain(dropped);
+    let ids = ids.filter_map(Value::as_str);
     let mut origins = Vec::new();
     for id in ids.filter(|id| known_ids.contains(*id)) {
         match store.get(&MemoryId(id.to_string())).await {
@@ -355,8 +369,9 @@ fn cc_consolidation_system_prompt(include_profile: bool) -> String {
          - {{\"op\": \"remember\", \"content\": string, \"layer\": \"semantic\", \"importance\": \
          number 0.6-0.9, \"tags\": [string], \"merges\": [string]}} — one consolidated memory \
          replacing a cluster, whose ids are its `merges`.\n\
-         - {{\"op\": \"forget\", \"memory_id\": string}} — an episodic fragment merged into a \
-         consolidated memory, or a near-duplicate. Only ids from the list are valid.{profile_op}\n\n\
+         - {{\"op\": \"forget\", \"memory_id\": string, \"into\": string}} — an episodic fragment \
+         merged into a consolidated memory (no `into`), or a near-duplicate, with the id of the \
+         one you keep as `into`. Only ids from the list are valid.{profile_op}\n\n\
          Never forget a memory whose content is not covered by a consolidated memory you emit in \
          the same plan. If nothing is worth consolidating, output []."
     )
@@ -570,16 +585,26 @@ mod tests {
         let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
         let typed = MessageOrigin::new(App::Desk, Mode::Text);
         let store = workforce_memory::in_memory::InMemoryStore::new();
-        for (id, from) in [("m1", aloud), ("m2", typed)] {
+        let dictated = MessageOrigin::new(App::Desk, Mode::Dictated);
+        for (id, from) in [
+            ("m1", aloud),
+            ("m2", typed),
+            ("m3", typed),
+            ("m4", dictated),
+        ] {
             let fragment = memory(id, "tea").with_tags(vec![origin::tag(from)]);
             store.remember(fragment).await.unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
-        let ops = vec![serde_json::json!({
-            "op": "remember", "content": "drinks tea", "merges": ["m1", "m2"],
-        })];
-        // The plan was made on the first alone.
-        let known = std::collections::HashSet::from(["m1".to_string()]);
+        let ops = vec![
+            serde_json::json!({ "op": "forget", "memory_id": "m1" }),
+            serde_json::json!({
+                "op": "remember", "content": "drinks tea", "merges": ["m1", "m2"],
+            }),
+            serde_json::json!({ "op": "forget", "memory_id": "m3", "into": "m4" }),
+        ];
+        // The plan wasn't made on the second.
+        let known = std::collections::HashSet::from(["m1", "m3", "m4"].map(str::to_string));
         let agent = AgentId::new("test-agent");
         apply_plan(&store, &agent, dir.path(), ops, &known, "user-1", false).await;
         let kept = store
@@ -592,5 +617,7 @@ mod tests {
             .unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(origin::of(&kept[0].tags), [aloud]);
+        let survivor = store.get(&MemoryId("m4".into())).await.unwrap().unwrap();
+        assert_eq!(origin::of(&survivor.tags), [dictated, typed]);
     }
 }

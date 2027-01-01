@@ -161,6 +161,9 @@ struct MemoryInput {
     /// For `remember`: the memories this one replaces.
     #[serde(default)]
     merges: Option<Vec<String>>,
+    /// For `forget`: the near-duplicate kept instead.
+    #[serde(default)]
+    into: Option<String>,
 }
 
 /// Told beside the memories found by app or mode, when more might be.
@@ -248,7 +251,11 @@ impl Tool for MemoryTool {
                 "merges": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "For remember: ids of the memories it replaces"
+                    "description": "For remember: ids of the memories it replaces, before you forget them"
+                },
+                "into": {
+                    "type": "string",
+                    "description": "For forget: id of the near-duplicate kept instead"
                 },
                 "visibility": {
                     "type": "string",
@@ -599,6 +606,19 @@ impl MemoryTool {
         origins.into_iter().collect()
     }
 
+    /// Gives `into`, this agent's own about the person `identity`, the
+    /// origins of the near-duplicate `id` it is kept instead of.
+    async fn join_into(&self, id: &str, into: MemoryId, identity: &str) -> Result<()> {
+        let kept = self.store.get(&into).await?;
+        if !kept.is_some_and(|kept| {
+            kept.owner == self.agent_id && kept.identity_id.as_deref() == Some(identity)
+        }) {
+            return Ok(());
+        }
+        let origins = self.origins_of(vec![id.to_string()], identity).await;
+        workforce_memory::origin::join(self.store.as_ref(), &into, &origins).await
+    }
+
     async fn handle_recall(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
         let query = match input.query {
             Some(q) if !q.is_empty() => q,
@@ -805,6 +825,12 @@ impl MemoryTool {
             }
         }
 
+        if let (Some(into), Some(identity)) =
+            (input.into, crate::user_config::current_identity_id())
+        {
+            self.join_into(&memory_id, MemoryId(into), &identity)
+                .await?;
+        }
         self.store.forget(&MemoryId(memory_id.clone())).await?;
 
         Ok(ToolResult::success(
@@ -1058,7 +1084,7 @@ impl MemoryTool {
             }
         };
 
-        let mut tags = input.tags.unwrap_or_default();
+        let mut tags = workforce_memory::origin::without(input.tags.unwrap_or_default());
         if !tags.contains(&"pinned".to_string()) {
             tags.push("pinned".to_string());
         }
@@ -2091,7 +2117,7 @@ mod tests {
                     "action": "remember",
                     "content": "They take tea at four every day",
                     "tags": ["habit", origin::tag(said)],
-                    "merges": ids,
+                    "merges": ids.clone(),
                 }))
                 .await
                 .unwrap();
@@ -2100,6 +2126,34 @@ mod tests {
             let memory = store.get(&MemoryId(id)).await.unwrap().unwrap();
             assert_eq!(origin::of(&memory.tags), [typed, aloud]);
             assert_eq!(origin::without(memory.tags), ["habit"]);
+
+            // Nor does a pin say where it came from.
+            let pinned = tool
+                .execute(serde_json::json!({
+                    "action": "pin", "content": "No tea after six", "tags": [origin::tag(said)],
+                }))
+                .await
+                .unwrap();
+            let id = pinned.output["memory_id"].as_str().unwrap().to_string();
+            let memory = store.get(&MemoryId(id)).await.unwrap().unwrap();
+            assert_eq!(memory.tags, ["pinned"]);
+
+            // One kept instead of a near-duplicate has its origins too, but
+            // never another person's.
+            for (forgotten, kept, joined) in [
+                (&ids[1], &ids[0], vec![typed, aloud]),
+                (&ids[0], &ids[2], vec![slack]),
+            ] {
+                let done = tool
+                    .execute(serde_json::json!({
+                        "action": "forget", "memory_id": forgotten, "into": kept,
+                    }))
+                    .await
+                    .unwrap();
+                assert!(done.success, "{:?}", done.error);
+                let kept = store.get(&MemoryId(kept.clone())).await.unwrap();
+                assert_eq!(origin::of(&kept.unwrap().tags), joined);
+            }
         })
         .await;
     }

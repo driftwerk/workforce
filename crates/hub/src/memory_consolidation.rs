@@ -101,7 +101,8 @@ Steps:
    b. Use `memory(action=\"forget\")` to soft-delete the individual episodic fragments \
       that were merged into the new semantic memory.
 
-5. Check for duplicate or near-duplicate memories and forget the redundant ones.
+5. Check for duplicate or near-duplicate memories and forget the redundant ones, \
+   each with the id of the one you keep as `into`.
 
 6. Briefly report: how many memories were consolidated, how many forgotten, \
    and the current memory counts by layer.
