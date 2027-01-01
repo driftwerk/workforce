@@ -14,6 +14,8 @@ pub(crate) struct Refused {
     /// fully it goes all the same. What Desk failed to keep, or an order of
     /// the same job already gone in, is never lifted.
     pub guard: bool,
+    /// The session it started all the same, which runs.
+    pub started: Option<uuid::Uuid>,
 }
 
 /// What kind of refusal it was.
@@ -92,6 +94,7 @@ impl Refused {
             kind,
             why: why.into(),
             guard: false,
+            started: None,
         }
     }
 

@@ -68,6 +68,8 @@ async fn conversing_on_claude(
             carries: 0,
             carry_at: None,
             replied_at: None,
+            work: Vec::new(),
+            work_rev: 0,
             created_at: now,
             updated_at: now,
             done_at: None,

@@ -142,7 +142,14 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    container: ${{ needs.images.outputs[matrix.arch] }}
+    # The same image. Privileged, with the machine's scratch disk and its
+    # cgroups in view, only so the steps can add swap and hold the build below
+    # the machine's memory.
+    container:
+      image: ${{ needs.images.outputs[matrix.arch] }}
+      options: --privileged --cgroupns=host
+      volumes:
+        - /mnt:/mnt
     timeout-minutes: 180
     permissions:
       contents: read
@@ -194,12 +201,23 @@ jobs:
       - name: OpenSSL (static)
         run: desk/scripts/openssl-static.sh "$RUNNER_TEMP/openssl"
 
+      # The compiler was killed while building the hub's library, most likely
+      # out of memory (as in DW-1313). Only a help: without it, build as
+      # before.
+      - name: Give the build room to swap
+        continue-on-error: true
+        uses: ./workforce-public-desk/.github/actions/swap
+
+      # With its memory in the log.
       - name: Build
         env:
           TARGET: ${{ matrix.arch }}-unknown-linux-gnu
           OPENSSL_STATIC: "1"
         run: |
-          OPENSSL_DIR="$RUNNER_TEMP/openssl" desk/scripts/hub-bin.sh build "$TARGET" workforce-public-desk "out/$TARGET"
+          hub=workforce-public-desk/.github/scripts
+          "$hub/hold-container.sh" ||
+            echo "::warning::No swap added, or no way to hold the build: building without a memory limit."
+          OPENSSL_DIR="$RUNNER_TEMP/openssl" "$hub/log-memory.sh" desk/scripts/hub-bin.sh build "$TARGET" workforce-public-desk "out/$TARGET"
           cat "out/$TARGET/manifest"
           {
             echo "### Hub for Desk ($TARGET)"

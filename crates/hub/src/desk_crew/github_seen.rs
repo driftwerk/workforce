@@ -79,6 +79,8 @@ pub(crate) struct Pull {
     pub merged: bool,
     pub draft: bool,
     pub head: Option<String>,
+    /// The branch it comes from, when that is its own repository's.
+    pub branch: Option<String>,
     /// Its checks on its head overall: `success`, `failure`, `pending`,
     /// `none yet`, or none when they couldn't be read.
     pub checks: Option<String>,
@@ -104,6 +106,7 @@ impl Pull {
             merged: got["merged"] == true,
             draft: got["draft"] == true,
             head: text(&got["head_sha"]),
+            branch: text(&got["head"]).filter(|_| got["head_repo"] == got["base_repo"]),
             checks: github::overall(checks).map(str::to_string),
             failed: checks["failure"].as_u64().unwrap_or(0),
             failed_names: checks["failed"]

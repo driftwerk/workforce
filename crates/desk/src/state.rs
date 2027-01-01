@@ -372,7 +372,7 @@ mod tests {
             .await;
 
             // Committed: a store on the same database reads it back.
-            let fresh = DeskStore::from_pool(desk.store().pool().clone());
+            let fresh = desk.store().afresh();
             assert_eq!(
                 fresh.state("layout/main").await.unwrap().unwrap().value,
                 layout

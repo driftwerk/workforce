@@ -29,6 +29,7 @@ pub(crate) mod import;
 mod stale;
 #[cfg(test)]
 mod tests;
+pub(crate) mod waits;
 
 #[cfg(feature = "postgres")]
 pub use import::{import, work_of, Classic};
@@ -54,7 +55,7 @@ const INDEX_FRAME: usize = 1_000;
 const INDEX_TITLE: usize = 80;
 const INDEX_WHO: usize = 40;
 /// How many of an id's first characters are its handle.
-const HANDLE: usize = 8;
+pub(super) const HANDLE: usize = 8;
 /// How many of the items a handle shared by several names are said.
 const AMBIGUOUS_SHOWN: usize = 10;
 /// The most tasks one goal is added with.
@@ -94,6 +95,8 @@ text_enum!(Act {
 struct Change {
     add: Vec<WorkItem>,
     save: Vec<WorkItem>,
+    /// The item said done that is already.
+    already: Option<Uuid>,
     said: String,
 }
 
@@ -301,7 +304,7 @@ pub(super) fn resolved(items: &[WorkItem], said: &str) -> Result<Uuid, String> {
 }
 
 /// The short name an item is given by: the start of its id.
-pub(super) fn handle(id: Uuid) -> String {
+pub(crate) fn handle(id: Uuid) -> String {
     id.to_string()[..HANDLE].to_string()
 }
 
@@ -393,6 +396,8 @@ pub(crate) fn blank(
         carries: 0,
         carry_at: None,
         replied_at: None,
+        work: Vec::new(),
+        work_rev: 0,
         created_at,
         updated_at: now,
         done_at: None,
@@ -706,6 +711,11 @@ fn fenced(text: &str) -> String {
 /// [`INDEX_CHARS`] characters, kept by [`urgency`] and shown as a tree of
 /// what is kept.
 pub fn regiven(items: &[WorkItem]) -> String {
+    regiven_as(INDEX, items)
+}
+
+/// [`regiven`]'s index of `items` headed `head`.
+pub(crate) fn regiven_as(head: &str, items: &[WorkItem]) -> String {
     let open: Vec<&WorkItem> = items.iter().filter(|i| i.state.is_open()).collect();
     let open_ids: HashSet<Uuid> = open.iter().map(|i| i.id).collect();
     let closed_under = items
@@ -759,7 +769,7 @@ pub fn regiven(items: &[WorkItem]) -> String {
         .chain(space(own_open(items)))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{INDEX}\n{INDEX_READS}\n{}", fenced(&body))
+    format!("{head}\n{INDEX_READS}\n{}", fenced(&body))
 }
 
 /// How soon `item` is to be seen again, the least first: the person's
@@ -816,21 +826,32 @@ pub fn due_notice(item: &WorkItem, due_at: DateTime<Utc>) -> NewNotice {
 }
 
 /// What a sweep of due items did: the conversations it recorded a `due`
-/// notice for, with its `seq`, to wake; and the items it couldn't.
+/// notice for, with its `seq`, to wake; the items it couldn't; and the asks
+/// given up on whose person is still to be told, each with the conversation
+/// to wake for it.
 #[derive(Debug, Default)]
 pub struct Told {
     pub told: Vec<(Uuid, i64)>,
     pub failed: Vec<Uuid>,
+    pub given_up: Vec<(Uuid, Uuid)>,
 }
 
 /// Records the `due` notice of up to `limit` items whose time has come,
 /// each once however many replicas sweep, past the items in `skipping`
-/// (ones that failed of late), so they never hold up the rest.
-pub async fn tell_due(
+/// (ones that failed of late), so they never hold up the rest. An ask whose
+/// work was never heard to end has no notice: it is due again while
+/// `at_work` finds one of its sessions still at work, else it comes back
+/// to the boss now ([`waits::come_due`]).
+pub async fn tell_due<F, Fut>(
     store: &dyn BossStore,
     limit: usize,
     skipping: &HashSet<Uuid>,
-) -> Result<Told> {
+    at_work: F,
+) -> Result<Told>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
     let mut told = Told::default();
     let due = store.due_items(limit + skipping.len()).await?;
     for item in due
@@ -839,10 +860,15 @@ pub async fn tell_due(
         .take(limit)
     {
         let Some(due_at) = item.due_at else { continue };
-        match store
-            .fire_due(item.id, due_at, &due_notice(&item, due_at))
-            .await
-        {
+        let fired = match waits::work_waited(&item) {
+            true => waits::come_due(store, &item, &at_work).await.map(|()| None),
+            false => {
+                store
+                    .fire_due(item.id, due_at, &due_notice(&item, due_at))
+                    .await
+            }
+        };
+        match fired {
             Ok(Some(seq)) => told.told.push((item.acting(), seq)),
             Ok(None) => {}
             Err(e) => {
@@ -1006,6 +1032,7 @@ fn change(
             match item.state {
                 ItemState::Done => {
                     return Ok(Change {
+                        already: Some(item.id),
                         said: format!("Already done: {}", line(item)),
                         ..Change::default()
                     })
@@ -1230,8 +1257,27 @@ impl WorkTool {
             };
             self.store.add_item(&held).await.map_err(unkept)?;
         }
+        // What main says is done of a helper's is main's from then on, or that
+        // helper's failure would take it for one it closed unanswered.
+        let takes = |item: &WorkItem| {
+            conversation.child.is_none() && item.held_by.is_some() && asks::is_ask(item)
+        };
+        let already = change.already;
+        for item in items.iter().filter(|i| already == Some(i.id) && takes(i)) {
+            self.store
+                .hand_from(item.id, item.held_by, conversation.id)
+                .await
+                .map_err(unkept)?;
+        }
         for item in &change.save {
-            if self.store.save_item(item).await.map_err(unkept)?.is_none() {
+            let takes = takes(item)
+                && item.state == ItemState::Done
+                && items.iter().any(|i| i.id == item.id && i.state.is_open());
+            let saved = match takes {
+                true => self.store.save_taken(item).await,
+                false => self.store.save_item(item).await,
+            };
+            if saved.map_err(unkept)?.is_none() {
                 return Err(self.unsaved(&conversation, item).await);
             }
         }

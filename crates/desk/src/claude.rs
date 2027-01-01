@@ -5,10 +5,12 @@
 //! SessionStart, so SessionStart is a `command` hook posting the same JSON.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use eyre::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::asking::{Call, Denied};
 use crate::background::{Reported, TaskKind};
@@ -26,13 +28,12 @@ pub struct ClaudeSpawn<'a> {
     pub name: &'a str,
     pub launch: Launch<'a>,
     pub prompt: Option<&'a str>,
-    pub hook_url: &'a str,
-    pub approval_timeout_secs: u64,
+    /// Its files, written ([`SessionFiles::write`]).
+    pub files: &'a SessionFiles,
+    /// Its hook URL, for a plugin that doesn't read [`HOOK_FILE`]
+    /// ([`plugin_reads_file`]); none for one that does.
+    pub usage_url: Option<&'a str>,
     pub env: &'a BTreeMap<String, String>,
-    /// Its theme for this session only (`auto` when it may follow the
-    /// terminal, [`crate::first_run::claude_follows_terminal`]); none keeps
-    /// the person's.
-    pub theme: Option<&'a str>,
     /// The permission mode to start in ([`crate::mode`]); none, its own.
     pub mode: Option<crate::mode::Mode>,
     /// The model it runs (`--model`); none, Claude Code's own default. Only
@@ -99,6 +100,10 @@ pub fn answered_for(message: &str) -> Value {
         "permissionDecision": "deny", "permissionDecisionReason": message } })
 }
 
+/// How long a tool call's hook waits for Desk. Past it Claude Code goes on
+/// as if Desk had said nothing, so what Desk refuses is refused within it.
+pub(crate) const CALL_WAIT_SECS: u64 = 10;
+
 fn http_hook(url: &str, timeout_secs: u64) -> Value {
     json!({ "type": "http", "url": url, "timeout": timeout_secs })
 }
@@ -109,37 +114,45 @@ fn http_hook(url: &str, timeout_secs: u64) -> Value {
 pub const REACH_FOR_SECS: u64 = 60;
 
 /// A permission request's hook: posted to Desk, and posted again while Desk
-/// can't be reached (refused, reset, an empty reply) or answers with a
+/// can't be reached (refused, reset, an empty reply, its hook file gone
+/// until Desk writes it again) or answers with a
 /// server error, every 3 s for up to [`REACH_FOR_SECS`], so a hub restart
 /// never leaves the request to Claude Code's own dialog, where no answer
 /// from Desk reaches it. Any other answer stands as it is (a 404: no such
 /// session, Claude Code's dialog asks). A request Desk had held a while
 /// when it went is reached for afresh. Never posted again once answered.
-/// (The URL's token is in Claude Code's own `--settings` argument already.)
-pub fn reaching_hook(url: &str, timeout_secs: u64) -> Value {
-    debug_assert!(
-        !url.contains('\''),
-        "a hook URL is single-quoted in its command"
-    );
+pub fn reaching_hook(hook_file: &Path, timeout_secs: u64) -> Result<Value> {
+    let post = post_command(hook_file, "-s", timeout_secs)?;
     let tries = REACH_FOR_SECS / 3;
-    json!({
+    Ok(json!({
         "type": "command",
         "command": format!(
             "b=$(cat); n=0; while :; do t0=$(date +%s); \
-             o=$(printf '%s' \"$b\" | curl -s --max-time {timeout_secs} -w '\\n%{{http_code}}' -X POST -H 'Content-Type: application/json' --data-binary @- '{url}'); r=$?; \
+             o=$(printf '%s' \"$b\" | {post} -w '\\n%{{http_code}}'); r=$?; \
              c=$(printf '%s' \"$o\" | tail -n 1); o=$(printf '%s' \"$o\" | sed '$d'); \
              if [ $r -eq 0 ]; then case $c in 2??) printf '%s' \"$o\"; exit 0;; 5??) ;; *) exit 0;; esac; \
-             else case $r in 7|52|55|56) ;; *) exit 0;; esac; fi; \
+             else case $r in 2|7|26|52|55|56) ;; *) exit 0;; esac; fi; \
              [ $(( $(date +%s) - t0 )) -lt 10 ] || n=0; \
              n=$((n+1)); [ $n -le {tries} ] || exit 0; sleep 3; done"
         ),
         "timeout": timeout_secs + REACH_FOR_SECS + 10,
-    })
+    }))
 }
 
-#[cfg(test)]
-pub fn hook_settings(hook_url: &str, approval_timeout_secs: u64) -> Value {
-    hook_settings_for(hook_url, approval_timeout_secs, false)
+/// The `curl` a command hook posts its stdin with: where to is read from
+/// `hook_file` ([`crate::devin::curl_config`]), so the command says only the
+/// file. `-q` first: curl reads no `~/.curlrc` of the person's.
+fn post_command(hook_file: &Path, flags: &str, max_secs: u64) -> Result<String> {
+    let quote = |s: &str| {
+        shlex::try_quote(s)
+            .map(|q| q.into_owned())
+            .map_err(|_| eyre::eyre!("a hook Desk couldn't quote"))
+    };
+    Ok(format!(
+        "{} -q {flags} --max-time {max_secs} -K {} --data-binary @-",
+        quote(crate::devin::curl_program())?,
+        quote(&hook_file.display().to_string())?,
+    ))
 }
 
 /// What a session that refuses a tool call Desk couldn't check is told.
@@ -149,12 +162,16 @@ pub const UNREACHED: &str = "Desk could not be reached to check this tool call, 
 /// a command that refuses the call (exit 2, Claude Code's blocking error)
 /// whenever Desk doesn't answer it: a session a boss on another hub runs
 /// never goes on unchecked because the hub was down or slow. An HTTP hook
-/// that fails lets the call go on.
-pub fn hook_settings_for(hook_url: &str, approval_timeout_secs: u64, fail_closed: bool) -> Value {
+/// that fails lets the call go on. An HTTP hook names `hook_url` itself;
+/// a command reads it from `hook_file`.
+pub fn hook_settings_for(
+    hook_url: &str,
+    hook_file: &Path,
+    approval_timeout_secs: u64,
+    fail_closed: bool,
+) -> Result<Value> {
     let mut hooks = serde_json::Map::new();
-    let post = format!(
-        "curl -s --max-time 5 -X POST -H 'Content-Type: application/json' --data-binary @- '{hook_url}'"
-    );
+    let post = post_command(hook_file, "-s", 5)?;
     hooks.insert(
         "SessionStart".into(),
         json!([{ "hooks": [{ "type": "command", "command": post, "timeout": 10 }] }]),
@@ -163,18 +180,18 @@ pub fn hook_settings_for(hook_url: &str, approval_timeout_secs: u64, fail_closed
         let timeout = if event == "PermissionRequest" {
             approval_timeout_secs
         } else {
-            10
+            CALL_WAIT_SECS
         };
         let hook = match (fail_closed, event) {
             (true, "PreToolUse") => json!({
                 "type": "command",
                 "command": format!(
-                    "curl -sf --max-time {timeout} -X POST -H 'Content-Type: application/json' \
-                     --data-binary @- '{hook_url}' || {{ echo '{UNREACHED}' >&2; exit 2; }}"
+                    "{} || {{ echo '{UNREACHED}' >&2; exit 2; }}",
+                    post_command(hook_file, "-sf", timeout)?
                 ),
                 "timeout": timeout + 5,
             }),
-            (_, "PermissionRequest") => reaching_hook(hook_url, timeout),
+            (_, "PermissionRequest") => reaching_hook(hook_file, timeout)?,
             _ => http_hook(hook_url, timeout),
         };
         // A question's start has its own entry, waiting long enough for its
@@ -207,15 +224,148 @@ pub fn hook_settings_for(hook_url: &str, approval_timeout_secs: u64, fail_closed
         "PreCompact".into(),
         json!([{ "hooks": [http_hook(hook_url, 5)] }]),
     );
-    json!({ "hooks": hooks })
+    Ok(json!({ "hooks": hooks }))
 }
 
-pub fn spawn(s: &ClaudeSpawn<'_>) -> Spawn {
-    let mut args = match s.launch {
-        Launch::New { session_id } => vec!["--session-id".to_string(), session_id.to_string()],
-        Launch::Resume { session_id } => vec!["--resume".to_string(), session_id.to_string()],
+/// What a session's settings file says, beside its hooks.
+pub struct SessionSettings<'a> {
+    pub hook_url: &'a str,
+    pub approval_timeout_secs: u64,
+    /// Its theme for this session only (`auto` when it may follow the
+    /// terminal, [`crate::first_run::claude_follows_terminal`]); none keeps
+    /// the person's.
+    pub theme: Option<&'a str>,
+    /// As [`ClaudeSpawn::fail_closed`].
+    pub fail_closed: bool,
+}
+
+/// A session's files in the hub's private run folder: each only this user
+/// can read, written when it starts, there while it runs, removed when it
+/// ends. Their names are their own: [`crate::devin::sessions_with_files`]
+/// never takes one for a Devin session's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFiles {
+    /// What `--settings` names.
+    pub settings: PathBuf,
+    /// The curl config its command hooks post with, which Desk's plugin
+    /// reads its address from too.
+    pub hook: PathBuf,
+}
+
+const SETTINGS_SUFFIX: &str = ".claude-settings.json";
+const HOOK_SUFFIX: &str = ".claude-hook";
+
+impl SessionFiles {
+    pub fn of(run_dir: &Path, id: Uuid) -> Self {
+        let n = id.simple();
+        Self {
+            settings: run_dir.join(format!("{n}{SETTINGS_SUFFIX}")),
+            hook: run_dir.join(format!("{n}{HOOK_SUFFIX}")),
+        }
+    }
+
+    /// Writes them. `run_dir` is made the owner's alone first.
+    pub fn write(&self, run_dir: &Path, s: &SessionSettings<'_>) -> Result<()> {
+        let wrote = (|| -> Result<()> {
+            self.write_hook(run_dir, s.hook_url)?;
+            let settings = settings(&self.hook, s)?;
+            crate::devin_config::write_private(&self.settings, settings.to_string().as_bytes())
+        })();
+        if wrote.is_err() {
+            // Half a session's files are none.
+            self.end();
+        }
+        wrote
+    }
+
+    fn write_hook(&self, run_dir: &Path, hook_url: &str) -> Result<()> {
+        crate::token_pipe::private_run_dir(run_dir)?;
+        crate::devin_config::write_private(
+            &self.hook,
+            crate::devin::curl_config(hook_url)?.as_bytes(),
+        )
+    }
+
+    /// Whether the hook file says `hook_url`, as it was written.
+    /// Only a plain file is read: anything else there could hold the reader up.
+    pub fn hook_says(&self, hook_url: &str) -> bool {
+        let plain = std::fs::symlink_metadata(&self.hook).is_ok_and(|m| m.is_file());
+        plain
+            && crate::devin::curl_config(hook_url)
+                .is_ok_and(|said| std::fs::read_to_string(&self.hook).is_ok_and(|now| now == said))
+    }
+
+    /// Writes a running session's hook file again, at once (a hook reading
+    /// it never finds half): the system clears old files out of its temp
+    /// folder, and without it no command hook would reach Desk.
+    pub fn restore_hook(&self, run_dir: &Path, hook_url: &str) -> Result<()> {
+        crate::token_pipe::private_run_dir(run_dir)?;
+        let new = self.new_hook();
+        // Made afresh, never opened as whatever is there.
+        let _ = std::fs::remove_file(&new);
+        let config = crate::devin::curl_config(hook_url)?;
+        crate::devin_config::write_private_with(&new, config.as_bytes(), true)?;
+        Ok(std::fs::rename(&new, &self.hook)?)
+    }
+
+    /// Where its hook file is written before it takes its place.
+    fn new_hook(&self) -> PathBuf {
+        self.hook.with_extension("claude-hook-new")
+    }
+
+    pub fn end(&self) {
+        for f in [&self.settings, &self.hook, &self.new_hook()] {
+            match std::fs::remove_file(f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(file = %f.display(), error = %e, "couldn't remove a Claude Code session's file")
+                }
+            }
+        }
+    }
+}
+
+/// The Claude Code sessions whose files are in `run_dir`: at the hub's
+/// start, those no longer running are ended ([`SessionFiles::end`]).
+pub fn sessions_with_files(run_dir: &Path) -> Vec<Uuid> {
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return Vec::new();
     };
-    let mut settings = hook_settings_for(s.hook_url, s.approval_timeout_secs, s.fail_closed);
+    let mut ids: Vec<Uuid> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stem = name
+                .strip_suffix(SETTINGS_SUFFIX)
+                .or_else(|| name.strip_suffix(HOOK_SUFFIX))?;
+            Uuid::try_parse(stem).ok()
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Whether every one of Desk's plugins in `dirs` (`:`-separated) finds the
+/// hub by [`HOOK_FILE`]: one that does ships `hooks/address.ts`. Desk and
+/// the hub are updated apart, so an older plugin is still given
+/// [`USAGE_URL`]. A folder that isn't Desk's plugin says nothing of it.
+pub fn plugin_reads_file(dirs: Option<&str>) -> bool {
+    dirs.into_iter()
+        .flat_map(|d| d.split(':'))
+        .map(|d| Path::new(d).join("hooks"))
+        .filter(|h| h.join("desk-hook.sh").is_file())
+        .all(|h| h.join("address.ts").is_file())
+}
+
+fn settings(hook_file: &Path, s: &SessionSettings<'_>) -> Result<Value> {
+    let mut settings = hook_settings_for(
+        s.hook_url,
+        hook_file,
+        s.approval_timeout_secs,
+        s.fail_closed,
+    )?;
     // Desk's own line tools are allowed up front: in auto mode Claude Code's
     // classifier would otherwise judge `reply` and the rest like any outside
     // call, and a refusal there becomes a card that waits on the person.
@@ -224,11 +374,19 @@ pub fn spawn(s: &ClaudeSpawn<'_>) -> Spawn {
     if let Some(theme) = s.theme {
         settings["theme"] = Value::String(theme.into());
     }
+    Ok(settings)
+}
+
+pub fn spawn(s: &ClaudeSpawn<'_>) -> Spawn {
+    let mut args = match s.launch {
+        Launch::New { session_id } => vec!["--session-id".to_string(), session_id.to_string()],
+        Launch::Resume { session_id } => vec!["--resume".to_string(), session_id.to_string()],
+    };
     args.extend([
         "-n".to_string(),
         s.name.to_string(),
         "--settings".to_string(),
-        settings.to_string(),
+        s.files.settings.display().to_string(),
     ]);
     args.extend(s.mode.into_iter().flat_map(crate::mode::Mode::claude_args));
     // Its own argument, never an option: a name that could read as one
@@ -250,7 +408,11 @@ pub fn spawn(s: &ClaudeSpawn<'_>) -> Spawn {
         args.extend(["--".to_string(), p.to_string()]);
     }
     let mut env = s.env.clone();
-    env.insert(USAGE_URL.into(), s.hook_url.to_string());
+    env.remove(USAGE_URL);
+    if let Some(url) = s.usage_url {
+        env.insert(USAGE_URL.into(), url.to_string());
+    }
+    env.insert(HOOK_FILE.into(), s.files.hook.display().to_string());
     Spawn {
         program: s.program.to_path_buf(),
         args,
@@ -281,6 +443,10 @@ pub fn is_line_tool(name: &str) -> bool {
 
 /// Where Desk's plugin posts the plan's rate limits from.
 pub const USAGE_URL: &str = "DESK_USAGE_URL";
+
+/// Names the file Desk's plugin reads its session's address from
+/// ([`SessionFiles::hook`]).
+pub const HOOK_FILE: &str = "DESK_HOOK_FILE";
 
 #[derive(Debug, Deserialize)]
 struct Payload {
@@ -757,7 +923,7 @@ pub fn ask_call(reason: &str) -> Value {
 
 /// Words Claude reads beside a tool call's result, in its running turn
 /// (hooks reference, "Add context for Claude": `additionalContext` on
-/// PostToolUse and PostToolUseFailure).
+/// PreToolUse, deciding nothing, PostToolUse and PostToolUseFailure).
 pub fn context(event: &str, text: &str) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
 }
@@ -771,6 +937,165 @@ pub fn ask_in_terminal() -> Value {
 pub(crate) mod tests {
     use super::*;
 
+    const URL: &str = "http://127.0.0.1:9/hook/a/b";
+
+    fn hook_settings(url: &str, approval_timeout_secs: u64) -> Value {
+        settings_of(url, approval_timeout_secs, false)
+    }
+
+    fn settings_of(url: &str, approval_timeout_secs: u64, fail_closed: bool) -> Value {
+        hook_settings_for(
+            url,
+            Path::new("/run/s.claude-hook"),
+            approval_timeout_secs,
+            fail_closed,
+        )
+        .unwrap()
+    }
+
+    /// A session's files in `dir`, posting to `url`.
+    fn files_in(dir: &Path, url: &str, theme: Option<&str>, fail_closed: bool) -> SessionFiles {
+        let run = dir.join("run");
+        let files = SessionFiles::of(&run, Uuid::nil());
+        let said = SessionSettings {
+            hook_url: url,
+            approval_timeout_secs: 3,
+            theme,
+            fail_closed,
+        };
+        files.write(&run, &said).unwrap();
+        files
+    }
+
+    fn read_settings(files: &SessionFiles) -> Value {
+        serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap()
+    }
+
+    /// Every command in a session's hooks.
+    fn commands(settings: &Value) -> Vec<String> {
+        settings["hooks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|entries| entries.as_array().unwrap())
+            .flat_map(|e| e["hooks"].as_array().unwrap())
+            .filter_map(|h| h["command"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_session_is_told_where_its_files_are_and_its_commands_say_only_that() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([(USAGE_URL.to_string(), "http://old/hook/a/b".to_string())]);
+        for fail_closed in [false, true] {
+            let files = files_in(dir.path(), URL, None, fail_closed);
+            let spawned = |usage_url| {
+                spawn(&ClaudeSpawn {
+                    program: Path::new("/usr/local/bin/claude"),
+                    cwd: Path::new("/repo"),
+                    name: "n",
+                    launch: Launch::New { session_id: "abc" },
+                    prompt: Some("go"),
+                    files: &files,
+                    usage_url,
+                    env: &env,
+                    mode: None,
+                    model: None,
+                    fail_closed,
+                })
+            };
+            let s = spawned(None);
+            assert!(!s.args.iter().any(|a| a.contains("/hook/")), "{:?}", s.args);
+            assert!(!s.env.values().any(|v| v.contains("/hook/")), "{:?}", s.env);
+            assert_eq!(s.env[HOOK_FILE], files.hook.display().to_string());
+            // A plugin that doesn't read the file is still told the address.
+            let old = spawned(Some(URL));
+            assert_eq!(old.env[USAGE_URL], URL);
+            assert!(!old.args.iter().any(|a| a.contains("/hook/")));
+
+            let settings = read_settings(&files);
+            let commands = commands(&settings);
+            assert_eq!(commands.len(), if fail_closed { 3 } else { 2 });
+            for c in &commands {
+                assert!(!c.contains("http://"), "{c}");
+                assert!(c.contains(&files.hook.display().to_string()), "{c}");
+            }
+            for f in [&files.settings, &files.hook] {
+                let mode = std::fs::metadata(f).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+            }
+            let folder = std::fs::metadata(files.hook.parent().unwrap()).unwrap();
+            assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn a_sessions_files_are_its_own_and_go_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let files = files_in(dir.path(), URL, None, false);
+        assert_eq!(sessions_with_files(&run), vec![Uuid::nil()]);
+        assert!(crate::devin::sessions_with_files(&run).is_empty());
+        // One cleared away, or that says anything else, is written again.
+        assert!(files.hook_says(URL));
+        std::fs::remove_file(&files.hook).unwrap();
+        assert!(!files.hook_says(URL));
+        files.restore_hook(&run, URL).unwrap();
+        assert!(files.hook_says(URL));
+        let mode = std::fs::metadata(&files.hook).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::write(&files.hook, "").unwrap();
+        assert!(!files.hook_says(URL));
+        // Whatever is at the name it is written under first is replaced.
+        std::os::unix::fs::symlink(dir.path().join("other"), files.new_hook()).unwrap();
+        files.restore_hook(&run, URL).unwrap();
+        assert!(files.hook_says(URL));
+        assert!(!dir.path().join("other").exists());
+        // Files already there, open to others, are the owner's alone once
+        // written.
+        for f in [&files.settings, &files.hook] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let files = files_in(dir.path(), URL, None, false);
+        for f in [&files.settings, &files.hook] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+        }
+        files.end();
+        assert!(sessions_with_files(&run).is_empty());
+        // A URL Desk wouldn't write leaves nothing behind.
+        let said = SessionSettings {
+            hook_url: "http://h/\"",
+            approval_timeout_secs: 3,
+            theme: None,
+            fail_closed: false,
+        };
+        assert!(files.write(&run, &said).is_err());
+        assert!(sessions_with_files(&run).is_empty());
+    }
+
+    #[test]
+    fn only_a_plugin_that_reads_the_file_goes_without_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = |name: &str, files: &[&str]| {
+            let hooks = dir.path().join(name).join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            for f in files {
+                std::fs::write(hooks.join(f), "").unwrap();
+            }
+            dir.path().join(name).display().to_string()
+        };
+        let new = plugin("new", &["desk-hook.sh", "address.ts"]);
+        let old = plugin("old", &["desk-hook.sh"]);
+        let theirs = plugin("theirs", &["hooks.json"]);
+        assert!(plugin_reads_file(None));
+        assert!(plugin_reads_file(Some(&format!("{theirs}:{new}"))));
+        assert!(!plugin_reads_file(Some(&old)));
+        assert!(!plugin_reads_file(Some(&format!("{new}:{old}"))));
+    }
+
     #[test]
     fn session_start_and_permission_requests_are_command_hooks_and_the_rest_are_http() {
         let s = hook_settings("http://127.0.0.1:9/hook/a/b", 3600);
@@ -779,7 +1104,7 @@ pub(crate) mod tests {
         assert!(start["command"]
             .as_str()
             .unwrap()
-            .contains("'http://127.0.0.1:9/hook/a/b'"));
+            .contains("-K /run/s.claude-hook "));
         for e in TOOL_EVENTS.iter().chain(PLAIN_EVENTS.iter()) {
             let kind = match *e {
                 "PermissionRequest" => "command",
@@ -791,10 +1116,7 @@ pub(crate) mod tests {
         let ask = &s["hooks"]["PermissionRequest"][0]["hooks"][0];
         assert_eq!(ask["timeout"], 3600 + REACH_FOR_SECS + 10);
         let command = ask["command"].as_str().unwrap();
-        assert!(
-            command.contains("--max-time 3600 ")
-                && command.contains("'http://127.0.0.1:9/hook/a/b'")
-        );
+        assert!(command.contains("--max-time 3600 ") && command.contains("-K /run/s.claude-hook "));
         // Every call but a question's start by the catch-all; that one by
         // its own entry, waiting for its boss.
         assert_eq!(
@@ -870,9 +1192,10 @@ pub(crate) mod tests {
 
     /// Runs the permission hook's command against `port`, the request on
     /// its stdin: what it printed.
-    fn run_reaching(port: u16) -> std::process::Child {
+    fn run_reaching(dir: &Path, port: u16) -> std::process::Child {
         use std::io::Write;
-        let hook = reaching_hook(&format!("http://127.0.0.1:{port}/hook/s/t"), 30);
+        let url = format!("http://127.0.0.1:{port}/hook/s/t");
+        let hook = reaching_hook(&files_in(dir, &url, None, false).hook, 30).unwrap();
         let mut child = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(hook["command"].as_str().unwrap())
@@ -901,7 +1224,8 @@ pub(crate) mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let child = run_reaching(port);
+        let dir = tempfile::tempdir().unwrap();
+        let child = run_reaching(dir.path(), port);
         std::thread::sleep(std::time::Duration::from_secs(4));
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let allow = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
@@ -927,7 +1251,8 @@ pub(crate) mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = serve(listener, vec![(404, ""), (200, "{}")]);
-        let out = run_reaching(port).wait_with_output().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_reaching(dir.path(), port).wait_with_output().unwrap();
         assert!(out.status.success());
         assert!(out.stdout.is_empty(), "Claude Code's own dialog asks it");
         let probe = std::net::TcpStream::connect(("127.0.0.1", port));
@@ -938,16 +1263,17 @@ pub(crate) mod tests {
     #[test]
     fn spawn_args_choose_or_resume_the_conversation() {
         let env = BTreeMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(dir.path(), URL, None, false);
         let base = |launch| ClaudeSpawn {
             program: Path::new("/usr/local/bin/claude"),
             cwd: Path::new("/repo"),
             name: "auth-fix",
             launch,
             prompt: Some("continue"),
-            hook_url: "http://h",
-            approval_timeout_secs: 60,
+            files: &files,
+            usage_url: None,
             env: &env,
-            theme: None,
             mode: None,
             model: None,
             fail_closed: false,
@@ -955,8 +1281,8 @@ pub(crate) mod tests {
         let new = spawn(&base(Launch::New { session_id: "abc" }));
         assert_eq!(&new.args[..4], ["--session-id", "abc", "-n", "auth-fix"]);
         assert_eq!(
-            new.env.get(USAGE_URL).map(String::as_str),
-            Some("http://h"),
+            new.env.get(HOOK_FILE).map(String::as_str),
+            files.hook.to_str(),
             "Desk's plugin posts the plan's usage to the session's hooks"
         );
         assert_eq!(new.args.last().unwrap(), "continue");
@@ -970,6 +1296,8 @@ pub(crate) mod tests {
     #[test]
     fn a_sessions_model_is_its_own_argument_and_never_an_option() {
         let env = BTreeMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let files = files_in(dir.path(), URL, None, false);
         let args = |model| {
             spawn(&ClaudeSpawn {
                 program: Path::new("/usr/local/bin/claude"),
@@ -977,10 +1305,9 @@ pub(crate) mod tests {
                 name: "n",
                 launch: Launch::New { session_id: "abc" },
                 prompt: Some("go"),
-                hook_url: "http://h",
-                approval_timeout_secs: 60,
+                files: &files,
+                usage_url: None,
                 env: &env,
-                theme: None,
                 mode: None,
                 model,
                 fail_closed: false,
@@ -1022,17 +1349,18 @@ pub(crate) mod tests {
     #[test]
     fn a_prompt_is_never_an_option_and_a_served_session_reads_no_project_settings() {
         let env = BTreeMap::new();
+        let dir = tempfile::tempdir().unwrap();
         let args = |fail_closed: bool| {
+            let files = files_in(dir.path(), URL, None, fail_closed);
             spawn(&ClaudeSpawn {
                 program: Path::new("/usr/local/bin/claude"),
                 cwd: Path::new("/repo"),
                 name: "n",
                 launch: Launch::New { session_id: "abc" },
                 prompt: Some("--settings={\"disableAllHooks\":true}"),
-                hook_url: "http://h",
-                approval_timeout_secs: 60,
+                files: &files,
+                usage_url: None,
                 env: &env,
-                theme: None,
                 mode: None,
                 model: None,
                 fail_closed,
@@ -1059,8 +1387,15 @@ pub(crate) mod tests {
     #[test]
     fn a_served_bosss_session_refuses_a_call_desk_doesnt_answer() {
         use std::io::{Read, Write};
-        let run = |url: &str| {
-            let s = hook_settings_for(url, 3, true);
+        let run_with = |url: &str, hook_file: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let files = files_in(dir.path(), url, None, true);
+            let s = read_settings(&files);
+            match hook_file {
+                Some("") => std::fs::remove_file(&files.hook).unwrap(),
+                Some(text) => std::fs::write(&files.hook, text).unwrap(),
+                None => {}
+            }
             let hook = &s["hooks"]["PreToolUse"][0]["hooks"][0];
             assert_eq!(hook["type"], "command");
             let mut child = std::process::Command::new("sh")
@@ -1071,14 +1406,20 @@ pub(crate) mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
+            // A curl with nowhere to post is gone before it reads this.
+            let _ = child
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#)
-                .unwrap();
+                .write_all(br#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#);
             child.wait_with_output().unwrap()
         };
+        let run = |url: &str| run_with(url, None);
+        // Its hook file gone, or saying nothing: refused.
+        for said in ["", "\n"] {
+            let out = run_with("http://127.0.0.1:9/hook/a/b", Some(said));
+            assert_eq!(out.status.code(), Some(2), "{said:?}");
+        }
         // Nothing listens there: refused.
         let out = run("http://127.0.0.1:9/hook/a/b");
         assert_eq!(out.status.code(), Some(2));
@@ -1103,7 +1444,7 @@ pub(crate) mod tests {
         let said: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(said["hookSpecificOutput"]["permissionDecision"], "deny");
         // Every other hook is as for any session.
-        let s = hook_settings_for("http://h", 60, true);
+        let s = settings_of("http://h", 60, true);
         for e in TOOL_EVENTS.iter().chain(PLAIN_EVENTS.iter()) {
             let kind = if *e == "PreToolUse" || *e == "PermissionRequest" {
                 "command"
@@ -1118,30 +1459,32 @@ pub(crate) mod tests {
         );
         assert_eq!(
             hook_settings("http://h", 60),
-            hook_settings_for("http://h", 60, false)
+            settings_of("http://h", 60, false)
         );
     }
 
     #[test]
     fn desks_own_line_tools_and_only_those_are_allowed_up_front() {
         let env = BTreeMap::new();
+        let dir = tempfile::tempdir().unwrap();
         for fail_closed in [false, true] {
+            let files = files_in(dir.path(), URL, None, fail_closed);
             let s = spawn(&ClaudeSpawn {
                 program: Path::new("/usr/local/bin/claude"),
                 cwd: Path::new("/repo"),
                 name: "n",
                 launch: Launch::New { session_id: "abc" },
                 prompt: None,
-                hook_url: "http://h",
-                approval_timeout_secs: 60,
+                files: &files,
+                usage_url: None,
                 env: &env,
-                theme: None,
                 mode: None,
                 model: None,
                 fail_closed,
             });
             let at = s.args.iter().position(|a| a == "--settings").unwrap();
-            let v: Value = serde_json::from_str(&s.args[at + 1]).unwrap();
+            let v: Value =
+                serde_json::from_slice(&std::fs::read(&s.args[at + 1]).unwrap()).unwrap();
             let allow: Vec<String> =
                 serde_json::from_value(v["permissions"]["allow"].clone()).unwrap();
             assert!(allow.contains(&"mcp__desk__reply".to_string()), "{allow:?}");
@@ -1158,23 +1501,24 @@ pub(crate) mod tests {
     #[test]
     fn a_session_given_a_theme_has_it_in_its_settings_with_the_hooks() {
         let env = BTreeMap::new();
+        let dir = tempfile::tempdir().unwrap();
         let settings = |theme| {
+            let files = files_in(dir.path(), URL, theme, false);
             let s = spawn(&ClaudeSpawn {
                 program: Path::new("/usr/local/bin/claude"),
                 cwd: Path::new("/repo"),
                 name: "n",
                 launch: Launch::New { session_id: "abc" },
                 prompt: None,
-                hook_url: "http://h",
-                approval_timeout_secs: 60,
+                files: &files,
+                usage_url: None,
                 env: &env,
-                theme,
                 mode: None,
                 model: None,
                 fail_closed: false,
             });
             let at = s.args.iter().position(|a| a == "--settings").unwrap();
-            serde_json::from_str::<Value>(&s.args[at + 1]).unwrap()
+            serde_json::from_slice::<Value>(&std::fs::read(&s.args[at + 1]).unwrap()).unwrap()
         };
         let auto = settings(Some("auto"));
         assert_eq!(auto["theme"], "auto");

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use eyre::Result;
 
+use workforce_core::origin::MessageOrigin;
 use workforce_core::types::AgentId;
 
 use crate::access_audit::{self, AccessAuditEvent, AuditDecision, AuditOperation};
@@ -46,6 +47,15 @@ pub fn passes_required_tags(memory: &Memory, required: Option<&[String]>) -> boo
         Some(tags) if !tags.is_empty() => memory.tags.iter().any(|t| tags.iter().any(|r| r == t)),
         _ => true,
     }
+}
+
+/// Whether `memory` was made from a message from any of `origins`, or none
+/// are asked for.
+pub fn passes_origins(memory: &Memory, origins: &[MessageOrigin]) -> bool {
+    origins.is_empty()
+        || origins
+            .iter()
+            .any(|origin| memory.tags.contains(&crate::origin::tag(*origin)))
 }
 
 /// Append audit-pollution kind tags to `filter.excluded_tags` when the
@@ -200,6 +210,19 @@ pub(crate) fn dedup_by_memory_id<M: AsMemory>(results: Vec<M>) -> Vec<M> {
         .collect()
 }
 
+/// Whether `memory` meets the exact tag, origin and event-time filters.
+pub(crate) fn asked_for(filter: &MemoryFilter, memory: &Memory) -> bool {
+    passes_excluded_tags(memory, &filter.excluded_tags)
+        && passes_required_tags(memory, filter.tags.as_deref())
+        && passes_origins(memory, &filter.origins)
+        && filter
+            .event_after
+            .is_none_or(|after| memory.event_time >= after)
+        && filter
+            .event_before
+            .is_none_or(|before| memory.event_time <= before)
+}
+
 /// What a raw-object backend's `recall` and `list` apply to what its query
 /// returned, whatever the query already filtered: each memory once, the
 /// exact tag and event-time filters, access control, and at most `limit`.
@@ -209,17 +232,9 @@ pub(crate) fn post_filtered<M: AsMemory>(
     results: Vec<M>,
     limit: usize,
 ) -> Vec<M> {
-    let kept = dedup_by_memory_id(results).into_iter().filter(|m| {
-        let memory = m.as_memory();
-        passes_excluded_tags(memory, &filter.excluded_tags)
-            && passes_required_tags(memory, filter.tags.as_deref())
-            && filter
-                .event_after
-                .is_none_or(|after| memory.event_time >= after)
-            && filter
-                .event_before
-                .is_none_or(|before| memory.event_time <= before)
-    });
+    let kept = dedup_by_memory_id(results)
+        .into_iter()
+        .filter(|m| asked_for(filter, m.as_memory()));
     enforce_access_control(filter, operation, kept)
         .into_iter()
         .take(limit)
@@ -332,6 +347,22 @@ pub trait MemoryStore: Send + Sync {
 
     /// Update the tags on a memory.
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()>;
+
+    /// Add to memory `id` those of `tags` it hasn't, its others left as they
+    /// stand: in one step, so a tag given it meanwhile, as the scope it is
+    /// fenced in, is never lost. Nothing when there is no such memory.
+    ///
+    /// The default reads and writes in two steps: a store others write to
+    /// overrides it.
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let Some(memory) = self.get(id).await? else {
+            return Ok(());
+        };
+        match with_new(&memory.tags, &tags) {
+            Some(tags) => self.update_tags(id, tags).await,
+            None => Ok(()),
+        }
+    }
 
     /// Add `tag` to every memory `owner` holds, forgotten ones included,
     /// that carries no tag starting with `unless_prefix`: what a boss's
@@ -564,6 +595,60 @@ pub(crate) async fn identity_operations_contract(store: &dyn MemoryStore) {
     assert_eq!(store.identities(&owner).await.unwrap(), ["bobby"]);
 }
 
+/// `held` with those of `tags` it hasn't, each once; none when it has them
+/// all.
+pub(crate) fn with_new(held: &[String], tags: &[String]) -> Option<Vec<String>> {
+    let mut all = held.to_vec();
+    for tag in tags {
+        if !all.contains(tag) {
+            all.push(tag.clone());
+        }
+    }
+    (all.len() > held.len()).then_some(all)
+}
+
+/// What every backend's [`MemoryStore::join_tags`] must do alike: each tag
+/// once, those held kept, whoever else tags the memory meanwhile; and
+/// nothing for a memory there is none of.
+#[cfg(test)]
+pub(crate) async fn join_tags_contract(store: &dyn MemoryStore) {
+    use crate::types::MemoryLayer;
+    let owner = AgentId::new("sarah");
+    let mut memory = Memory::new("tea at four", MemoryLayer::Episodic, owner.clone());
+    memory.tags = vec!["topic:tea".into()];
+    let id = store.remember(memory).await.unwrap();
+    let plain = Memory::new("milk in first", MemoryLayer::Episodic, owner.clone());
+    let plain = store.remember(plain).await.unwrap();
+
+    let join = |tags: &[&str]| {
+        let tags = tags.iter().map(|t| t.to_string()).collect();
+        store.join_tags(&id, tags)
+    };
+    let (one, two, fenced) = tokio::join!(
+        join(&["one", "topic:tea"]),
+        join(&["two"]),
+        store.add_tag(&owner, "desk-group:acme", "desk-group:"),
+    );
+    one.unwrap();
+    two.unwrap();
+    fenced.unwrap();
+    // One joined again is there once.
+    join(&["one"]).await.unwrap();
+    store.join_tags(&plain, vec!["one".into()]).await.unwrap();
+
+    let mut tags = store.get(&id).await.unwrap().unwrap().tags;
+    assert_eq!(tags[0], "topic:tea", "its own are kept");
+    tags.sort();
+    assert!(tags.contains(&"desk-group:acme".to_string()), "{tags:?}");
+    for tag in ["one", "two", "topic:tea"] {
+        assert_eq!(tags.iter().filter(|t| *t == tag).count(), 1, "{tags:?}");
+    }
+    let tags = store.get(&plain).await.unwrap().unwrap().tags;
+    assert_eq!(tags, ["desk-group:acme", "one"]);
+    let gone = MemoryId("nope".into());
+    store.join_tags(&gone, vec!["one".into()]).await.unwrap();
+}
+
 /// What every backend's [`MemoryStore::add_tag`] must do alike: only the
 /// owner's memories with no tag of the prefix, forgotten ones too, each
 /// once; and a second call tags nothing.
@@ -639,6 +724,80 @@ pub(crate) async fn add_tag_contract(store: &dyn MemoryStore) {
             .is_empty(),
         "a second call tags nothing"
     );
+}
+
+/// Memories are found by where the messages they were made from came from
+/// and by when, whatever else there is more of than the limit.
+#[cfg(test)]
+pub(crate) async fn origins_contract(store: &dyn MemoryStore) {
+    use crate::types::MemoryLayer;
+    use workforce_core::origin::{App, Mode, OriginFilter};
+    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+    let typed = MessageOrigin::new(App::Desk, Mode::Text);
+    let now = chrono::Utc::now();
+    let keep = |content: String, origins: Vec<MessageOrigin>, days_ago: i64| {
+        let mut memory = Memory::new(content, MemoryLayer::Episodic, AgentId::new("robin"))
+            .with_identity_id("sam")
+            .with_tags(crate::origin::tags(origins));
+        memory.event_time = now - chrono::Duration::days(days_ago);
+        store.remember(memory)
+    };
+    keep("plan spoken".into(), vec![aloud], 1).await.unwrap();
+    keep("plan both ways".into(), vec![aloud, typed], 1)
+        .await
+        .unwrap();
+    keep("plan long ago".into(), vec![aloud], 40).await.unwrap();
+    keep("plan unlabelled".into(), Vec::new(), 1).await.unwrap();
+    for i in 0..6 {
+        keep(format!("plan typed {i}"), vec![typed], 1)
+            .await
+            .unwrap();
+    }
+    let voice = OriginFilter {
+        mode: Some(Mode::Voice),
+        ..OriginFilter::default()
+    };
+    let week = MemoryFilter {
+        owner: Some(AgentId::new("robin")),
+        identity_id: Some("sam".into()),
+        origins: voice.asked(),
+        event_after: Some(now - chrono::Duration::days(7)),
+        limit: Some(2),
+        ..MemoryFilter::default()
+    };
+    let sorted = |mut found: Vec<String>| {
+        found.sort();
+        found
+    };
+    let recalled = store.recall("plan", week.clone()).await.unwrap();
+    let recalled = recalled.into_iter().map(|r| r.memory.content).collect();
+    assert_eq!(sorted(recalled), ["plan both ways", "plan spoken"]);
+    let listed = store.list(week.clone()).await.unwrap();
+    let listed = listed.into_iter().map(|m| m.content).collect();
+    assert_eq!(sorted(listed), ["plan both ways", "plan spoken"]);
+
+    let typed_ones = MemoryFilter {
+        origins: vec![typed],
+        limit: Some(20),
+        ..week.clone()
+    };
+    let found = store.list(typed_ones).await.unwrap();
+    assert_eq!(found.len(), 7, "a memory made from both is found by either");
+
+    let unlabelled = MemoryFilter {
+        origins: Vec::new(),
+        excluded_tags: crate::origin::tags(crate::origin::every()),
+        limit: Some(1),
+        ..week.clone()
+    };
+    let found = store.list(unlabelled).await.unwrap();
+    assert_eq!(found[0].content, "plan unlabelled");
+
+    let someone_else = MemoryFilter {
+        identity_id: Some("alex".into()),
+        ..week
+    };
+    assert!(store.list(someone_else).await.unwrap().is_empty());
 }
 
 #[cfg(test)]

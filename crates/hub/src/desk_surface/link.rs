@@ -13,7 +13,11 @@
 //! whether it may run things changes, as which agents take its messages does
 //! then: it reads `/api/agents` again too),
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
-//! work channel or thread begins a turn the person didn't start there,
+//! work channel or thread begins a turn the person didn't start there or
+//! ends one, `{"type": "threads_changed", "agent_id", "channel"}` beside each,
+//! a delivery to a DM thread and a read moved on one or on the DM, whose
+//! answers its threads count unread, and with neither field
+//! beside `notices_changed`, since what waits on the person marks threads,
 //! `{"type": "talks_changed"}` when one of their talks between agents
 //! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
 //! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
@@ -27,11 +31,14 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
+use workforce_common::channels::desk::{DeskDelivered, DeskSignal, DESK_CHANNEL};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
+use crate::desk_phones::listen;
+use crate::desk_phones::reach::Reach;
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
+use crate::signed_in_by::{self, SignedInBy, READ_WITHIN};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -43,13 +50,27 @@ pub(crate) struct LinkQuery {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum LinkFrame<'a> {
-    Hello { features: Vec<String> },
+    Hello {
+        features: Vec<String>,
+    },
     DeskDelivered(&'a DeskDelivered),
     FloorChanged,
     UsageChanged,
-    ReadChanged { agent_id: &'a str, channel: &'a str },
+    ReadChanged {
+        agent_id: &'a str,
+        channel: &'a str,
+    },
     NoticesChanged,
-    ChannelsChanged { agent_id: &'a str, channel: &'a str },
+    ChannelsChanged {
+        agent_id: &'a str,
+        channel: &'a str,
+    },
+    ThreadsChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        channel: Option<&'a str>,
+    },
     LibraryChanged,
     CalendarsChanged,
     PipelinesChanged,
@@ -72,6 +93,7 @@ impl<'a> LinkFrame<'a> {
             | Self::ReadChanged { .. }
             | Self::NoticesChanged
             | Self::ChannelsChanged { .. }
+            | Self::ThreadsChanged { .. }
             | Self::AppearanceChanged
             | Self::VoicesChanged
             | Self::Pong => true,
@@ -81,6 +103,32 @@ impl<'a> LinkFrame<'a> {
             | Self::PipelinesChanged
             | Self::TalksChanged
             | Self::DraftsChanged => false,
+        }
+    }
+
+    /// The `threads_changed` sent beside it, when what it says moved a DM
+    /// thread's replies, mark or unread: of that thread when it names one,
+    /// of any of the agent's when it names the DM, whose answers are unread
+    /// in their threads until read there, else of every thread.
+    fn threads_moved(&self) -> Option<Self> {
+        let of = |agent_id: &'a str, channel: &'a str| Self::ThreadsChanged {
+            agent_id: Some(agent_id),
+            channel: Some(channel),
+        };
+        let a_thread = |channel: &str| workforce_core::desk::dm_thread_parent(channel).is_some();
+        match self {
+            Self::ChannelsChanged { agent_id, channel } => Some(of(agent_id, channel)),
+            Self::ReadChanged { agent_id, channel }
+                if a_thread(channel) || *channel == DESK_CHANNEL =>
+            {
+                Some(of(agent_id, channel))
+            }
+            Self::DeskDelivered(d) if a_thread(&d.channel) => Some(of(&d.agent_id, &d.channel)),
+            Self::NoticesChanged => Some(Self::ThreadsChanged {
+                agent_id: None,
+                channel: None,
+            }),
+            _ => None,
         }
     }
 
@@ -187,10 +235,14 @@ pub(crate) async fn handler(
         holds: holds(&state, &identity),
         identity,
     };
+    let by = By::Token {
+        token,
+        signed_in_by: caller.signed_in_by,
+    };
     bounded(ws, LINK_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            run(socket, state, listener, By::Token(token)).await
+            run(socket, state, listener, by).await
         })
         .into_response()
 }
@@ -216,7 +268,10 @@ pub(crate) async fn phone_handler(
 
 /// What a link was admitted with.
 enum By {
-    Token(String),
+    Token {
+        token: String,
+        signed_in_by: Option<SignedInBy>,
+    },
     Phone(Phone),
 }
 
@@ -224,14 +279,22 @@ impl By {
     fn phone(&self) -> Option<&Phone> {
         match self {
             Self::Phone(phone) => Some(phone),
-            Self::Token(_) => None,
+            Self::Token { .. } => None,
+        }
+    }
+
+    /// The device whose own token it is.
+    fn device(&self) -> Option<&SignedInBy> {
+        match self {
+            Self::Token { signed_in_by, .. } => signed_in_by.as_ref(),
+            Self::Phone(_) => None,
         }
     }
 
     /// Whether it still names `person`.
     async fn names(&self, state: &GatewayState, person: &str) -> bool {
         match self {
-            Self::Token(token) => authenticate_ws(state, token)
+            Self::Token { token, .. } => authenticate_ws(state, token)
                 .await
                 .is_ok_and(|caller| caller.identity_id.as_deref() == Some(person)),
             Self::Phone(phone) => phone.standing().await.is_ok_and(|a| a.person == person),
@@ -254,11 +317,55 @@ fn holds(state: &GatewayState, identity: &str) -> bool {
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub
-/// now.
+/// now, or did when that could last be read.
 async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
-    by.names(state, &listener.identity)
-        .await
-        .then(|| holds(state, &listener.identity))
+    let still = match by.device() {
+        Some(device) => device.still_used().await,
+        None => by.names(state, &listener.identity).await,
+    };
+    if !still {
+        return None;
+    }
+    Some(match by.device().is_none_or(SignedInBy::is_read) {
+        true => holds_now(state, listener).await,
+        false => listener.holds,
+    })
+}
+
+/// Whether `listener` holds this hub now, or did when that could last be
+/// read.
+async fn holds_now(state: &GatewayState, listener: &Listener) -> bool {
+    if crate::desk_driver::desk().is_none() {
+        return false;
+    }
+    let (people, person) = (state.identity_store.clone(), listener.identity.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        crate::desk_floor::holder_read(people.as_ref(), Some(&person))
+    });
+    match tokio::time::timeout(READ_WITHIN, read).await {
+        Ok(Ok(Ok(holds))) => holds,
+        _ => listener.holds,
+    }
+}
+
+/// The agents the phone a link was admitted `by` talks with now.
+async fn talks_with(state: &Arc<GatewayState>, by: &By) -> Vec<String> {
+    let Some(allowed) = by.phone().map(Phone::standing) else {
+        return Vec::new();
+    };
+    let (Ok(allowed), Some(crew)) = (allowed.await, crate::desk_crew::for_state(state)) else {
+        return Vec::new();
+    };
+    let reach = Reach::new(state, &crew, &allowed);
+    let mut agents: Vec<String> = state
+        .registry
+        .agent_ids()
+        .into_iter()
+        .map(|id| id.0)
+        .filter(|agent| reach.talks_with(agent).is_ok())
+        .collect();
+    agents.sort();
+    agents
 }
 
 async fn send(
@@ -281,29 +388,45 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
     let (mut sender, mut receiver) = socket.split();
     let mut broadcasts = state.broadcast_tx.subscribe();
     let mut runs = by.phone().and_then(Phone::runs);
+    let mut talks = talks_with(&state, &by).await;
     let hello = LinkFrame::Hello {
-        features: desk_features(true),
+        features: desk_features(true)
+            .into_iter()
+            .chain(by.phone().map(|_| listen::FEATURE.to_string()))
+            .collect(),
     };
     if !send(&mut sender, &hello).await {
         return;
     }
+    let over = signed_in_by::over(by.device());
+    tokio::pin!(over);
     loop {
         tokio::select! {
+            () = &mut over => {
+                let _ = sender.send(Message::Close(None)).await;
+                return;
+            }
             () = gone(by.phone()) => {
                 let _ = sender.send(Message::Close(None)).await;
                 return;
             }
             now = switched(by.phone(), runs) => {
                 runs = Some(now);
+                talks = talks_with(&state, &by).await;
                 if !send(&mut sender, &LinkFrame::FloorChanged).await {
                     return;
                 }
             }
             broadcast = broadcasts.recv() => match broadcast {
                 Ok(msg) => {
-                    let frame = admitted(&msg, &listener)
-                        .filter(|f| by.phone().is_none() || f.for_phones());
-                    if let Some(frame) = frame {
+                    let frames = admitted(&msg, &listener)
+                        .filter(|f| by.phone().is_none() || f.for_phones())
+                        .map(|f| [f.threads_moved(), Some(f)])
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .rev();
+                    for frame in frames {
                         if !send(&mut sender, &frame).await {
                             return;
                         }
@@ -324,6 +447,13 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
                             return;
                         };
                         listener.holds = holds;
+                        let now = talks_with(&state, &by).await;
+                        if talks != now {
+                            talks = now;
+                            if !send(&mut sender, &LinkFrame::FloorChanged).await {
+                                return;
+                            }
+                        }
                         if !send(&mut sender, &LinkFrame::Pong).await {
                             return;
                         }
@@ -383,6 +513,75 @@ mod tests {
             );
             assert!(moved.for_links_only());
         }
+    }
+
+    /// What moves a DM thread's replies, mark or unread says so beside
+    /// itself; what moves no thread doesn't.
+    #[test]
+    fn a_change_to_a_thread_says_threads_changed_beside_itself() {
+        let thread = "desk:thread:7c9e6679-7425-40de-944b-e07fc1f90ae7";
+        let moved = |frame: LinkFrame<'_>| {
+            frame
+                .threads_moved()
+                .map(|f| serde_json::to_value(f).unwrap())
+        };
+        let of_thread = Some(serde_json::json!({
+            "type": "threads_changed", "agent_id": "scout", "channel": thread,
+        }));
+        assert_eq!(
+            moved(LinkFrame::ChannelsChanged {
+                agent_id: "scout",
+                channel: thread
+            }),
+            of_thread
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: thread
+            }),
+            of_thread
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: "desk"
+            }),
+            Some(serde_json::json!({
+                "type": "threads_changed", "agent_id": "scout", "channel": "desk",
+            })),
+            "an answer read in the DM is read in its thread"
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: "desk:boss:general"
+            }),
+            None
+        );
+        let into_thread = DeskDelivered {
+            agent_id: "scout".into(),
+            channel: thread.into(),
+            ..delivered()
+        };
+        assert_eq!(moved(LinkFrame::DeskDelivered(&into_thread)), of_thread);
+        assert_eq!(moved(LinkFrame::DeskDelivered(&delivered())), None);
+        assert_eq!(
+            moved(LinkFrame::NoticesChanged),
+            Some(serde_json::json!({ "type": "threads_changed" }))
+        );
+        for unmoved in [
+            LinkFrame::FloorChanged,
+            LinkFrame::TalksChanged,
+            LinkFrame::Pong,
+        ] {
+            assert_eq!(moved(unmoved), None);
+        }
+        assert!(LinkFrame::ThreadsChanged {
+            agent_id: None,
+            channel: None
+        }
+        .for_phones());
     }
 
     #[test]

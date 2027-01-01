@@ -79,8 +79,8 @@ pub(super) const LOOP: &str = concat!("This is your own running conversation as 
     reviews a plan ticket's pull request itself once it is green at a new head, records the \
     verdict and tells you; for any other, start a review session with crew.start_session and \
     review_of (the repo and number), and once it has ended record its verdict with \
-    crew.record_review. A review is advice: it never holds a merge, and the changes it asks for \
-    are given to the session to make. ",
+    crew.record_review. A review is advice: it never holds a merge unless the person's rules ask \
+    for one, and the changes it asks for are given to the session to make. ",
     super::watcher::who_merges!(),
     ". Once it has merged, move \
     its ticket to done and start the next ticket; Desk closes the finished session. \
@@ -115,6 +115,9 @@ pub(super) struct Notice {
     /// ([`Trigger`]): news is told only while it is the newest and holds.
     pub about: Option<String>,
     pub group: Option<String>,
+    /// The session it is about, as its trigger said: muted by the person,
+    /// nothing said of it pops up, when the wake loop tells it after all.
+    pub session: Option<Uuid>,
 }
 
 impl Notice {
@@ -129,6 +132,7 @@ impl Notice {
             routine: false,
             about: None,
             group: None,
+            session: None,
         }
     }
 
@@ -140,6 +144,7 @@ impl Notice {
             approvals: t.approvals,
             about: t.about,
             group: t.group,
+            session: t.session,
             ..Self::new(t.line)
         }
     }
@@ -171,6 +176,7 @@ impl Notice {
             routine: self.routine,
             about: self.about,
             group: self.group,
+            session: self.session,
             ..Trigger::line(match self.again {
                 Some(Unanswered::Failed) => marked(&self.text, Unanswered::Failed),
                 _ => self.text,
@@ -1049,6 +1055,7 @@ mod tests {
         t.hop = 3;
         t.about = Some("owed:1".into());
         t.group = Some("acme".into());
+        t.session = Some(Uuid::nil());
         t.approvals = vec![MentionedApproval {
             session_id: "s".into(),
             approval_id: "a".into(),
@@ -1062,6 +1069,7 @@ mod tests {
         assert_eq!((back.hop, back.approvals.len()), (3, 1));
         assert_eq!(back.about.as_deref(), Some("owed:1"));
         assert_eq!(back.group.as_deref(), Some("acme"));
+        assert_eq!(back.session, Some(Uuid::nil()));
         assert!(Notice::of(Trigger::line(SWEEP.into())).routine);
         let mut reminder = Trigger::line("web has waited on you".into());
         reminder.routine = true;

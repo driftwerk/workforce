@@ -26,7 +26,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use eyre::{eyre, Result};
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,7 @@ use tracing::{info, warn};
 use workforce_skills::adapters::browser::{self, ExtensionLink};
 
 use crate::gateway::{ws_token, GatewayState};
+use crate::signed_in_by::{self, SignedInBy};
 use crate::socket_limits::{admit, bounded, Origin};
 
 /// The protocol's version.
@@ -315,9 +316,12 @@ impl Chrome {
         gone
     }
 
-    /// Serves one connection until it ends.
-    async fn serve(self: Arc<Self>, socket: WebSocket) {
-        let (mut sink, mut stream) = socket.split();
+    /// Serves one connection until it ends, or the device that signed it in
+    /// holds no more.
+    async fn serve(self: Arc<Self>, socket: WebSocket, signed_in_by: Option<SignedInBy>) {
+        let (mut sink, stream) = socket.split();
+        let over = async move { signed_in_by::over(signed_in_by.as_ref()).await };
+        let mut stream = stream.take_until(Box::pin(over));
         let say = |m: Value| Message::Text(m.to_string().into());
         // Hello: who it says it is.
         let hello = match tokio::time::timeout(HANDSHAKE, next_json(&mut stream)).await {
@@ -565,7 +569,9 @@ async fn status_now() -> Value {
     json!({ "type": "status", "activity": activity })
 }
 
-async fn next_json(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<Value> {
+async fn next_json(
+    stream: &mut (impl Stream<Item = Result<Message, axum::Error>> + Unpin),
+) -> Option<Value> {
     loop {
         match stream.next().await? {
             Ok(Message::Text(t)) => return serde_json::from_str(&t).ok(),
@@ -709,6 +715,17 @@ pub(crate) async fn handler(
     extensions: axum::http::Extensions,
     state: Arc<GatewayState>,
 ) -> Response {
+    handler_of(installed().cloned(), ws, headers, extensions, state).await
+}
+
+/// [`handler`], for `chrome`.
+async fn handler_of(
+    chrome: Option<Arc<Chrome>>,
+    ws: WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
+    state: Arc<GatewayState>,
+) -> Response {
     let token = ws_token(&headers, None);
     let origin = Origin::of(&state, &headers, &extensions);
     let (caller, slot) = match admit(&state, "/ws/desk/chrome", origin, &token).await {
@@ -728,7 +745,7 @@ pub(crate) async fn handler(
         )
             .into_response();
     }
-    let Some(chrome) = installed().cloned() else {
+    let Some(chrome) = chrome else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "Desk's browser isn't running",
@@ -738,7 +755,7 @@ pub(crate) async fn handler(
     bounded(ws, CHROME_MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            chrome.serve(socket).await
+            chrome.serve(socket, caller.signed_in_by).await
         })
         .into_response()
 }

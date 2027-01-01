@@ -320,6 +320,12 @@ impl Phone {
         self.desk.voiced().take(self.id, VOICED_MAX)
     }
 
+    /// Room for one more sound of a learner's, held from before it is sent
+    /// until it is answered; None when it has as many as may be asked of.
+    pub fn sound(&self) -> Option<Room> {
+        self.desk.sounds().take(self.id, VOICED_MAX)
+    }
+
     /// Waits until it is let in no longer.
     pub async fn gone(&self) {
         let _ = self.now.clone().wait_for(|n| *n == Now::Out).await;

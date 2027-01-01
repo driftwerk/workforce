@@ -14,9 +14,10 @@ use workforce_common::channels::desk::{
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
+use workforce_core::origin::MessageOrigin;
 
 use super::person::{row_id, Via};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState, WorkItem};
 use super::work::asks::GIVEN_WITHIN;
 
 /// The most characters a reaction's emoji takes: one emoji, however many
@@ -197,18 +198,121 @@ pub(crate) async fn last_given(
     conversation: Uuid,
     place: Option<&str>,
 ) -> Result<Option<Notice>> {
+    Ok(last_of(&words_given(store, conversation).await?, place))
+}
+
+/// The person's words, here and elsewhere, pending for conversation
+/// `conversation` or given it lately: what [`last_of`] and
+/// [`answered_on_card`] read.
+pub(crate) async fn words_given(store: &dyn BossStore, conversation: Uuid) -> Result<Vec<Notice>> {
     let since = store.now().await? - GIVEN_WITHIN;
-    Ok(store
-        .person_words(conversation, since)
-        .await?
-        .into_iter()
+    store.person_words(conversation, since).await
+}
+
+/// Of `words` ([`words_given`]), those in the DM given last where `place`
+/// names ([`last_given`]).
+pub(crate) fn last_of(words: &[Notice], place: Option<&str>) -> Option<Notice> {
+    words
+        .iter()
         .filter(|n| n.notice.kind == NoticeKind::Person && n.state == NoticeState::Given)
         .filter(|n| {
             place.is_none_or(|place| {
                 Via::of_dedupe(&n.notice.dedupe).is_some_and(|(via, _)| via.said_in(place))
             })
         })
-        .max_by_key(|n| n.seq))
+        .max_by_key(|n| n.seq)
+        .cloned()
+}
+
+/// Where the person's words came from that `c`'s boss answers, telling them
+/// something: those of the asks `named`; naming none, those given to its
+/// running turn where `place` names, or anywhere, of the asks `held` when it
+/// answers any, else those of `held`. None when they came from several
+/// places, or where one did isn't known.
+pub(crate) async fn answered_origin(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    (named, held): (&[WorkItem], &[WorkItem]),
+    place: Option<&str>,
+) -> Option<MessageOrigin> {
+    use super::work::asks::{given_this_turn, words_key};
+    let given = match named {
+        [] => words_given(store, c.id)
+            .await
+            .inspect_err(|e| unread_origin(c, e))
+            .ok()?,
+        _ => Vec::new(),
+    };
+    let mut keys: Vec<&str> = given
+        .iter()
+        .filter(|n| given_this_turn(c, n))
+        .map(|n| n.notice.dedupe.as_str())
+        .filter(|key| {
+            place.is_none_or(|place| Via::of_dedupe(key).is_some_and(|(via, _)| via.said_in(place)))
+        })
+        .filter(|key| held.is_empty() || held.iter().any(|ask| words_key(ask) == Some(*key)))
+        .collect();
+    if keys.is_empty() {
+        let asks = if named.is_empty() { held } else { named };
+        keys = asks
+            .iter()
+            .map(|ask| words_key(ask).unwrap_or_default())
+            .collect();
+    }
+    let mut origins = keys.into_iter().map(|key| said_from(sessions, c, key));
+    let first = origins.next()??;
+    origins.all(|o| o == Some(first)).then_some(first)
+}
+
+/// Where the person's words keyed `key` ([`Via::of_dedupe`]) came from, as
+/// the row they are kept in says, in the DM of `c`'s family or the thread
+/// of it they were said in.
+pub(crate) fn said_from(
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    key: &str,
+) -> Option<MessageOrigin> {
+    let (via, id) = Via::of_dedupe(key)?;
+    let head = match via.thread() {
+        Some(parent) => sessions
+            .find(&dm_thread_channel(parent), &c.key.person)
+            .map(|head| head.map(|head| head.id)),
+        None => Ok(Some(c.root().to_string())),
+    };
+    let row = row_id(c.root(), id);
+    head.and_then(|head| match head {
+        Some(head) => crate::desk_surface::message_in_chain(sessions, &head, &row),
+        None => Ok(None),
+    })
+    .inspect_err(|e| unread_origin(c, e))
+    .ok()
+    .flatten()
+    .and_then(|(_, entry)| entry.origin)
+}
+
+fn unread_origin(c: &Conversation, e: &eyre::Report) {
+    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where the words a boss answers came from couldn't be read");
+}
+
+/// What the person's doing on Desk's buttons is kept by: their answer, drop
+/// or Done on an item, or their taking it back, and their accepting or
+/// dismissing a card.
+const CARD_ANSWERS: [&str; 2] = ["item:", "suggestion:"];
+
+/// Whether `c`, a Watch, was given in its running turn, or the turn it
+/// answers for, the person's answer on one of its cards ([`CARD_ANSWERS`])
+/// of `words` ([`words_given`]): what it tells them then answers them, as
+/// their words in the DM are (DW-1302 §3.2). Their doing in a session it
+/// runs is no answer to it, nor is any of theirs elsewhere to main or a
+/// thread, which answer only their words in the DM.
+pub(crate) fn answered_on_card(c: &Conversation, words: &[Notice]) -> bool {
+    c.is_watch()
+        && words.iter().any(|n| {
+            n.notice.kind == NoticeKind::PersonElsewhere
+                && CARD_ANSWERS.iter().any(|p| n.notice.dedupe.starts_with(p))
+                && super::work::asks::in_this_turn(c, n)
+        })
 }
 
 /// Keeps `emoji`, the boss's reaction, on the person's message `c`'s
@@ -237,13 +341,7 @@ pub(crate) async fn react(
     };
     let reaction = reaction(c.id, &on, emoji);
     let (session, new) = keep_once_where(sessions, c, via, &reaction)?;
-    super::work::asks::answered(
-        store,
-        c,
-        dedupe,
-        &format!("Reacted {emoji}: it needed no answer."),
-    )
-    .await?;
+    super::work::asks::answered(store, c, dedupe, &super::work::asks::reacted(emoji)).await?;
     Ok(Reacted::Kept {
         row: Box::new(reaction),
         new,

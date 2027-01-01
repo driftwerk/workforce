@@ -181,6 +181,11 @@ async fn an_ask_is_one_item_posted_at_once_and_survives_a_rollover() {
             .expect("a block");
         assert!(block.contains("What you owe the person now"), "{block}");
         assert!(block.contains("merge #14 with CI red"), "{block}");
+        let within = super::super::context::crew_within(&overseer, DESK_CHANNEL, PERSON)
+            .await
+            .block
+            .expect("a block");
+        assert!(within.contains("merge #14 with CI red"), "read on its own task: {within}");
         let listed = call(&crew, super::super::items::OPEN, json!({})).await;
         assert!(listed.output.to_string().contains("Questions you asked"), "{}", listed.output);
     })
@@ -1308,6 +1313,50 @@ async fn at_act_fully_an_ask_is_checked_against_the_persons_orders_first() {
     .await;
 }
 
+/// A classic boss at Act fully asks a form only saying why it can't decide;
+/// then its card carries every question's options, though an ask there
+/// offers no buttons of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_act_fully_a_classic_bosss_form_carries_its_questions_options() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", FULL, &[]).await;
+        let mut form = json!({
+            "text": "Two details only you know before the export starts.",
+            "questions": [
+                { "key": "region", "question": "Which region?", "options": ["EU", "US"] },
+                { "key": "owner", "question": "Who owns it?" },
+            ],
+        });
+        let r = call(&crew, super::super::items::ASK, form.clone()).await;
+        assert!(!r.success, "no reason it can't decide");
+        form["cant_decide"] = json!("Only the person knows where the data may live.");
+        let r = call(&crew, super::super::items::ASK, form.clone()).await;
+        assert!(!r.success, "checked against their orders first");
+        assert!(
+            r.error.unwrap_or_default().starts_with("Not asked yet"),
+            "told to check it against their orders"
+        );
+        let r = call(&crew, super::super::items::ASK, form).await;
+        assert!(r.success, "{:?}", r.error);
+        let post = eventually("the form's post", async || {
+            dm_posts(&overseer, "**Needs you.**").into_iter().next()
+        })
+        .await;
+        let extras = d
+            .store()
+            .extras(std::slice::from_ref(&post.id))
+            .await
+            .unwrap();
+        let item = extras[&post.id].item.clone().expect("its card");
+        assert!(item.options.is_empty(), "{:?}", item.options);
+        assert_eq!(item.questions.len(), 2);
+        assert_eq!(item.questions[0].options, ["EU", "US"]);
+        assert!(item.questions[1].options.is_empty());
+    })
+    .await;
+}
+
 /// The second screenshot's case: a session's question while the person is
 /// typing in that session is theirs, and nothing is posted; one posted
 /// before they stepped in is settled at the next look, said as `settled`,
@@ -1561,6 +1610,75 @@ async fn a_question_held_before_a_restart_is_said_after_it() {
         d.store().held_question_put(uuid::Uuid::new_v4()).await.unwrap();
         crew.post_held_questions().await;
         assert!(d.store().held_questions().await.unwrap().is_empty());
+    })
+    .await;
+}
+
+/// Asked about a session with no question of its own, a card's line is
+/// the first sentence of what it asks, and behind "more" are what the
+/// session is and the rest, its line not again, though its text keeps it;
+/// asked about none, it has no line of its own beside its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_about_a_session_has_the_question_as_its_line_and_never_again_behind_more() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, crew, d, _llm) = overseeing(
+            dir.path(),
+            pool,
+            "ok",
+            "[oversight]\nenabled = true\nlevel = \"suggest\"\n",
+            &[],
+        )
+        .await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let r = call(
+            &crew,
+            super::super::items::ASK,
+            json!({
+                "text": "Merge acme-web's fix with CI red? The flaky e2e job failed twice today.",
+                "session_id": s.id.to_string(),
+            }),
+        )
+        .await;
+        assert!(r.success, "{:?}", r.error);
+        let r = call(
+            &crew,
+            super::super::items::ASK,
+            json!({"text": "Should the nightly run move to two in the morning?"}),
+        )
+        .await;
+        assert!(r.success, "{:?}", r.error);
+        let items = d.store().items_not_closed(Some("desk")).await.unwrap();
+        let about = items
+            .iter()
+            .find(|i| i.session == Some(s.id))
+            .expect("the card about acme-web");
+        assert_eq!(
+            about.layout.question.as_deref(),
+            Some("Merge acme-web's fix with CI red?")
+        );
+        assert_eq!(about.headline(), "Merge acme-web's fix with CI red?");
+        assert!(
+            about.text.contains("with CI red?"),
+            "kept whole: {}",
+            about.text
+        );
+        let more = about.detail().expect("what the session is, behind more");
+        assert!(more.starts_with("acme-web, in folder"), "{more}");
+        assert!(
+            more.contains("The flaky e2e job failed twice today."),
+            "{more}"
+        );
+        assert!(!more.contains("with CI red?"), "its line again: {more}");
+        let alone = items
+            .iter()
+            .find(|i| i.session.is_none())
+            .expect("the card about none");
+        assert_eq!(alone.layout.question, None);
+        assert_eq!(
+            alone.headline(),
+            "Should the nightly run move to two in the morning?"
+        );
     })
     .await;
 }

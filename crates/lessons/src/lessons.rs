@@ -1730,7 +1730,9 @@ pub struct LessonPipelineConfig<'a> {
     pub extract_model: Option<String>,
     pub extract_prompt: Option<String>,
     pub cost_tracker: &'a Arc<CostTracker>,
-    pub sessions: &'a Arc<dyn SessionStore>,
+    /// Where the turn's cleared injected lessons are saved: none when the
+    /// turn found its store away, so its end waits on it no longer.
+    pub sessions: Option<&'a Arc<dyn SessionStore>>,
 }
 
 /// Run the post-turn lesson pipeline: extraction (Phase A) and reinforcement
@@ -1805,10 +1807,9 @@ pub fn run_post_turn(
                 );
             }
         }
-        if let Err(e) = cfg
-            .sessions
-            .save_refreshing_owning(session, &["injected_lessons"])
-        {
+        if let Err(e) = cfg.sessions.map_or(Ok(()), |sessions| {
+            sessions.save_refreshing_owning(session, &["injected_lessons"])
+        }) {
             warn!(error = %e, "Failed to clear injected_lessons metadata");
         }
     }
@@ -2182,6 +2183,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 

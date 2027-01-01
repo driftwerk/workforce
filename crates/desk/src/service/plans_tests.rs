@@ -3,10 +3,12 @@
 //! dropped.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use workforce_postgres::test_support::with_test_pool;
 
-use super::super::tests::desk;
+use super::super::tests::{as_written, desk, moved_to, PINNED};
 use super::*;
 use crate::floor::{Answer, DecideRef};
 use crate::store::build_pool;
@@ -391,41 +393,6 @@ async fn changed_as_written(
     })
     .await
     .unwrap()
-}
-
-/// What `doing` comes to while a write of tickets that `sql` makes, of
-/// `about`, lands between its read of them and its own write: the write is
-/// held open until `doing` waits on it.
-async fn as_written<T: std::marker::Send + 'static>(
-    pool: &workforce_postgres::PostgresPool,
-    (about, sql): (Uuid, &str),
-    doing: impl std::future::Future<Output = T> + std::marker::Send + 'static,
-) -> T {
-    let mut client = pool.get().await.unwrap();
-    let tx = client.transaction().await.unwrap();
-    assert!(tx.execute(sql, &[&about]).await.unwrap() > 0);
-    let doing = tokio::spawn(doing);
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let waits: bool = tx
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
-                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if waits {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("it waits on the tickets' write");
-    tx.commit().await.unwrap();
-    doing.await.unwrap()
 }
 
 /// The person approves a plan as its tickets, its own and one it takes on,
@@ -3221,7 +3188,7 @@ async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_a
         );
         assert_eq!(carried.options, ["Raise to 95%", "Keep"]);
 
-        assert!(d.resume_plan_limit(id).await.unwrap());
+        assert!(d.resume_plan_limit(id).await.unwrap().is_some());
         let read = d.plan(id).await.unwrap().summary;
         assert_eq!(
             (
@@ -3237,14 +3204,17 @@ async fn a_plan_the_plan_limit_pauses_says_until_when_and_carries_only_its_own_a
             read.ask.is_none(),
             "only a plan the limit pauses carries it"
         );
-        assert!(!d.resume_plan_limit(id).await.unwrap(), "not paused so");
+        assert!(
+            d.resume_plan_limit(id).await.unwrap().is_none(),
+            "not paused so"
+        );
         let (again, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
         assert!(new);
         assert!(
             again.summary.plan.limit_key().is_some_and(|k| k != pause),
             "a pause of its own, in the same window"
         );
-        assert!(d.resume_plan_limit(id).await.unwrap());
+        assert!(d.resume_plan_limit(id).await.unwrap().is_some());
 
         d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
         let (_, new) = d.pause_plan_limit(id, at_88, until).await.unwrap();
@@ -3293,4 +3263,276 @@ fn a_start_waiting_for_its_plans_grant_says_so_plainly_and_what_else_the_machine
         other, arriving,
         "only what Desk's own refusal adds is said on"
     );
+}
+
+/// A plan of one ticket, "a", whose start was cut off after its session
+/// started and before the ticket was given to it: the ticket, and the start.
+async fn started_not_given(d: &Desk, dir: &Path) -> (PlanDetail, Uuid, Starting) {
+    let p = d
+        .propose_plan(new_plan(dir, &[("a", &[])]), &sarah(), &by_sarah())
+        .await
+        .unwrap();
+    let id = p.summary.plan.id;
+    let p = d.approve_plan(id, 1, &By::you()).await.unwrap();
+    let a = p.tickets[0].ticket.ticket.id;
+    let mut t = d.ticket_of(a).await.unwrap();
+    let session = Uuid::new_v4();
+    d.0.store
+        .begin_start(&mut t, id, 9_000.0, session, crew::now())
+        .await
+        .unwrap();
+    let new = NewSession {
+        fresh_worktree: false,
+        worktree_beside: false,
+        engine: Engine::Claude,
+        view: None,
+        name: "DES-1".into(),
+        cwd: dir.to_string_lossy().into_owned(),
+        goal: String::new(),
+        worktree: None,
+        prompt: None,
+        approvals: None,
+        approve_for_me: false,
+        fast: false,
+        model: None,
+        account: None,
+        env: Default::default(),
+        group: None,
+        review_of: None,
+    };
+    d.create_for_as(session, new, &sarah(), by_sarah())
+        .await
+        .unwrap();
+    let start = d.0.store.starting_of(a).await.unwrap().unwrap();
+    (p, a, start)
+}
+
+/// Finishes `start` while the write of its ticket that `sql` makes lands
+/// between the read of it and the write that gives it to its session.
+async fn linked_as_written(
+    d: &Desk,
+    pool: &workforce_postgres::PostgresPool,
+    sql: &str,
+    start: Starting,
+) {
+    let d = d.clone();
+    as_written(pool, (start.ticket, sql), async move {
+        d.plan_restart_start(start, Some(&sarah()), &by_sarah())
+            .await
+    })
+    .await
+    .unwrap();
+}
+
+/// What `session` was told of its ticket, DES-1, on its line.
+async fn told(d: &Desk, session: Uuid) -> Vec<String> {
+    d.line_thread(session, None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == crate::line::LineKind::Tell && m.text.starts_with("DES-1 "))
+        .map(|m| m.text)
+        .collect()
+}
+
+/// That a plan's ticket someone moves to `to` just as its session is given
+/// it stays there, and the session, which runs on, is told once.
+async fn stays_as_its_session_is_given_it(to: TicketState) {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let (p, a, start) = started_not_given(&d, dir.path()).await;
+        linked_as_written(&d, &pool, &moved_to(to), start).await;
+        let now = d.ticket(a).await.unwrap().ticket;
+        assert_eq!((now.state, now.assignee), (to, None));
+        assert!(d.0.store.starting().await.unwrap().is_empty());
+        assert_ne!(d.view(start.session).unwrap().state, SessionState::Closed);
+        let says = format!(
+            "DES-1 was moved to {}; it is no longer yours. Stop working on it unless you are asked again.",
+            to.title()
+        );
+        assert_eq!(told(&d, start.session).await, [says]);
+        if to == TicketState::Done {
+            let done = d.finish_plan(p.summary.plan.id, &By::you()).await.unwrap();
+            assert_eq!(done.unwrap().summary.plan.state, PlanState::Done);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_plans_ticket_done_as_its_session_is_given_it_stays_done_and_its_plan_finishes() {
+    stays_as_its_session_is_given_it(TicketState::Done).await;
+}
+
+#[tokio::test]
+async fn a_plans_ticket_dropped_as_its_session_is_given_it_stays_dropped() {
+    stays_as_its_session_is_given_it(TicketState::Dropped).await;
+}
+
+#[tokio::test]
+async fn a_plans_ticket_put_back_as_its_session_is_given_it_stays_in_to_do() {
+    stays_as_its_session_is_given_it(TicketState::Todo).await;
+}
+
+/// A plan's ticket someone gave to another just as the session started for
+/// it is given it stays with the other.
+#[tokio::test]
+async fn a_plans_ticket_given_to_another_as_its_session_is_given_it_stays_theirs() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let (_, a, start) = started_not_given(&d, dir.path()).await;
+        let other = Party::agent("scout", "Scout");
+        let given = format!(
+            "UPDATE tickets SET assignee = '{}', version = version + 1 WHERE id = $1",
+            serde_json::to_string(&other).unwrap()
+        );
+        linked_as_written(&d, &pool, &given, start).await;
+        assert_eq!(d.ticket(a).await.unwrap().ticket.assignee, Some(other));
+        assert_eq!(
+            told(&d, start.session).await,
+            ["DES-1 was given to Scout; it is no longer yours. Stop working on it unless you are asked again."]
+        );
+    })
+    .await;
+}
+
+/// A plan's ticket pinned just as its session is given it is given all the
+/// same, and one that session finished is still its own once the start is
+/// gone over again.
+#[tokio::test]
+async fn a_plans_ticket_pinned_as_its_session_is_given_it_is_given_and_stays_its_own() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let (_, a, start) = started_not_given(&d, dir.path()).await;
+        linked_as_written(&d, &pool, PINNED, start).await;
+        let now = d.ticket(a).await.unwrap().ticket;
+        assert_eq!(
+            (now.state, now.session(), now.pinned),
+            (TicketState::Doing, Some(start.session), true)
+        );
+        for to in [TicketState::Done, TicketState::Dropped] {
+            let mv = Move {
+                state: to,
+                before: None,
+                after: None,
+            };
+            d.move_ticket(a, mv, &By::you()).await.unwrap();
+            let before = told(&d, start.session).await;
+            d.plan_restart_start(start, Some(&sarah()), &by_sarah())
+                .await
+                .unwrap();
+            assert_eq!(d.ticket(a).await.unwrap().ticket.state, to);
+            assert_eq!(told(&d, start.session).await, before, "told nothing more");
+        }
+    })
+    .await;
+}
+
+/// That a plan's ticket someone moves to `to` just as its machine's session
+/// is given it stays there.
+async fn stays_as_a_machines_session_is_given_it(to: TicketState) {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool.clone(), dir.path()).await;
+        let (p, a, _) = started_not_given(&d, dir.path()).await;
+        let giving = {
+            let (d, plan) = (d.clone(), p.summary.plan.clone());
+            let t = d.ticket_of(a).await.unwrap();
+            async move {
+                let started = Started {
+                    id: Uuid::new_v4(),
+                    machine: Some("devbox".into()),
+                    name: "DES-1".into(),
+                    note: None,
+                };
+                d.plan_link_on(&plan, t, &started, &by_sarah()).await
+            }
+        };
+        as_written(&pool, (a, &moved_to(to)), giving).await;
+        let now = d.ticket(a).await.unwrap().ticket;
+        assert_eq!((now.state, now.assignee), (to, None));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_plans_ticket_done_as_a_machines_session_is_given_it_stays_done() {
+    stays_as_a_machines_session_is_given_it(TicketState::Done).await;
+}
+
+#[tokio::test]
+async fn a_plans_ticket_dropped_as_a_machines_session_is_given_it_stays_dropped() {
+    stays_as_a_machines_session_is_given_it(TicketState::Dropped).await;
+}
+
+/// A hub whose bosses each run three sessions, counting how often it is
+/// asked how many.
+struct Limits(AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::crew::Crew for Limits {
+    fn overseer(&self) -> Option<crate::crew::Overseer> {
+        None
+    }
+    fn agents(&self) -> Vec<crate::crew::CrewAgent> {
+        Vec::new()
+    }
+    fn boss_limit(&self, _: &crate::plan::Plan) -> Option<usize> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Some(3)
+    }
+    fn midnight(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+    async fn accept(&self, _: &crate::crew::Suggestion) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A pass over the plans asks the hub once how many sessions each boss runs
+/// at once, however many plans it has; each plan's own cap still holds.
+#[tokio::test]
+async fn a_pass_over_the_plans_asks_each_bosss_limit_once() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let omar = Party::manager("omar", "Omar");
+        let by_omar = By::manager("omar", "Omar", "The person asked for the checkout.");
+        let mut ids = Vec::new();
+        for (boss, by, parallel) in [
+            (&sarah(), &by_sarah(), None),
+            (&sarah(), &by_sarah(), Some(1)),
+            (&sarah(), &by_sarah(), None),
+            (&omar, &by_omar, None),
+        ] {
+            let mut new = new_plan(dir.path(), &[("Take the payment", &[])]);
+            new.parallel = parallel;
+            let p = d.propose_plan(new, boss, by).await.unwrap();
+            ids.push(p.summary.plan.id);
+        }
+        let hub = Arc::new(Limits(AtomicUsize::new(0)));
+        let crew: Arc<dyn crate::crew::Crew> = hub.clone();
+        d.answer_lines_with(&crew);
+        let asked = || hub.0.swap(0, Ordering::SeqCst);
+
+        asked();
+        let mut limits = BossLimits::default();
+        let all = d.plans_in(None, None, &mut limits).await.unwrap();
+        assert_eq!(asked(), 2, "once for each boss");
+        for p in &all {
+            let cap = if p.plan.id == ids[1] { 1 } else { 3 };
+            assert_eq!(p.limit, Some(cap));
+        }
+        for id in &ids {
+            d.plan_in(*id, &mut limits).await.unwrap();
+        }
+        assert_eq!(asked(), 0, "the same pass");
+
+        d.plans(None, None).await.unwrap();
+        assert_eq!(asked(), 2, "the next listing asks afresh");
+    })
+    .await;
 }

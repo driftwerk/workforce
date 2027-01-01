@@ -1665,40 +1665,35 @@ fn probe_session_store_writable() -> Result<(), String> {
 /// unwritable store means per-turn amnesia, which is as broken as a
 /// missing binary.
 pub async fn probe_cli() -> CliHealth {
-    let probe = async {
-        let mut cmd = Command::new("claude");
-        cmd.arg("--version");
-        cmd.kill_on_drop(true);
-        match cmd.output().await {
-            Ok(out) if out.status.success() => {
-                if let Err(reason) = probe_session_store_writable() {
-                    return CliHealth::Missing {
-                        reason: format!(
-                            "session store unwritable — every /cc turn would lose context: {reason}. \
-                             Fix the $HOME/.claude mount ownership (chown to the hub uid)."
-                        ),
-                    };
-                }
-                CliHealth::Available {
-                    version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                }
+    let mut cmd = Command::new("claude");
+    cmd.arg("--version");
+    // Ended with everything it started: `claude` may be a wrapper script.
+    match workforce_common::own_session::output(cmd, None, Duration::from_secs(5)).await {
+        Ok(Some(out)) if out.status.success() => {
+            if let Err(reason) = probe_session_store_writable() {
+                return CliHealth::Missing {
+                    reason: format!(
+                        "session store unwritable — every /cc turn would lose context: {reason}. \
+                         Fix the $HOME/.claude mount ownership (chown to the hub uid)."
+                    ),
+                };
             }
-            Ok(out) => CliHealth::Missing {
-                reason: format!(
-                    "exit {}: {}",
-                    out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            },
-            Err(e) => CliHealth::Missing {
-                reason: format!("spawn failed ({}): {e}", e.kind()),
-            },
+            CliHealth::Available {
+                version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            }
         }
-    };
-    match tokio::time::timeout(Duration::from_secs(5), probe).await {
-        Ok(h) => h,
-        Err(_) => CliHealth::Missing {
+        Ok(Some(out)) => CliHealth::Missing {
+            reason: format!(
+                "exit {}: {}",
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        },
+        Ok(None) => CliHealth::Missing {
             reason: "claude --version timed out after 5s".to_string(),
+        },
+        Err(e) => CliHealth::Missing {
+            reason: format!("spawn failed ({}): {e}", e.kind()),
         },
     }
 }
@@ -3821,6 +3816,15 @@ pub(crate) mod tests {
 
         use serde_json::{json, Value};
 
+        /// A shell condition only one of all the runs meets, those side by
+        /// side too: that it made `name` in the script's directory. The shell
+        /// makes the file itself, in one step (`set -C`): not every `mkdir`
+        /// says it failed when another run made the directory first (uutils
+        /// before 0.11, uutils/coreutils#13970).
+        pub(crate) fn claims(name: &str) -> String {
+            format!(r#"(set -C; : > "$dir/{name}") 2>/dev/null"#)
+        }
+
         /// A scripted CLI. Each run records its arguments, working directory
         /// and stdin, and what `records` keeps besides, then plays the reply
         /// scripted for its number, else the default one. A run whose stdin
@@ -3838,11 +3842,12 @@ pub(crate) mod tests {
             /// replying `default` unless scripted otherwise.
             pub(crate) fn new(name: &'static str, records: &str, default: &str) -> Self {
                 let dir = tempfile::tempdir().unwrap();
+                let claims = claims("run-$n");
                 let script = format!(
                     r#"#!/bin/sh
         dir='{}'
         n=1
-        until mkdir "$dir/run-$n" 2>/dev/null; do n=$((n + 1)); done
+        until {claims}; do n=$((n + 1)); done
         printf '%s\n' "$@" > "$dir/$n.args"
         pwd > "$dir/$n.cwd"
         {records}
@@ -4139,6 +4144,35 @@ pub(crate) mod tests {
                 }),
             ]
         }
+    }
+
+    /// The runs' `mkdir` here says it made a directory that was there already,
+    /// as uutils' can when two runs make it at once.
+    #[test]
+    fn scripted_runs_claim_numbers_of_their_own_whatever_mkdir_says() {
+        let cli = scripted::ScriptedCli::new("cli", "", "exit 0\n");
+        let bin = tempfile::tempdir().unwrap();
+        workforce_common::executable::write(
+            &bin.path().join("mkdir"),
+            "#!/bin/sh\n/bin/mkdir \"$@\" 2>/dev/null\nexit 0\n",
+        )
+        .unwrap();
+        let path = std::env::var("PATH").unwrap();
+        for run in ["one", "two"] {
+            let ended = std::process::Command::new(cli.program())
+                .arg(run)
+                .env("PATH", format!("{}:{path}", bin.path().display()))
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ended.success(), "run {run}: {ended}");
+        }
+        assert_eq!(
+            (cli.recorded(1, "args"), cli.recorded(2, "args")),
+            ("one\n".to_string(), "two\n".to_string()),
+            "neither wrote over the other's"
+        );
+        assert_eq!(cli.runs(), 2);
     }
 
     #[test]

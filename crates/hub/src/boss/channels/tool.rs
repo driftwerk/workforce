@@ -1,8 +1,8 @@
 //! `crew.channel` (DW-927 §4.3), narrowed once channels were retired
-//! (DW-1231 §3.1): a helper or the Watch tells main what it must know, and
-//! reads it; main reads a helper's or the Watch's conversation. An earlier
-//! call of the actions channels had is answered that they are retired, and
-//! changes nothing.
+//! (DW-1231 §3.1): a helper tells Watch what it must know (DW-1302 §3.2),
+//! and a helper or the Watch reads main; main reads a helper's or the
+//! Watch's conversation. An earlier call of the actions channels had is
+//! answered that they are retired, and changes nothing.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -24,7 +24,7 @@ use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.channel";
 
-const DESCRIPTION: &str = "Beside your main conversation with the person run your helpers and the Watch, each a conversation of its own. From a helper or the Watch: tell main what it must know (text; wake: true only when main must act on it now, else it reaches main with its next turn), or read main (since). From main: read what was said lately in a helper's or the Watch's conversation (channel: its id, from crew.helper list or your board; since). Start, tell and stop helpers with crew.helper.";
+const DESCRIPTION: &str = "Beside your main conversation with the person run your helpers and the Watch, each a conversation of its own. From a helper: tell Watch, Desk's own lane beside main, what it must know (text; wake: true only when Watch must act on it now, else Watch hears it with its next turn), or read main (since). From the Watch: read main (since); it tells main nothing. From main: read what was said lately in a helper's or the Watch's conversation (channel: its id, from crew.helper list or your board; since). Start, tell and stop helpers with crew.helper.";
 
 text_enum!(Act {
     Tell => "tell",
@@ -129,8 +129,12 @@ impl ChannelTool {
     }
 }
 
-/// A helper's or the Watch's words for main.
+/// A helper's words for its family, which Watch hears
+/// ([`crate::boss::inbox::lane`]); Watch itself tells main nothing.
 async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> {
+    if r.c.child.as_ref().is_some_and(|k| k.watch) {
+        return Err(WATCH_TELLS_NOTHING.into());
+    }
     let text = text(input, "text").ok_or("Say what to tell, in text.")?;
     let key = format!("{}:{}", r.c.latest_turn(), said_once(&r.c, text));
     let event = match input.get("wake").and_then(Value::as_bool) {
@@ -140,8 +144,11 @@ async fn tell_main_of(r: &Reached<'_>, input: &Value) -> Result<String, String> 
     tell_main(r.bosses, &r.c, event, &key, text)
         .await
         .map_err(unkept)?;
-    Ok("Told main.".into())
+    Ok("Told Watch.".into())
 }
+
+/// What Watch is answered when it would tell main something.
+const WATCH_TELLS_NOTHING: &str = "Not told: main hears only the person, and its board shows what you do. Act on it yourself, and tell the person only what is theirs.";
 
 /// What was said lately in the conversation `id`, since the `since` given.
 fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<String, String> {
@@ -153,7 +160,7 @@ fn read(r: &Reached<'_>, id: Uuid, scope: SeedScope, input: &Value) -> Result<St
         ),
         None => None,
     };
-    Ok(said(r.sessions, id, since, scope)
+    Ok(said(r.sessions, id, since, scope, |_| false)
         .map_err(unread)?
         .unwrap_or_else(|| "Nothing was said there since.".into()))
 }
@@ -173,7 +180,7 @@ async fn beside(r: &Reached<'_>, input: &Value) -> Result<Conversation, String> 
         .filter(|c| {
             c.child
                 .as_ref()
-                .is_some_and(|k| k.parent == r.main.id && k.hears_the_person())
+                .is_some_and(|k| k.parent == r.main.id && (k.hears_the_person() || k.watch))
         })
         .ok_or_else(|| SAY.into())
 }

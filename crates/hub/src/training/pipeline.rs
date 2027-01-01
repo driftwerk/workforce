@@ -220,6 +220,7 @@ fn build_memory(
         chunk
             .tags
             .iter()
+            .filter(|t| !workforce_memory::origin::is_tag(t))
             .map(|t| workforce_common::financial::masked_text(t)),
     );
     let mut m = Memory::new(body, MemoryLayer::Organisation, owner);

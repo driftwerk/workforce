@@ -12,6 +12,7 @@
 //! stop cut off, starting the same session, never a second one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -138,6 +139,13 @@ pub struct PlanDetail {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<goal::Fact>,
 }
+
+/// What one pass over the plans has asked the hub of how many sessions their
+/// bosses run at once: once for each boss and group its plans are in, which
+/// is all the answer depends on. Asking reads every agent's config. Kept no
+/// longer than the pass: the next one reads them afresh.
+#[derive(Debug, Default)]
+pub struct BossLimits(HashMap<(String, Option<String>), Option<usize>>);
 
 /// A plan a boss proposes.
 #[derive(Debug, Clone)]
@@ -356,14 +364,23 @@ pub(crate) struct PlanWrite<'a> {
 
 impl Desk {
     /// Waits for any plan write here or on another hub, and holds plan
-    /// writes until the [`PlanWrite`] returned drops.
-    pub(crate) async fn plan_write(&self) -> Result<PlanWrite<'_>, DeskError> {
-        let here = self.0.plan_write.lock().await;
-        let hubs = self.0.store.hold_plan_writes().await.map_err(internal)?;
-        Ok(PlanWrite {
-            _here: here,
-            _hubs: hubs,
-        })
+    /// writes until the [`PlanWrite`] returned drops. Its connection is
+    /// logged, if held for long, by the caller of this.
+    // Not an `async fn`, which would know only itself as its caller.
+    #[track_caller]
+    pub(crate) fn plan_write(
+        &self,
+    ) -> impl Future<Output = Result<PlanWrite<'_>, DeskError>> + Send + '_ {
+        // Made here to know the caller; it asks for nothing until awaited.
+        let hubs = self.0.store.hold_plan_writes();
+        async move {
+            let here = self.0.plan_write.lock().await;
+            let hubs = hubs.await.map_err(internal)?;
+            Ok(PlanWrite {
+                _here: here,
+                _hubs: hubs,
+            })
+        }
     }
 
     // ── Reading ─────────────────────────────────────────────────────────
@@ -494,6 +511,14 @@ impl Desk {
     }
 
     async fn plan_summary(&self, p: Plan) -> Result<PlanSummary, DeskError> {
+        self.plan_summary_in(p, &mut BossLimits::default()).await
+    }
+
+    async fn plan_summary_in(
+        &self,
+        p: Plan,
+        limits: &mut BossLimits,
+    ) -> Result<PlanSummary, DeskError> {
         let tickets = self.plan_tickets(p.id).await?;
         let budget = self.applied(&p).await?.budget;
         Ok(PlanSummary {
@@ -503,7 +528,7 @@ impl Desk {
             progress: plan::progress(&tickets, |s| self.session_busy(s)),
             budget,
             held: self.plan_held(&p),
-            limit: self.plan_limit(&p),
+            limit: self.plan_limit(&p, limits),
             ask: self.plan_ask(&p).await?,
             plan: p,
         })
@@ -528,8 +553,13 @@ impl Desk {
     }
 
     /// How many sessions `p` runs at once ([`PlanSummary::limit`]).
-    fn plan_limit(&self, p: &Plan) -> Option<usize> {
-        self.crew()?.boss_limit(p).map(|l| p.limit(l))
+    fn plan_limit(&self, p: &Plan, limits: &mut BossLimits) -> Option<usize> {
+        let group = self.live_group(p).map(str::to_string);
+        let boss = *limits
+            .0
+            .entry((p.boss.clone(), group))
+            .or_insert_with(|| self.crew().and_then(|c| c.boss_limit(p)));
+        boss.map(|l| p.limit(l))
     }
 
     /// What holds `p`'s new starts now, while it is open.
@@ -548,6 +578,17 @@ impl Desk {
         state: Option<PlanState>,
         group: Option<&str>,
     ) -> Result<Vec<PlanSummary>, DeskError> {
+        self.plans_in(state, group, &mut BossLimits::default())
+            .await
+    }
+
+    /// [`Self::plans`] as part of one pass over the plans, which `limits` is.
+    pub async fn plans_in(
+        &self,
+        state: Option<PlanState>,
+        group: Option<&str>,
+        limits: &mut BossLimits,
+    ) -> Result<Vec<PlanSummary>, DeskError> {
         let mut out = Vec::new();
         for p in self.0.store.plans(state).await.map_err(internal)? {
             let ours = match group {
@@ -556,7 +597,7 @@ impl Desk {
                 Some(g) => p.group.as_deref() == Some(g),
             };
             if ours {
-                out.push(self.plan_summary(p).await?);
+                out.push(self.plan_summary_in(p, limits).await?);
             }
         }
         Ok(out)
@@ -564,11 +605,28 @@ impl Desk {
 
     /// A plan in full.
     pub async fn plan(&self, id: Uuid) -> Result<PlanDetail, DeskError> {
+        self.plan_in(id, &mut BossLimits::default()).await
+    }
+
+    /// [`Self::plan`] as part of one pass over the plans, which `limits` is.
+    pub async fn plan_in(
+        &self,
+        id: Uuid,
+        limits: &mut BossLimits,
+    ) -> Result<PlanDetail, DeskError> {
         let p = self.plan_of(id).await?;
-        self.plan_detail(p).await
+        self.plan_detail_in(p, limits).await
     }
 
     async fn plan_detail(&self, p: Plan) -> Result<PlanDetail, DeskError> {
+        self.plan_detail_in(p, &mut BossLimits::default()).await
+    }
+
+    async fn plan_detail_in(
+        &self,
+        p: Plan,
+        limits: &mut BossLimits,
+    ) -> Result<PlanDetail, DeskError> {
         let (tickets, runs, starting) = self.plan_rows(p.id).await?;
         let ours: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
         let views = self.views(tickets).await?;
@@ -641,7 +699,7 @@ impl Desk {
                 progress: plan::progress(&rows, |s| self.session_busy(s)),
                 budget: applied.budget.clone(),
                 held: self.plan_held(&p),
-                limit: self.plan_limit(&p),
+                limit: self.plan_limit(&p, limits),
                 ask: self.plan_ask(&p).await?,
                 plan: p,
             },
@@ -2841,17 +2899,17 @@ impl Desk {
     }
 
     /// Resumes plan `id` while the person's plan limit pauses it, as Desk:
-    /// whether it did.
-    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<bool, DeskError> {
+    /// as it stands then, `None` when the plan limit doesn't pause it.
+    pub async fn resume_plan_limit(&self, id: Uuid) -> Result<Option<PlanDetail>, DeskError> {
         let _write = self.plan_write().await?;
         let p = self.plan_of(id).await?;
         if p.paused != Some(Paused::PlanLimit) {
-            return Ok(false);
+            return Ok(None);
         }
         let by = By::desk("The person's plan limit no longer holds its boss.");
         self.resume_read(p, &[Paused::PlanLimit], &by)
             .await
-            .map(|_| true)
+            .map(Some)
     }
 
     /// Resumes plan `id` if Desk paused it because its boss was held or the
@@ -3561,7 +3619,7 @@ impl Desk {
             Some(id) => Some(self.plan_of(id).await?),
             None => None,
         };
-        let still = t.state == TicketState::Doing && t.assignee.is_none();
+        let still = awaits_its_session(&t);
         let held = p
             .as_ref()
             .and_then(|p| self.plan_starts_held(self.live_group(p), p.id))
@@ -3677,7 +3735,7 @@ impl Desk {
     /// where they put it), and its link goes.
     async fn undo_start(&self, s: &Starting) {
         if let Ok(mut back) = self.ticket_of(s.ticket).await {
-            if back.state == TicketState::Doing && back.assignee.is_none() {
+            if awaits_its_session(&back) {
                 let at = crew::now();
                 if self
                     .to_column(&mut back, TicketState::Todo, at)
@@ -4023,10 +4081,10 @@ impl Desk {
         let Ok(now) = self.ticket_of(id).await else {
             return;
         };
-        if now.assignee.is_some() || now.state != TicketState::Doing {
-            return;
-        }
-        if let Err(e) = self.assign_machine_session(now, &key, started, by).await {
+        if let Err(e) = self
+            .assign_machine_session(now, &key, started, by, awaits_its_session)
+            .await
+        {
             tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its machine's session");
         }
     }
@@ -4115,7 +4173,7 @@ impl Desk {
     }
 
     /// Gives `t` to the session started for it, as it is now: the person's
-    /// move meanwhile stands, and the session runs either way.
+    /// move meanwhile stands, and the session, which runs either way, is told.
     async fn plan_link(&self, t: Ticket, view: SessionView, by: &By) {
         let id = t.id;
         let key = match self.key_of(&t).await {
@@ -4129,13 +4187,24 @@ impl Desk {
                 return;
             }
         };
-        if now.assignee.is_some() || now.state != TicketState::Doing {
-            return;
-        }
-        if let Err(e) = self.assign_session(now, &key, view, by, false).await {
-            tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its session");
+        let session = view.id;
+        match self
+            .assign_session_while(now, &key, view, by, false, awaits_its_session)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => self.tell_not_given(session, id, by).await,
+            Err(e) => {
+                tracing::info!(ticket = %id, error = %e, "a started ticket wasn't given to its session")
+            }
         }
     }
+}
+
+/// Whether `t`, whose session was started, is still to be given to it: in
+/// Doing, with no one on it.
+fn awaits_its_session(t: &Ticket) -> bool {
+    t.state == TicketState::Doing && t.assignee.is_none()
 }
 
 /// `v`, a plan's ticket, as the plan's rules read it. A need of it

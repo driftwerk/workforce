@@ -15,12 +15,14 @@ use futures::future::BoxFuture;
 use workforce_agent::llm::provider::with_reasoning_suppressed;
 use workforce_agent::llm::types::LlmMessage;
 use workforce_agent::runner::{with_served_log, InjectedMessage};
+use workforce_agent::security::external_content::unfenced_from_last;
 use workforce_agent::security::monitor::carries_fence;
 use workforce_common::channels::desk::{DeliveryKind, DeskTarget};
 use workforce_common::cost::{CostEntry, TokenCounts};
 use workforce_common::session::{MessageRole, Session, SessionMessage};
 use workforce_common::subscription::Origin;
 
+use crate::desk_crew::phone_intake::PhoneIntake;
 use crate::desk_surface::{Delivery, Stamp};
 use crate::hub_core::live_turns::{Control, Heard, Untaken};
 use crate::serve::{AgentService, Route};
@@ -105,7 +107,7 @@ impl QuickTo {
             service,
             person: person.to_string(),
             target: Arc::new(move || target.clone()),
-            words: Arc::new(|heard| Some(heard.text.clone())),
+            words: Arc::new(|heard| (!only_thanks(&heard.text)).then(|| heard.text.clone())),
             held: Arc::new(Vec::new),
             after: Arc::new(|_| QUICK_AFTER),
             delivered: Arc::new(|_| {}),
@@ -288,6 +290,31 @@ pub(crate) fn watch(
     }))
 }
 
+/// [`watch`]es each of the `places` the person's words waiting on the turn
+/// of `session_id` were said in, from when it is first one, replying to
+/// those said there through what `to` gives for it: so no reply covers words
+/// said in two.
+pub(crate) fn watch_each(
+    places: impl Fn() -> Vec<Option<String>> + Send + 'static,
+    to: impl Fn(Option<String>) -> QuickTo + Send + 'static,
+    session_id: String,
+    untaken: Untaken,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(LOOK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut watched = std::collections::HashMap::new();
+        loop {
+            tick.tick().await;
+            for place in places() {
+                watched.entry(place).or_insert_with_key(|place| {
+                    watch(to(place.clone()), session_id.clone(), untaken.clone())
+                });
+            }
+        }
+    }))
+}
+
 /// What came of a quick reply owed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Replied {
@@ -428,6 +455,13 @@ fn conversed(service: Arc<AgentService>) -> Context {
     Arc::new(move |session_id, words| {
         let service = Arc::clone(&service);
         Box::pin(async move {
+            // What waits from a phone is read only while that phone may
+            // speak into the turn.
+            let heard = service.live_turns.heard(&session_id).unwrap_or_default();
+            let words = PhoneIntake::of(&service, heard).readable(words).await;
+            if words.is_empty() {
+                return None;
+            }
             service
                 .sessions
                 .get(&session_id)
@@ -622,9 +656,262 @@ fn acknowledges(text: &str) -> bool {
             !rest.contains(CLAUSES)
                 && !BREAKS.iter().any(|b| rest.contains(b))
                 && !rest.split_whitespace().any(negates)
+                && !says(rest)
         })
         && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
         && !workforce_common::security_scanner::contains_credentials(text)
+}
+
+/// Words that tell what was found, as what the agent checks never does:
+/// a finite verb ("Checking the PRs shows all three merged").
+const FINDINGS: &[&str] = &[
+    "is", "are", "was", "were", "isnt", "arent", "wasnt", "werent", "has", "have", "had", "shows",
+    "show", "showed", "says", "said", "looks", "seems", "works", "fails", "passes", "goes", "went",
+    "broke", "ran", "runs", "gives", "gave", "returns", "landed",
+];
+/// Words that open what the agent checks as a question of its own ("what
+/// went into release 12"), whose verbs tell nothing found.
+const ASKING: &[&str] = &[
+    "what", "which", "how", "why", "whether", "if", "where", "who", "when",
+];
+
+/// Words that open a thing named, so a past word after one names it ("the
+/// failed run") rather than says what it did.
+const DETERMINERS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "its", "their", "your", "my", "our",
+];
+
+/// Whether `rest`, lowercased, what the agent says it checks, tells what
+/// it found: a finding's verb ([`FINDINGS`]) or a past one said of what
+/// comes before it ("all three merged"), not one naming a thing ("the
+/// failed run", "shared drives"), before any question of its own
+/// ([`ASKING`]). Unsure, it does.
+fn says(rest: &str) -> bool {
+    let words: Vec<String> = rest
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        })
+        .take_while(|word| !ASKING.contains(&word.as_str()))
+        .collect();
+    words.iter().enumerate().any(|(i, word)| {
+        FINDINGS.contains(&word.as_str())
+            || (word.len() > 4
+                && word.ends_with("ed")
+                && i.checked_sub(1)
+                    .is_some_and(|before| !DETERMINERS.contains(&words[before].as_str())))
+    })
+}
+
+/// How a line that holds the person off may open beyond an
+/// acknowledgement's lead-ins, lowercased.
+const HOLDING_LEADS: &[&str] = &["i'm on it", "on it now", "working on it", "still"];
+/// How a line promises the person their answer without giving it,
+/// lowercased.
+const PROMISES: &[&str] = &[
+    "i'll send",
+    "i will send",
+    "will send",
+    "i'll let you know",
+    "i'll get back",
+    "i'll come back",
+    "i'll report back",
+    "i'll tell you",
+    "i'll update you",
+    "you'll hear",
+    "you'll have",
+];
+/// Words that say when the answer comes, which is news to the person
+/// ("You'll have it in about an hour", "I'll send it tomorrow morning").
+const WHEN: &[&str] = &[
+    "today",
+    "tonight",
+    "tomorrow",
+    "morning",
+    "afternoon",
+    "evening",
+    "minute",
+    "minutes",
+    "hour",
+    "hours",
+    "day",
+    "days",
+    "week",
+    "weeks",
+    "am",
+    "pm",
+    "noon",
+    "midnight",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+/// What a word to the person may say alone that answers them ("Sure.",
+/// "OK."), never holding them off by itself.
+const ANSWERING_LEADS: &[&str] = &["okay", "ok", "got it", "sure"];
+/// What ends a sentence or a clause of a word to the person.
+const CLAUSE_ENDS: &[&str] = &[". ", "! ", "; ", ", ", " and ", "\n", "\u{2026} "];
+/// How a clause may open on the one before it, lowercased.
+const JOINS: [&str; 2] = ["and ", "then "];
+
+/// Whether `text`, a word to the person, only holds them off: each of its
+/// clauses a lead-in, an acknowledgement ([`acknowledges`]) or a promise
+/// of their answer, so it tells them nothing they weren't told by being
+/// acknowledged. One that only says okay or sure ([`ANSWERING_LEADS`])
+/// may answer them, so it is news, as is anything it can't read so.
+pub(crate) fn holds_off(text: &str) -> bool {
+    let line = unwrapped(text.trim())
+        .replace('\u{2019}', "'")
+        .to_lowercase();
+    let clauses: Vec<&str> = CLAUSE_ENDS
+        .iter()
+        .fold(vec![line.as_str()], |parts, end| {
+            parts.into_iter().flat_map(|p| p.split(end)).collect()
+        })
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches(['.', '!', '\u{2026}']).trim())
+        .map(|s| JOINS.iter().find_map(|j| s.strip_prefix(j)).unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    !clauses.is_empty()
+        && !clauses.iter().all(|c| ANSWERING_LEADS.contains(c))
+        && clauses.into_iter().all(holding)
+}
+
+/// Whether `sentence`, a clause lowercased, is a lead-in alone, an
+/// acknowledgement or a promise of the answer.
+fn holding(sentence: &str) -> bool {
+    let rest = led(sentence);
+    rest.is_empty() || acknowledges(rest) || promises(rest)
+}
+
+/// `sentence` past every lead-in it opens on.
+fn led(sentence: &str) -> &str {
+    std::iter::successors(Some(sentence), |s| {
+        HOLDING_LEADS
+            .iter()
+            .chain(LEAD_INS)
+            .find_map(|lead| opens(s, lead))
+            .map(|rest| {
+                rest.trim_start_matches(|c: char| c.is_whitespace() || PARTING.contains(&c))
+            })
+    })
+    .last()
+    .unwrap_or(sentence)
+}
+
+/// Whether `line`, lowercased, is one short clause promising the person
+/// their answer, denying and hedging nothing, and saying no time it comes
+/// ([`WHEN`]), which would be news.
+fn promises(line: &str) -> bool {
+    PROMISES
+        .iter()
+        .find_map(|promise| opens(line, promise))
+        .is_some_and(|rest| {
+            !rest.contains(CLAUSES)
+                && !BREAKS.iter().any(|b| rest.contains(b))
+                && !rest.split_whitespace().any(negates)
+                && !rest.split_whitespace().any(|word| {
+                    let bare: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
+                    WHEN.contains(&bare.as_str()) || bare.chars().any(|c| c.is_ascii_digit())
+                })
+        })
+        && line.split_whitespace().count() <= ACKNOWLEDGEMENT_WORDS
+}
+
+/// Thanks, lowercased, the longest first.
+const THANKS: &[&str] = &[
+    "thank you again",
+    "thank you",
+    "thanks again",
+    "thanks",
+    "thx",
+    "ty",
+    "cheers",
+    "much appreciated",
+];
+/// What says all is well, lowercased.
+const WELL: &[&str] = &["all good", "no worries", "no problem"];
+/// What says the person has read what they were told, lowercased.
+const TAKEN_IN: &[&str] = &["okay", "ok", "got it", "noted", "understood"];
+/// What may also answer a question of the agent's, lowercased.
+const YES: &[&str] = &["yes", "yeah", "yep", "yup"];
+/// What may go with those and asks for nothing, lowercased.
+const AROUND: &[&str] = &[
+    "so much",
+    "very much",
+    "a lot",
+    "so",
+    "great",
+    "perfect",
+    "lovely",
+    "brilliant",
+    "awesome",
+    "nice",
+    "cool",
+    "oh",
+    "ah",
+];
+/// What may stand between or after those words: any other sign may ask.
+const PLAIN: &str = ".,!;:-()'\u{2019}\u{2013}\u{2014}\u{2026}\u{1F44D}\u{1F44C}\u{1F64F}\u{1F642}\u{1F60A}\u{2764}\u{FE0F}";
+
+/// Whether `text`, a message of the person's as they wrote it or as a boss
+/// is given it, fenced, only thanks the agent or says they have read it
+/// ("ok, cheers"), so it is owed no quick reply. Unsure, it doesn't: a
+/// request missed is worse than one acknowledged for nothing.
+pub(crate) fn only_thanks(text: &str) -> bool {
+    let said = unfenced_from_last(text).unwrap_or_else(|| text.to_string());
+    if !said
+        .chars()
+        .all(|c| c.is_alphanumeric() || c.is_whitespace() || PLAIN.contains(c))
+    {
+        return false;
+    }
+    let words = said
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut rest = words.as_str();
+    let (mut thanks, mut well, mut taken_in, mut yes) = (false, false, false, false);
+    while !rest.is_empty() {
+        rest = if let Some(after) = past(rest, THANKS) {
+            thanks = true;
+            after
+        } else if let Some(after) = past(rest, WELL) {
+            well = true;
+            after
+        } else if let Some(after) = past(rest, TAKEN_IN) {
+            taken_in = true;
+            after
+        } else if let Some(after) = past(rest, YES) {
+            yes = true;
+            after
+        } else if let Some(after) = past(rest, AROUND) {
+            after
+        } else {
+            return false;
+        };
+    }
+    match yes {
+        true => thanks && well,
+        false => thanks || well || taken_in,
+    }
+}
+
+/// What follows in `line` the first of `openings` it opens on.
+fn past<'a>(line: &'a str, openings: &[&str]) -> Option<&'a str> {
+    openings
+        .iter()
+        .find_map(|opening| opens(line, opening))
+        .map(str::trim_start)
 }
 
 /// What follows `opening` in `line`, when `line` opens on it as whole
@@ -663,6 +950,7 @@ mod tests {
             user: "u1".into(),
             external_id: None,
             at,
+            origin: None,
         }
     }
 
@@ -802,6 +1090,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         }];
         let read = Duration::from_millis(3_000);
         let to = QuickTo {
@@ -868,6 +1157,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?")]));
         let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1016,6 +1306,7 @@ mod tests {
             user: person.clone(),
             external_id: external_id.map(str::to_string),
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?", None)]));
         let to = QuickTo {
@@ -1153,7 +1444,13 @@ mod tests {
             .unwrap();
         let dm = DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false);
         let to = QuickTo {
-            context: quick::context(bosses.clone(), Arc::clone(&service), main.clone(), None),
+            context: quick::context(
+                bosses.clone(),
+                Arc::clone(&service),
+                main.clone(),
+                None,
+                None,
+            ),
             after: Arc::new(|_| quick::MAIN_AFTER),
             ..QuickTo::at(Arc::clone(&service), &person, dm)
         };
@@ -1318,6 +1615,108 @@ mod tests {
         for text in not {
             assert!(!acknowledges(text), "{text}");
         }
+    }
+
+    /// A word to the person that only says what is being checked, or that
+    /// their answer will come, holds them off; any news, question, denial
+    /// or line it can't read so does not.
+    #[test]
+    fn only_lead_ins_acknowledgements_and_promises_of_the_answer_hold_the_person_off() {
+        let holding = [
+            CHECKING,
+            "On it.",
+            "I'm checking exactly what went into release 12 and will send you the list here.",
+            "On it \u{2014} I'm checking what went into release 12 now; I'll send you the list here.",
+            "Got it. Checking the deploy now. You'll hear from me shortly.",
+            "I\u{2019}m on it, looking into the docs build.",
+            "Still checking.",
+            "**On it: checking the PRs now.**",
+            "I'll let you know what I find.",
+            "I'm checking the update now, and I'll send you the list here.",
+            "I'm checking what went into the latest Desk update across every repository and will send you the full list here.",
+            "Checking now, then I'll let you know.",
+            "On it: checking the failed CI run now.",
+            "Checking the shared drive",
+        ];
+        let news = [
+            "Checking now: CI is red.",
+            "On it. CI is red on the docs lint.",
+            "Release 12 carries the new sign-in and two fixes.",
+            "Checking now. The PR is green.",
+            "I'm checking, but I can't see GitHub.",
+            "I'll send it once I can, though GitHub is down.",
+            "On it: which release do you mean?",
+            "Okay, the PR is green.",
+            "I'm checking the build and the docs.",
+            "I'll check, then send you the list.",
+            "Checking the PRs shows all three merged.",
+            "Looking at the logs the deploy failed at step 3",
+            "You'll have it in about an hour.",
+            "I'll send it tomorrow morning.",
+            "I'll send it by 5.",
+            "Sure.",
+            "OK.",
+            "Got it.",
+            "",
+        ];
+        for text in holding {
+            assert!(holds_off(text), "{text}");
+        }
+        for text in news {
+            assert!(!holds_off(text), "{text}");
+        }
+    }
+
+    /// Only thanks, or words saying the person has read it, are owed no
+    /// quick reply; anything that may ask for something, or answer a
+    /// question, is.
+    #[test]
+    fn only_words_that_surely_ask_for_nothing_are_only_thanks() {
+        let thanks = [
+            "ok",
+            "Okay.",
+            "ok, cheers",
+            "Got it!",
+            "Got it, thank you so much",
+            "Thanks \u{1F64F}",
+            "Perfect, cheers.",
+            "all good",
+            "no worries, yep, cheers",
+        ];
+        let more = [
+            "cheers, and send the menu as well",
+            "Thanks! Can you also send it to Sam?",
+            "ok do it",
+            "ok?",
+            "all good?",
+            "ok, again",
+            "yes",
+            "yes thanks",
+            "yes ok",
+            "yeah all good",
+            "no thanks",
+            "great",
+            "thanks \u{1F914}",
+            "thanks #12",
+            "okra",
+            "\u{1F44D}",
+            "",
+        ];
+        for text in thanks {
+            assert!(only_thanks(text), "{text}");
+        }
+        for text in more {
+            assert!(!only_thanks(text), "{text}");
+        }
+
+        let own = |text| crate::desk_crew::own(text, "the person");
+        let on = own("Shall I send the menu?");
+        assert!(only_thanks(&format!("{on}\n{}", own("ok, cheers"))));
+        assert!(!only_thanks(&format!("{}\n{}", own("ok"), own("send it"))));
+        assert!(
+            !only_thanks(&format!("{}\nThey attached \"menu.pdf\".", own("thanks"))),
+            "a file sent with them may ask for something"
+        );
     }
 
     #[test]

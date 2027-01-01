@@ -303,7 +303,7 @@ impl Tool for ContextFuseTool {
                             let mut entry = serde_json::json!({
                                 "content": m.memory.content,
                                 "layer": format!("{:?}", m.memory.layer),
-                                "tags": m.memory.tags,
+                                "tags": workforce_memory::origin::without(m.memory.tags),
                                 "relevance": m.score,
                                 "created_at": m.memory.created_at.to_rfc3339(),
                             });

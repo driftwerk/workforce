@@ -23,6 +23,7 @@ use eyre::Result;
 use tracing::{info, warn};
 
 use workforce_agent::llm::provider::LlmProvider;
+use workforce_agent::origins::{within, TurnOrigins};
 use workforce_agent::runner::CURRENT_USER_ID;
 use workforce_core::types::AgentId;
 use workforce_memory::store::MemoryStore;
@@ -169,7 +170,7 @@ async fn scan_session(
                 let event_time = turn.assistant.timestamp;
                 let user_message = turn.user.content.clone();
                 let agent_response = turn.assistant.content.clone();
-                async move {
+                within(TurnOrigins::of(turn.user.origin), async move {
                     extract_and_store(
                         llm,
                         store,
@@ -185,7 +186,7 @@ async fn scan_session(
                         None,
                     )
                     .await
-                }
+                })
             })
             .await
             .unwrap_or_else(|e| {

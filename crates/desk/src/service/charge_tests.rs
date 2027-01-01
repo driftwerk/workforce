@@ -1,6 +1,7 @@
 //! Charges end to end in the desk: taking a session on and letting it go,
 //! the person taking the wheel, and the boss's messages waiting for it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -602,7 +603,8 @@ async fn a_charge_for_a_start_that_failed_is_let_go_where_desk_shows_it() {
         d.charge_started(id, &sarah(), None).await.unwrap();
         assert_eq!(d.charges().len(), 1);
         let (_, mut rx) = d.subscribe();
-        d.charge_forget(id);
+        let charge = d.0.state.lock().charges.rows.remove(&id).unwrap();
+        d.charge_forgotten(charge);
         let shown = loop {
             match tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
@@ -2031,6 +2033,59 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
+/// Two starts under one id, the first held once it has found that id free:
+/// the next waits for it, so the first's failure, and the delete it leaves,
+/// take nothing of the next one's.
+#[tokio::test]
+async fn a_start_that_fails_takes_nothing_of_another_made_meanwhile_under_its_id() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        let d = desk(pool, &base).await;
+        d.change_layout(|l| l.create("g-acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let start = |new: crate::model::NewSession| {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let by = By::manager("sarah", "Sarah", "Review it.");
+                d.create_for_as(id, new, &sarah(), by).await
+            })
+        };
+
+        // Held where a review waits for another, its id found free.
+        let held = d.0.review_starts.lock().await;
+        let mut review = start_in(&repo, Some("g-acme"));
+        review.review_of = Some(review_of(&head, None));
+        let first = start(review);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // It fails once it is put in its group, its charge written.
+        d.change_layout(|l| l.delete("g-acme")).await.unwrap();
+
+        let next = start(start_in(&base, None));
+        // Time enough to start, did it not wait.
+        for _ in 0..40 {
+            if next.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(held);
+        first.await.unwrap().unwrap_err();
+        assert_eq!(next.await.unwrap().unwrap().id, id);
+
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(d.view(id).is_ok());
+        assert!(d.charge_of(id).is_some_and(|c| c.live()));
+        assert!(d.store().get(id).await.unwrap().is_some(), "its record");
+        assert!(d.store().charge(id).await.unwrap().is_some(), "its charge");
+        assert!(d.0.state.lock().named_starts[&id].upgrade().is_none());
+    })
+    .await;
+}
+
 /// A session's own merge, however it merges (squash, rebase, the API),
 /// pinned to a head or not, runs while a boss acting fully has it unless a
 /// check failed or still runs at its head, or none ran, in its repository
@@ -2204,6 +2259,303 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
         );
     })
     .await;
+}
+
+/// What GitHub says of `acme/infra#55` at [`UNCHECKED`], where it has no
+/// check: a pull request from `restore-guide` into `main` changing `file`
+/// alone, in a repository shaped as the one DW-1222 was seen in, `main`
+/// requiring what `rules` say.
+fn unchecked_pull(file: &str, rules: &str) -> Vec<(String, String)> {
+    use crate::applies::tests::{DEPLOY, IMAGE};
+    let at = |tail: &str| format!("repos/acme/infra/{tail}");
+    let (head, merge) = (UNCHECKED, "7".repeat(40));
+    let blob = |name: &str, text: &str| json!({ "name": name, "type": "blob", "object": { "text": text, "isTruncated": false } });
+    let folder = json!({ "entries": [blob("deploy.yml", DEPLOY), blob("image.yml", IMAGE)] });
+    let listed = |path: &str, state: &str| json!({ "path": path, "state": state });
+    [
+        (
+            at(&format!("commits/{head}/check-runs?per_page=100")),
+            json!({ "total_count": 0, "check_runs": [] }),
+        ),
+        (at(&format!("commits/{head}/status")), json!({ "state": "pending", "statuses": [] })),
+        (
+            at("pulls/55"),
+            json!({
+                "mergeable": true, "merge_commit_sha": merge, "changed_files": 1,
+                "head": { "sha": head, "ref": "restore-guide", "repo": { "full_name": "acme/infra" } },
+                "base": { "ref": "main", "repo": { "full_name": "acme/infra" } },
+            }),
+        ),
+        (
+            at("pulls/55/files?per_page=100&page=1"),
+            json!([{ "filename": file, "status": "modified" }]),
+        ),
+        (
+            at("actions/workflows?per_page=100"),
+            json!({ "total_count": 3, "workflows": [
+                listed(".github/workflows/deploy.yml", "active"),
+                listed(".github/workflows/image.yml", "active"),
+                listed("dynamic/github-code-scanning/code-security-risk-assessment", "active"),
+            ] }),
+        ),
+        (
+            at("rules/branches/main?per_page=100"),
+            serde_json::from_str(rules).unwrap(),
+        ),
+        (
+            at("branches/main"),
+            json!({ "protected": false, "protection": { "enabled": false,
+                "required_status_checks": { "contexts": [], "checks": [] } } }),
+        ),
+        (
+            "graphql".to_string(),
+            json!({ "data": { "repository": {
+                "merge": { "parents": { "nodes": [{ "oid": "8".repeat(40) }, { "oid": head }] } },
+                "head": { "oid": head },
+                "defaultBranchRef": { "target": { "oid": "8".repeat(40) } },
+                "atMerge": folder, "atHead": folder, "atDefault": folder,
+            } } }),
+        ),
+    ]
+    .into_iter()
+    .map(|(path, said)| (path, said.to_string()))
+    .collect()
+}
+
+/// The head of [`unchecked_pull`].
+const UNCHECKED: &str = "5555555555555555555555555555555555555555";
+
+/// DW-1222: a merge whose head has no check goes ahead when none applies to
+/// what it changes, said why; waits while one that applies hasn't reported;
+/// and is refused, said why, when Desk can't tell which: any one thing
+/// GitHub doesn't say, or says of another head.
+#[tokio::test]
+async fn a_merge_with_no_check_runs_only_when_none_applies_to_its_changes() {
+    use crate::plan::MergeCheck;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let infra = pushing_repo(&base, "infra", "git@github.com:acme/infra.git", Some("main"));
+        let runbook = unchecked_pull("runbooks/restore.md", "[]");
+        let say = |answers: &[(String, String)]| {
+            let all: Vec<_> = answers.iter().map(|(e, a)| (e.as_str(), a.as_str())).collect();
+            gh_answering(&base, &all)
+        };
+        let tools = say(&runbook);
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        let merge = "gh pr merge 55 --squash";
+        let none = "no check applies to what acme/infra#55 changes: none of the repository's \
+                    workflows runs for it, and main requires none";
+
+        // Only a runbook: it goes, for a boss and for a session, told why.
+        assert_eq!(d.command_merge_refused(merge, &infra).await, None);
+        assert_eq!(d.pull_merge_refused("acme", "infra", 55).await, None);
+        let s = d.create(start_in(&infra, None), None).await.unwrap();
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.set_full(HashMap::from([(
+            sarah().id,
+            charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        let call = json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+            "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": merge}});
+        let answer = hook(&d, s.id, call.clone()).await;
+        let out = &answer["hookSpecificOutput"];
+        assert!(out["permissionDecision"].is_null(), "nothing decided: {answer}");
+        assert_eq!(
+            out["additionalContext"],
+            format!("Desk lets this merge run: {none}."),
+            "{answer}"
+        );
+        d.store()
+            .item_open(&crate::open_item::NewItem::ask(
+                &sarah().id,
+                crate::open_item::OpenKind::Order,
+                None,
+                "Hold every release until I say so.",
+            ))
+            .await
+            .unwrap();
+        let asked = hook(&d, s.id, call.clone()).await;
+        let out = &asked["hookSpecificOutput"];
+        assert_eq!(out["permissionDecision"], "ask", "{asked}");
+        let why = out["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.starts_with("No check applies to what acme/infra#55"), "{why}");
+
+        // One that applies and hasn't reported: it waits, naming it.
+        let refused = async || d.command_merge_refused(merge, &infra).await;
+        say(&unchecked_pull("components/dns.ts", "[]"));
+        let late = refused().await.unwrap();
+        assert_eq!(
+            late,
+            format!(
+                "No checks have reported on acme/infra#55 at {UNCHECKED} yet, and these apply \
+                 to its changes: .github/workflows/deploy.yml."
+            )
+        );
+        let denied = hook(&d, s.id, call).await;
+        assert_eq!(
+            denied["hookSpecificOutput"]["permissionDecisionReason"],
+            crate::plan::merge_refused(&late),
+            "{denied}"
+        );
+        // So does one its base requires, whatever the workflows say.
+        let required = r#"[{"type":"deletion"},{"type":"required_status_checks","parameters":
+            {"required_status_checks":[{"context":"CI OK"}]}}]"#;
+        say(&unchecked_pull("runbooks/restore.md", required));
+        assert!(refused().await.unwrap().ends_with("changes: CI OK (required)."));
+        // And any other rule of its base that waits on a check; one Desk
+        // doesn't know may.
+        for (rule, why) in [
+            ("code_coverage", "changes: code coverage (required)."),
+            ("license_compliance_scanning", "changes: licence scanning (required)."),
+            ("required_deployments", "changes: a deployment (required)."),
+            ("a_rule_to_come", "read what main requires"),
+        ] {
+            say(&unchecked_pull("runbooks/restore.md", &format!(r#"[{{"type":"{rule}"}}]"#)));
+            let said = refused().await.unwrap();
+            assert!(said.contains(why), "{rule}: {said}");
+        }
+
+        // What GitHub doesn't say is no pass, whichever it is.
+        for (path, why) in [
+            ("repos/acme/infra/pulls/55", "read the pull request"),
+            ("repos/acme/infra/pulls/55/files?per_page=100&page=1", "read the files it changes"),
+            ("repos/acme/infra/actions/workflows?per_page=100", "workflows are on"),
+            ("repos/acme/infra/rules/branches/main?per_page=100", "read what main requires"),
+            ("repos/acme/infra/branches/main", "read what main requires"),
+            ("graphql", "read its repository's workflows"),
+        ] {
+            say(&runbook);
+            std::fs::remove_file(base.join("github").join(path.replace('/', "_"))).unwrap();
+            // Its head is GitHub's to say when the merge pins none.
+            let pinned = format!("{merge} --match-head-commit {UNCHECKED}");
+            let said = d.command_merge_refused(&pinned, &infra).await.unwrap();
+            assert!(said.contains("Desk can't tell whether any applies"), "{said}");
+            assert!(said.contains(why), "{path}: {said}");
+        }
+        for (path, was, now, why) in [
+            ("repos/acme/infra/pulls/55", "\"mergeable\":true", "\"mergeable\":null", "merges cleanly"),
+            ("repos/acme/infra/pulls/55", "\"changed_files\":1", "\"changed_files\":301", "301 files"),
+            ("repos/acme/infra/pulls/55", "\"changed_files\":1", "\"changed_files\":2", "the files it changes"),
+            ("graphql", "\"isTruncated\":false", "\"isTruncated\":true", "whole text"),
+            ("graphql", UNCHECKED, "9", "repository's workflows"),
+        ] {
+            let changed: Vec<_> = runbook
+                .iter()
+                .map(|(p, said)| match p == path {
+                    true => {
+                        assert!(said.contains(was), "{said}");
+                        (p.clone(), said.replace(was, now))
+                    }
+                    false => (p.clone(), said.clone()),
+                })
+                .collect();
+            say(&changed);
+            let said = refused().await.unwrap();
+            assert!(said.contains("Desk can't tell whether any applies"), "{said}");
+            assert!(said.contains(why), "{now}: {said}");
+        }
+        // Beside another merge in the command, it goes only once that one's
+        // checks were read and passed.
+        say(&runbook);
+        let both = format!("{merge} && gh pr merge 56 --squash --match-head-commit {}", "4".repeat(40));
+        let other = |what: &str| format!("repos/acme/infra/commits/{}/{what}", "4".repeat(40));
+        let run = |conclusion: &str| {
+            format!(r#"{{"check_runs":[{{"name":"Test","status":"completed","conclusion":"{conclusion}"}}]}}"#)
+        };
+        let said = d.command_merge_refused(&both, &infra).await.unwrap();
+        assert!(said.contains("couldn't read those of another merge"), "{said}");
+        for (conclusion, runs) in [("failure", false), ("success", true)] {
+            say(&[
+                (other("check-runs?per_page=100"), run(conclusion)),
+                (other("status"), r#"{"statuses":[]}"#.into()),
+            ]);
+            let said = d.command_merge_refused(&both, &infra).await;
+            assert_eq!(said.is_none(), runs, "{conclusion}: {said:?}");
+        }
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(&both)).await,
+            MergeCheck::NoneApply(format!("{none}; every check passed on the rest of what it merges"))
+        );
+
+        // A head GitHub has moved on from isn't judged by the new one's.
+        say(&runbook);
+        let old = "6".repeat(40);
+        say(&[
+            (format!("repos/acme/infra/commits/{old}/check-runs?per_page=100"), r#"{"check_runs":[]}"#.into()),
+            (format!("repos/acme/infra/commits/{old}/status"), r#"{"statuses":[]}"#.into()),
+        ]);
+        let stale = d
+            .command_merge_refused(&format!("{merge} --match-head-commit {old}"), &infra)
+            .await
+            .unwrap();
+        assert!(stale.contains("isn't its head on GitHub now"), "{stale}");
+
+        // A failed or running check refuses it still, whatever applies.
+        for (state, conclusion, why) in [
+            ("completed", r#""failure""#, "Checks failed on acme/infra#55"),
+            ("in_progress", "null", "still running"),
+        ] {
+            say(&[(
+                format!("repos/acme/infra/commits/{UNCHECKED}/check-runs?per_page=100"),
+                format!(r#"{{"check_runs":[{{"name":"Test","status":"{state}","conclusion":{conclusion}}}]}}"#),
+            )]);
+            let said = refused().await.unwrap();
+            assert!(said.contains(why), "{said}");
+        }
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(merge)).await,
+            MergeCheck::Refused(format!("Checks on acme/infra#55 at {UNCHECKED} are still running."))
+        );
+        say(&runbook);
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(merge)).await,
+            MergeCheck::NoneApply(none.into())
+        );
+        // Out of time, it is refused, whatever GitHub would have said.
+        let late = tokio::task::spawn_blocking(move || {
+            let pr = crate::plan::PrRef::new("acme", "infra", 55);
+            d.none_applies(&pr, UNCHECKED, std::time::Instant::now())
+        });
+        let MergeCheck::Refused(late) = late.await.unwrap() else {
+            panic!("it wasn't refused");
+        };
+        assert!(late.contains("GitHub took too long to answer"), "{late}");
+    })
+    .await;
+}
+
+/// A session's request to run `command`.
+fn pending_merge(command: &str) -> crate::model::PendingApproval {
+    crate::model::PendingApproval {
+        id: Uuid::new_v4(),
+        tool: "Bash".into(),
+        detail: command.into(),
+        since: Utc::now(),
+        answerable: false,
+        choices: Vec::new(),
+        why: None,
+        options: None,
+        request: Some(crate::model::Request {
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+            cwd: None,
+            read_only: false,
+        }),
+        call: None,
+        agent: None,
+        cli_session: None,
+    }
 }
 
 /// `base/name` on `feat/x` off `main`, its `origin` at `url`; `origin`
@@ -2611,4 +2963,655 @@ fn only_a_refusal_saying_desk_is_starting_is_one_to_try_again() {
     )));
     assert!(!still_starting("its breaker holds it"));
     assert!(!still_starting(crate::ASKED_IN_TERMINAL));
+}
+
+/// The home's word for its boss Sarah on this machine, as the test says it,
+/// everything else in place for her to act fully.
+#[derive(Default)]
+struct HomesWord(std::sync::atomic::AtomicBool);
+
+impl HomesWord {
+    fn heard(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn say(&self, heard: bool) {
+        self.0.store(heard, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl charge::FullJudge for HomesWord {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        self.heard().then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    // As the hub's: while it is heard too, all else being in place.
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        Some(match self.heard() {
+            true => charge::HeldBack::Settling,
+            false => charge::HeldBack::LinkDown,
+        })
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A session in `folder` that Sarah, relayed from the person's home, started
+/// and runs: each of its calls fails closed.
+async fn homes_session(d: &Desk, folder: &std::path::Path) -> Uuid {
+    let sarah = Party::manager("home/sarah", "Sarah");
+    let by = By::manager("home/sarah", "Sarah", "Next up.");
+    let s = d
+        .create_for(start_in(folder, None), &sarah, by)
+        .await
+        .unwrap();
+    idle(d, s.id).await;
+    s.id
+}
+
+/// A call of a session's in a mode that asks nothing.
+fn unasked(command: &str) -> Value {
+    json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+        "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": command}})
+}
+
+/// A call that waits for its boss's home is judged once to see that it
+/// waits, and once more when its home is heard, however long it waits: never
+/// each time whether the home is heard is looked at. Not heard, that it
+/// doesn't run stands, whatever is heard after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_waiting_for_its_bosss_home_isnt_judged_each_time_its_home_is_looked_for() {
+    with_test_pool(build_pool, |pool| async move {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let word = Arc::new(HomesWord::default());
+        d.judge_full_with(word.clone());
+        let s = homes_session(&d, dir.path()).await;
+        for heard in [false, true] {
+            word.say(false);
+            d.0.served_judged.store(0, Ordering::SeqCst);
+            let began = std::time::Instant::now();
+            let says = word.clone();
+            let back = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                says.say(heard);
+            });
+            let said = hook(&d, s, unasked("make deploy")).await;
+            back.await.unwrap();
+            assert!(began.elapsed() >= Duration::from_secs(2), "it waited");
+            let judged = 1 + u32::from(heard);
+            assert_eq!(d.0.served_judged.load(Ordering::SeqCst), judged, "{said}");
+            let ran = said["hookSpecificOutput"]["permissionDecision"] != "deny";
+            assert_eq!(ran, heard, "it runs only once its home is heard: {said}");
+        }
+    })
+    .await;
+}
+
+/// The wait for a boss's home and GitHub's answers share the hook's time: a
+/// merge whose checks aren't read in what is left of it is answered within
+/// the hook, and doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_not_checked_in_time_after_its_bosss_home_was_waited_for_doesnt_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let tools = base.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        // GitHub takes as long as `takes` says, then says a check failed.
+        // `reading` holds the process that reads the checks.
+        let takes = |secs: u32| std::fs::write(base.join("takes"), secs.to_string()).unwrap();
+        workforce_common::executable::write(
+            &tools.join("gh"),
+            format!(
+                "#!/bin/sh\ncase \"$2\" in *check-runs*) echo $$ > '{0}/reading' ;; esac\n\
+                 sleep \"$(cat '{0}/takes')\"\ncase \"$2\" in\n\
+                 *check-runs*) echo '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"failure\"}}]}}' ;;\n\
+                 *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
+                base.display()
+            ),
+        )
+        .unwrap();
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        let word = Arc::new(HomesWord::default());
+        d.judge_full_with(word.clone());
+        let s = homes_session(&d, &web).await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {}", "1".repeat(40));
+        let why = |said: &Value| {
+            let said = &said["hookSpecificOutput"];
+            assert_eq!(said["permissionDecision"], "deny", "never run: {said}");
+            said["permissionDecisionReason"].as_str().unwrap().to_string()
+        };
+
+        let says = word.clone();
+        let back = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
+            says.say(true);
+        });
+        // Cut off by the time it says, within the hook's 10 s, and not by
+        // GitHub's answer, which is far off however busy this computer is.
+        assert!(HOOK_BY < Duration::from_secs(10));
+        takes(25);
+        let began = std::time::Instant::now();
+        let said = hook(&d, s, unasked(&merge)).await;
+        let took = began.elapsed();
+        let reading = std::fs::read_to_string(base.join("reading")).ok();
+        let reading = reading.and_then(|pid| pid.trim().parse::<libc::pid_t>().ok());
+        let still_read = match reading {
+            // SAFETY: signal 0 only asks whether the process exists.
+            Some(pid) => (unsafe { libc::kill(pid, 0) }) == 0,
+            // `gh` hasn't got as far as to say, on a slow computer: Desk,
+            // which asks only once its home is heard, can't have given up on
+            // it this soon.
+            None => took < Duration::from_secs(3) + GITHUB_WITHIN,
+        };
+        back.await.unwrap();
+        // Answered while GitHub was still being read, which Desk gives up on
+        // only later: one that waited for that to end is late, though it is
+        // refused in the same words.
+        assert!(
+            still_read,
+            "answered late, after {took:?}: GitHub was no longer being read (by {reading:?})"
+        );
+        assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
+        assert!(took > Duration::from_secs(7), "GitHub was asked: {took:?}");
+        assert_eq!(why(&said), NOT_READ_IN_TIME);
+
+        // Its home heard from the start: GitHub has its whole time.
+        takes(7);
+        let said = hook(&d, s, unasked(&merge)).await;
+        assert!(why(&said).contains("Checks failed on acme/web#7"), "{said}");
+    })
+    .await;
+}
+
+/// Sarah acting fully or not as each look at it finds, by a script: every
+/// look is counted.
+#[derive(Default)]
+struct Looks {
+    seen: std::sync::atomic::AtomicU32,
+    script: parking_lot::Mutex<Script>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Script {
+    /// The look at which it changes: from then on it acts fully, or, when it
+    /// `lapses`, it doesn't at that one look alone.
+    at: u32,
+    lapses: bool,
+    back: Option<charge::HeldBack>,
+}
+
+impl Looks {
+    fn follow(&self, script: Script) {
+        *self.script.lock() = script;
+        self.seen.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn seen(&self) -> u32 {
+        self.seen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl charge::FullJudge for Looks {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let look = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let script = *self.script.lock();
+        let on = match script.lapses {
+            true => look != script.at,
+            false => look >= script.at,
+        };
+        on.then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        self.script.lock().back
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A `gh` in `base` that says at once, of any head, the one check there
+/// concluded as the file `says` holds; the environment to start with it.
+fn quick_gh(base: &std::path::Path) -> crate::Options {
+    let tools = base.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    workforce_common::executable::write(
+        &tools.join("gh"),
+        format!(
+            "#!/bin/sh\ncase \"$2\" in\n\
+             *check-runs*) printf '{{\"check_runs\":[{{\"name\":\"test\",\"status\":\"completed\",\"conclusion\":\"%s\"}}]}}' \"$(cat '{}/says')\" ;;\n\
+             *) echo '{{\"statuses\":[]}}' ;;\nesac\n",
+            base.display()
+        ),
+    )
+    .unwrap();
+    let mut o = options(base);
+    o.env
+        .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+    o
+}
+
+/// Whether a boss acts fully is looked at several times while one call is
+/// judged. Whichever of them it changes at, turned on or lapsing for a
+/// moment, a merge whose check failed doesn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_whose_check_failed_never_runs_whenever_act_fully_changes() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let d = desk_on(pool, quick_gh(&base)).await;
+        let looks = Arc::new(Looks::default());
+        d.judge_full_with(looks.clone());
+        let s = homes_session(&d, &web).await;
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let denied = |said: &Value| said["hookSpecificOutput"]["permissionDecision"] == "deny";
+
+        std::fs::write(base.join("says"), "failure").unwrap();
+        for back in [None, Some(charge::HeldBack::LinkDown)] {
+            for lapses in [false, true] {
+                let mut at = 1;
+                loop {
+                    looks.follow(Script { at, lapses, back });
+                    let said = hook(&d, s, unasked(&merge)).await;
+                    assert!(
+                        denied(&said),
+                        "look {at} of {}, lapses {lapses}, {back:?}: {said}",
+                        looks.seen()
+                    );
+                    // By what is so of the merge, not for asking again.
+                    assert!(!said.to_string().contains("breaker"), "{said}");
+                    // Past the last look: it changed at none of them.
+                    if looks.seen() < at {
+                        break;
+                    }
+                    at += if at < 10 { 1 } else { 4 };
+                }
+                assert!(at > 2, "it is looked at more than once");
+            }
+        }
+
+        // Its check passed, and it acts fully throughout: it runs, so what
+        // refused it above was its check.
+        std::fs::write(base.join("says"), "success").unwrap();
+        looks.follow(Script::default());
+        let said = hook(&d, s, unasked(&merge)).await;
+        assert!(!denied(&said), "{said}");
+    })
+    .await;
+}
+
+/// Sarah's home, heard from again only as it is asked, once `after`, why she
+/// doesn't act fully: that once still says it isn't.
+struct HeardAsAsked {
+    began: std::time::Instant,
+    after: Duration,
+    heard: std::sync::atomic::AtomicBool,
+}
+
+impl charge::FullJudge for HeardAsAsked {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let heard = self.heard.load(std::sync::atomic::Ordering::SeqCst);
+        heard.then(|| charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        if self.began.elapsed() >= self.after {
+            self.heard.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(charge::HeldBack::LinkDown)
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// A home heard from just as the wait for it ends lets no merge run whose
+/// check failed. A guard: what shows that such a merge is checked is
+/// [`a_merge_whose_check_failed_never_runs_whenever_act_fully_changes`].
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_heard_as_the_wait_for_it_ends_lets_no_failed_merge_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let d = desk_on(pool, quick_gh(&base)).await;
+        std::fs::write(base.join("says"), "failure").unwrap();
+        d.judge_full_with(Arc::new(HomesWord::default()));
+        let s = homes_session(&d, &web).await;
+        d.judge_full_with(Arc::new(HeardAsAsked {
+            began: std::time::Instant::now(),
+            after: HOME_WAIT,
+            heard: Default::default(),
+        }));
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let said = hook(&d, s, unasked(&merge)).await;
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+    })
+    .await;
+}
+
+/// Clocks too far apart don't come right while a call waits: it is told of
+/// them at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_isnt_held_up_for_clocks_too_far_apart() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let looks = Arc::new(Looks::default());
+        d.judge_full_with(looks.clone());
+        let s = homes_session(&d, dir.path()).await;
+        looks.follow(Script {
+            at: u32::MAX,
+            lapses: false,
+            back: Some(charge::HeldBack::ClocksApart),
+        });
+        let began = std::time::Instant::now();
+        let said = hook(&d, s, unasked("make deploy")).await;
+        let took = began.elapsed();
+        let said = &said["hookSpecificOutput"];
+        assert_eq!(said["permissionDecision"], "deny", "{said}");
+        let why = said["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.contains("the clocks of this machine"), "{why}");
+        assert!(took < HOME_WAIT - Duration::from_secs(1), "{took:?}");
+    })
+    .await;
+}
+
+/// Sarah acting fully only once a call was judged as one of hers
+/// ([`Desk::served_refuses`]): after its merge or push was passed over. The
+/// first look at that since takes as long as `takes`.
+struct OnceJudged {
+    desk: Desk,
+    takes: Duration,
+    looked: std::sync::Once,
+}
+
+impl OnceJudged {
+    fn new(desk: &Desk, takes: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            desk: desk.clone(),
+            takes,
+            looked: std::sync::Once::new(),
+        })
+    }
+}
+
+impl charge::FullJudge for OnceJudged {
+    fn full_of(&self, _: &str) -> Option<charge::FullGrant> {
+        let judged = &self.desk.0.served_judged;
+        if judged.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return None;
+        }
+        self.looked.call_once(|| std::thread::sleep(self.takes));
+        Some(charge::FullGrant {
+            unbound: true,
+            ..Default::default()
+        })
+    }
+    fn holds(&self, _: &str, _: Uuid) -> bool {
+        true
+    }
+    fn held_back(&self, _: &str, _: Uuid) -> Option<charge::HeldBack> {
+        None
+    }
+    fn unbound_now(&self, _: &str) -> bool {
+        true
+    }
+    fn acts_on_its_own_now(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// What the hook says of `command`, Act fully turned on only after it was
+/// passed over: its decision (allowed when it says none) and why.
+async fn passed_over(d: &Desk, s: Uuid, command: &str) -> (String, String) {
+    d.0.served_judged
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let said = hook(d, s, unasked(command)).await;
+    let said = |k: &str| said["hookSpecificOutput"][k].as_str().map(str::to_string);
+    (
+        said("permissionDecision").unwrap_or("allow".into()),
+        said("permissionDecisionReason").unwrap_or_default(),
+    )
+}
+
+/// A merge passed over, then checked, is answered within the hook's time
+/// though its boss's home wasn't waited for: not read by then, it doesn't
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_checked_late_and_not_in_time_doesnt_run() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let o = quick_gh(&base);
+        workforce_common::executable::write(
+            &base.join("tools").join("gh"),
+            "#!/bin/sh\nsleep 25\necho '{\"check_runs\":[],\"statuses\":[]}'\n",
+        )
+        .unwrap();
+        let d = desk_on(pool, o).await;
+        // Judging it takes 4 of the hook's seconds, so the hook's time is up
+        // well before Desk gives up on GitHub.
+        d.judge_full_with(OnceJudged::new(&d, Duration::from_secs(4)));
+        let s = homes_session(&d, &web).await;
+        let merge = format!(
+            "gh pr merge 7 --squash --match-head-commit {}",
+            "1".repeat(40)
+        );
+        let began = std::time::Instant::now();
+        let said = passed_over(&d, s, &merge).await;
+        let took = began.elapsed();
+        assert_eq!(said, ("deny".into(), NOT_READ_IN_TIME.into()));
+        assert!(took < Duration::from_secs(22), "not waited for: {took:?}");
+    })
+    .await;
+}
+
+/// A push straight to a protected default branch, passed over the same way,
+/// is still its boss's to decide by the person's standing orders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_passed_over_is_still_asked_by_the_persons_standing_orders() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let web = pushing_repo(&base, "web", "git@github.com:acme/web.git", Some("main"));
+        let rules = r#"[{"type":"pull_request","parameters":{}}]"#;
+        let tools = gh_answering(&base, &[("repos/acme/web/rules/branches/main", rules)]);
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        d.judge_full_with(OnceJudged::new(&d, Duration::ZERO));
+        let s = homes_session(&d, &web).await;
+        let push = "git push origin HEAD:main";
+        assert_eq!(passed_over(&d, s, push).await.0, "allow", "no order");
+        d.store()
+            .item_open(&crate::open_item::NewItem::ask(
+                "home/sarah",
+                crate::open_item::OpenKind::Order,
+                None,
+                "Push nothing to main until I say so.",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            passed_over(&d, s, push).await,
+            ("ask".into(), crate::plan::PUSH_DIRECTED.into())
+        );
+    })
+    .await;
+}
+
+/// A hub that counts what a listing asks it of its bosses.
+struct Counting {
+    main: (&'static str, &'static str),
+    roster: Vec<(&'static str, &'static str)>,
+    overseers: AtomicUsize,
+    names: AtomicUsize,
+}
+
+impl Counting {
+    /// How often it was asked for its overseer and for a name, since last
+    /// read.
+    fn asked(&self) -> (usize, usize) {
+        (
+            self.overseers.swap(0, Ordering::SeqCst),
+            self.names.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crew::Crew for Counting {
+    fn overseer(&self) -> Option<crew::Overseer> {
+        self.overseers.fetch_add(1, Ordering::SeqCst);
+        Some(crew::Overseer {
+            id: self.main.0.into(),
+            name: self.main.1.into(),
+            level: "act".into(),
+            quiet_minutes: 0,
+        })
+    }
+    fn agents(&self) -> Vec<crew::CrewAgent> {
+        self.roster
+            .iter()
+            .map(|(id, name)| crew::CrewAgent {
+                id: id.to_string(),
+                name: name.to_string(),
+                live: None,
+            })
+            .collect()
+    }
+    fn agent_name(&self, id: &str) -> Option<String> {
+        self.names.fetch_add(1, Ordering::SeqCst);
+        self.roster
+            .iter()
+            .find(|(a, name)| *a == id && *name != id)
+            .map(|(_, name)| name.to_string())
+    }
+    fn midnight(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
+    async fn accept(&self, _: &crew::Suggestion) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A listing asks the hub for its overseer once, and for each boss's name
+/// once, however many sessions they run, and calls each boss what it was
+/// called when asked a session at a time.
+#[tokio::test]
+async fn a_listing_asks_the_hub_once_for_its_overseer_and_once_for_each_bosss_name() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let take = async |boss: &'static str, called: &'static str| {
+            let s = new_session(&d, dir.path()).await;
+            idle(&d, s.id).await;
+            let boss = Party::manager(boss, called);
+            d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+                .await
+                .unwrap();
+            s.id
+        };
+        // The main overseer, one with no name of its own, one gone from
+        // the hub and one Desk knows nothing of any more.
+        let mut sessions = Vec::new();
+        for (boss, called) in [
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("nameless", "nameless"),
+            ("gone", "Gus"),
+            ("ghost", "Gil"),
+        ] {
+            sessions.push(take(boss, called).await);
+        }
+        d.0.state.lock().charges.names.remove("ghost");
+        let hub = Arc::new(Counting {
+            main: ("sarah", "Sarah"),
+            roster: vec![("sarah", "Sarah"), ("nameless", "nameless")],
+            overseers: AtomicUsize::new(0),
+            names: AtomicUsize::new(0),
+        });
+        let crew: Arc<dyn crew::Crew> = hub.clone();
+        d.answer_lines_with(&crew);
+        let expected = |boss: &str| match boss {
+            "sarah" => "Sarah",
+            "gone" => "Gus",
+            _ => UNNAMED_BOSS,
+        };
+
+        for shown in [false, true] {
+            hub.asked();
+            let views = match shown {
+                true => d.charges_shown(),
+                false => d.charges(),
+            };
+            // Sarah is the overseer itself: no name of hers is asked for.
+            assert_eq!(hub.asked(), (1, 3), "shown: {shown}");
+            assert_eq!(views.len(), sessions.len());
+            for v in views {
+                assert_eq!(v.boss_name, expected(&v.boss), "{}", v.boss);
+                assert_eq!(v.boss_name, d.boss_name(&v.boss), "{}", v.boss);
+            }
+        }
+
+        // One boss's many sessions: its overseer asked once.
+        for session in &sessions[3..] {
+            d.release(*session, &By::you()).await.unwrap();
+        }
+        hub.asked();
+        assert_eq!(d.charges().len(), 3);
+        assert_eq!(hub.asked(), (1, 0));
+        assert_eq!(d.sessions_of("sarah"), sessions[..3]);
+        assert!(d.sessions_of("gone").is_empty(), "let go");
+        assert_eq!(hub.asked(), (0, 0), "no name is asked for");
+    })
+    .await;
 }

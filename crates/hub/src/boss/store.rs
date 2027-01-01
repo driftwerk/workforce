@@ -31,6 +31,8 @@ pub mod postgres;
 mod tests;
 
 pub use memory::MemoryBossStore;
+#[cfg(test)]
+pub(crate) use memory::Unanswered;
 
 text_enum!(PauseWhy {
     Stop => "stop",
@@ -103,6 +105,12 @@ impl PauseWhy {
             Lifter::Setting => false,
             Lifter::GoOn | Lifter::Recheck | Lifter::Retry => true,
         }
+    }
+
+    /// Whether `self` is the person's stop: of one conversation, or of
+    /// everything. A main's holds its Watch too (DW-1302 §3.3).
+    pub fn stops(self) -> bool {
+        matches!(self, Self::Stop | Self::GlobalStop)
     }
 
     /// What pausing for `self` does to a conversation paused for `current`.
@@ -191,6 +199,18 @@ impl Conversation {
         self.child.as_ref().map_or(self.id, |c| c.parent)
     }
 
+    /// Whether it is its family's Watch.
+    pub fn is_watch(&self) -> bool {
+        self.child.as_ref().is_some_and(|c| c.watch)
+    }
+
+    /// Whether it is its family's Watch, open.
+    pub fn is_open_watch(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|c| c.watch && c.state == ChannelState::Open)
+    }
+
     /// Whether the person stopped it themselves ([`PauseWhy::Stop`]), under
     /// their stop of everything too.
     pub fn stopped_by_person(&self) -> bool {
@@ -198,6 +218,21 @@ impl Conversation {
             .into_iter()
             .flatten()
             .any(|p| p.why == PauseWhy::Stop)
+    }
+
+    /// Whether it was handed back ([`BossStore::switch_off`]) after it was
+    /// read as this, `now` being how it stands: it has another key, a pause
+    /// for its boss's settings, or its classic state owed again.
+    pub fn handed_back_since(&self, now: &Self) -> bool {
+        let off = |c: &Self| {
+            [&c.pause, &c.beneath]
+                .into_iter()
+                .flatten()
+                .any(|p| p.why == PauseWhy::Config)
+        };
+        now.key != self.key
+            || (off(now) && !off(self))
+            || (now.imported_at.is_none() && self.imported_at.is_some())
     }
 
     /// The row of its main conversation's DM it is the thread of, when it
@@ -290,10 +325,11 @@ impl Child {
         self.item.filter(|_| self.helper)
     }
 
-    /// Whether the person's words in its thread reach it: a helper's and
-    /// the Watch's do, a channel's or a plain thread's reach main.
+    /// Whether the person's words in its thread reach it, and Desk lists
+    /// it: a helper's do; Watch's, a channel's or a plain thread's reach
+    /// main, as Watch hears only Desk's own lane (DW-1302 §3.2).
     pub fn hears_the_person(&self) -> bool {
-        self.helper || self.watch
+        self.helper
     }
 
     /// Whether it was retired.
@@ -385,6 +421,9 @@ impl NoticeKind {
     /// what a session stands still for until its boss answers.
     pub const WAITED_ON: [Self; 3] = [Self::Person, Self::Asked, Self::Request];
 
+    /// The person's own words, wherever they wrote them.
+    pub const WORDS: [Self; 2] = [Self::Person, Self::PersonElsewhere];
+
     /// What the sessions a boss runs did: each is in the next roundup.
     pub const ACTIVITY: [Self; 6] = [
         Self::TurnEnd,
@@ -446,6 +485,11 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Whether it is the person's words marked [`LEFT`], still to be told of.
+    pub fn left(&self) -> bool {
+        self.state != NoticeState::Done && self.note.as_deref() == Some(LEFT)
+    }
+
     /// Whether it is a question its boss was asked that no replica looked
     /// past, nor claimed to give the person since `lapsed_before`
     /// ([`BossStore::claim_ask`]).
@@ -708,6 +752,11 @@ pub struct WorkItem {
     /// When the boss last replied to the person where they asked it, once
     /// it was on the list: the person's ask is answered only once it has.
     pub replied_at: Option<DateTime<Utc>>,
+    /// The sessions at work for it, kept by [`BossStore::rewait`] alone.
+    pub work: Vec<Waited>,
+    /// How many times its work wait was changed: a write of one read
+    /// before the last ([`BossStore::rewait`]) changes nothing.
+    pub work_rev: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub done_at: Option<DateTime<Utc>>,
@@ -717,7 +766,98 @@ pub struct WorkItem {
     pub held_by: Option<Uuid>,
 }
 
+/// A session set to work for a work item, as the hub names it
+/// (`machine/id` for one on a machine), since when; the key of the end its
+/// work ended by, and what the person was told it came to, as they were.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    pub session: String,
+    pub since: DateTime<Utc>,
+    #[serde(default)]
+    pub ended: Option<String>,
+    #[serde(default)]
+    pub told: Option<String>,
+    /// The key of the end what the person was told came to was of.
+    #[serde(default)]
+    pub told_end: Option<String>,
+    /// Set going behind the turn the session was in, whose end is not its.
+    #[serde(default)]
+    pub behind: Option<Behind>,
+    /// Whether its work is the item's alone, so that telling the person
+    /// what it came to answers the item.
+    #[serde(default)]
+    pub tied: bool,
+    /// Whether an end came too near its line message going in to tell
+    /// whose it was, so it is never tied: a tell about its session never
+    /// closes its item, though an answer by name, or a later run of it told
+    /// of, may.
+    #[serde(default)]
+    pub unclear: bool,
+    /// The line message that set it to work, when the hub can read when it
+    /// went in: an end heard before then is of other work.
+    #[serde(default)]
+    pub line: Option<Uuid>,
+}
+
+/// The turn a session's work was set going behind ([`Waited::behind`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Behind {
+    /// Its end is still to come.
+    Turn,
+    /// It ended, by the end of this key.
+    Passed(String),
+}
+
+/// What of a work item its work for it changes ([`BossStore::rewait`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkWait {
+    pub waits_on: Option<String>,
+    pub due_at: Option<DateTime<Utc>>,
+    pub due_told_at: Option<DateTime<Utc>>,
+    pub carry_at: Option<DateTime<Utc>>,
+    pub work: Vec<Waited>,
+}
+
+/// Notes `matter`, an ask at Act fully, asked at `now` in `checked`,
+/// forgetting those asked longer than `within` ago: whether it was not
+/// asked within it ([`BossStore::check_ask`]).
+pub(crate) fn check_ask_in(
+    checked: &mut std::collections::HashMap<String, DateTime<Utc>>,
+    matter: &str,
+    within: Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    let within = chrono::TimeDelta::from_std(within).unwrap_or(chrono::TimeDelta::MAX);
+    checked.retain(|_, at| now - *at <= within);
+    checked.insert(matter.to_string(), now).is_none()
+}
+
 impl WorkItem {
+    /// What its work for it changes, as it is.
+    pub fn work_wait(&self) -> WorkWait {
+        WorkWait {
+            waits_on: self.waits_on.clone(),
+            due_at: self.due_at,
+            due_told_at: self.due_told_at,
+            carry_at: self.carry_at,
+            work: self.work.clone(),
+        }
+    }
+
+    /// As it is once its work wait is changed to `wait`.
+    pub fn with_wait(&self, wait: WorkWait) -> Self {
+        Self {
+            waits_on: wait.waits_on,
+            due_at: wait.due_at,
+            due_told_at: wait.due_told_at,
+            carry_at: wait.carry_at,
+            work: wait.work,
+            work_rev: self.work_rev + 1,
+            ..self.clone()
+        }
+    }
+
     /// The conversation of its family that acts on it.
     pub fn acting(&self) -> Uuid {
         self.held_by.unwrap_or(self.conversation)
@@ -936,6 +1076,10 @@ fn owned_by<T>(row: T, conversation: Uuid, of: impl Fn(&T) -> Uuid) -> Result<T>
     }
 }
 
+/// The note of the person's words marked by [`BossStore::leave`]: open, given
+/// to no round ([`Notice::left`]), and for their person to be told of.
+pub const LEFT: &str = "left";
+
 /// What a retired child with a Slack thread is owed: one line there
 /// saying its work moved to main ([`BossStore::retire`]).
 pub const CLOSING_LINE: &str = "retired:slack";
@@ -999,7 +1143,9 @@ pub trait BossStore: Send + Sync {
     /// person's words that started it) recorded for it and its pauses of
     /// [`PauseWhy::STARTED`] lifted. The helper as it
     /// is now, or `None` when another start came first, it is open and at
-    /// work on `ask` already (it holds it and has notices not done), or it
+    /// work on `ask` already (it holds it and has notices not done), the
+    /// person's words in `given` were recorded for another of its family
+    /// already (one never started put by then, ended and for no ask), or it
     /// is no helper; an error when `ask` can't be handed to it.
     async fn start_helper(
         &self,
@@ -1015,6 +1161,12 @@ pub trait BossStore: Send + Sync {
     /// and looked past, while one a replica gives the person now is left to
     /// it; each notice of its not done that `told` words for its main
     /// recorded there, oldest first, each watch's end as well as it ended,
+    /// and the person's words among them an ask of main's unless they have
+    /// one, so they are owed until they are answered: one dropped, or
+    /// closed by what answered them or by another that had it, is told main
+    /// no more, and one it marked done any other way is opened again,
+    /// unreplied, at its next revision, its work wait kept as it was, as
+    /// that work may still go on;
     /// what it holds handed back to main with the sessions on it, and every
     /// notice of its not done left done with `note`. The helper as it is now
     /// and whether main was told or asked anything, or `None` when it was
@@ -1064,7 +1216,9 @@ pub trait BossStore: Send + Sync {
     /// looked past, while one a replica gives the person now is left to it,
     /// and the child retired again once that claim lapses; each notice of
     /// its not done that `told` words for main recorded there, oldest
-    /// first, from the phone it came from, and left done with `note`; and,
+    /// first, from the phone it came from, the person's words an ask of
+    /// main's unless they have one, as [`BossStore::end_helper`] tells
+    /// them, and left done with `note`; and,
     /// retired for the first time, not archived already, with a Slack
     /// thread, owed [`CLOSING_LINE`]. What came back open from a child the
     /// person stopped ([`Conversation::stopped_by_person`]) is left waiting
@@ -1096,8 +1250,9 @@ pub trait BossStore: Send + Sync {
     async fn archive_due(&self, done_before: DateTime<Utc>) -> Result<u64>;
     /// Has `to`, the root of `item`'s family or an open child of it, act on
     /// `item`, everything under it and the sessions holding any of them, at
-    /// once. Whether it did: not when there is no such item, or `to` is
-    /// neither.
+    /// once; but for one that holds open work still of the child the root
+    /// takes `item` from, which goes on hearing it. Whether it did: not when
+    /// there is no such item, or `to` is neither.
     async fn hand(&self, item: Uuid, to: Uuid) -> Result<bool>;
     /// [`hand`](Self::hand), only while `from` acts on `item` (`None`: its
     /// root), so of two asking at once one hands it, and only what of it
@@ -1120,6 +1275,15 @@ pub trait BossStore: Send + Sync {
     /// as outranked.
     async fn pause(&self, id: Uuid, why: PauseWhy, until: Option<DateTime<Utc>>)
         -> Result<Pausing>;
+    /// Pauses the conversation for the person's Stop, or, when words of
+    /// theirs after the notice `seq` wait, none marked [`LEFT`], leaves it
+    /// as it is: whether it is stopped. It is in one step, so no Stop but the person's own is ever
+    /// there to lift.
+    async fn stop_unless_said_since(&self, id: Uuid, seq: i64) -> Result<bool>;
+    /// Pauses the helper `id` for the person's Stop, as it stood when it had
+    /// been started `starts` times ([`Child::starts`]), in one step: whether
+    /// it did, not when it has ended or was started again since.
+    async fn stop_helper(&self, id: Uuid, starts: i64) -> Result<bool>;
     /// Lifts the pause when it is for one of `whys`, or the one the
     /// person's stop of all their conversations holds beneath it: the pause
     /// lifted, when none is left.
@@ -1130,10 +1294,23 @@ pub trait BossStore: Send + Sync {
     async fn set_reseed(&self, id: Uuid, owed: bool) -> Result<()>;
     /// Marks classic state imported; true only the first time.
     async fn mark_imported(&self, id: Uuid) -> Result<bool>;
+    /// Lifts the pause for its boss's settings off `main`, a main
+    /// conversation as its boss's sweep read it, and off its children, all
+    /// at once: those it lifted. `None`, nothing changed, when another sweep
+    /// handed it back since ([`Conversation::handed_back_since`]).
+    async fn switch_on(&self, main: &Conversation) -> Result<Option<Vec<Uuid>>>;
+    /// Pauses `main`, a main conversation, for its boss's settings and owes
+    /// it its classic state again, its children paused with it, and moves
+    /// them all to the scope `aside` when given, all at once: a
+    /// [`switch_on`](Self::switch_on) of it comes whole before or after. One
+    /// another sweep moved since `main` was read stays where it is.
+    async fn switch_off(&self, main: &Conversation, aside: Option<&str>) -> Result<()>;
     /// Owes the conversation its classic state again: it was handed back.
+    #[cfg(test)]
     async fn owe_import(&self, id: Uuid) -> Result<()>;
     /// Moves the conversation to `scope` of its agent and person, out of its
     /// key's way, its children with it; an error when another has that key.
+    #[cfg(test)]
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()>;
     /// Counts a failed turn; the failures in a row now.
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32>;
@@ -1171,10 +1348,22 @@ pub trait BossStore: Send + Sync {
     /// The notice recorded for `conversation` known by `dedupe`, whatever
     /// became of it since, until it is pruned.
     async fn noticed(&self, conversation: Uuid, dedupe: &str) -> Result<Option<Notice>>;
+    /// The person's words
+    /// ([`persons_words`](crate::boss::channels::persons_words)) in any
+    /// conversation of `agent` with `person`, those it no longer runs too,
+    /// whose key is or ends in `id`, oldest first: those sent under it, and
+    /// a child's copy of them in main, never what else a child told of them.
+    /// Until they are pruned.
+    async fn words_known(&self, agent: &str, person: &str, id: &str) -> Result<Vec<Notice>>;
     /// The child of `main`'s, ended and archived ones too, that a notice
     /// known by `dedupe` was recorded for, the first when more were; until
     /// it is pruned.
     async fn noticed_beside(&self, main: Uuid, dedupe: &str) -> Result<Option<Uuid>>;
+    /// Records `notice` for its conversation while that is a helper at
+    /// work, its end waiting until it is: whether it wasn't recorded
+    /// already, `None` when the conversation is no open helper or another
+    /// of its family has it recorded already.
+    async fn record_open(&self, notice: &NewNotice) -> Result<Option<bool>>;
     /// The oldest `limit` pending notices.
     async fn pending(&self, conversation: Uuid, limit: usize) -> Result<Vec<Notice>> {
         self.pending_of(conversation, None, limit).await
@@ -1186,8 +1375,27 @@ pub trait BossStore: Send + Sync {
         kinds: Option<&[NoticeKind]>,
         limit: usize,
     ) -> Result<Vec<Notice>>;
+    /// [`BossStore::pending`], those `heard` takes alone
+    /// ([`super::inbox::Heard`]).
+    async fn pending_heard(
+        &self,
+        conversation: Uuid,
+        heard: super::inbox::Heard,
+        limit: usize,
+    ) -> Result<Vec<Notice>>;
+    /// Hands `watch` the notices pending for `main` whose lane is Watch's
+    /// ([`super::inbox::lane`]), in one step any replica may take however
+    /// often: one already there by its `dedupe`, or that `watch` told main
+    /// itself, is done instead. How many it handed.
+    async fn hand_to_watch(&self, main: Uuid, watch: Uuid) -> Result<u64>;
     /// Marks those of `seqs` still pending as given to `turn`; those it marked.
     async fn give(&self, conversation: Uuid, seqs: &[i64], turn: &str) -> Result<Vec<i64>>;
+    /// What `turn` and its follow-ups were given, oldest first, settled
+    /// since or not.
+    async fn given(&self, conversation: Uuid, turn: &str) -> Result<Vec<Notice>>;
+    /// Leaves its notice known by `dedupe` done, with `note`, while no turn
+    /// has it: whether this call did.
+    async fn take_back(&self, conversation: Uuid, dedupe: &str, note: &str) -> Result<bool>;
     /// The phones whose words its running turn was given.
     async fn phones_in(&self, conversation: Uuid) -> Result<Vec<Uuid>>;
     /// Marks what `turn` was given done.
@@ -1238,13 +1446,34 @@ pub trait BossStore: Send + Sync {
     async fn tally(&self, conversation: Uuid) -> Result<Tally>;
     /// Leaves every notice not done done, with `note`.
     async fn hand_back(&self, conversation: Uuid, note: &str) -> Result<u64>;
+    /// [`hand_back`](Self::hand_back), but for the person's words
+    /// ([`persons_words`](crate::boss::channels::persons_words)): those stay
+    /// as they are, marked [`LEFT`].
+    async fn leave(&self, conversation: Uuid, note: &str) -> Result<()>;
+    /// Marks the notice `seq` [`LEFT`] while no round was ever given it:
+    /// whether it is now.
+    async fn mark_left(&self, seq: i64) -> Result<bool>;
+    /// The notices marked [`LEFT`] and not done in `main` or a child of its,
+    /// archived or not, oldest first.
+    async fn words_left(&self, main: Uuid) -> Result<Vec<Notice>>;
+    /// Leaves the notice `seq` done with `note`, and no turn's any more, so
+    /// nothing gives it again: whether it wasn't done yet.
+    async fn close_words(&self, seq: i64, note: &str) -> Result<bool>;
+    /// [`close_words`](Self::close_words) of the notices `seqs` in the
+    /// family of `main`, one message's that no round had, and with them, in
+    /// one step, drops the ask of each while nothing was done on it
+    /// ([`untouched`](crate::boss::work::asks::AskOfWords::untouched)). The
+    /// person's own words with none yet are left a dropped one, so none is
+    /// added after.
+    async fn close_unheard(&self, main: Uuid, seqs: &[i64], note: &str) -> Result<()>;
     /// Deletes the notices done, the watches ended, the roundups told or
     /// skipped (with the held rows folded into them) and the held rows
     /// settled, before `before`, and the charges made before it that went
     /// stale: an ask, or a session no hub sees running that holds no open
     /// work of its family; and what was kept in a Slack line before it, its
     /// boss not having been back to be given it; and the turn digests
-    /// recorded before it whose card is settled.
+    /// recorded before it whose card is settled; and the asks checked
+    /// last before it.
     async fn prune(&self, before: DateTime<Utc>) -> Result<u64>;
 
     /// Keeps `digest` unless its id is kept already: whether this call did.
@@ -1314,12 +1543,20 @@ pub trait BossStore: Send + Sync {
     /// Adds `item`; the one there already when its id or its `source` is in
     /// its conversation. An id another conversation's item has is an error.
     /// An item under another is acted on by whoever acts on its parent;
-    /// one under none by the child it says, or its conversation.
+    /// one under none by the child it says, or its conversation, which has
+    /// it too when that child is a helper that ended.
     async fn add_item(&self, item: &WorkItem) -> Result<WorkItem>;
     /// Saves `item`'s changes while the conversation acting on it is still
     /// the one it says; `None` when there is no such item, or another
-    /// conversation of its family took it meanwhile.
+    /// conversation of its family took it meanwhile. A save neither sets
+    /// nor lets go a wait on the work for it (its waits on and due time):
+    /// only a wait on something else said in their place replaces it.
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
+    /// [`save_item`](Self::save_item), the root of its family taking it in
+    /// the same step from the child that acts on it, with what of
+    /// everything under it that child acts on and the sessions, as
+    /// [`hand`](Self::hand) takes them: the item as it is now.
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>>;
     /// Names the item `id` of `conversation`'s list `name`, whoever acts on
     /// it, its title left as it is: the item as it is now, or `None` when
     /// there is no such item.
@@ -1345,11 +1582,26 @@ pub trait BossStore: Send + Sync {
     ) -> Result<Option<i64>>;
 
     /// Has the open item come back to the boss to carry on at `at`, unless
-    /// it is owed already; whether this call owed it.
-    async fn carry(&self, id: Uuid, at: DateTime<Utc>) -> Result<bool>;
-    /// Has the item come back to the boss no times yet, and owed at no
-    /// time: should it stall again, it comes back afresh.
-    async fn uncarry(&self, id: Uuid) -> Result<()>;
+    /// it is owed at another time than `was` (at none, for none); whether
+    /// this call owed it, so one call of any replica's does.
+    async fn carry(&self, id: Uuid, was: Option<DateTime<Utc>>, at: DateTime<Utc>) -> Result<bool>;
+    /// Has the open item `was` wait as `to` says, unless it changed since
+    /// it was read as `was`, its state, holder or watch included; whether
+    /// it was so, so of replicas changing it at once one does.
+    async fn rewait(&self, was: &WorkItem, to: &WorkWait) -> Result<bool>;
+    /// Closes the open item `was` as done at `at`, shown by `evidence`,
+    /// unless its wait changed since it was read as `was`, or another
+    /// conversation of its family took it; whether it did.
+    async fn close_item(&self, was: &WorkItem, evidence: &str, at: DateTime<Utc>) -> Result<bool>;
+    /// Has the open item the boss holds, owed at `carry_at`, wait on the
+    /// person for `waits_on`, come back no times yet and owed at no time:
+    /// should it stall again, it comes back afresh. Whether it was still so.
+    async fn leave_to_person(
+        &self,
+        id: Uuid,
+        carry_at: DateTime<Utc>,
+        waits_on: &str,
+    ) -> Result<bool>;
     /// Has the boss replied to the person on the items `ids` at `at`.
     async fn replied(&self, ids: &[Uuid], at: DateTime<Utc>) -> Result<()>;
     /// Has the boss not replied to the person on the items `ids`.
@@ -1358,9 +1610,10 @@ pub trait BossStore: Send + Sync {
     /// of conversations not paused: one closed since is owed only to be let
     /// be.
     async fn carried_items(&self, limit: usize) -> Result<Vec<WorkItem>>;
-    /// Takes the item's carry owed at `carry_at` and, with `notice`, counts
-    /// it and records the notice, at once; the notice's `seq`, or `None`
-    /// when no notice was given or the carry was taken already.
+    /// Takes the item's carry owed at `carry_at` and, with `notice` while
+    /// it is open, counts it, records the notice and forgets the work it
+    /// waited on, at once; the notice's `seq`, or `None` when none was
+    /// recorded or the carry was taken already.
     async fn fire_carry(
         &self,
         id: Uuid,
@@ -1472,12 +1725,18 @@ pub trait BossStore: Send + Sync {
     async fn claim_owed(&self, conversation: Uuid, what: &str) -> Result<bool>;
     /// Owes `conversation` `what` again, its payment having failed.
     async fn owe_again(&self, conversation: Uuid, what: &str) -> Result<()>;
+    /// Notes `matter`, an ask at Act fully, asked now: whether this call
+    /// found it not asked within `within` (none asked it, or last longer
+    /// ago), so of replicas asked at once one does.
+    async fn check_ask(&self, matter: &str, within: Duration) -> Result<bool>;
 
     /// Keeps `held`, open whatever its `roundup` and `settled_at` say,
     /// unless its id is kept already, or it is a card needing the person
     /// whose `about` an open one of the conversation's has; whether this
     /// call kept it. An id another conversation's row has is an error.
     async fn hold(&self, held: &Held) -> Result<bool>;
+    /// Whether a held row was kept as `id`, whatever became of it since.
+    async fn was_held(&self, id: Uuid) -> Result<bool>;
     /// The conversation's held rows no roundup took and none settled,
     /// oldest first.
     async fn held(&self, conversation: Uuid) -> Result<Vec<Held>>;
@@ -1537,7 +1796,8 @@ pub trait BossStore: Send + Sync {
     async fn release_roundup(&self, id: Uuid, claim: DateTime<Utc>) -> Result<bool>;
     /// Marks the roundup `id` told as the DM row `row_id`, the
     /// conversation's open held rows `folded` as in it, and its notice done
-    /// if it was never given, at once, while `claim` holds. Whether it was.
+    /// if it was never given, in the conversation or its Watch, at once,
+    /// while `claim` holds. Whether it was.
     async fn tell_roundup(
         &self,
         id: Uuid,

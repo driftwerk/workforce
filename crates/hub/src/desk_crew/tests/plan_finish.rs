@@ -7,17 +7,20 @@
 //! or their plain reply to its question, a finished one listed on its board
 //! as finished; and one whose finish was refused (a ticket reopened during
 //! its closing turn) is finished on a later pass once settled again; and
-//! no boss turn is spent on a plan paused at a budget; and a boss's
-//! question whether to end or remove one is Desk's, done only by the
-//! person's answer on its buttons.
+//! no boss turn is spent on a plan paused at a budget; a plan whose budget
+//! pause has lifted is resumed before its closing turn starts, so its boss
+//! writes the closing summary; and a boss's question whether to end or
+//! remove one is Desk's, done only by the person's answer on its buttons.
 
 use super::*;
 use workforce_desk::board::TicketState;
 use workforce_desk::plan::{Paused, PlanState};
 
+use super::super::plan::UNMET_SUMMARY;
+use super::super::ROSTER_READS;
 use super::decides_at_once::said;
 use super::goals::{boss_says, run};
-use super::plans::{hub_with, judged, person_says, proposal, proposed, ACTS};
+use super::plans::{boss_held, hub_with, judged, person_says, proposal, proposed, ACTS};
 
 const WATCHES: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
 
@@ -44,6 +47,40 @@ async fn settled(d: &Desk, dir: &Path, n: usize) -> uuid::Uuid {
             .unwrap();
     }
     id
+}
+
+/// A running plan whose two tickets are done while its goal, judged, isn't
+/// read met.
+async fn settled_unmet(d: &Desk, dir: &Path) -> uuid::Uuid {
+    let mut new = proposal(dir, 2);
+    new.result = Some(serde_json::from_value(judged()).unwrap());
+    let party = workforce_desk::crew::Party::manager("desk", "Desk");
+    let id = d
+        .propose_plan(new, &party, &By::you())
+        .await
+        .unwrap()
+        .summary
+        .plan
+        .id;
+    let p = d.approve_plan(id, 1, &By::you()).await.unwrap();
+    for t in &p.tickets {
+        let mv = workforce_desk::Move {
+            state: TicketState::Done,
+            before: None,
+            after: None,
+        };
+        d.move_ticket(t.ticket.ticket.id, mv, &By::you())
+            .await
+            .unwrap();
+    }
+    id
+}
+
+/// The crew of `state`, its runner stopped: only the test's passes run.
+fn stopped(state: Arc<GatewayState>, d: &Desk) -> Arc<CrewHub> {
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    CrewHub::start(state, d.clone(), FAST, stopped)
 }
 
 /// How many of the boss's turns were asked for its closing summary.
@@ -523,36 +560,14 @@ async fn a_plan_paused_at_a_budget_gets_no_bosss_turn_desk_finishes_it_or_it_wai
         let dir = tempfile::tempdir().unwrap();
         let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
         let no_goal = settled(&d, dir.path(), 2).await;
-        let mut new = proposal(dir.path(), 2);
-        new.result = Some(serde_json::from_value(judged()).unwrap());
-        let party = workforce_desk::crew::Party::manager("desk", "Desk");
-        let unmet = d
-            .propose_plan(new, &party, &By::you())
-            .await
-            .unwrap()
-            .summary
-            .plan
-            .id;
-        let p = d.approve_plan(unmet, 1, &By::you()).await.unwrap();
-        for t in &p.tickets {
-            let mv = workforce_desk::Move {
-                state: TicketState::Done,
-                before: None,
-                after: None,
-            };
-            d.move_ticket(t.ticket.ticket.id, mv, &By::you())
-                .await
-                .unwrap();
-        }
+        let unmet = settled_unmet(&d, dir.path()).await;
         for id in [no_goal, unmet] {
             d.pause_plan(id, Paused::Budget, &By::desk("Its budget is spent."))
                 .await
                 .unwrap();
         }
         // No runner: nothing lifts the pauses under the test.
-        let stopped = CancellationToken::new();
-        stopped.cancel();
-        let crew = CrewHub::start(state, d.clone(), FAST, stopped);
+        let crew = stopped(state, &d);
 
         crew.plan_turn_now(no_goal, vec!["Every ticket is done or dropped.".into()])
             .await;
@@ -580,6 +595,111 @@ async fn a_plan_paused_at_a_budget_gets_no_bosss_turn_desk_finishes_it_or_it_wai
             (0, 0),
             "no boss turn past a budget"
         );
+    })
+    .await;
+}
+
+/// Desk lets go of a plan it paused at a budget before it closes it, so the
+/// closing turn reads it running: its boss writes the closing summary. The
+/// pass is held at the lift, and nothing of its closing has started there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_desk_paused_is_let_go_before_its_closing_starts_and_its_boss_closes_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = pool.clone();
+        let (_overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let id = settled(&d, dir.path(), 2).await;
+        d.pause_plan(id, Paused::Budget, &By::desk("Its budget is nearly spent."))
+            .await
+            .unwrap();
+        let crew = stopped(state, &d);
+
+        let writes = d.store().hold_plan_writes().await.unwrap();
+        let pass = tokio::spawn({
+            let crew = Arc::clone(&crew);
+            async move { crew.run_plans().await }
+        });
+        eventually("the pass waiting to write the plan", async || {
+            raw.get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event = 'advisory' AND query LIKE '%desk_plan_writes%')",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+                .then_some(())
+        })
+        .await;
+        let closing = crew.closing_started_for(id);
+        drop(writes);
+        pass.await.unwrap();
+        assert!(!closing, "its closing started before its pause was let go");
+
+        done(&d, id).await;
+        assert_eq!(closings(&llm).await, 1, "its boss's closing summary");
+    })
+    .await;
+}
+
+/// A plan whose goal isn't read met, paused by Desk at a budget that has
+/// since lifted, gets its boss's turn on a pass; Desk finishes the plan
+/// once that turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_not_read_met_whose_budget_pause_lifted_gets_its_bosss_turn_on_a_pass() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let id = settled_unmet(&d, dir.path()).await;
+        d.pause_plan(id, Paused::Budget, &By::desk("Its budget is spent."))
+            .await
+            .unwrap();
+        let crew = stopped(state, &d);
+
+        crew.run_plans().await;
+        eventually("its boss's turn", async || {
+            llm.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| String::from_utf8_lossy(&r.body).contains(UNMET_SUMMARY))
+                .then_some(())
+        })
+        .await;
+        done(&d, id).await;
+    })
+    .await;
+}
+
+/// A plan paused while its boss is held over its budget, its hold still
+/// on, is finished on a pass by Desk, in Desk's words, with no boss's turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_whose_hold_still_holds_is_finished_on_a_pass_in_desks_words() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, llm) = hub_with(dir.path(), pool, ACTS).await;
+        let id = settled(&d, dir.path(), 2).await;
+        boss_held(&d);
+        d.pause_plan(
+            id,
+            Paused::BossHeld,
+            &By::desk("Its boss is held by Desk's breaker."),
+        )
+        .await
+        .unwrap();
+        let crew = stopped(state, &d);
+
+        crew.run_plans().await;
+        done(&d, id).await;
+        let words = "“Make the suite green” is done: 1 of 1 tickets done.";
+        eventually("the person told", async || {
+            (said(&overseer, &[words]) == 1).then_some(())
+        })
+        .await;
+        assert_eq!(closings(&llm).await, 0, "no boss's turn past its hold");
     })
     .await;
 }
@@ -740,6 +860,77 @@ async fn an_end_answered_as_the_plan_finishes_stays_the_persons_answer_and_isnt_
             .unwrap()
             .expect("the person's answer");
         assert_eq!(last, why);
+    })
+    .await;
+}
+
+/// How many times one runner pass works out the roster.
+async fn roster_reads(crew: &CrewHub) -> usize {
+    // Each pass measured reads the plans' machine sessions, due or not.
+    crew.machine_read.lock().clear();
+    ROSTER_READS
+        .scope(std::cell::Cell::new(0), async {
+            crew.run_plans().await;
+            ROSTER_READS.with(std::cell::Cell::get)
+        })
+        .await
+}
+
+/// A runner pass asks for the roster no more often for four paused plans of
+/// a boss than for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_works_out_the_roster_no_more_often_for_more_paused_plans() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (_overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = stopped(state, &d);
+        let paused = async || {
+            let id = proposed(&d, dir.path(), 1).await.summary.plan.id;
+            d.approve_plan(id, 1, &By::you()).await.unwrap();
+            d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+        };
+        paused().await;
+        let one = roster_reads(&crew).await;
+        for _ in 0..3 {
+            paused().await;
+        }
+        assert!(one > 0, "counted");
+        assert_eq!(roster_reads(&crew).await, one);
+    })
+    .await;
+}
+
+/// A group an agent's config comes to name is a boundary from the next
+/// listing on: no config is kept from the last one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boundary_added_to_a_config_holds_on_the_next_listing() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let _crew = stopped(state, &d);
+        let s = super::new_session(&d, dir.path(), "acme-web").await;
+        let boss = workforce_desk::crew::Party::manager("desk", "Desk");
+        d.take_on(
+            s.id,
+            &boss,
+            workforce_desk::charge::How::Handed,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(d.charges().len(), 1);
+        assert!(!d.bossed().contains("acme"));
+
+        let beside = overseer.workspace.parent().unwrap().join("acme-boss");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(
+            beside.join(workforce_common::config_files::WORKSPACE_CONFIG),
+            "[oversight]\ngroup = \"acme\"\n",
+        )
+        .unwrap();
+        assert_eq!(d.charges().len(), 1);
+        assert!(d.bossed().contains("acme"));
     })
     .await;
 }

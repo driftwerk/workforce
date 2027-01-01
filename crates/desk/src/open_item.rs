@@ -121,6 +121,9 @@ pub struct AskLayout {
     pub recommended: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_blocking: Option<String>,
+    /// A form's questions, answered together on its one card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// The most points an ask's layout keeps, and the most characters each.
@@ -271,6 +274,16 @@ impl NewItem {
                 points: self.layout.points.iter().map(mask).collect(),
                 recommended: self.layout.recommended.as_ref().map(mask),
                 not_blocking: self.layout.not_blocking.as_ref().map(mask),
+                questions: self
+                    .layout
+                    .questions
+                    .iter()
+                    .map(|q| crate::questions::Question {
+                        question: mask(&q.question),
+                        options: q.options.iter().map(mask).collect(),
+                        ..q.clone()
+                    })
+                    .collect(),
             },
             cant_decide: self.cant_decide.as_ref().map(mask),
             option_notes: self
@@ -471,6 +484,29 @@ pub fn dialog_key(session: Uuid) -> String {
 /// The key of a session the line's loop guard stopped: one item a stall.
 pub fn stalled_key(session: Uuid) -> String {
     format!("{STALLED_KEY}{session}")
+}
+
+/// `text` without `line` where the first of its paragraphs to open with
+/// it, up to a word's end, does: a card's line, shown whole, is not said
+/// again behind "more".
+fn without_line(text: &str, line: &str) -> String {
+    fn after<'a>(p: &'a str, line: &str) -> Option<&'a str> {
+        p.strip_prefix(line)
+            .filter(|after| !after.starts_with(char::is_alphanumeric))
+            .map(str::trim_start)
+    }
+    let paragraphs: Vec<&str> = text.trim().split("\n\n").collect();
+    let at = paragraphs.iter().position(|p| after(p, line).is_some());
+    paragraphs
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| match Some(i) == at {
+            true => after(p, line).unwrap_or(p),
+            false => p,
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The key of a session's question on its line.
@@ -752,14 +788,22 @@ impl OpenItem {
         crate::crew::clip(&crate::crew::words(&first, QUESTION_WORDS), QUESTION_CHARS)
     }
 
-    /// What it says beyond its one line, behind "more": its full text
-    /// when longer, and what it holds up. None when there is nothing more.
+    /// What it says beyond its one line, behind "more": a form's questions
+    /// in words, first so a cut keeps them, its full text when longer, its
+    /// line not again, and what it holds up. None when there is nothing
+    /// more.
     pub fn detail(&self) -> Option<String> {
         let head = self.headline();
         let mut parts: Vec<String> = Vec::new();
-        let text = self.text.trim();
-        if crate::open_item::normalised(text) != crate::open_item::normalised(&head) {
-            parts.push(text.to_string());
+        if !self.layout.questions.is_empty() {
+            parts.push(crate::questions::listed(&self.layout.questions));
+        }
+        let text = match self.layout.question.as_deref().map(str::trim) {
+            Some(q) if q == head => without_line(&self.text, q),
+            _ => self.text.trim().to_string(),
+        };
+        if !text.is_empty() && normalised(&text) != normalised(&head) {
+            parts.push(text);
         }
         if let Some(h) = self
             .holding_up
@@ -806,6 +850,17 @@ impl OpenItem {
         }
     }
 
+    /// Its form's questions, each with the person's answer once they
+    /// answered it.
+    pub fn form(&self) -> Vec<crate::questions::Question> {
+        let said = self
+            .closed_why
+            .as_deref()
+            .filter(|_| self.state == OpenState::Closed && self.closed_by == Some(ClosedBy::Person))
+            .and_then(|why| why.strip_prefix(crate::goal::YOU_ANSWERED));
+        crate::questions::with_answers(&self.layout.questions, said)
+    }
+
     /// As the chat's extras carry it.
     pub fn mention(&self) -> MentionedItem {
         self.mention_at(false)
@@ -830,6 +885,7 @@ impl OpenItem {
             parked: self.state == OpenState::Parked,
             kind: moves_to.map(|_| MentionKind::Move),
             channel: moves_to,
+            questions: self.form(),
         }
     }
 }
@@ -866,6 +922,10 @@ pub struct MentionedItem {
     /// The work channel a move card offers to move the person's words to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Uuid>,
+    /// A form's questions, each answered by its key: at every level, as
+    /// the boss gave them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::questions::Question>,
 }
 
 /// Open items as the boss reads them ("what's open?"): grouped by kind,
@@ -944,6 +1004,31 @@ pub fn listed(items: &[OpenItem], now: DateTime<Utc>, tz: chrono_tz::Tz) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_left_out_of_the_first_paragraph_opening_with_it_and_only_whole() {
+        let line = "Ship the release?";
+        assert_eq!(
+            without_line(
+                "Ship the release? It waits on QA.\n\nShip the release? Again.",
+                line
+            ),
+            "It waits on QA.\n\nShip the release? Again."
+        );
+        assert_eq!(without_line("Ship the release?", line), "");
+        assert_eq!(
+            without_line(
+                "web, in folder /w.\n\nShip the release? It waits on QA.",
+                line
+            ),
+            "web, in folder /w.\n\nIt waits on QA."
+        );
+        let line = "Ship the release";
+        assert_eq!(
+            without_line("Ship the releases now.", line),
+            "Ship the releases now."
+        );
+    }
 
     #[test]
     fn an_answer_wherever_given_settles_and_a_drop_does_not() {

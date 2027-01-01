@@ -72,6 +72,9 @@ pub(crate) async fn resume(
     for id in &lifted {
         bosses.bus.kick(*id).await;
     }
+    if c.child.is_none() && why.stops() && !lifted.is_empty() {
+        super::conversation::watch_follows(bosses, c.id, true).await;
+    }
     // Lifted by nobody here: another replica lifted it first, or it is paused
     // anew, which the person reads on their next look.
     Ok(match lifted.is_empty() {
@@ -91,19 +94,13 @@ async fn paused(bosses: &Bosses, c: &Conversation) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use uuid::Uuid;
 
     use super::*;
-    use crate::boss::bus::LocalBus;
     use crate::boss::limit::tests::{memory, Install};
 
     fn bosses(install: &Install) -> Bosses {
-        Bosses {
-            store: install.store(),
-            bus: Arc::new(LocalBus::default()),
-        }
+        Bosses::local(install.store())
     }
 
     async fn paused(install: &Install, c: &Conversation, why: PauseWhy) -> Conversation {

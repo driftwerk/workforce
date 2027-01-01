@@ -114,7 +114,7 @@ impl UpdateWriter for Counting {
 }
 
 /// The DM's messages delivered as updates.
-fn updates(overseer: &AgentService) -> Vec<workforce_common::session::SessionMessage> {
+pub(super) fn updates(overseer: &AgentService) -> Vec<workforce_common::session::SessionMessage> {
     overseer
         .sessions
         .find(DESK_CHANNEL, PERSON)
@@ -133,7 +133,7 @@ fn updates(overseer: &AgentService) -> Vec<workforce_common::session::SessionMes
 
 /// Keeps `s`'s account with `done` (each with a PR ref when it names one),
 /// `now` and `next`, over whatever it had.
-async fn account(d: &Desk, s: uuid::Uuid, done: &[&str], now: &str, next: &str) {
+pub(super) async fn account(d: &Desk, s: uuid::Uuid, done: &[&str], now: &str, next: &str) {
     let mut a = d
         .session_accounts_of(&[s])
         .await
@@ -416,6 +416,7 @@ async fn decisions_and_needs_you_are_laid_out() {
                 points: vec!["A user with no organisation.".into()],
                 recommended: Some("Deactivate the roles".into()),
                 not_blocking: Some("The docs PR doesn't depend on it.".into()),
+                ..Default::default()
             };
             d.store().item_open(&ask).await.unwrap();
             crew.perform(

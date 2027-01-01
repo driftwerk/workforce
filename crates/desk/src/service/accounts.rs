@@ -14,14 +14,13 @@ use uuid::Uuid;
 
 use super::failover::Probing;
 use super::{Desk, DeskError, SIGN_IN_WAIT};
-use crate::crew::{self, By};
+use crate::crew::By;
 use crate::engine::{self, Engine};
 use crate::engine_accounts::{
     self as accounts, Account, AccountPatch, AccountRef, AccountToken, AccountView, AccountsVia,
     NewAccount, SignInAgain, SignInState, SignInView, SwitchWhen,
 };
-use crate::floor::Outcome;
-use crate::model::{DeskEvent, SessionState, SessionView, View};
+use crate::model::{DeskEvent, SessionRecord, SessionState, SessionView, View};
 use crate::pty::{Pty, Spawn};
 
 /// How long signing in through the engine's command may take.
@@ -991,7 +990,6 @@ impl Desk {
     /// Whether Claude Code, run as a session on `token` is (the session's
     /// environment, the token on descriptor 3), signs in by it.
     async fn check_claude_token(&self, token: &AccountToken) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
         let program = self
             .program_of(Engine::Claude)
             .map_err(|e| e.to_string())?
@@ -1006,30 +1004,14 @@ impl Desk {
             crate::token_pipe::FD.into(),
         );
         let (sh, args) = crate::token_pipe::one_off(&program, &["auth", "status", "--json"]);
-        let run = async {
-            let mut child = tokio::process::Command::new(sh)
-                .args(args)
-                .env_clear()
-                .envs(env)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| "Claude Code couldn't be run".to_string())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let mut line = token.expose().as_bytes().to_vec();
-                line.push(b'\n');
-                let _ = stdin.write_all(&line).await;
-            }
-            child
-                .wait_with_output()
-                .await
-                .map_err(|_| "Claude Code couldn't be run".to_string())
-        };
-        let out = tokio::time::timeout(SIGN_IN_WAIT, run)
+        let mut run = tokio::process::Command::new(sh);
+        run.args(args).env_clear().envs(env);
+        let mut line = token.expose().as_bytes().to_vec();
+        line.push(b'\n');
+        let out = workforce_common::own_session::output(run, Some(&line), SIGN_IN_WAIT)
             .await
-            .map_err(|_| "Claude Code didn't answer in time".to_string())??;
+            .map_err(|_| "Claude Code couldn't be run".to_string())?
+            .ok_or_else(|| "Claude Code didn't answer in time".to_string())?;
         accounts::claude_token_works(&String::from_utf8_lossy(&out.stdout))
     }
 
@@ -1792,6 +1774,38 @@ impl Desk {
         result
     }
 
+    /// Whether `r`'s last turn stopped on its login: on its plan's limit, or
+    /// turned away, so it can't go on there. As its CLI said when the turn
+    /// ended; one that ended before this hub took the session on is read
+    /// from the error Claude Code marked in its transcript. Never from the
+    /// words of a reply.
+    async fn stopped_on_its_login(&self, r: &SessionRecord) -> bool {
+        let stops = |f: &crate::limit::TurnFailure| f.limit().is_some() || f.refused();
+        {
+            let st = self.0.state.lock();
+            if let Some(f) = st.turn_failures.get(&r.id) {
+                return stops(f);
+            }
+            // A turn ended here and its CLI reported no failure (Claude Code
+            // does from 2.1.78): it didn't stop on its login.
+            if st.live.get(&r.id).is_some_and(|l| l.ends > 0) {
+                return false;
+            }
+        }
+        let Some(path) = r.transcript.clone().filter(|_| r.engine == Engine::Claude) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::transcript::read_tail(std::path::Path::new(&path))
+                .ok()
+                .and_then(|t| t.failure)
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|f| stops(&f))
+    }
+
     async fn drive_switch_now(&self, id: Uuid, by: Option<By>) -> Result<SessionView, DeskError> {
         // Whoever asked for it, when it waited; Desk itself, never the
         // person, when no one did.
@@ -1806,25 +1820,16 @@ impl Desk {
             let Some(to) = self.0.state.lock().switches.get(&id).copied() else {
                 return self.view(id);
             };
+            let limited = self.stopped_on_its_login(&self.record(id)?).await;
             let r = self.record(id)?;
-            let (live, limited, running, kept_cut_off) = {
+            let (live, running, kept_cut_off) = {
                 let st = self.0.state.lock();
                 let live = st.live.contains_key(&id);
                 // Work it started that still runs (CI watchers, sub-agents).
                 let running = st.live.get(&id).map_or(0, |l| l.background.count());
-                // What Claude Code said of how its turn ended comes first;
-                // the reply's words only when it said nothing.
-                let limited = match st.turn_failures.get(&id) {
-                    // Its login turned away, it can't go on there either.
-                    Some(f) => f.limit().is_some() || f.refused(),
-                    None => r
-                        .last_reply
-                        .as_deref()
-                        .is_some_and(|reply| crew::outcome_of(Ok(reply)).0 == Outcome::Limit),
-                };
                 // What it stopped, kept to be said as it carries on.
                 let kept_cut_off = st.cut_off.contains_key(&id);
-                (live, limited, running, kept_cut_off)
+                (live, running, kept_cut_off)
             };
             let hit_limit = limited && matches!(r.state, SessionState::Done | SessionState::Idle);
             // Its process still runs in the holder though this hub lost
@@ -1886,6 +1891,8 @@ impl Desk {
                 let mut st = self.0.state.lock();
                 st.switches.remove(&id);
                 st.switch_by.remove(&id);
+                // Moved again: what it runs on is no longer for that.
+                st.off_removed.remove(&id);
                 // Only Desk's own move to where it now goes.
                 st.switch_notes
                     .remove(&id)

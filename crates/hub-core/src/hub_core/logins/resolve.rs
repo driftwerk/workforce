@@ -683,7 +683,7 @@ fn cooling(
     now: DateTime<Utc>,
 ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     let (until, noted) = cooldowns.cooling_at(&login.key, now)?;
-    if crate::hub_core::plan_guard::PlanGuard::global().room_since(login, noted) {
+    if crate::hub_core::plan_guard::PlanGuard::global().room_since(login, noted, now) {
         cooldowns.clear_since(&login.key, noted);
         return None;
     }

@@ -55,8 +55,8 @@ web UI.
   `chatgpt` providers; logins in the local layered vault.
 
 ### 2.2 Remote hubs — [exists] + [change]
-- Pair Desk as a device: `/api/pair/device/request` → approve → `/api/auth/link-device` (binds
-  identity) → `wfp_`. Chat panes use the same `/ws` protocol as the web UI (`stream_delta`,
+- Pair Desk as a device: `/api/pair/device/request` → approve (which links it to its person) →
+  `wfp_`. Chat panes use the same `/ws` protocol as the web UI (`stream_delta`,
   `tool_start/end`, `permission_prompt` → `permission_response`). **Not** `agent.chat`/`agent.poll`
   (poll returns "unknown turn" on 2-replica hubs).
 - `wfr_` token only for tool proxying (`wf.*`), reusing local-mcp's `hubs.rs`/`remote.rs` store, moved
@@ -83,7 +83,9 @@ Owned by the local hub (`[desk] enabled` kill switch, off by default), not by th
   in a worktree from `projects::work_session` [exists] (bare base + worktrees + credential helper).
   Desk attaches over the local hub WS (binary frames); the hub keeps a scrollback ring buffer so
   re-attach / a new window gets history.
-- **State, Claude Code**: per-spawn `--settings '<json>'` injecting `http` hooks (SessionStart,
+- **State, Claude Code**: per-spawn `--settings <file>` (in the hub's private run folder,
+  removed when the session ends; its command hooks and Desk's plugin find the hub by the file
+  `DESK_HOOK_FILE` names) injecting `http` hooks (SessionStart,
   UserPromptSubmit, Notification `permission_prompt|idle_prompt|agent_needs_input`, Stop,
   StopFailure, SessionEnd) that POST to a loopback endpoint with a per-session token. No edits to
   `~/.claude/settings.json`. **Verified 2026-10-26** on CLI 2.1.310, real interactive TUI in a

@@ -107,12 +107,12 @@ async fn recorded(s: &DeskStore) -> Vec<String> {
         .collect()
 }
 
-fn finished(r: &crate::model::SessionRecord) -> SessionChange {
-    SessionChange {
+fn finished(r: &crate::model::SessionRecord) -> Untold {
+    Untold::of(SessionChange {
         session: SessionView::new(r, true, None, None),
         happened: vec![Happened::Finished],
         reply: Some("Done.".into()),
-    }
+    })
 }
 
 fn tell(to: Uuid) -> LineMessage {

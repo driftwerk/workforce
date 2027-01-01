@@ -138,6 +138,19 @@ impl DevicePairingService {
         self.store.get_device_by_id(device_id)
     }
 
+    /// The device that the token hashed to `token_hash` signs in, without
+    /// noting that it is used.
+    pub fn device_of_token_hash(&self, token_hash: &str) -> Result<Option<ApprovedDevice>> {
+        let found = self.store.validate_device_token_hash(token_hash)?;
+        let live = |d: &ApprovedDevice| d.expires_at.is_none_or(|until| until >= Utc::now());
+        Ok(found.map(|(device, _)| device).filter(live))
+    }
+
+    /// Note that `device_id` is used now.
+    pub fn note_used(&self, device_id: &str) -> Result<()> {
+        self.store.update_device_last_used(device_id)
+    }
+
     /// List all paired devices.
     pub fn list_devices(&self) -> Result<Vec<ApprovedDevice>> {
         self.store.list_devices()
@@ -336,6 +349,19 @@ impl DevicePairingService {
         tokio::task::spawn_blocking(move || store.clear_device_pending_token(&id))
             .await
             .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
+    }
+
+    /// The kind device `device_id` said it was when it last paired, by its
+    /// canonical name; None when it named none
+    /// ([`PairingStore::stated_device_kind`]).
+    pub async fn stated_kind_async(&self, device_id: String) -> Result<Option<String>> {
+        let store = Arc::clone(&self.store);
+        let kind = tokio::task::spawn_blocking(move || store.stated_device_kind(&device_id))
+            .await
+            .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))??;
+        Ok(kind
+            .as_deref()
+            .and_then(crate::types::normalise_device_kind))
     }
 
     /// Async-safe version of [`rotate_token`].

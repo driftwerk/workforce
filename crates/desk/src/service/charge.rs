@@ -19,11 +19,13 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::{Desk, DeskError};
+use super::{Desk, DeskError, Live};
 use crate::charge::{self, Charge, How, NotChargeable, Wheel};
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
+use crate::merging::{speaks_of_it, Merging};
 use crate::model::{DeskEvent, SessionState, SessionView};
+use crate::plan::MergeCheck;
 use crate::scope::Scope;
 use crate::shown_request::{has_no_secret, Hide, ShownOnPhone, ShownRequest};
 
@@ -34,6 +36,16 @@ use crate::shown_request::{has_no_secret, Hide, ShownOnPhone, ShownRequest};
 pub struct DialogAnswerer {
     pub boss: String,
     pub gap: chrono::Duration,
+}
+
+/// What one listing has asked the hub of its bosses' names: its overseer at
+/// most once, and each boss's name once. Asking for the overseer reads every
+/// agent's config, so it is never asked once a session. Kept no longer than
+/// the listing: the next one reads them afresh.
+#[derive(Default)]
+struct BossNames {
+    overseer: Option<Option<crew::Overseer>>,
+    names: HashMap<String, String>,
 }
 
 /// What the desk keeps of charges in memory: every row, and when the
@@ -176,6 +188,24 @@ impl Desk {
     /// outlives a restart, else as it was when it took a session on. Never
     /// its id: one with no name of its own is [`crate::crew::UNNAMED_BOSS`].
     pub(super) fn boss_name(&self, id: &str) -> String {
+        self.boss_name_in(id, &mut BossNames::default())
+    }
+
+    /// [`Self::boss_name`] as one of a listing's, which `asked` is.
+    fn boss_name_in(&self, id: &str, asked: &mut BossNames) -> String {
+        if let Some(n) = asked.names.get(id) {
+            return n.clone();
+        }
+        let name = self.work_out_boss_name(id, &mut asked.overseer);
+        asked.names.insert(id.to_string(), name.clone());
+        name
+    }
+
+    fn work_out_boss_name(
+        &self,
+        id: &str,
+        overseer: &mut Option<Option<crew::Overseer>>,
+    ) -> String {
         let named = |n: &str| !n.trim().is_empty() && n != id;
         let crew = self
             .0
@@ -184,10 +214,11 @@ impl Desk {
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         if let Some(crew) = crew {
-            if let Some(n) = crew
-                .overseer()
+            if let Some(n) = overseer
+                .get_or_insert_with(|| crew.overseer())
+                .as_ref()
                 .filter(|o| o.id == id && named(&o.name))
-                .map(|o| o.name)
+                .map(|o| o.name.clone())
                 .or_else(|| crew.agent_name(id).filter(|n| named(n)))
             {
                 return n;
@@ -492,6 +523,18 @@ impl Desk {
     /// The repository `folder` here is a checkout of, as its `origin` names
     /// it (`owner/name`, lowercased). `None` when it is none.
     pub fn repo_of_folder(folder: &str) -> Option<String> {
+        Self::origin_of_folder(folder).map(|r| r.path)
+    }
+
+    /// The repository session `id`'s folder is a checkout of, with the host
+    /// its `origin` names.
+    pub fn origin_of_session(&self, id: Uuid) -> Option<charge::RepoName> {
+        Self::origin_of_folder(&self.view(id).ok()?.cwd)
+    }
+
+    /// The repository `folder` here is a checkout of, with the host its
+    /// `origin` names.
+    pub fn origin_of_folder(folder: &str) -> Option<charge::RepoName> {
         let own = charge::own_folder(std::path::Path::new(folder));
         git_line_within(
             &own,
@@ -499,7 +542,6 @@ impl Desk {
             Duration::from_secs(2),
         )
         .and_then(|o| charge::repo_name(&o))
-        .map(|r| r.path)
     }
 
     /// How long the person's input holds a session `boss` runs, as the hub
@@ -643,11 +685,15 @@ impl Desk {
     }
 
     fn charge_view(&self, c: &Charge, wheel: Wheel) -> ChargeView {
+        self.charge_view_in(c, wheel, &mut BossNames::default())
+    }
+
+    fn charge_view_in(&self, c: &Charge, wheel: Wheel, asked: &mut BossNames) -> ChargeView {
         ChargeView {
             session: c.session,
             group: c.group.clone(),
             boss: c.boss.clone(),
-            boss_name: self.boss_name(&c.boss),
+            boss_name: self.boss_name_in(&c.boss, asked),
             how: c.how,
             wheel,
             wheel_since: c.wheel_since,
@@ -685,10 +731,7 @@ impl Desk {
                 .map(|c| (c.clone(), Self::wheel_now(&st, c)))
                 .collect()
         };
-        let mut views: Vec<ChargeView> =
-            rows.iter().map(|(c, w)| self.charge_view(c, *w)).collect();
-        views.sort_by_key(|v| v.since);
-        views
+        self.listed_views(&rows)
     }
 
     /// Every live charge, with its boss's name and who has the wheel.
@@ -702,10 +745,32 @@ impl Desk {
                 .map(|c| (c.clone(), Self::wheel_now(&st, c)))
                 .collect()
         };
-        let mut views: Vec<ChargeView> =
-            live.iter().map(|(c, w)| self.charge_view(c, *w)).collect();
+        self.listed_views(&live)
+    }
+
+    /// One listing of `rows`, oldest first.
+    fn listed_views(&self, rows: &[(Charge, Wheel)]) -> Vec<ChargeView> {
+        let mut asked = BossNames::default();
+        let mut views: Vec<ChargeView> = rows
+            .iter()
+            .map(|(c, w)| self.charge_view_in(c, *w, &mut asked))
+            .collect();
         views.sort_by_key(|v| v.since);
         views
+    }
+
+    /// The sessions `boss` runs now, oldest first: [`Self::charges`] for a
+    /// caller that shows no name, which asks the hub nothing.
+    pub fn sessions_of(&self, boss: &str) -> Vec<Uuid> {
+        let st = self.0.state.lock();
+        let mut live: Vec<&Charge> = st
+            .charges
+            .rows
+            .values()
+            .filter(|c| c.live() && c.boss == boss)
+            .collect();
+        live.sort_by_key(|c| c.since);
+        live.iter().map(|c| c.session).collect()
     }
 
     /// Who drives `id` now, while a boss runs it.
@@ -904,15 +969,22 @@ impl Desk {
     /// server's), not a permission request.
     pub fn asks_in_dialog(&self, id: Uuid) -> bool {
         let st = self.0.state.lock();
-        let Some(l) = st.live.get(&id) else {
-            return false;
-        };
-        let Some(p) = l.pending.as_ref() else {
-            return false;
-        };
-        l.holder().is_some_and(|h| h.question)
-            || l.open_question.as_ref().is_some_and(|(q, _)| q.id == p.id)
-            || l.codex_question.as_ref().is_some_and(|(_, q)| q.id == p.id)
+        st.live.get(&id).is_some_and(Live::asks_in_dialog)
+    }
+
+    /// Whether session `id` still asks `question`, a question of its
+    /// dialog's: shown, or behind another ask.
+    pub fn dialog_open(&self, id: Uuid, question: Uuid) -> bool {
+        let st = self.0.state.lock();
+        st.live.get(&id).is_some_and(|l| {
+            l.pending.as_ref().is_some_and(|p| p.id == question)
+                || l.open_question
+                    .as_ref()
+                    .is_some_and(|(q, _)| q.id == question)
+                || l.codex_question
+                    .as_ref()
+                    .is_some_and(|(_, q)| q.id == question)
+        })
     }
 
     /// Whether the person has the wheel of `id`, which a boss runs: its
@@ -1024,7 +1096,9 @@ impl Desk {
     /// rules say: their rules are for the person, not for the boss. One
     /// Desk doesn't judge safe is refused, or, while that boss is at Act
     /// fully in force, asked, so its boss decides it as any request
-    /// (never allowed by this).
+    /// (never allowed by this). One that would run or be asked but for its
+    /// boss's home not being heard from is to wait ([`ServedCheck::Wait`]):
+    /// it doesn't run either.
     pub fn served_refuses(
         &self,
         id: Uuid,
@@ -1037,6 +1111,10 @@ impl Desk {
         if !crate::grant::is_served(&boss) {
             return None;
         }
+        #[cfg(test)]
+        self.0
+            .served_judged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let own_machine = crate::grant::is_home(&boss) && self.full_of(&boss).unbound;
         let pending = crate::model::PendingApproval {
             id: Uuid::nil(),
@@ -1068,6 +1146,16 @@ impl Desk {
         if own_machine && !asks && Self::risk_in(&why.0).is_none() && !mcp_secret_tool(tool) {
             return None;
         }
+        // It would have run, or been asked, had its boss's home been heard
+        // from in time: not the person's to answer, and not run.
+        let with_word =
+            asks_in(mode) || (Self::risk_in(&why.0).is_none() && !mcp_secret_tool(tool));
+        if !asks && with_word && crate::grant::is_home(&boss) {
+            let judge = self.0.full_judge.lock().clone();
+            if let Some(back) = judge.and_then(|j| j.held_back(&boss, id)) {
+                return Some(ServedCheck::Wait(back.why()));
+            }
+        }
         Some(match asks {
             true => ServedCheck::Ask(format!(
                 "A boss on another hub runs this session, and this call {}: its boss decides it.",
@@ -1080,31 +1168,167 @@ impl Desk {
             )),
         })
     }
+
+    /// Holds `id`'s call of `tool` with `input`, whose hook came at `came`,
+    /// while all it lacks is its boss's home being heard from
+    /// ([`ServedCheck::Wait`]), until [`HOME_WAIT`] after it came: a link
+    /// that pauses for a moment then stops no session. Nothing is decided
+    /// here: the call is judged once to see whether it waits at all, then
+    /// only whether its home is heard is looked at, and the call is judged
+    /// afresh after. When it may have waited, by when all that is still to
+    /// be read for it must be ([`HOOK_BY`]); and, its home still not heard
+    /// from, that it doesn't run, which is then its answer: judged again, a
+    /// word come just now could let it by checks passed over without it
+    /// ([`Self::ship_check`]).
+    pub(crate) async fn wait_for_home(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        came: tokio::time::Instant,
+    ) -> Option<(tokio::time::Instant, Option<ServedCheck>)> {
+        let boss = self.charge_of(id).filter(Charge::live)?.boss;
+        if !crate::grant::is_home(&boss) {
+            return None;
+        }
+        // Clocks too far apart don't come right in a few seconds: not waited
+        // for.
+        let unheard = || {
+            let judge = self.0.full_judge.lock().clone();
+            !self.full_of(&boss).unbound
+                && judge
+                    .and_then(|j| j.held_back(&boss, id))
+                    .is_some_and(|back| back != charge::HeldBack::ClocksApart)
+        };
+        if !unheard() {
+            return None;
+        }
+        let until = came + HOOK_BY;
+        let judged = self.served_check(id, tool, input, Some(until)).await;
+        if !matches!(judged, Some(ServedCheck::Wait(_))) {
+            return Some((until, None));
+        }
+        let mut waiting = unheard();
+        while waiting && came.elapsed() < HOME_WAIT {
+            tokio::time::sleep(HOME_WAIT_EVERY).await;
+            waiting = unheard();
+        }
+        let heard = self.full_of(&boss).unbound;
+        tracing::info!(%id, tool, waited_ms = came.elapsed().as_millis() as u64, heard, "a session's call waited for its boss's home to be heard from");
+        Some((until, judged.filter(|_| waiting)))
+    }
+
+    /// [`Self::served_refuses`] of `id`'s call in the mode it runs in now.
+    /// With `until`, one not judged by then doesn't run
+    /// ([`ServedCheck::Wait`]).
+    pub(crate) async fn served_check(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        until: Option<tokio::time::Instant>,
+    ) -> Option<ServedCheck> {
+        let mode = self.0.state.lock().modes_seen.get(&id).copied();
+        let Some(until) = until else {
+            return self.served_refuses(id, tool, input, None, mode);
+        };
+        let (desk, tool, input) = (self.clone(), tool.to_string(), input.clone());
+        let judging =
+            tokio::task::spawn_blocking(move || desk.served_refuses(id, &tool, &input, None, mode));
+        match tokio::time::timeout_at(until, judging).await {
+            Ok(Ok(judged)) => judged,
+            _ => {
+                tracing::warn!(%id, "a session's call wasn't judged in time after its boss's home was waited for: it doesn't run");
+                Some(ServedCheck::Wait(NOT_READ_IN_TIME.into()))
+            }
+        }
+    }
 }
 
 impl Desk {
+    /// [`Self::shipped`]. With `until`, a call whose checks aren't read by
+    /// then doesn't run ([`ServedCheck::Wait`]): being cut short is never
+    /// taken as GitHub having nothing against it.
+    pub(crate) async fn ship_check_by(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        until: Option<tokio::time::Instant>,
+    ) -> Shipped {
+        read_by(id, until, self.shipped(id, tool, input))
+            .await
+            .unwrap_or_else(|late| Shipped::Checked(Some(late)))
+    }
+
+    /// What becomes of `id`'s merge or push, passed over as its boss `boss`
+    /// didn't act fully when it was looked at ([`Shipped::NotFully`]), once
+    /// it would run all the same: that boss may act fully by now, or have
+    /// since. So it is read as for one that does, whatever is so now: its
+    /// checks are never left unread for two looks that said otherwise. One
+    /// whose checks aren't read by `until` doesn't run.
+    pub(crate) async fn ship_check_late(
+        &self,
+        id: Uuid,
+        tool: &str,
+        input: &serde_json::Value,
+        boss: &str,
+        until: tokio::time::Instant,
+    ) -> Option<ServedCheck> {
+        let command = ships(tool, input)?;
+        let group = self.full_of(boss).group;
+        let gate = self.ship_gate(id, command, boss, group.as_deref());
+        read_by(id, Some(until), gate).await.unwrap_or_else(Some)
+    }
+
     /// What becomes of `id`'s call of `tool` with `input` before it runs,
     /// whatever its mode or its own allow rules say, while a boss acting
     /// fully has it and the person isn't in it: refused, a merge of a pull
     /// request ([`crate::computer::boss::merges_a_pull`]) while a check
-    /// failed or still runs at its head, or none ran
-    /// ([`Self::merge_refused`]); asked, for its boss to decide by the
+    /// failed or still runs at its head, or none ran though one applies
+    /// ([`Self::merge_check`]); asked, for its boss to decide by the
     /// person's directives, a merge whose checks passed, or a push straight
     /// to a default branch ([`Self::pushes_a_default`]), while the person
-    /// has any ([`Self::directed`]). Else nothing: it runs.
+    /// has any ([`Self::directed`]). Else it runs: said why, a merge no
+    /// check applies to.
     pub(crate) async fn ship_check(
         &self,
         id: Uuid,
         tool: &str,
         input: &serde_json::Value,
     ) -> Option<ServedCheck> {
-        use crate::computer::boss::{may_push, merges_a_pull};
-        let command = input["command"].as_str().filter(|_| tool == "Bash")?;
-        let merges = merges_a_pull(command);
-        if !merges && !may_push(command) {
-            return None;
+        match self.shipped(id, tool, input).await {
+            Shipped::Checked(checked) => checked,
+            Shipped::NotFully(_) => None,
         }
-        let boss = self.acting_fully_alone(id)?;
+    }
+
+    /// [`Self::ship_check`], and whether it was passed over only because its
+    /// boss doesn't act fully, by one look at that.
+    async fn shipped(&self, id: Uuid, tool: &str, input: &serde_json::Value) -> Shipped {
+        let Some(command) = ships(tool, input) else {
+            return Shipped::Checked(None);
+        };
+        match self.boss_alone(id) {
+            None => Shipped::Checked(None),
+            Some((boss, None)) => Shipped::NotFully(boss),
+            Some((boss, Some(full))) => {
+                let gate = self.ship_gate(id, command, &boss, full.group.as_deref());
+                Shipped::Checked(gate.await)
+            }
+        }
+    }
+
+    /// What GitHub, and the person's directives for `boss` in `group`, say
+    /// of `id`'s `command`, a merge or a push ([`Self::ship_check`]).
+    async fn ship_gate(
+        &self,
+        id: Uuid,
+        command: &str,
+        boss: &str,
+        group: Option<&str>,
+    ) -> Option<ServedCheck> {
+        let merges = crate::computer::boss::merges_a_pull(command);
         let pending = crate::model::PendingApproval {
             id: Uuid::new_v4(),
             tool: "Bash".into(),
@@ -1125,19 +1349,28 @@ impl Desk {
             cli_session: None,
         };
         if merges {
-            if let Some(why) = self.merge_refused(id, &pending).await {
-                return Some(ServedCheck::Deny(crate::plan::merge_refused(&why)));
-            }
-            return self
-                .directed(&boss)
-                .await
-                .then(|| ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into()));
+            let none = match self.merge_check(id, &pending).await {
+                MergeCheck::Refused(why) => {
+                    return Some(ServedCheck::Deny(crate::plan::merge_refused(&why)));
+                }
+                MergeCheck::NoneApply(why) => Some(why),
+                MergeCheck::Passed => None,
+            };
+            return match (self.directed_in(boss, group).await, none) {
+                (true, Some(why)) => Some(ServedCheck::Ask(crate::plan::merge_directed_unchecked(
+                    &why,
+                ))),
+                (true, None) => Some(ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into())),
+                (false, why) => {
+                    why.map(|why| ServedCheck::Say(format!("Desk lets this merge run: {why}.")))
+                }
+            };
         }
         let desk = self.clone();
         let pushes = tokio::task::spawn_blocking(move || desk.pushes_a_default(id, &pending))
             .await
             .unwrap_or(false);
-        (pushes && self.directed(&boss).await)
+        (pushes && self.directed_in(boss, group).await)
             .then(|| ServedCheck::Ask(crate::plan::PUSH_DIRECTED.into()))
     }
 
@@ -1145,8 +1378,14 @@ impl Desk {
     /// scope it acts fully in: one they answered or wrote, or an order
     /// still open. When they can't be read, it is taken that they have.
     pub async fn directed(&self, boss: &str) -> bool {
+        let group = self.full_of(boss).group;
+        self.directed_in(boss, group.as_deref()).await
+    }
+
+    /// [`Self::directed`], `boss` acting fully in `group`.
+    async fn directed_in(&self, boss: &str, group: Option<&str>) -> bool {
         let store = self.store();
-        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let scope = crate::preference::boss_scope_of(group);
         let (Ok((view, named)), Ok(items)) = (
             store.directive_view(crate::rooms::YOU, &scope).await,
             store.items_not_closed(Some(boss)).await,
@@ -1160,22 +1399,342 @@ impl Desk {
             })
     }
 
-    /// Why `id`'s request `pending` to merge pull requests doesn't run:
-    /// none unless, at the head of one it merges, GitHub has a check
-    /// failed or still running, or has none at all
-    /// ([`crate::plan::merge_gate`]), read with the person's own `gh`. How
-    /// it merges is its own: a merge Desk can't read, or checks GitHub
-    /// can't say, are no reason to refuse it.
+    /// What `session`, run by `boss`, may do with its own pull request at
+    /// Act fully, as every automatic note to it says
+    /// ([`crate::merging`]): the strictest of its hold, the person's answer
+    /// on merging, and their directives, preferences and open orders that
+    /// speak of merging or reviews. One whose hold ended with the person's
+    /// answer goes by their rules: what they answered is for its boss to
+    /// say. A boss served from another computer keeps them there: they are
+    /// the person's rules then, as they are when they can't be read; a hold
+    /// kept here is read first either way. A group's boss is read with its
+    /// own preferences alone, not the main boss's, as everywhere: one of
+    /// those only misses the stricter words.
+    pub async fn merging(&self, session: Uuid, boss: &str) -> Merging {
+        let read = match self.store().hold_standing(session).await {
+            Ok(Some(_)) => return Merging::Held,
+            Ok(None) if crate::grant::is_served(boss) => return Merging::Rules,
+            // Ended by an answer that may not have reached its boss yet:
+            // never as if there had been no hold.
+            Ok(None) => match self.merging_read(session, boss).await {
+                Ok(Merging::Own) => self.store().hold_closed(session).await.map(|h| match h {
+                    Some(_) => Merging::Rules,
+                    None => Merging::Own,
+                }),
+                read => read,
+            },
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(%session, error = %format!("{e:#}"), "what the person's rules say of merging couldn't be read");
+                Merging::Rules
+            }
+        }
+    }
+
+    /// [`Self::merging`] of a session not held, under a boss of this hub's.
+    async fn merging_read(&self, session: Uuid, boss: &str) -> eyre::Result<Merging> {
+        use crate::preference::PrefScope;
+        let store = self.store();
+        let you = crate::rooms::YOU;
+        let scope = crate::preference::boss_scope_of(self.full_of(boss).group.as_deref());
+        let (view, named) = store.directive_view(you, &scope).await?;
+        let answered = Merging::answered(
+            view.questions
+                .iter()
+                .find(|q| q.key == "merge")
+                .and_then(|q| Some((q.answer.as_deref()?, q.preference_id?)))
+                .and_then(|(key, id)| {
+                    let p = named.iter().find(|p| p.id == id)?;
+                    Some((key, p.then_text.as_str()))
+                }),
+        );
+        if answered != Merging::Own {
+            return Ok(answered);
+        }
+        if view.own.iter().any(|o| speaks_of_it(&o.text)) {
+            return Ok(Merging::Rules);
+        }
+        let prefs: Vec<_> = store
+            .preferences_of(you, &scope, false)
+            .await?
+            .into_iter()
+            .filter(|p| p.directive.is_none() && speaks_of_it(&p.rule()))
+            .collect();
+        if !prefs.is_empty() {
+            let group = self.view(session).ok().and_then(|v| v.group.map(|g| g.id));
+            let repo = match prefs.iter().any(|p| matches!(p.scope, PrefScope::Repo(_))) {
+                // Git is asked off the async workers.
+                true => {
+                    let desk = self.clone();
+                    tokio::task::spawn_blocking(move || desk.repo_of_session(session)).await?
+                }
+                false => None,
+            };
+            if prefs
+                .iter()
+                .any(|p| p.scope.covers(group.as_deref(), repo.as_deref()))
+            {
+                return Ok(Merging::Rules);
+            }
+        }
+        let ordered = store.items_not_closed(Some(boss)).await?.iter().any(|i| {
+            i.kind == crate::open_item::OpenKind::Order
+                && i.state == crate::open_item::OpenState::Open
+                && speaks_of_it(&i.text)
+        });
+        Ok(match ordered {
+            true => Merging::Rules,
+            false => Merging::Own,
+        })
+    }
+
+    /// Whether `id`'s request `pending` to merge pull requests runs: it
+    /// does unless, at the head of one it merges, GitHub has a check
+    /// failed or still running ([`crate::plan::merge_gate`]), or has none
+    /// at all though one applies to its changes, or may
+    /// ([`Self::none_applies`]), read with the person's own `gh`. How it
+    /// merges is its own: a merge Desk can't read, or checks GitHub can't
+    /// say, are no reason to refuse it.
+    pub async fn merge_check(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> MergeCheck {
+        let until = std::time::Instant::now() + NONE_WITHIN;
+        let (desk, p) = (self.clone(), pending.clone());
+        let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
+            .await
+            .unwrap_or_default();
+        self.gate_targets(&id.to_string(), targets, until).await
+    }
+
+    /// Why `id`'s request `pending` to merge pull requests doesn't run
+    /// ([`Self::merge_check`]), when it doesn't.
     pub async fn merge_refused(
         &self,
         id: Uuid,
         pending: &crate::model::PendingApproval,
     ) -> Option<String> {
+        refusal(self.merge_check(id, pending).await)
+    }
+
+    /// The pull request `id`'s request `pending` merges, when merging it is
+    /// all the request does, it names it by number and pins its head, and
+    /// GitHub says every check there passed; else what of that isn't so.
+    /// Unlike [`Self::merge_refused`], what can't be read is no pass.
+    pub async fn merge_checked(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Result<crate::plan::CheckedMerge, String> {
         let (desk, p) = (self.clone(), pending.clone());
-        let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
-            .await
-            .unwrap_or_default();
-        self.gate_targets(&id.to_string(), targets).await
+        tokio::task::spawn_blocking(move || {
+            let (command, cwd) = desk
+                .command_where(id, &p)
+                .ok_or("Desk couldn't read the command or where it runs")?;
+            let m = crate::computer::boss::sole_pull_merge(&command).ok_or(
+                "it isn't one plain gh pr merge, its values written out, without --auto or --admin, \
+                 and nothing else",
+            )?;
+            let dir = m.dir.as_deref().map_or(cwd.clone(), |d| cwd.join(d));
+            // Read where `gh` merges it, as [`Self::merges_told`] does.
+            if m.repo
+                .as_deref()
+                .is_some_and(|r| crate::plan::repo_on_github(r).is_none())
+            {
+                return Err("it names a repository that isn't on GitHub.com".into());
+            }
+            let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+            if !named && !gh_acts_on_origin(&dir) {
+                return Err(
+                    "gh may merge it in another repository than origin's: name it with --repo"
+                        .into(),
+                );
+            }
+            let target = crate::plan::merge_target(
+                &m,
+                || git_line(&dir, &["remote", "get-url", "origin"]),
+                || None,
+            )
+            .map_err(|_| "it doesn't name its pull request by number in a repository Desk knows")?;
+            let pin = target
+                .pin
+                .clone()
+                .ok_or("it isn't pinned to a full commit with --match-head-commit")?;
+            let (pr, head, runs, status) = desk.checks_at_head(&target)?;
+            crate::plan::merge_gate(&pr, &head, &runs, &status)?;
+            // The session's own folder, never one its command goes to:
+            // another session's may be a `cd` away.
+            let own = std::path::PathBuf::from(desk.view(id).map_err(|e| e.to_string())?.cwd);
+            let checked_out = git_line(&own, &["symbolic-ref", "--short", "-q", "HEAD"]).is_some()
+                && git_line(&own, &["rev-parse", "HEAD"]).as_deref() == Some(pin.as_str());
+            Ok(crate::plan::CheckedMerge { pr, checked_out })
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    }
+
+    /// Why `id`'s request `pending` doesn't run on a boss's word given after
+    /// it was asked, and what its session does instead: it seems to merge a
+    /// pull request Desk can't tell
+    /// ([`crate::computer::boss::merges_to_check`]), or, at the head of one
+    /// it merges, a check failed or is still running, none ran though one
+    /// applies to its changes or may ([`Self::none_applies`]), or Desk can't
+    /// read them now. Unlike [`Self::merge_refused`], where checks GitHub can't
+    /// say are no reason to refuse: the account it merges with may be one
+    /// GitHub lets past its required checks.
+    pub async fn merge_held(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<(String, &'static str)> {
+        let until = std::time::Instant::now() + NONE_WITHIN;
+        let (desk, p) = (self.clone(), pending.clone());
+        let unclear = || {
+            Some((
+                crate::plan::MERGE_UNCLEAR.to_string(),
+                crate::plan::MERGE_PLAINLY,
+            ))
+        };
+        let Ok(Some(targets)) = tokio::task::spawn_blocking(move || desk.merges_told(id, &p)).await
+        else {
+            return unclear();
+        };
+        let desk = self.clone();
+        tokio::task::spawn_blocking(move || {
+            targets.iter().find_map(|t| match desk.checks_at_head(t) {
+                Ok((pr, head, runs, status)) => {
+                    refusal(desk.checks_allow(&pr, &head, &runs, &status, until))
+                        .map(|why| (why, crate::plan::MERGE_INSTEAD))
+                }
+                Err(why) => {
+                    tracing::warn!(session = %id, %why, "a merge's checks weren't read: it isn't allowed");
+                    Some((why, crate::plan::MERGE_AGAIN))
+                }
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(session = %id, error = %e, "reading a merge's checks failed: it isn't allowed");
+            Some((
+                "Desk couldn't read its checks.".to_string(),
+                crate::plan::MERGE_AGAIN,
+            ))
+        })
+    }
+
+    /// Each pull request `id`'s request `pending` merges, none when one it
+    /// seems to merge can't be told.
+    fn merges_told(
+        &self,
+        id: Uuid,
+        pending: &crate::model::PendingApproval,
+    ) -> Option<Vec<crate::plan::MergeTarget>> {
+        use crate::plan::{repo_on_github, Pull};
+        let Some(r) = &pending.request else {
+            let seems = crate::computer::boss::looks_like_merges(&pending.detail) > 0;
+            return (!seems).then(Vec::new);
+        };
+        if r.tool != "Bash" {
+            if r.input["command"]
+                .as_str()
+                .is_some_and(|c| crate::computer::boss::looks_like_merges(c) > 0)
+            {
+                return None;
+            }
+            // A connector's own merge of one (`merge_pull_request`).
+            let tool = r.tool.to_lowercase();
+            let seems = [
+                "merge_pull",
+                "merge_pr",
+                "mergepull",
+                "pull_merge",
+                "pulls_merge",
+            ]
+            .iter()
+            .any(|m| tool.contains(m));
+            return (!seems).then(Vec::new);
+        }
+        if r.clipped() {
+            return None;
+        }
+        let command = r.input["command"].as_str().unwrap_or(&pending.detail);
+        let merges = crate::computer::boss::merges_to_check(command)?;
+        if merges.is_empty() {
+            return Some(Vec::new());
+        }
+        let (_, cwd) = self.command_where(id, pending)?;
+        merges
+            .into_iter()
+            .map(|m| {
+                if m.repo
+                    .as_deref()
+                    .is_some_and(|r| repo_on_github(r).is_none())
+                {
+                    return None;
+                }
+                let dir = match m.dir.as_deref() {
+                    None => cwd.clone(),
+                    Some(d) => match d.strip_prefix("~") {
+                        Ok(rest) => self.commands_home().join(rest),
+                        // Another user's home (`~sam`).
+                        Err(_) if d.to_string_lossy().starts_with('~') => return None,
+                        Err(_) => cwd.join(d),
+                    },
+                };
+                // Where it names none, `gh` picks its repository from its
+                // folder's remotes: told only when that is `origin`'s, whose
+                // checks are read.
+                let named = m.repo.is_some() || m.pull.as_deref().is_some_and(|p| p.contains('/'));
+                if !named && !gh_acts_on_origin(&dir) {
+                    return None;
+                }
+                let target = crate::plan::merge_target(
+                    &m,
+                    || git_line(&dir, &["remote", "get-url", "origin"]),
+                    || {
+                        git_line(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                            .filter(|b| b != "HEAD")
+                    },
+                )
+                .ok()?;
+                // Never `gh`'s own placeholders (`{owner}`, `:repo`).
+                let plain = |n: &str| {
+                    n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                };
+                if !plain(&target.owner) || !plain(&target.repo) {
+                    return None;
+                }
+                // GitHub answers, and has none open from its branch here (a
+                // fork's, say).
+                if let Pull::Branch(b) = &target.pull {
+                    let (owner, repo) = (&target.owner, &target.repo);
+                    let open = self.github_read(
+                        &format!(
+                            "repos/{owner}/{repo}/pulls?state=open&per_page=1&head={owner}:{}",
+                            branch_query(b)
+                        ),
+                        std::time::Instant::now() + GITHUB_WITHIN,
+                    );
+                    if open.is_some_and(|o| o.get(0).is_none()) {
+                        return None;
+                    }
+                }
+                Some(target)
+            })
+            .collect()
+    }
+
+    /// The home folder a session's commands run with.
+    fn commands_home(&self) -> std::path::PathBuf {
+        self.judging_bounds()
+            .map(|b| b.home)
+            .or_else(|| self.home_folder())
+            .unwrap_or_default()
     }
 
     /// [`Self::merge_refused`] for a merge that isn't a session's: `command`
@@ -1185,11 +1744,12 @@ impl Desk {
         command: &str,
         cwd: &std::path::Path,
     ) -> Option<String> {
+        let until = std::time::Instant::now() + NONE_WITHIN;
         let (desk, command, cwd) = (self.clone(), command.to_string(), cwd.to_path_buf());
         let targets = tokio::task::spawn_blocking(move || desk.merge_targets_of(&command, &cwd))
             .await
             .unwrap_or_default();
-        self.gate_targets("a command", targets).await
+        refusal(self.gate_targets("a command", targets, until).await)
     }
 
     /// [`Self::merge_refused`] for a merge of `owner/repo`'s pull request
@@ -1201,36 +1761,267 @@ impl Desk {
             pull: crate::plan::Pull::Number(number),
             pin: None,
         };
-        self.gate_targets("a tool", vec![Ok(target)]).await
+        let until = std::time::Instant::now() + NONE_WITHIN;
+        refusal(self.gate_targets("a tool", vec![Ok(target)], until).await)
     }
 
-    /// The first of `targets` whose checks don't allow its merge: why, when
-    /// one does not. A merge Desk can't read, or checks GitHub can't say,
-    /// are no reason to refuse it. `who` is for the log.
+    /// Whether the merge of all `targets` runs: refused by the first whose
+    /// checks don't allow it, and why. A merge Desk can't read, or checks
+    /// GitHub can't say, are no reason to refuse it, except beside one
+    /// GitHub has no check of: that one goes only by what was read. Their
+    /// checks are read at once, so that none waits on another's; whether any
+    /// applies, where GitHub has none, is read before `until`. `who` is for
+    /// the log.
     async fn gate_targets(
         &self,
         who: &str,
         targets: Vec<Result<crate::plan::MergeTarget, String>>,
-    ) -> Option<String> {
+        until: std::time::Instant,
+    ) -> MergeCheck {
         let (desk, who_owned) = (self.clone(), who.to_string());
         tokio::task::spawn_blocking(move || {
-            targets.into_iter().find_map(|target| {
-                match target.and_then(|t| desk.checks_at_head(&t)) {
+            let desk = &desk;
+            let read: Vec<_> = std::thread::scope(|s| {
+                let reading: Vec<_> = targets
+                    .into_iter()
+                    .map(|target| s.spawn(move || target.and_then(|t| desk.checks_at_head(&t))))
+                    .collect();
+                reading
+                    .into_iter()
+                    .map(|r| {
+                        r.join()
+                            .unwrap_or_else(|_| Err("Desk failed as it read them.".into()))
+                    })
+                    .collect()
+            });
+            let (mut unchecked, mut unread, mut passed) = (Vec::new(), None, false);
+            for one in read {
+                match one {
+                    Ok((pr, head, runs, status)) if no_checks(&runs, &status) => {
+                        unchecked.push((pr, head));
+                    }
                     Ok((pr, head, runs, status)) => {
-                        crate::plan::merge_gate(&pr, &head, &runs, &status).err()
+                        if let Err(why) = crate::plan::merge_gate(&pr, &head, &runs, &status) {
+                            return MergeCheck::Refused(why);
+                        }
+                        passed = true;
                     }
                     Err(why) => {
-                        tracing::warn!(who = %who_owned, %why, "a merge's checks weren't read: it runs");
-                        None
+                        unread.get_or_insert(why);
                     }
                 }
-            })
+            }
+            match (unchecked.first(), unread) {
+                (None, None) => return MergeCheck::Passed,
+                (None, Some(why)) => {
+                    tracing::warn!(who = %who_owned, %why, "a merge's checks weren't read: it runs");
+                    return MergeCheck::Passed;
+                }
+                (Some((pr, head)), Some(why)) => {
+                    return MergeCheck::Refused(format!(
+                        "No checks have reported on {pr} at {head}, and Desk couldn't read those \
+                         of another merge in the same command: {} Merge each in a command of its \
+                         own.",
+                        why.trim_end()
+                    ));
+                }
+                (Some(_), None) => {}
+            }
+            let mut none = Vec::new();
+            for (pr, head) in &unchecked {
+                match desk.none_applies(pr, head, until) {
+                    MergeCheck::NoneApply(why) => none.push(why),
+                    other => return other,
+                }
+            }
+            if passed {
+                none.push("every check passed on the rest of what it merges".into());
+            }
+            let why = none.join("; ");
+            tracing::info!(who = %who_owned, %why, "a merge runs with no check");
+            MergeCheck::NoneApply(why)
         })
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(%who, error = %e, "reading a merge's checks failed: it runs");
-            None
+            MergeCheck::Passed
         })
+    }
+
+    /// Whether `pr` merges at `head`, by what GitHub has there: `runs` and
+    /// `status` ([`crate::plan::merge_gate`]), or, where that is no check,
+    /// whether none applies ([`Self::none_applies`], read before `until`).
+    fn checks_allow(
+        &self,
+        pr: &crate::plan::PrRef,
+        head: &str,
+        runs: &[serde_json::Value],
+        status: &serde_json::Value,
+        until: std::time::Instant,
+    ) -> MergeCheck {
+        if !no_checks(runs, status) {
+            return crate::plan::merge_gate(pr, head, runs, status)
+                .map_or_else(MergeCheck::Refused, |()| MergeCheck::Passed);
+        }
+        self.none_applies(pr, head, until)
+    }
+
+    /// Whether `pr` merges at `head`, where GitHub has no check: only when
+    /// none applies to its changes ([`crate::applies`]), read from GitHub
+    /// before `until`. Anything it couldn't read by then is no pass, nor is
+    /// Desk itself failing at it.
+    fn none_applies(
+        &self,
+        pr: &crate::plan::PrRef,
+        head: &str,
+        until: std::time::Instant,
+    ) -> MergeCheck {
+        let judged = || match self.change_of(pr, head, until) {
+            Ok(c) => {
+                let applies = crate::applies::applies(&c);
+                crate::plan::merge_unchecked(pr, head, &c.base, applies)
+            }
+            Err(why) => crate::plan::cant_tell(pr, head, &why),
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(judged)).unwrap_or_else(|_| {
+            crate::plan::cant_tell(pr, head, "Desk failed as it worked that out")
+        })
+    }
+
+    /// What decides which checks apply to `pr` at `head`: what it changes,
+    /// the workflows where its events read them, which are on, and what its
+    /// base requires. Why not, when GitHub couldn't say all of it.
+    fn change_of(
+        &self,
+        pr: &crate::plan::PrRef,
+        head: &str,
+        until: std::time::Instant,
+    ) -> Result<crate::applies::Change, String> {
+        if std::time::Instant::now() >= until {
+            return Err("GitHub took too long to answer".into());
+        }
+        let repo = format!("repos/{}/{}", pr.owner, pr.repo);
+        let pull = format!("{repo}/pulls/{}", pr.number);
+        let of = self
+            .github_read(&pull, until)
+            .ok_or("Desk couldn't read the pull request from GitHub")?;
+        let now = of["head"]["sha"].as_str().unwrap_or_default();
+        if !now.eq_ignore_ascii_case(head) {
+            return Err("that isn't its head on GitHub now".into());
+        }
+        // Its workflows are read at the commit GitHub merges it as to test
+        // it, which it has only while it merges cleanly.
+        let merge = of["merge_commit_sha"]
+            .as_str()
+            .filter(|_| of["mergeable"] == true)
+            .ok_or("GitHub doesn't say yet that it merges cleanly")?;
+        let named = |v: &serde_json::Value| v.as_str().map(str::to_string);
+        let base = named(&of["base"]["ref"]).ok_or("GitHub named no base branch")?;
+        let count = of["changed_files"].as_u64().unwrap_or_default();
+        if count == 0 || count > FILES_READ {
+            return Err(format!(
+                "it changes {count} files, and Desk reads 1 to {FILES_READ}"
+            ));
+        }
+        let theirs = named(&of["head"]["repo"]["full_name"]);
+        let ours = named(&of["base"]["repo"]["full_name"]).ok_or("GitHub named no repository")?;
+        let from = match theirs.is_some_and(|t| t.eq_ignore_ascii_case(&ours)) {
+            true => Some(named(&of["head"]["ref"]).ok_or("GitHub named no head branch")?),
+            false => None,
+        };
+        let branch = branch_query(&base).replace('/', "%2F");
+        let list = format!("{repo}/actions/workflows?per_page=100");
+        let rules = format!("{repo}/rules/branches/{branch}?per_page=100");
+        let classic = format!("{repo}/branches/{branch}");
+        std::thread::scope(|s| {
+            let copies = s.spawn(|| self.workflow_copies(pr, merge, head, until));
+            let files = s.spawn(|| {
+                (1..=count.div_ceil(100))
+                    .map(|page| {
+                        self.github_read(&format!("{pull}/files?per_page=100&page={page}"), until)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+            let list = s.spawn(|| self.github_read(&list, until));
+            let rules = s.spawn(|| self.github_read(&rules, until));
+            let classic = self.github_read(&classic, until);
+            let files = files.join().ok().flatten();
+            let files = files.and_then(|pages| files_changed(&pages, count));
+            let list = list.join().ok().flatten();
+            let rules = rules.join().ok().flatten();
+            let [at_merge, at_head, at_default] = copies
+                .join()
+                .ok()
+                .flatten()
+                .ok_or("Desk couldn't read its repository's workflows from GitHub")?;
+            Ok(crate::applies::Change {
+                head: from,
+                files: files.ok_or("Desk couldn't read the files it changes from GitHub")?,
+                at_merge,
+                at_head,
+                at_default,
+                listed: list.as_ref().and_then(workflows_listed).ok_or(
+                    "Desk couldn't read from GitHub which of its repository's workflows are on",
+                )?,
+                required: rules
+                    .as_ref()
+                    .zip(classic.as_ref())
+                    .and_then(|(rules, classic)| checks_required(rules, classic))
+                    .ok_or(format!(
+                        "Desk couldn't read what {base} requires from GitHub"
+                    ))?,
+                base,
+            })
+        })
+    }
+
+    /// The workflow files of `pr`'s repository at its merge commit `merge`,
+    /// at its `head` and on the default branch, read in one: none when
+    /// GitHub didn't say all three, or `merge` isn't `head`'s.
+    fn workflow_copies(
+        &self,
+        pr: &crate::plan::PrRef,
+        merge: &str,
+        head: &str,
+        until: std::time::Instant,
+    ) -> Option<[Vec<crate::applies::WorkflowFile>; 3]> {
+        let args = [
+            "graphql".to_string(),
+            "-f".into(),
+            format!("query={WORKFLOWS_QUERY}"),
+            "-f".into(),
+            format!("owner={}", pr.owner),
+            "-f".into(),
+            format!("name={}", pr.repo),
+            "-f".into(),
+            format!("merge={merge}"),
+            "-f".into(),
+            format!("head={head}"),
+            "-f".into(),
+            format!("inMerge={merge}:.github/workflows"),
+            "-f".into(),
+            format!("inHead={head}:.github/workflows"),
+        ];
+        let said = self.github_api(&args, until)?;
+        let repo = &said["data"]["repository"];
+        let of_head = repo["merge"]["parents"]["nodes"]
+            .as_array()?
+            .iter()
+            .any(|p| {
+                p["oid"]
+                    .as_str()
+                    .is_some_and(|o| o.eq_ignore_ascii_case(head))
+            });
+        // A commit it doesn't have has no folder either: each is named.
+        let has = |commit: &serde_json::Value| commit["oid"].is_string();
+        if !of_head || !has(&repo["head"]) || !has(&repo["defaultBranchRef"]["target"]) {
+            return None;
+        }
+        Some([
+            workflows_in(repo.get("atMerge"))?,
+            workflows_in(repo.get("atHead"))?,
+            workflows_in(repo.get("atDefault"))?,
+        ])
     }
 
     /// The pull request `target` merges, its head (the one it is pinned
@@ -1350,14 +2141,15 @@ impl Desk {
             .collect()
     }
 
-    /// The boss acting fully that has `id` while the person isn't in it.
-    fn acting_fully_alone(&self, id: Uuid) -> Option<String> {
+    /// The boss that has `id` while the person isn't in it, and where it acts
+    /// fully, if it does: looked at once.
+    fn boss_alone(&self, id: Uuid) -> Option<(String, Option<charge::FullGrant>)> {
         let boss = self.charge_of(id).filter(Charge::live)?.boss;
-        let fully = self.acts_fully(&boss);
+        let full = self.full_grant(&boss);
         let now = Utc::now() - chrono::Duration::minutes(charge::PERSON_NOW_MINUTES);
         let person_in = self.last_input_of(id).is_some_and(|at| at > now)
             || self.wheel_of(id).is_some_and(Wheel::person);
-        (fully && !person_in).then_some(boss)
+        (!person_in).then_some((boss, full))
     }
 
     /// The command `id`'s request `pending` runs, and where: as Desk reads
@@ -1368,11 +2160,7 @@ impl Desk {
         pending: &crate::model::PendingApproval,
     ) -> Option<(String, std::path::PathBuf)> {
         let view = self.view(id).ok()?;
-        let home = self
-            .judging_bounds()
-            .map(|b| b.home)
-            .or_else(|| self.home_folder())
-            .unwrap_or_default();
+        let home = self.commands_home();
         let moved = self.moved(id);
         let facts = charge::facts_of(view.engine, pending, &view, &home, moved);
         let charge::What::Command(command) = facts.what else {
@@ -1448,10 +2236,16 @@ impl Desk {
     /// What the person's own `gh` answers of GitHub's REST `path`, once it
     /// does before `until`: none when it fails or isn't there.
     fn github_read(&self, path: &str, until: std::time::Instant) -> Option<serde_json::Value> {
+        self.github_api(&[path.to_string()], until)
+    }
+
+    /// [`Self::github_read`] of `gh api` with `args`.
+    fn github_api(&self, args: &[String], until: std::time::Instant) -> Option<serde_json::Value> {
         let env = crate::repos::kept_env(self.login_env());
         let home = self.home_folder().unwrap_or_default();
         let mut cmd = std::process::Command::new(crate::repos::program("gh", &home, &env)?);
-        cmd.args(["api", path])
+        cmd.arg("api")
+            .args(args)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)))
             .env("HOME", &home)
@@ -1480,8 +2274,7 @@ impl Desk {
     /// edits), or one not said, an asked call might run unasked, so there
     /// it is refused.
     fn served_asks(&self, id: Uuid, boss: &str, mode: Option<crate::mode::Mode>) -> bool {
-        use crate::mode::Mode;
-        matches!(mode, Some(Mode::Default | Mode::Plan | Mode::Auto))
+        asks_in(mode)
             && self.full_of(boss).unbound
             && self
                 .0
@@ -1491,6 +2284,58 @@ impl Desk {
                 .is_some_and(|j| j.holds(boss, id))
     }
 }
+
+/// What was found of a call that may merge or push ([`Desk::ship_check_by`]).
+pub(crate) enum Shipped {
+    /// What becomes of it: nothing against it for none, or it is neither.
+    Checked(Option<ServedCheck>),
+    /// It merges or pushes, and nothing of it was read, as the boss that has
+    /// its session (this one) didn't act fully.
+    NotFully(String),
+}
+
+/// The command `tool` runs with `input`, when it may merge or push.
+fn ships<'a>(tool: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    use crate::computer::boss::{may_push, merges_a_pull};
+    let command = input["command"].as_str().filter(|_| tool == "Bash")?;
+    (merges_a_pull(command) || may_push(command)).then_some(command)
+}
+
+/// What `reading` finds of `id`'s merge or push, by `until` when it is given;
+/// else that it doesn't run.
+async fn read_by<T>(
+    id: Uuid,
+    until: Option<tokio::time::Instant>,
+    reading: impl std::future::Future<Output = T>,
+) -> Result<T, ServedCheck> {
+    let Some(until) = until else {
+        return Ok(reading.await);
+    };
+    tokio::time::timeout_at(until, reading).await.map_err(|_| {
+        tracing::warn!(%id, "a merge or push wasn't checked in time: it doesn't run");
+        ServedCheck::Wait(NOT_READ_IN_TIME.into())
+    })
+}
+
+/// Whether an asked call waits for an answer in `mode`.
+fn asks_in(mode: Option<crate::mode::Mode>) -> bool {
+    use crate::mode::Mode;
+    matches!(mode, Some(Mode::Default | Mode::Plan | Mode::Auto))
+}
+
+/// How long after its hook came a call waits for its boss's home to be
+/// heard from ([`Desk::wait_for_home`]).
+const HOME_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long after its hook came all that is read for a call that may have
+/// waited so is read, the wait and GitHub's answers together: within the
+/// pre-tool hook's 10 s, so the session hears why it didn't run.
+pub(super) const HOOK_BY: std::time::Duration = std::time::Duration::from_secs(9);
+/// What a call not checked by then is told.
+const NOT_READ_IN_TIME: &str = "Not run: Desk couldn't finish checking this call in time. Nobody \
+     refused it, and there is nothing for the person to answer. Wait about 30 seconds, then try \
+     the same call again.";
+/// How often whether it is heard is looked at meanwhile.
+const HOME_WAIT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Whether `tool` is a vault or secrets tool of an MCP server: reading
 /// what credentials are kept in.
@@ -1510,6 +2355,151 @@ pub enum ServedCheck {
     Deny(String),
     /// Asked, as a request its boss decides.
     Ask(String),
+    /// Left to run as it would, with this said beside it.
+    Say(String),
+    /// Not run now: its boss's home isn't heard from, and nobody has
+    /// anything to answer. The session tries again.
+    Wait(String),
+}
+
+/// Why a merge doesn't run, when `check` says it doesn't.
+fn refusal(check: MergeCheck) -> Option<String> {
+    match check {
+        MergeCheck::Refused(why) => Some(why),
+        MergeCheck::Passed | MergeCheck::NoneApply(_) => None,
+    }
+}
+
+/// Whether GitHub says there is no check at a head: no check run, and no
+/// commit status in `status`, which says so.
+fn no_checks(runs: &[serde_json::Value], status: &serde_json::Value) -> bool {
+    runs.is_empty() && status["statuses"].as_array().is_some_and(Vec::is_empty)
+}
+
+/// The most changed files Desk reads of a pull request, for its workflows'
+/// path filters.
+const FILES_READ: u64 = 300;
+
+/// A repository's workflow files at a pull request's merge commit, at its
+/// head and on the default branch.
+const WORKFLOWS_QUERY: &str = "query($owner:String!,$name:String!,$merge:GitObjectID!,\
+$head:GitObjectID!,$inMerge:String!,$inHead:String!){repository(owner:$owner,name:$name){\
+merge:object(oid:$merge){...on Commit{parents(first:5){nodes{oid}}}} \
+head:object(oid:$head){oid} defaultBranchRef{target{oid}} \
+atMerge:object(expression:$inMerge){...Files} atHead:object(expression:$inHead){...Files} \
+atDefault:object(expression:\"HEAD:.github/workflows\"){...Files}}} \
+fragment Files on Tree{entries{name type object{...on Blob{text isTruncated}}}}";
+
+/// The workflow files in `folder`, as [`WORKFLOWS_QUERY`] says it: none in
+/// a commit without one, which it says as null; `None` when it isn't said.
+fn workflows_in(folder: Option<&serde_json::Value>) -> Option<Vec<crate::applies::WorkflowFile>> {
+    let folder = folder?;
+    if folder.is_null() {
+        return Some(Vec::new());
+    }
+    let mut files = Vec::new();
+    for e in folder["entries"].as_array()? {
+        let name = e["name"].as_str()?;
+        if e["type"] == "blob" && (name.ends_with(".yml") || name.ends_with(".yaml")) {
+            files.push(crate::applies::WorkflowFile {
+                path: format!(".github/workflows/{name}"),
+                text: e["object"]["text"]
+                    .as_str()
+                    .filter(|_| e["object"]["isTruncated"] == false)
+                    .map(str::to_string),
+            });
+        }
+    }
+    Some(files)
+}
+
+/// The files a pull request changes, as GitHub's `pages` of them say, all
+/// `count` of them; `None` when they don't.
+fn files_changed(pages: &[serde_json::Value], count: u64) -> Option<Vec<crate::applies::Changed>> {
+    let mut files = Vec::new();
+    for page in pages {
+        for f in page.as_array()? {
+            files.push(crate::applies::Changed {
+                path: f["filename"].as_str()?.to_string(),
+                was: f["previous_filename"].as_str().map(str::to_string),
+            });
+        }
+    }
+    (files.len() as u64 == count).then_some(files)
+}
+
+/// The repository's workflows and whether each is on, as GitHub's `list`
+/// says them; `None` when it doesn't say them all.
+fn workflows_listed(list: &serde_json::Value) -> Option<Vec<crate::applies::Listed>> {
+    let all = list["workflows"].as_array()?;
+    if list["total_count"].as_u64()? != all.len() as u64 {
+        return None;
+    }
+    all.iter()
+        .map(|w| {
+            Some(crate::applies::Listed {
+                path: w["path"].as_str()?.to_string(),
+                on: !w["state"].as_str()?.starts_with("disabled"),
+            })
+        })
+        .collect()
+}
+
+/// The rules of a branch that ask for no check: who changes it and how, and
+/// what its commits are like (GitHub's REST API, "Get rules for a branch").
+const ASKS_NO_CHECK: &[&str] = &[
+    "branch_name_pattern",
+    "commit_author_email_pattern",
+    "commit_message_pattern",
+    "committer_email_pattern",
+    "copilot_code_review",
+    "creation",
+    "deletion",
+    "file_extension_restriction",
+    "file_path_restriction",
+    "max_file_path_length",
+    "max_file_size",
+    "merge_queue",
+    "non_fast_forward",
+    "pull_request",
+    "required_linear_history",
+    "required_signatures",
+    "tag_name_pattern",
+    "update",
+];
+
+/// The checks a branch requires to have passed, by its rulesets (`rules`,
+/// one page of a hundred) and its classic protection (`branch`); `None`
+/// when GitHub didn't say, or named a rule Desk doesn't know.
+fn checks_required(rules: &serde_json::Value, branch: &serde_json::Value) -> Option<Vec<String>> {
+    let rules = rules.as_array().filter(|r| r.len() < 100)?;
+    let mut required = Vec::new();
+    for rule in rules {
+        match rule["type"].as_str()? {
+            "required_status_checks" => {
+                for c in rule["parameters"]["required_status_checks"].as_array()? {
+                    required.push(c["context"].as_str()?.to_string());
+                }
+            }
+            "workflows" => required.push("a workflow its rules run".into()),
+            "code_scanning" => required.push("code scanning".into()),
+            "code_quality" => required.push("code quality".into()),
+            "code_coverage" => required.push("code coverage".into()),
+            "license_compliance_scanning" => required.push("licence scanning".into()),
+            "required_deployments" => required.push("a deployment".into()),
+            rule if ASKS_NO_CHECK.contains(&rule) => {}
+            _ => return None,
+        }
+    }
+    if branch["protected"].as_bool()? {
+        let classic = &branch["protection"]["required_status_checks"];
+        for c in classic["contexts"].as_array()? {
+            required.push(c.as_str()?.to_string());
+        }
+    }
+    required.sort();
+    required.dedup();
+    Some(required)
 }
 
 impl Desk {
@@ -2441,12 +3431,9 @@ impl Desk {
         self.0.state.lock().charges.placing.contains(&id)
     }
 
-    /// Forgets `id`'s charge: it never ran. Desk is told it is let go, as
-    /// for any charge that ends, so none is left showing.
-    pub(super) fn charge_forget(&self, id: Uuid) {
-        let Some(mut c) = self.0.state.lock().charges.rows.remove(&id) else {
-            return;
-        };
+    /// Says that `c`, the charge of a session that never ran, is forgotten:
+    /// let go, as any charge that ends, so none is left showing.
+    pub(super) fn charge_forgotten(&self, mut c: Charge) {
         let now = crew::now();
         c.released_at = Some(now);
         c.updated_at = now;
@@ -2848,36 +3835,56 @@ fn repo_of_own(own: &std::path::Path) -> Option<OwnRepo> {
             }
         }
     }
-    let mut remotes: Vec<String> = git_lines(own, &["remote", "-v"])
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect();
-    remotes.extend(
-        git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)),
-    );
-    remotes.sort();
-    remotes.dedup();
     Some(OwnRepo {
         // Where a push to it goes: its push address, when it has one.
         origin: git_line(own, &["remote", "get-url", "--push", "origin"]),
         checkouts,
-        remotes,
+        remotes: remotes_in(own),
         follow_tags: git_line(own, &["config", "--bool", "--get", "push.followTags"])
             .is_some_and(|v| v == "true"),
-        gh_resolved: git_lines(
-            own,
-            &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
-        )
-        .iter()
-        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-        .collect(),
+        gh_resolved: gh_resolved_in(own),
         hooks: has_hooks(own),
     })
+}
+
+/// Every address of every remote of the repository at `dir`, fetch and
+/// push, as git uses them and as they are written.
+fn remotes_in(dir: &std::path::Path) -> Vec<String> {
+    let mut remotes: Vec<String> = git_lines(dir, &["remote", "-v"])
+        .iter()
+        .chain(&git_lines(
+            dir,
+            &["config", "--get-regexp", r"^remote\..*\.(url|pushurl)$"],
+        ))
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    remotes
+}
+
+/// What `gh repo set-default` wrote in the repository at `dir`: each
+/// `remote.*.gh-resolved`.
+fn gh_resolved_in(dir: &std::path::Path) -> Vec<String> {
+    git_lines(
+        dir,
+        &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    )
+    .iter()
+    .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+    .collect()
+}
+
+/// Whether `gh`, run in `dir` and told no repository, acts on `origin`'s:
+/// every remote and its default are that one, and nothing in the
+/// environment sessions start with (Desk's own) names another.
+fn gh_acts_on_origin(dir: &std::path::Path) -> bool {
+    let origin = git_line(dir, &["remote", "get-url", "origin"]);
+    let env = ["GH_REPO", "GH_HOST"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    !env && charge::remotes_one_repo(origin.as_deref(), &remotes_in(dir))
+        && charge::gh_resolved_named(origin.as_deref(), &gh_resolved_in(dir))
 }
 
 /// Whether the repository at `own` has git hooks: anything in the folder
@@ -2905,6 +3912,12 @@ const LS_REMOTE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long GitHub has to say how a branch is protected.
 const GITHUB_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long after Desk is asked of a merge it may still read whether a check
+/// applies to it: the refusal of one it couldn't read has to reach the
+/// session's hook, which lets the call run once it stops waiting.
+const NONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(8);
+const _: () = assert!(NONE_WITHIN.as_secs() < crate::claude::CALL_WAIT_SECS);
 
 /// How long what GitHub said of a branch's protection is kept.
 const PROTECTION_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);

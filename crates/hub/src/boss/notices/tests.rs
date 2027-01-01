@@ -133,6 +133,26 @@ fn a_turn_end_carries_the_whole_reply_fenced_with_where_the_session_works() {
     });
 }
 
+/// VEL-88: a review's changes no session was given are the boss's to pass
+/// on, and its notice says so, quoted or digested.
+#[test]
+fn a_reviews_changes_passed_to_no_session_are_said_to_be() {
+    let c = change(
+        vec![Happened::Finished],
+        Some("The empty state is missing."),
+    );
+    let unpassed = Standing {
+        unpassed: true,
+        ..overseen()
+    };
+    for told in [drafted(&c, &unpassed), carded(&c, &unpassed)] {
+        let [d] = told.try_into().unwrap();
+        assert!(d.text.contains(UNPASSED), "{}", d.text);
+    }
+    let [d] = drafted(&c, &overseen()).try_into().unwrap();
+    assert!(!d.text.contains(UNPASSED), "{}", d.text);
+}
+
 #[test]
 fn a_reply_past_the_cap_keeps_its_end_and_says_where_the_rest_is() {
     let reply = format!("{}{}", "a".repeat(10_000), "b".repeat(REPLY_MAX));
@@ -761,13 +781,7 @@ async fn bossed_on(
     wiremock::MockServer,
 ) {
     let (_overseer, crew, d, llm) = overseeing_at(dir, pool, "ok", oversight, &[], timing).await;
-    install(
-        &crew,
-        &Bosses {
-            store: Arc::clone(store),
-            bus,
-        },
-    );
+    install(&crew, &Bosses::new(Arc::clone(store), bus));
     let c = store
         .ensure(Uuid::new_v4(), &BossKey::main(BOSS, PERSON))
         .await
@@ -1599,6 +1613,84 @@ async fn a_ticket_in_doing_whose_session_has_gone_is_told_once() {
         assert!(told
             .text
             .contains(&reported("Retry budget", &format!("ticket {key}"))));
+    })
+    .await;
+}
+
+/// A change being saved goes on without a boss whose conversation can't be
+/// read; a notice told again later is told so, and waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_whose_conversation_cant_be_read_is_said_to_who_can_wait() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, _d, _, _llm) = bossed(dir.path(), pool.clone(), &store, FOLLOWING).await;
+        let told = Arc::clone(crew.conversation_notices().unwrap());
+        let sql = async |sql: &str| pool.get().await.unwrap().batch_execute(sql).await.unwrap();
+        assert!(matches!(told.all_listening().await, Ok(Some(_))));
+
+        // Given up for a moment's reason, as while Postgres restarts.
+        sql("BEGIN;
+             ALTER TABLE boss.conversations RENAME TO conversations_kept;
+             CREATE FUNCTION boss.gives_up() RETURNS boolean LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'refused by the test' USING ERRCODE = '40001'; END $$;
+             CREATE VIEW boss.conversations AS
+                 SELECT * FROM boss.conversations_kept WHERE boss.gives_up();
+             COMMIT;")
+        .await;
+        assert!(told.listening().await.is_none());
+        let unread = told.all_listening().await.err().expect("it isn't read");
+        assert!(workforce_desk::store::told_later(&unread), "{unread:#}");
+
+        sql("BEGIN;
+             DROP VIEW boss.conversations;
+             ALTER TABLE boss.conversations_kept RENAME TO conversations;
+             COMMIT;")
+        .await;
+        assert!(matches!(told.all_listening().await, Ok(Some(_))));
+    })
+    .await;
+}
+
+/// A try whose commit's answer was lost is known by the notices it left; once
+/// their conversation has gone, so have they, and the change is told again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_lost_commit_told_is_known_while_its_notices_are_there() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (crew, d, conversation, _llm) =
+            bossed(dir.path(), pool.clone(), &store, CONVERSING).await;
+        let s = new_session(&d, dir.path(), "acme-web").await;
+        let change = SessionChange {
+            session: d.view(s.id).unwrap(),
+            happened: vec![Happened::Finished],
+            reply: Some("Done.".into()),
+        };
+        let listening = crew
+            .conversation_notices()
+            .unwrap()
+            .listening()
+            .await
+            .unwrap();
+        let told = listening
+            .address(Noticed::Session(&change))
+            .await
+            .expect("its boss hears of it");
+
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(!told.recorded(&tx).await.unwrap());
+        told.record(&tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        assert!(told.recorded(&tx).await.unwrap());
+        tx.execute(
+            "DELETE FROM boss.conversations WHERE id = $1",
+            &[&conversation],
+        )
+        .await
+        .unwrap();
+        assert!(!told.recorded(&tx).await.unwrap());
+        tx.rollback().await.unwrap();
     })
     .await;
 }

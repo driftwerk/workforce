@@ -265,6 +265,11 @@ impl MemoryStore for GroupTagged {
         self.inner.update_tags(id, tags).await
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.must_read(id).await?;
+        self.inner.join_tags(id, unscoped(tags)).await
+    }
+
     async fn add_tag(
         &self,
         owner: &AgentId,

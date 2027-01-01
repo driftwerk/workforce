@@ -307,6 +307,13 @@ mod tests {
         fn update(&self, _: &Identity) -> eyre::Result<()> {
             unimplemented!()
         }
+        fn change_links(
+            &self,
+            _: Uuid,
+            _: workforce_identity::store::LinksChange<'_>,
+        ) -> eyre::Result<bool> {
+            unimplemented!()
+        }
         fn delete(&self, _: Uuid) -> eyre::Result<()> {
             unimplemented!()
         }

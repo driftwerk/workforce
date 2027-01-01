@@ -53,7 +53,9 @@ const ALLOWED_PREFIXES: &[&str] = &[
     SubscriptionKind::ChatGpt.vault_key(),
     "skills/cloudflare/",
     "skills/datadog/",
+    "skills/elevenlabs/",
     "skills/email/accounts/",
+    "skills/fish_audio/",
     "skills/freeagent/workspaces/",
     "skills/github/workspaces/",
     "skills/google/workspaces/",
@@ -64,6 +66,8 @@ const ALLOWED_PREFIXES: &[&str] = &[
     "skills/metabase/",
     "skills/notion/",
     "skills/postmark/",
+    "skills/seedance/",
+    "skills/seedream/",
     "skills/sendgrid/",
     "skills/slack/",
     // Speech (TTS): per-user provider API key + voice, e.g.
@@ -92,10 +96,36 @@ pub(crate) fn is_allowed_path(path: &str) -> bool {
             || crate::credentials::is_personal(path))
 }
 
-/// Whether `path` is well-formed and not shared-only — the gate every
-/// per-user write shares, before any integration allowlist.
+/// Whether `path` is well-formed, not shared-only and not the app a connected
+/// workspace signs in on — the gate every per-user write shares, before any
+/// integration allowlist.
 fn is_member_writable(path: &str) -> bool {
-    has_safe_segments(path) && !crate::vault_policy::is_shared_only(path)
+    has_safe_segments(path)
+        && !crate::vault_policy::is_shared_only(path)
+        && !crate::vault_policy::is_connection_app(path)
+}
+
+/// Refuses a write to the app a connected workspace signs in on. It may still
+/// be `deleted` once `vault` holds no token beside it (at `full_path`): what a
+/// connection taken apart by hand left, which Connections no longer shows.
+fn connection_app_refusal(
+    path: &str,
+    deleted: Option<(&crate::vault::Vault, &str)>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let left_behind = || {
+        deleted.is_some_and(|(vault, full_path)| {
+            full_path
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| vault.get(&format!("{dir}/user_token")).is_none())
+        })
+    };
+    if !crate::vault_policy::is_connection_app(path) || left_behind() {
+        return Ok(());
+    }
+    Err(err(
+        StatusCode::FORBIDDEN,
+        &crate::vault_policy::connection_app_rejection_message(path),
+    ))
 }
 
 /// One representative key per skill — the flat path the adapter falls back
@@ -382,6 +412,8 @@ pub async fn move_user_vault(
     let identity_id = require_identity(&state, &headers)?;
     enforce_action_rate_limit(&state, &identity_id)?;
     let dest_logical = body.to_path.clone().unwrap_or_else(|| body.path.clone());
+    connection_app_refusal(&body.path, None)?;
+    connection_app_refusal(&dest_logical, None)?;
     if !is_allowed_path(&body.path) || !is_allowed_path(&dest_logical) {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -535,6 +567,7 @@ pub async fn set_user_vault(
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "Secret value too large"));
     }
 
+    connection_app_refusal(&path, None)?;
     if !is_allowed_path(&path) {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -660,6 +693,7 @@ pub async fn set_user_secret(
     if body.value.len() > MAX_SECRET_SIZE {
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "Secret value too large"));
     }
+    connection_app_refusal(&body.path, None)?;
     let (tier, agent_vault) =
         resolve_per_user_secret_target(&state, &body.path, &body.tier, body.agent_id.as_deref())?;
 
@@ -718,6 +752,7 @@ pub async fn delete_user_secret(
         .ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "Vault not configured"))?;
     let full_path = format!("users/{identity_id}/{}", q.path);
     let vault = vault_for_tier(tier, agent_vault.as_ref(), global_vault);
+    connection_app_refusal(&q.path, Some((vault, &full_path)))?;
     crate::hub_core::logins::store::delete(
         vault,
         &full_path,
@@ -750,16 +785,17 @@ pub async fn delete_user_vault(
     let identity_id = require_identity(&state, &headers)?;
     enforce_action_rate_limit(&state, &identity_id)?;
 
-    if !is_allowed_path(&path) {
-        return Err(err(StatusCode::FORBIDDEN, "Path not allowed"));
-    }
-
     let vault = state
         .vault
         .as_ref()
         .ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "Vault not configured"))?;
 
     let full_path = format!("users/{identity_id}/{path}");
+    connection_app_refusal(&path, Some((vault, &full_path)))?;
+    let left_app = has_safe_segments(&path) && crate::vault_policy::is_connection_app(&path);
+    if !is_allowed_path(&path) && !left_app {
+        return Err(err(StatusCode::FORBIDDEN, "Path not allowed"));
+    }
     crate::hub_core::logins::store::delete(
         vault,
         &full_path,
