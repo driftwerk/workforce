@@ -187,6 +187,16 @@ pub trait Redactor: Send + Sync {
         let _ = text;
         Vec::new()
     }
+
+    /// Which rules [`Self::stored`] hides by now, for a caller that
+    /// remembers what it came to: the same number only while the same text
+    /// would come out the same. It must change with anything `stored` reads
+    /// that can change while this process runs (a list of known secrets, a
+    /// setting); what is compiled in can't. None, as here, when that can't
+    /// be told, and nothing is remembered.
+    fn rules(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Why a record isn't harvested.

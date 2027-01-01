@@ -1375,6 +1375,8 @@ struct Inner {
     memory_choose: tokio::sync::Mutex<()>,
     /// One change of what the person muted at a time.
     mute_write: tokio::sync::Mutex<()>,
+    /// What redacting for agents last came to ([`knows_sync::Seen`]).
+    knows_seen: knows_sync::Seen,
     /// The colours Desk draws its terminals in, which their colour queries
     /// are answered from ([`crate::vt::Palette`]).
     palette: crate::vt::Palette,
@@ -2271,6 +2273,7 @@ impl Desk {
             memory_choices: Default::default(),
             memory_choose: Default::default(),
             mute_write: Default::default(),
+            knows_seen: Default::default(),
             palette,
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),

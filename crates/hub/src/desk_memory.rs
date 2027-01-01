@@ -203,6 +203,15 @@ impl Redactor for HubRedactor {
         }
     }
 
+    /// All `stored` hides by is compiled in: these patterns, the shared
+    /// lists and the allowlist, and the financial rules. It reads no list of
+    /// secrets, setting or environment, so the rules change only with a new
+    /// build, and nothing remembered outlasts a run. Should it come to read
+    /// anything that can change, this must count it, or be None.
+    fn rules(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// The categories of what the hub's injection scan finds suspicious.
     fn flags(&self, text: &str) -> Vec<String> {
         let scan = workforce_agent::security::external_content::scan_for_injection(text);
@@ -407,6 +416,13 @@ impl workforce_desk::account::Accountant for HubAccountant {
 mod tests {
     use super::*;
     use workforce_common::secret_marker::{Marker, MarkerId};
+
+    /// The desk remembers what redacting came to only for a redactor that
+    /// says which rules it goes by.
+    #[test]
+    fn the_hubs_redactor_says_its_rules() {
+        assert_eq!(HubRedactor.rules(), Some(0));
+    }
 
     /// A secret of each pattern family as text would carry it, and the
     /// secret material in it, built in parts so no whole secret is written

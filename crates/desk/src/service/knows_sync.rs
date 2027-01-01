@@ -4,15 +4,18 @@
 //! what was sent is [`Desk::knows_mark_sent`].
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 
 use chrono::{DateTime, Duration, Utc};
+use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::{Desk, DeskError};
 use crate::knows::{self, Rule};
 use crate::knows_collect::{Scope, Turn};
 use crate::knows_items::{self as items, Outgoing, Where, ACCOUNT, DECISION, NEED};
-use crate::knows_store::Sent;
+use crate::knows_store::{Sent, SentState};
 use crate::memory::Redactor;
 
 fn internal(e: eyre::Report) -> DeskError {
@@ -35,6 +38,68 @@ pub struct Gather {
     pub items: usize,
     pub bytes: usize,
     pub backfill: Duration,
+}
+
+/// The most items [`Seen`] remembers; past it, it starts again.
+const SEEN_ITEMS: usize = 50_000;
+
+/// What redacting each account, need and decision last came to, by a hash of
+/// all it was made from, so that one the agent holds isn't redacted again
+/// only to be found the same. Hashes alone, in memory alone: no item is kept,
+/// so whatever is sent was redacted for that send.
+#[derive(Default)]
+pub(super) struct Seen(Mutex<HashMap<(&'static str, Uuid), Redaction>>);
+
+struct Redaction {
+    /// Of the rows it was made from, and the rules it was redacted under.
+    from: [u8; 32],
+    /// [`Outgoing::hash`] of what came of it.
+    to: Option<String>,
+}
+
+impl Seen {
+    /// What `build` makes of `from`, when it is to be sent: changed, never
+    /// sent, or sent and deleted, as `sent` has it; never one being deleted.
+    /// `from` is everything `build` reads but the redactor. It isn't built,
+    /// so nothing redacted, when `from` and the rules are as they were and
+    /// what came of them then is what the agent holds.
+    fn to_send(
+        &self,
+        kind: &'static str,
+        id: Uuid,
+        from: &dyn Debug,
+        sent: Option<&SentState>,
+        redactor: &dyn Redactor,
+        build: impl FnOnce() -> Outgoing,
+    ) -> Option<Outgoing> {
+        if sent.is_some_and(|s| s.deleting) {
+            return None;
+        }
+        let held = sent.filter(|s| !s.deleted);
+        let from: Option<[u8; 32]> = redactor
+            .rules()
+            .map(|rules| Sha256::digest(format!("{rules} {from:?}").as_bytes()).into());
+        let key = (kind, id);
+        if let (Some(from), Some(held)) = (from, held) {
+            let seen = self.0.lock();
+            if seen
+                .get(&key)
+                .is_some_and(|r| r.from == from && r.to == held.hash)
+            {
+                return None;
+            }
+        }
+        let o = build();
+        if let Some(from) = from {
+            let mut seen = self.0.lock();
+            if seen.len() >= SEEN_ITEMS && !seen.contains_key(&key) {
+                seen.clear();
+            }
+            let to = o.hash.clone();
+            seen.insert(key, Redaction { from, to });
+        }
+        held.is_none_or(|s| s.hash != o.hash).then_some(o)
+    }
 }
 
 /// Whether `out` still fits under `cap`, counting `o`.
@@ -108,14 +173,8 @@ impl Desk {
             .knows_sent_states(agent, &[ACCOUNT, NEED, DECISION])
             .await
             .map_err(internal)?;
-        // A changed item, or one never sent, or sent and deleted; never one
-        // being deleted.
-        let changed =
-            |o: &Outgoing| match states.get(&(o.held.kind.clone(), o.held.reference.clone())) {
-                None => true,
-                Some(s) if s.deleting => false,
-                Some(s) => s.deleted || s.hash != o.hash,
-            };
+        let sent = |kind: &str, id: Uuid| states.get(&(kind.to_string(), id.to_string()));
+        let seen = &self.0.knows_seen;
 
         let mut out: Vec<Outgoing> = Vec::new();
         let mut bytes = 0usize;
@@ -136,8 +195,15 @@ impl Desk {
             {
                 continue;
             }
-            let o = items::account(&a, &w, home, redactor);
-            if changed(&o) && !push(&mut out, o) {
+            let o = seen.to_send(
+                ACCOUNT,
+                a.session,
+                &(&a, &w, home),
+                sent(ACCOUNT, a.session),
+                redactor,
+                || items::account(&a, &w, home, redactor),
+            );
+            if o.is_some_and(|o| !push(&mut out, o)) {
                 return Ok(out);
             }
         }
@@ -157,8 +223,10 @@ impl Desk {
             {
                 continue;
             }
-            let o = items::need(&n, &n.boss, &w, redactor);
-            if changed(&o) && !push(&mut out, o) {
+            let o = seen.to_send(NEED, n.id, &(&n, &w), sent(NEED, n.id), redactor, || {
+                items::need(&n, &n.boss, &w, redactor)
+            });
+            if o.is_some_and(|o| !push(&mut out, o)) {
                 return Ok(out);
             }
         }
@@ -174,8 +242,15 @@ impl Desk {
             {
                 continue;
             }
-            let o = items::decision(&d, &d.boss, &w, redactor);
-            if changed(&o) && !push(&mut out, o) {
+            let o = seen.to_send(
+                DECISION,
+                d.id,
+                &(&d, &w),
+                sent(DECISION, d.id),
+                redactor,
+                || items::decision(&d, &d.boss, &w, redactor),
+            );
+            if o.is_some_and(|o| !push(&mut out, o)) {
                 return Ok(out);
             }
         }
@@ -1142,6 +1217,154 @@ mod tests {
                 .await
                 .unwrap();
             assert!(after.is_empty(), "{:?}", refs(&after));
+        })
+        .await;
+    }
+
+    /// [`Hide`], saying which rules it goes by, keeping every text it was
+    /// asked to redact, and able to learn one more secret.
+    #[derive(Default)]
+    struct Counting {
+        asked: Mutex<Vec<String>>,
+        also: Mutex<Vec<&'static str>>,
+        untold: bool,
+    }
+
+    impl Counting {
+        /// What it was asked to redact since last taken.
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.asked.lock())
+        }
+    }
+
+    impl Redactor for Counting {
+        fn stored<'a>(&self, text: &'a str) -> Redacted<'a> {
+            self.asked.lock().push(text.to_string());
+            let mut out = Hide.stored(text);
+            for word in self.also.lock().iter() {
+                if out.text.contains(word) {
+                    out.text = Cow::Owned(out.text.replace(word, "[REDACTED]"));
+                    out.count += 1;
+                }
+            }
+            out
+        }
+
+        fn rules(&self) -> Option<u64> {
+            (!self.untold).then(|| self.also.lock().len() as u64)
+        }
+    }
+
+    /// What `agent`, sent everything, is to be sent at `now`.
+    async fn now_pending(
+        d: &Desk,
+        agent: &str,
+        redactor: &dyn Redactor,
+        now: DateTime<Utc>,
+    ) -> Vec<Outgoing> {
+        let rule = Rule::new(&["all".into()], false, Digest::Off).unwrap();
+        d.knows_pending(agent, &rule, &CAP, redactor, None, now)
+            .await
+            .unwrap()
+    }
+
+    /// An account, need or decision the agent holds as it is isn't redacted
+    /// again: only one that changed, or every one once the rules do. What
+    /// is sent is what redacting everything would have sent.
+    #[tokio::test]
+    async fn only_what_changed_is_redacted_again() {
+        with_test_pool(build_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            let (atlas, acme) = (Uuid::from_u128(1), Uuid::from_u128(2));
+            session(&store, atlas, "atlas", "on").await;
+            session(&store, acme, "acme", "on").await;
+            let client = store.pool().get().await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO boss_open_items (id, boss, kind, session, sessions, text, dedupe_key, \
+                       opened_at, changed_at) \
+                     VALUES ($1, 'allan', 'ask', $2, $3, 'ship it with hunter2?', 'k', now(), now())",
+                    &[&Uuid::from_u128(7), &atlas, &vec![atlas]],
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO boss_decisions (id, boss, session, need, what, why, how, at) \
+                     VALUES ($1, 'allan', $2, '', 'ship it', 'green', 'boss', now())",
+                    &[&Uuid::from_u128(8), &atlas],
+                )
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let now = Utc::now();
+            let allan = "driftwerk/allan";
+            let r = Counting::default();
+            let first = now_pending(&d, allan, &r, now).await;
+            assert_eq!(first.len(), 4);
+            // `Hide` says no rules, so it redacts everything.
+            assert_eq!(first, now_pending(&d, allan, &Hide, now).await);
+            d.knows_mark_sent(allan, &first, now).await.unwrap();
+            r.take();
+
+            assert!(now_pending(&d, allan, &r, now).await.is_empty());
+            let asked = r.take();
+            assert!(asked.is_empty(), "{asked:?}");
+
+            // Another agent holds none of it, whatever is remembered.
+            assert_eq!(now_pending(&d, "patchwork/lattice", &r, now).await, first);
+            r.take();
+
+            client
+                .execute(
+                    "UPDATE session_accounts SET now = 'reviewing' WHERE session = $1",
+                    &[&atlas],
+                )
+                .await
+                .unwrap();
+            let changed = now_pending(&d, allan, &r, now).await;
+            assert_eq!(refs(&changed), [(ACCOUNT.to_string(), atlas.to_string())]);
+            let asked = r.take();
+            assert!(asked.iter().any(|t| t == "reviewing"), "{asked:?}");
+            // Nothing of the other account, the need or the decision.
+            assert!(
+                !asked.iter().any(|t| t.contains("acme") || t.contains("ship it")),
+                "{asked:?}"
+            );
+            assert_eq!(changed, now_pending(&d, allan, &Hide, now).await);
+            d.knows_mark_sent(allan, &changed, now).await.unwrap();
+
+            // One more secret known: every item redacted again, and those it
+            // is in sent again, without it.
+            r.also.lock().push("purpose");
+            let again = now_pending(&d, allan, &r, now).await;
+            assert_eq!(
+                refs(&again),
+                [
+                    (ACCOUNT.to_string(), atlas.to_string()),
+                    (ACCOUNT.to_string(), acme.to_string()),
+                ]
+            );
+            assert!(again
+                .iter()
+                .all(|o| !o.body["purpose"].as_str().unwrap().contains("purpose")));
+            let asked = r.take();
+            for what in ["atlas's purpose", "acme's purpose", "ship it with", "green"] {
+                assert!(asked.iter().any(|t| t.contains(what)), "{what}: {asked:?}");
+            }
+            d.knows_mark_sent(allan, &again, now).await.unwrap();
+
+            // Rules it can't tell of: redacted every time.
+            let untold = Counting {
+                untold: true,
+                ..Counting::default()
+            };
+            for _ in 0..2 {
+                now_pending(&d, allan, &untold, now).await;
+                assert!(untold.take().iter().any(|t| t.contains("acme")));
+            }
         })
         .await;
     }
