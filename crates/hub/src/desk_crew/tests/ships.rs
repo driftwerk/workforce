@@ -1521,13 +1521,20 @@ async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
         // Each read keeps it anew, at its own time.
         let first = eventually("its verdict kept", kept).await;
         assert!(first.clean);
+        let untried = |when: &str| {
+            let w = crew.plan_watch.lock();
+            let why = w.why_tried(review.id);
+            assert_eq!(w.tries(review.id), 0, "{when}: {why}");
+        };
+        untried("no try by the time its verdict is kept");
         past_its_tries(&crew).await;
         let waiting = kept().await.unwrap().at;
         past_its_tries(&crew).await;
         assert_eq!(kept().await.unwrap().at, waiting, "not read again");
+        untried("no try before GitHub is down");
         gh.down.store(true, Ordering::SeqCst);
         past_its_tries(&crew).await;
-        assert_eq!(crew.plan_watch.lock().tries(review.id), 0, "nor tried");
+        untried("nor tried");
         assert_eq!(told_times(&d, web.id, "is clean").await, 0);
 
         gh.down.store(false, Ordering::SeqCst);
@@ -1540,6 +1547,57 @@ async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
         .await;
         assert!(kept().await.unwrap().at > waiting, "read afresh");
         assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
+    })
+    .await;
+}
+
+/// A try counted before the verdict is first kept, here by one refused write
+/// of it, stays counted while Act fully's budget is spent, though the next
+/// read keeps the verdict. This shows that count can be left over; not that
+/// this is how any other test came by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_failed_before_the_verdict_was_kept_stays_counted() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let budgeted = UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        let (overseer, crew, d, _llm) =
+            shipping_with(&base, pool.clone(), &gh.server, &budgeted).await;
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        crew.pin_spent_today("desk", 500.0);
+        // Only the first write is refused: a sequence keeps what a refused
+        // statement took from it.
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("CREATE SEQUENCE first_write")
+            .await
+            .unwrap();
+        refused(&pool, "INSERT", "pr_reviews", "nextval('first_write') = 1").await;
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        claude
+            .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
+            .await;
+        let pr = PrRef::new("acme", "web", 7);
+        let kept = async || d.store().pr_review_by(review.id, &pr, &head).await.unwrap();
+        eventually("its verdict kept", kept).await;
+        past_its_tries(&crew).await;
+        let w = crew.plan_watch.lock();
+        let why = w.why_tried(review.id);
+        assert_eq!(w.tries(review.id), 1, "left over: {why}");
+        assert!(why.contains("Desk couldn't keep the review"), "{why}");
     })
     .await;
 }
