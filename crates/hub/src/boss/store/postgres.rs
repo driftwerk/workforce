@@ -1000,6 +1000,44 @@ async fn locked_pauses(tx: &Transaction<'_>, id: Uuid) -> Result<(Option<Pause>,
     Ok((pause_of(&row, "paused")?, pause_of(&row, "beneath")?))
 }
 
+/// The main conversation `main` as it stands, its row locked for the rest
+/// of `tx`, after its person's stop ([`stops_locked`]), as what stops them
+/// all takes it first too: the two never wait on each other.
+async fn main_locked(tx: &Transaction<'_>, main: &Conversation) -> Result<Conversation> {
+    stops_locked(tx, &main.key.person).await?;
+    tx.query_opt(
+        "SELECT * FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
+        &[&main.id],
+    )
+    .await?
+    .ok_or_else(|| missing(main.id))
+    .and_then(|row| conversation_of(&row))
+}
+
+/// [`BossStore::rescope`], inside the caller's transaction `tx`.
+async fn rescoped_in(tx: &Transaction<'_>, id: Uuid, scope: &str) -> Result<()> {
+    let was: String = tx
+        .query_opt(
+            "SELECT scope FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
+            &[&id],
+        )
+        .await?
+        .ok_or_else(|| missing(id))?
+        .try_get(0)?;
+    tx.execute(
+        "UPDATE conversations SET scope = $2 WHERE id = $1",
+        &[&id, &scope],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE conversations SET scope = $2 || substr(scope, length($3) + 1) \
+         WHERE parent = $1 AND starts_with(scope, $3)",
+        &[&id, &scope, &was],
+    )
+    .await?;
+    Ok(())
+}
+
 /// [`BossStore::resume`], inside the caller's transaction `tx`.
 async fn resumed_in(tx: &Transaction<'_>, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
     let (pause, beneath) = locked_pauses(tx, id).await?;
@@ -1746,6 +1784,67 @@ impl BossStore for PostgresBossStore {
             .try_get(0)?)
     }
 
+    async fn switch_on(&self, main: &Conversation) -> Result<Option<Vec<Uuid>>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        if main.handed_back_since(&main_locked(&tx, main).await?) {
+            return Ok(None);
+        }
+        let lifted = tx
+            .query(
+                "UPDATE conversations SET paused_why = NULL, paused_at = NULL, \
+                     paused_until = NULL \
+                 WHERE id IN (SELECT id FROM conversations \
+                     WHERE (id = $1 OR (parent = $1 AND channel_state <> 'archived')) \
+                       AND paused_why = $2 ORDER BY id FOR NO KEY UPDATE) \
+                 RETURNING id",
+                &[&main.id, &PauseWhy::Config.as_str()],
+            )
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get(0)?))
+            .collect::<Result<Vec<Uuid>>>()?;
+        tx.commit().await?;
+        Ok(Some(lifted))
+    }
+
+    async fn switch_off(&self, main: &Conversation, aside: Option<&str>) -> Result<()> {
+        const OFF: PauseWhy = PauseWhy::Config;
+        let pauses =
+            |c: &Conversation| OFF.over(c.pause.as_ref().map(|p| p.why)) == Pausing::Paused;
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        let now = main_locked(&tx, main).await?;
+        if now.imported_at.is_some() || pauses(&now) {
+            pause_in(&tx, main.id, OFF, None).await?;
+            tx.execute(
+                "UPDATE conversations SET imported_at = NULL WHERE id = $1",
+                &[&main.id],
+            )
+            .await?;
+        }
+        let children = tx
+            .query(
+                "SELECT * FROM conversations \
+                 WHERE parent = $1 AND channel_state <> 'archived' \
+                 ORDER BY id FOR NO KEY UPDATE",
+                &[&main.id],
+            )
+            .await?;
+        for row in &children {
+            let child = conversation_of(row)?;
+            if pauses(&child) {
+                pause_in(&tx, child.id, OFF, None).await?;
+            }
+        }
+        if let Some(scope) = aside.filter(|_| now.key == main.key) {
+            rescoped_in(&tx, main.id, scope).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     async fn owe_import(&self, id: Uuid) -> Result<()> {
         self.one(
             id,
@@ -1756,28 +1855,11 @@ impl BossStore for PostgresBossStore {
         .map(|_| ())
     }
 
+    #[cfg(test)]
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
-        let was: String = tx
-            .query_opt(
-                "SELECT scope FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
-                &[&id],
-            )
-            .await?
-            .ok_or_else(|| missing(id))?
-            .try_get(0)?;
-        tx.execute(
-            "UPDATE conversations SET scope = $2 WHERE id = $1",
-            &[&id, &scope],
-        )
-        .await?;
-        tx.execute(
-            "UPDATE conversations SET scope = $2 || substr(scope, length($3) + 1) \
-             WHERE parent = $1 AND starts_with(scope, $3)",
-            &[&id, &scope, &was],
-        )
-        .await?;
+        rescoped_in(&tx, id, scope).await?;
         tx.commit().await?;
         Ok(())
     }

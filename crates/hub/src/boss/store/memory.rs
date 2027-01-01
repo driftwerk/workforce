@@ -397,6 +397,41 @@ impl Rows {
             .ok_or_else(|| eyre!("no boss conversation {id}"))
     }
 
+    /// The children of `main` not archived, whose pause `is` so.
+    fn children_paused(&self, main: Uuid, is: impl Fn(Option<PauseWhy>) -> bool) -> Vec<Uuid> {
+        self.conversations
+            .values()
+            .filter(|c| {
+                c.child
+                    .as_ref()
+                    .is_some_and(|k| k.parent == main && k.state != ChannelState::Archived)
+            })
+            .filter(|c| is(c.pause.as_ref().map(|p| p.why)))
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// Moves `id` as [`BossStore::rescope`] does.
+    fn rescoped(&mut self, id: Uuid, scope: &str) -> Result<()> {
+        let key = BossKey {
+            scope: scope.into(),
+            ..self.conversation(id)?.key.clone()
+        };
+        if self.of(&key).is_some_and(|c| c.id != id) {
+            return Err(eyre!("another boss conversation has the scope {scope}"));
+        }
+        let was = std::mem::replace(&mut self.conversation(id)?.key, key).scope;
+        self.conversations
+            .values_mut()
+            .filter(|c| c.child.as_ref().is_some_and(|child| child.parent == id))
+            .for_each(|c| {
+                if let Some(place) = c.key.scope.strip_prefix(&was) {
+                    c.key.scope = format!("{scope}{place}");
+                }
+            });
+        Ok(())
+    }
+
     /// Lifts `id`'s pause as [`BossStore::resume`] does.
     fn resumed(&mut self, id: Uuid, whys: &[PauseWhy]) -> Result<Option<Pause>> {
         let c = self.conversation(id)?;
@@ -1263,30 +1298,52 @@ impl BossStore for MemoryBossStore {
         Ok(first)
     }
 
+    async fn switch_on(&self, main: &Conversation) -> Result<Option<Vec<Uuid>>> {
+        const OFF: PauseWhy = PauseWhy::Config;
+        let mut rows = self.rows.lock();
+        let now = rows.conversation(main.id)?;
+        if main.handed_back_since(now) {
+            return Ok(None);
+        }
+        let mut lifted = Vec::new();
+        if now.pause.as_ref().is_some_and(|p| p.why == OFF) {
+            lifted.push(main.id);
+        }
+        lifted.extend(rows.children_paused(main.id, |why| why == Some(OFF)));
+        for id in &lifted {
+            rows.resumed(*id, &[OFF])?;
+        }
+        Ok(Some(lifted))
+    }
+
+    async fn switch_off(&self, main: &Conversation, aside: Option<&str>) -> Result<()> {
+        const OFF: PauseWhy = PauseWhy::Config;
+        let pauses = |why| OFF.over(why) == Pausing::Paused;
+        let mut rows = self.rows.lock();
+        let now = rows.conversation(main.id)?.clone();
+        if now.imported_at.is_some() || pauses(now.pause.as_ref().map(|p| p.why)) {
+            let c = rows.conversation(main.id)?;
+            pause(c, OFF, None);
+            c.imported_at = None;
+        }
+        for child in rows.children_paused(main.id, pauses) {
+            pause(rows.conversation(child)?, OFF, None);
+        }
+        match aside {
+            Some(scope) if now.key == main.key => rows.rescoped(main.id, scope),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
     async fn owe_import(&self, id: Uuid) -> Result<()> {
         self.rows.lock().conversation(id)?.imported_at = None;
         Ok(())
     }
 
+    #[cfg(test)]
     async fn rescope(&self, id: Uuid, scope: &str) -> Result<()> {
-        let mut rows = self.rows.lock();
-        let key = BossKey {
-            scope: scope.into(),
-            ..rows.conversation(id)?.key.clone()
-        };
-        if rows.of(&key).is_some_and(|c| c.id != id) {
-            return Err(eyre!("another boss conversation has the scope {scope}"));
-        }
-        let was = std::mem::replace(&mut rows.conversation(id)?.key, key).scope;
-        rows.conversations
-            .values_mut()
-            .filter(|c| c.child.as_ref().is_some_and(|child| child.parent == id))
-            .for_each(|c| {
-                if let Some(place) = c.key.scope.strip_prefix(&was) {
-                    c.key.scope = format!("{scope}{place}");
-                }
-            });
-        Ok(())
+        self.rows.lock().rescoped(id, scope)
     }
 
     async fn failed(&self, id: Uuid, error: &str) -> Result<i32> {

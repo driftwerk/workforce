@@ -2673,6 +2673,32 @@ pub(super) async fn children(store: &dyn BossStore) {
         "a main conversation is no channel"
     );
 
+    let pauses = async || {
+        let mut found = Vec::new();
+        for id in [main.id, channel.id, thread.id] {
+            let c = store.conversation(id).await.unwrap().unwrap();
+            found.push(c.pause.map(|p| p.why));
+        }
+        found
+    };
+    let off = [Some(PauseWhy::Config); 3];
+    let before = store.conversation(main.id).await.unwrap().unwrap();
+    store.switch_off(&before, None).await.unwrap();
+    assert_eq!(pauses().await, off, "a main and its children at once");
+    assert_eq!(
+        store.switch_on(&before).await.unwrap(),
+        None,
+        "handed back since it was read"
+    );
+    assert_eq!(pauses().await, off);
+    let read = store.conversation(main.id).await.unwrap().unwrap();
+    let mut lifted = store.switch_on(&read).await.unwrap().unwrap();
+    lifted.sort_unstable();
+    let mut family = [main.id, channel.id, thread.id];
+    family.sort_unstable();
+    assert_eq!(lifted, family);
+    assert_eq!(pauses().await, [None; 3]);
+
     store.rescope(main.id, "g-acme#left-1").await.unwrap();
     let moved = store.conversation(channel.id).await.unwrap().unwrap();
     assert_eq!(moved.key.scope, format!("g-acme#left-1/w:{work}"));

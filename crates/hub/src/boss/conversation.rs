@@ -13,7 +13,7 @@ use workforce_common::oversight::{Oversight, Runtime};
 use workforce_common::session::{Session, SessionStore, BOSS_KEY};
 use workforce_nats::chat::TurnControl;
 
-use super::store::{Conversation, PauseWhy, Pausing};
+use super::store::{Conversation, PauseWhy};
 use super::turns_claim::TurnsClaim;
 use super::work::import::{self, Classic};
 use super::{BossKey, Bosses};
@@ -140,22 +140,21 @@ pub(crate) fn compaction_key(conversation: Uuid) -> String {
 /// switch to classic left is lifted, its children's too, and what its
 /// classic boss held is
 /// brought to it until [`CLASSIC_SETTLES`] after it first was, for what a
-/// classic turn still running at the switch leaves.
-pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<()> {
+/// classic turn still running at the switch leaves. Whether it was: one
+/// another sweep handed back since `c` was read is left as that left it.
+pub(crate) async fn readied(crew: &CrewHub, bosses: &Bosses, c: &Conversation) -> Result<bool> {
     let store = bosses.store.as_ref();
-    for c in std::iter::once(c.clone()).chain(store.children(c.id, false).await?) {
-        if c.pause.as_ref().is_some_and(|p| p.why == PauseWhy::Config) {
-            store.resume(c.id, &[PauseWhy::Config]).await?;
-        }
+    if store.switch_on(c).await?.is_none() {
+        return Ok(false);
     }
     let settling = match c.imported_at {
         None => true,
         Some(at) => (store.now().await? - at).to_std().unwrap_or_default() < CLASSIC_SETTLES,
     };
-    match settling {
-        true => bring_classic(crew, bosses, c).await,
-        false => Ok(()),
+    if settling {
+        bring_classic(crew, bosses, c).await?;
     }
+    Ok(true)
 }
 
 /// Hands `c` back, its boss no longer running it as one conversation: what
@@ -191,28 +190,12 @@ pub(crate) async fn switched_off_elsewhere(
     off(bosses, c, left).await
 }
 
-/// Pauses `c` and its children, what waits for them handed back.
+/// Pauses `c` and its children and owes it its classic state again, setting
+/// it aside when its boss `left` its scope, all in one step of the store.
 async fn off(bosses: &Bosses, c: &Conversation, left: bool) -> Result<()> {
-    let store = bosses.store.as_ref();
-    for child in store.children(c.id, false).await? {
-        if PauseWhy::Config.over(child.pause.as_ref().map(|p| p.why)) == Pausing::Paused {
-            store.pause(child.id, PauseWhy::Config, None).await?;
-        }
-    }
-    let paused = PauseWhy::Config.over(c.pause.as_ref().map(|p| p.why)) != Pausing::Paused;
-    if !paused || c.imported_at.is_some() {
-        store.pause(c.id, PauseWhy::Config, None).await?;
-        store.owe_import(c.id).await?;
-    }
-    if left && !set_aside(c) {
-        store
-            .rescope(
-                c.id,
-                &format!("{}{SET_ASIDE}{}", c.key.scope, c.id.simple()),
-            )
-            .await?;
-    }
-    Ok(())
+    let aside =
+        (left && !set_aside(c)).then(|| format!("{}{SET_ASIDE}{}", c.key.scope, c.id.simple()));
+    bosses.store.switch_off(c, aside.as_deref()).await
 }
 
 /// Brings what the classic boss still holds into `c`: its open watches and

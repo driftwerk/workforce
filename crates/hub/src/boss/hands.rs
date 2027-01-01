@@ -93,9 +93,10 @@ impl HubHands {
         if !crew.words_left(&self.bosses, service, &c).await? {
             return Ok(None);
         }
-        conversation::readied(crew, &self.bosses, &c).await?;
-        crew.move_held_cards(&self.bosses, &c).await;
-        self.kept_up(service, &c).await;
+        if conversation::readied(crew, &self.bosses, &c).await? {
+            crew.move_held_cards(&self.bosses, &c).await;
+            self.kept_up(service, &c).await;
+        }
         Ok(Some(c))
     }
 

@@ -266,6 +266,174 @@ async fn a_thread_retired_before_its_boss_leaves_moves_unpaused_and_runs_no_turn
     .await;
 }
 
+/// What the conversation `id` is paused for.
+async fn paused_for(store: &dyn BossStore, id: Uuid) -> Option<PauseWhy> {
+    let c = store.conversation(id).await.unwrap().unwrap();
+    c.pause.map(|p| p.why)
+}
+
+/// Two sweeps overlap: one read main while its boss still ran it, and
+/// readies it only after the other set it aside, whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_that_read_main_before_it_was_set_aside_lifts_no_pause_of_its_threads() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let read_before = hub.conversation().await;
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &read_before, None, "row-1")
+            .await
+            .unwrap();
+
+        hub.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        write_config(&hub.overseer, &conversing("group = \"acme\"\n"));
+        hub.ready().await;
+        assert_eq!(
+            paused_for(store, thread.id).await,
+            Some(PauseWhy::Config),
+            "the other sweep paused it"
+        );
+
+        conversation::readied(&hub.crew, &hub.bosses, &read_before)
+            .await
+            .unwrap();
+        assert_eq!(
+            paused_for(store, thread.id).await,
+            Some(PauseWhy::Config),
+            "and the late one leaves it so"
+        );
+        assert_eq!(
+            paused_for(store, read_before.id).await,
+            Some(PauseWhy::Config)
+        );
+    })
+    .await;
+}
+
+/// Two sweeps overlap: one readies main while the other is part way through
+/// setting it aside, held there by a lock on main's row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_readying_main_as_another_sets_it_aside_lifts_no_pause_of_its_threads() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let main = hub.conversation().await;
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        let mut client = kept.rows.get().await.unwrap();
+        let row = client.transaction().await.unwrap();
+        row.execute(
+            "SELECT 1 FROM conversations WHERE id = $1 FOR NO KEY UPDATE",
+            &[&main.id],
+        )
+        .await
+        .unwrap();
+
+        let leaving = tokio::spawn({
+            let (bosses, main) = (hub.bosses.clone(), main.clone());
+            async move {
+                conversation::switched_off(&bosses, &main, true)
+                    .await
+                    .unwrap();
+            }
+        });
+        eventually(
+            "the one setting main aside waiting on its row",
+            async || {
+                row.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+                .then_some(())
+            },
+        )
+        .await;
+
+        let readying = tokio::spawn({
+            let (crew, bosses) = (Arc::clone(&hub.crew), hub.bosses.clone());
+            let main = main.clone();
+            async move {
+                conversation::readied(&crew, &bosses, &main).await.unwrap();
+            }
+        });
+        eventually("the one readying main done, or waiting too", async || {
+            // Asked outside the transaction, which would see one answer
+            // for as long as it lasts.
+            let waiting: i64 = kept
+                .rows
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            (readying.is_finished() || waiting >= 2).then_some(())
+        })
+        .await;
+        row.commit().await.unwrap();
+        leaving.await.unwrap();
+        readying.await.unwrap();
+
+        let left = store.conversation(main.id).await.unwrap().unwrap();
+        assert!(conversation::set_aside(&left), "{}", left.key.scope);
+        assert_eq!(left.pause.map(|p| p.why), Some(PauseWhy::Config));
+        assert_eq!(
+            paused_for(store, thread.id).await,
+            Some(PauseWhy::Config),
+            "paused with its main"
+        );
+    })
+    .await;
+}
+
+/// A boss switched to classic and back has its threads go on with its main.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_switched_back_on_has_its_threads_go_on_with_main() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let main = hub.conversation().await;
+        let thread = store
+            .ensure_child(Uuid::new_v4(), &main, None, "row-1")
+            .await
+            .unwrap();
+
+        conversation::switched_off(&hub.bosses, &main, false)
+            .await
+            .unwrap();
+        for id in [main.id, thread.id] {
+            assert_eq!(paused_for(store, id).await, Some(PauseWhy::Config));
+        }
+
+        let off = store.conversation(main.id).await.unwrap().unwrap();
+        conversation::readied(&hub.crew, &hub.bosses, &off)
+            .await
+            .unwrap();
+        for id in [main.id, thread.id] {
+            assert_eq!(paused_for(store, id).await, None);
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sweeps_making_the_conversation_at_once_make_one_and_set_none_aside() {
     on_postgres(|pool, kept| async move {
