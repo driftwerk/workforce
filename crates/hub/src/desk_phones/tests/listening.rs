@@ -71,6 +71,41 @@ async fn stands(ws: &mut Socket, id: Uuid, state: &str) -> (Value, Vec<String>) 
     }
 }
 
+/// Where message `id` stands, as it is next told.
+async fn told(ws: &mut Socket, id: Uuid) -> Value {
+    loop {
+        let frame = heard(ws).await.expect("the socket is open");
+        if frame["type"] == "message_state" && frame["id"] == json!(id) {
+            return frame;
+        }
+    }
+}
+
+/// Reads on until message `id` is told as waiting and kept. It is sent
+/// before its boss is given it, and may be told as waiting, not kept yet, in
+/// between.
+async fn waits_kept(ws: &mut Socket, id: Uuid) {
+    loop {
+        let frame = told(ws, id).await;
+        assert_eq!(frame["state"], "waiting", "{frame}");
+        if frame["kept"] == true {
+            return;
+        }
+    }
+}
+
+/// Reads on until message `id`, told as kept before, stands as `state`: that
+/// frame. It is kept in every frame until then.
+async fn stands_kept(ws: &mut Socket, id: Uuid, state: &str) -> Value {
+    loop {
+        let frame = told(ws, id).await;
+        assert_eq!(frame["kept"], true, "{frame}");
+        if frame["state"] == state {
+            return frame;
+        }
+    }
+}
+
 /// The frames up to the first of type `last`, that one included.
 async fn until(ws: &mut Socket, last: &str) -> Vec<Value> {
     let mut frames = Vec::new();
@@ -613,27 +648,27 @@ async fn a_conversing_bosss_messages_are_told_as_it_was_given_them() {
             kept.unwrap().seq
         };
         let first = says("Is it out?").await;
-        assert_eq!(stands(&mut ws, first, "waiting").await.0["kept"], true);
+        waits_kept(&mut ws, first).await;
         for (why, by) in [(PauseWhy::Limit, "hub"), (PauseWhy::Stop, "person")] {
             store.pause(conversation, why, None).await.unwrap();
-            let (held, _) = stands(&mut ws, first, "held").await;
+            let held = stands_kept(&mut ws, first, "held").await;
             assert_eq!(held["by"], by);
             assert!(!held["why"].as_str().unwrap().is_empty());
         }
         store.resume(conversation, &PauseWhy::ALL).await.unwrap();
-        stands(&mut ws, first, "waiting").await;
+        stands_kept(&mut ws, first, "waiting").await;
 
         let turn = store.begin_turn(conversation).await.unwrap();
         let turn = format!("{conversation}:{turn}");
         let given = [seq(first).await];
         store.give(conversation, &given, &turn).await.unwrap();
-        stands(&mut ws, first, "answering").await;
+        stands_kept(&mut ws, first, "answering").await;
         let phones = hub.other.store();
         let of = [(phone, first)];
         let replied = phones.phone_messages_replied("scout", &of, "m1");
         replied.await.unwrap();
         store.settle(conversation, &turn).await.unwrap();
-        let (answered, _) = stands(&mut ws, first, "answered").await;
+        let answered = stands_kept(&mut ws, first, "answered").await;
         assert_eq!(answered["replies"], json!(["m1"]));
 
         let second = says("And the docs?").await;
