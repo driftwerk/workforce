@@ -15,6 +15,7 @@ use workforce_postgres::test_support::with_test_pool;
 use super::*;
 use crate::grant::{BossOptions, StoppedFrom};
 use crate::store::build_pool;
+use crate::store::tests::{brief_pool, record_fixture, slowed, still_brief};
 
 async fn engine(pool: workforce_postgres::PostgresPool, dir: &Path, machine: bool) -> Desk {
     DeskStore::migrate(&pool).await.unwrap();
@@ -123,6 +124,62 @@ async fn old_layout(d: &Desk, s: &[Uuid]) {
     d.change_layout(|l| l.create("old-acme", "Acme", &items, None))
         .await
         .unwrap();
+}
+
+/// DW-1311: a machine's first restamp of a session, of its ledger and its
+/// memory, outlasts the statement limit its pool sets, which holds again
+/// after.
+#[tokio::test]
+async fn a_first_restamp_outlasts_the_statement_limit() {
+    use crate::grant_store::{CallRow, Projection};
+
+    with_test_pool(brief_pool, |pool| async move {
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool.clone());
+        let s = record_fixture("acme-api");
+        store.put(&s).await.unwrap();
+        let at = Utc::now() - chrono::Duration::hours(1);
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO memory_exchanges (id, engine, key, session, group_id, project, \
+                   folder, seq, at, ended, asker, ask, answer, steps, indexed_at) \
+                 VALUES (gen_random_uuid(), 'claude', 'k-1', $1, 'old-acme', 'acme-api', \
+                   '/src/acme-api', 1, $2, $2, 'person', 'what broke', 'the build', '[]', $2)",
+                &[&s.id, &at],
+            )
+            .await
+            .unwrap();
+        slowed(&pool, "UPDATE", &["ledger", "memory_exchanges"]).await;
+
+        let named = vec![(s.id, "g-acme".to_string())];
+        let layout = Layout::default();
+        let projection = Projection {
+            layout: &layout,
+            named: named.clone(),
+            all: named,
+            granted: vec!["g-acme".into()],
+        };
+        let call = CallRow {
+            caller: "desk".into(),
+            boss: None,
+            group: Some("g-acme".into()),
+            tool: "grant.put",
+            input: "{}".into(),
+            input_hash: "h-1".into(),
+            outcome: "ok",
+            said: None,
+            result: json!({}),
+        };
+        let written = store
+            .write_grants(&[], None, Some(projection), &call)
+            .await
+            .unwrap();
+        assert_eq!(written.restamped, [s.id]);
+        still_brief(&pool).await;
+    })
+    .await;
 }
 
 #[tokio::test]

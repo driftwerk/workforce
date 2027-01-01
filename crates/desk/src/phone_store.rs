@@ -1422,6 +1422,7 @@ impl DeskStore {
     pub async fn phones_reassign(&self, from: &str, into: &str) -> Result<()> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         for hand_on in [
             "UPDATE desk_phone_pairings SET person = $2 WHERE person = $1",
             "UPDATE desk_phones SET person = $2 WHERE person = $1",
@@ -1445,6 +1446,7 @@ impl DeskStore {
     pub async fn phones_forget(&self, person: &str) -> Result<()> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         for erase in [
             "DELETE FROM desk_phone_pairings WHERE person = $1",
             "WITH gone AS ( \
@@ -2535,6 +2537,26 @@ mod tests {
             }
             assert!(store.phone_passes().await.unwrap().over.is_empty());
             assert_eq!(store.phones(OTHER).await.unwrap(), [theirs]);
+        })
+        .await;
+    }
+
+    /// DW-1311: merging a person and erasing one outlast the statement limit
+    /// their pool sets, which holds again after.
+    #[tokio::test]
+    async fn a_whole_persons_phones_outlast_the_statement_limit() {
+        use crate::store::tests::{brief_pool, slowed, still_brief};
+        with_test_pool(brief_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool.clone()).await.unwrap();
+            paired(&store, PERSON, &new_phone(true)).await;
+            slowed(&pool, "UPDATE", &["desk_phones"]).await;
+            slowed(&pool, "DELETE", &["desk_phones"]).await;
+
+            store.phones_reassign(PERSON, OTHER).await.unwrap();
+            assert_eq!(store.phones_held(OTHER).await.unwrap(), 1);
+            store.phones_forget(OTHER).await.unwrap();
+            assert_eq!(store.phones_held(OTHER).await.unwrap(), 0);
+            still_brief(&pool).await;
         })
         .await;
     }

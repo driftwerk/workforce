@@ -30,7 +30,7 @@ impl Sessions {
         let mut owned = Vec::new();
         let mut more = Vec::new();
         for name in &who.names {
-            let page = sessions.list_for_owner(name, SESSION_PAGE)?;
+            let page = sessions.all_for_owner(name, SESSION_PAGE)?;
             if page.len() >= SESSION_PAGE {
                 more.push(name.clone());
             }
@@ -121,7 +121,7 @@ impl Holding for Sessions {
             let sessions = service.sessions.as_ref();
             for name in from.names.iter().filter(|name| **name != to) {
                 let planned = sessions
-                    .list_for_owner(name, SESSION_PAGE)?
+                    .all_for_owner(name, SESSION_PAGE)?
                     .into_iter()
                     .map(|session| {
                         let renamed =

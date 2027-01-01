@@ -1376,19 +1376,21 @@ impl Runner {
 
     /// Tells `c`'s person of each of `asks` the boss is given up on, where
     /// they asked it, and only then leaves it waiting on them: what fails
-    /// or is cut short, the sweep tries again, saying nothing twice. One the
+    /// or is cut short, the sweep tries again, saying nothing twice, and the
+    /// asks after it too while a store is away: `c` isn't held for each to
+    /// wait on it. What fails otherwise holds up none after it. One the
     /// person's words wait for is let be until the boss heard them
     /// ([`super::helpers::words_wait`]): their turn's end looks at it again,
-    /// else the sweep. `c`'s claim is held.
-    async fn give_up(&self, c: &Conversation, asks: Result<Vec<WorkItem>>) {
+    /// else the sweep. `c`'s claim is held. How many it skipped.
+    async fn give_up(&self, c: &Conversation, asks: Result<Vec<WorkItem>>) -> usize {
         let asks = match asks {
             Ok(asks) => asks,
             Err(e) => {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "what a boss turn left owing couldn't be kept");
-                return;
+                return 0;
             }
         };
-        for ask in &asks {
+        for (n, ask) in asks.iter().enumerate() {
             let word = Word {
                 text: work::asks::stuck(ask),
                 thread: work::asks::thread(ask),
@@ -1408,9 +1410,15 @@ impl Runner {
                 eyre::Ok(())
             };
             if let Err(e) = told.await {
-                tracing::warn!(conversation = %c.id, ask = %ask.id, error = %format!("{e:#}"), "the person couldn't be told of an ask the boss stalled on: the sweep tries again");
+                let away = workforce_postgres::store_away(&e);
+                let skipped = if away { asks.len() - n - 1 } else { 0 };
+                tracing::warn!(conversation = %c.id, ask = %ask.id, skipped, error = %format!("{e:#}"), "the person couldn't be told of an ask the boss stalled on: the sweep tries again, those skipped after it too");
+                if away {
+                    return skipped;
+                }
             }
         }
+        0
     }
 
     /// Compacts `c` apart from its turns and from what wakes it, so the

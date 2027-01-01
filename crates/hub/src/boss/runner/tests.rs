@@ -129,6 +129,8 @@ struct Fake {
     saying: Notify,
     /// A word said once can't be posted.
     unsayable: Mutex<bool>,
+    /// The next word said once is cut off by the network.
+    cut_saying: Mutex<bool>,
     /// How many times a word said once was tried.
     tries: Mutex<usize>,
     /// Saying a word once waits at `say_gate` until the test opens it.
@@ -181,6 +183,7 @@ impl Fake {
             stops_saying: Mutex::default(),
             saying: Notify::new(),
             unsayable: Mutex::new(false),
+            cut_saying: Mutex::new(false),
             tries: Mutex::new(0),
             holds_saying: Mutex::new(false),
             say_gate: Notify::new(),
@@ -414,6 +417,9 @@ impl Hands for Fake {
         self.stop_if(Said::NotYet).await;
         if *self.unsayable.lock() {
             eyre::bail!("the DM can't be written");
+        }
+        if std::mem::take(&mut *self.cut_saying.lock()) {
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
         }
         let row = deliver::once_row(c, word);
         if self.dm.lock().insert((row, word.thread.clone())) {
@@ -4540,4 +4546,444 @@ async fn the_answering_run_s_settling_has_its_own_time() {
 
     assert_eq!(fake.inputs().len(), 2, "{:?}", fake.inputs());
     assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+}
+
+/// DW-1311: an ask whose word fails on its way, while the store answers,
+/// holds up none after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_given_up_ask_that_cant_be_told_holds_up_none_after_it() {
+    let store: Arc<dyn BossStore> = Arc::new(MemoryBossStore::default());
+    let fake = Fake::new(&Fleet::default(), true, []);
+    let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+    let r = runner(&store, &fake);
+    let ask = store.item(id).await.unwrap().unwrap();
+    *fake.tries.lock() = 0;
+    *fake.cut_saying.lock() = true;
+    assert_eq!(r.give_up(&c, Ok(vec![ask; 2])).await, 0, "none is skipped");
+    assert_eq!(*fake.tries.lock(), 2, "each is tried");
+    the_persons(store.as_ref(), id).await;
+    assert_eq!(stalls_said(&fake), 1);
+}
+
+/// DW-1311: a statement of the store's that hangs, as one does on a lock
+/// that is never let go, fails in time, and the conversation goes on.
+#[cfg(feature = "postgres")]
+mod hangs {
+    use workforce_postgres::test_support::with_test_database;
+    use workforce_postgres::{PostgresConfig, PostgresPool};
+
+    use super::*;
+    use crate::boss::store::postgres::PostgresBossStore;
+
+    /// How long a statement of the store's may take here.
+    const LIMIT: Duration = Duration::from_secs(1);
+    /// By when a conversation whose store hangs is let go, on a slow
+    /// machine too: far sooner than never.
+    const FREED: Duration = Duration::from_secs(15);
+
+    /// The store, each statement held to [`LIMIT`], and a pool of its
+    /// database's to hang it with.
+    async fn opened(config: &PostgresConfig) -> (Arc<dyn BossStore>, PostgresPool) {
+        let pool = PostgresBossStore::build_pool_within(config, LIMIT).unwrap();
+        let store = PostgresBossStore::with_pool(pool).await.unwrap();
+        let other = PostgresPool::from_config(config).unwrap();
+        (Arc::new(store), other)
+    }
+
+    /// Every statement on `table` hangs until this is dropped.
+    async fn hung(other: &PostgresPool, table: &str) -> workforce_postgres::HeldTransaction {
+        let conn = other.get().await.unwrap();
+        let lock = format!("BEGIN; LOCK TABLE boss.{table} IN ACCESS EXCLUSIVE MODE");
+        workforce_postgres::HeldTransaction::begin(conn, &lock)
+            .await
+            .unwrap()
+    }
+
+    /// The statement that has waited longest on a table [`hung`], once it is
+    /// one that `is` so: its process, and when it began.
+    async fn waiting(
+        other: &PostgresPool,
+        is: impl Fn(&Option<(i32, String)>) -> bool,
+    ) -> Option<(i32, String)> {
+        let conn = other.get().await.unwrap();
+        let longest = "SELECT pid, query_start::text FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             ORDER BY query_start LIMIT 1";
+        tokio::time::timeout(FREED, async {
+            loop {
+                let row = conn.query_opt(longest, &[]).await.unwrap();
+                let found = row.map(|r| (r.get(0), r.get(1)));
+                if is(&found) {
+                    return found;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it comes to wait so")
+    }
+
+    /// What `woken`, running, comes to, which it must by [`FREED`].
+    async fn freed(woken: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        tokio::time::timeout(FREED, woken)
+            .await
+            .expect("the conversation is let go")
+            .unwrap()
+    }
+
+    fn woken(r: &Arc<Runner>, id: Uuid) -> tokio::task::JoinHandle<Result<()>> {
+        let r = Arc::clone(r);
+        tokio::spawn(async move { r.woken(id).await })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_hanging_before_a_turn_lets_the_conversation_go_for_its_next() {
+        with_test_database(|config| async move {
+            let (store, other) = opened(&config).await;
+            for table in ["conversations", "inbox"] {
+                let fleet = Fleet::default();
+                let fake = Fake::new(&fleet, true, []);
+                let r = runner(&store, &fake);
+                let c = conversation(store.as_ref()).await;
+                notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+
+                let hang = hung(&other, table).await;
+                let e = freed(woken(&r, c.id)).await.expect_err(table);
+                assert!(workforce_postgres::passes(&e), "{table}: {e:#}");
+                assert!(r.running.lock().is_empty(), "{table}");
+                assert!(fleet.lock().is_empty(), "{table}");
+                assert!(fake.inputs().is_empty(), "{table}");
+
+                hang.rollback().await.unwrap();
+                r.swept(Duration::ZERO).await.unwrap();
+                until(|| async { fake.inputs().len() == 1 }).await;
+                until(|| async { fleet.lock().is_empty() }).await;
+            }
+        })
+        .await;
+    }
+
+    /// A kept turn hangs as it writes that its context is known, one that
+    /// stalled as its conversation is read again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_hanging_after_a_turn_lets_the_conversation_go_for_its_next() {
+        with_test_database(|config| async move {
+            let (store, other) = opened(&config).await;
+            for (ends, given_again) in [(Turn::Kept, false), (Turn::Stalled, true)] {
+                let fleet = Fleet::default();
+                let fake = Fake::new(&fleet, true, [ends]);
+                let r = runner(&store, &fake);
+                let c = conversation(store.as_ref()).await;
+                notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+                fake.hold();
+                let began = fake.began.notified();
+                let turn = woken(&r, c.id);
+                began.await;
+
+                let hang = hung(&other, "conversations").await;
+                fake.open();
+                let e = freed(turn).await.expect_err("the store hung");
+                assert!(workforce_postgres::passes(&e), "{e:#}");
+                assert!(r.running.lock().is_empty() && fleet.lock().is_empty());
+
+                hang.rollback().await.unwrap();
+                notice(store.as_ref(), &c, "Ticket 2 finished.").await;
+                r.swept(Duration::ZERO).await.unwrap();
+                until(|| async { fake.inputs().len() == 2 }).await;
+                let next = fake.inputs().remove(1);
+                assert!(next.contains("Ticket 2 finished."), "{next}");
+                assert_eq!(next.contains("Ticket 1 finished."), given_again, "{next}");
+                until(|| async { fleet.lock().is_empty() }).await;
+            }
+        })
+        .await;
+    }
+
+    /// What settles a turn is tried again past the statement that hung.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settle_that_hangs_lands_once_the_store_answers() {
+        with_test_database(|config| async move {
+            let (store, other) = opened(&config).await;
+            let fake = Fake::new(&Fleet::default(), true, []);
+            let r = runner(&store, &fake);
+            let c = conversation(store.as_ref()).await;
+            notice(store.as_ref(), &c, "Ticket 1 finished.").await;
+            fake.hold();
+            let began = fake.began.notified();
+            let turn = woken(&r, c.id);
+            began.await;
+
+            let hang = hung(&other, "inbox").await;
+            fake.open();
+            // The table is locked still, so a try that waits no more failed.
+            let first = waiting(&other, Option::is_some).await;
+            waiting(&other, |now| *now != first).await;
+            assert!(!turn.is_finished(), "it is tried again");
+            hang.rollback().await.unwrap();
+            freed(turn).await.unwrap();
+            assert!(store.pending(c.id, 10).await.unwrap().is_empty());
+            assert_eq!(fake.inputs().len(), 1);
+        })
+        .await;
+    }
+
+    /// Nobody is told while it can't be read whether their words wait, and
+    /// the asks after the first don't each wait on the store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_hanging_before_a_given_up_ask_is_told_leaves_it_the_bosss() {
+        with_test_database(|config| async move {
+            let (store, other) = opened(&config).await;
+            let fake = Fake::new(&Fleet::default(), true, []);
+            let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+            let r = runner(&store, &fake);
+            let ask = store.item(id).await.unwrap().unwrap();
+
+            let hang = hung(&other, "inbox").await;
+            let skipped = tokio::time::timeout(FREED, r.give_up(&c, Ok(vec![ask; 10])))
+                .await
+                .expect("it gives up on the store");
+            assert_eq!(skipped, 9, "one is tried");
+            untold(store.as_ref(), &fake, id, "the store hangs").await;
+
+            hang.rollback().await.unwrap();
+            r.swept(Duration::ZERO).await.unwrap();
+            the_persons(store.as_ref(), id).await;
+            assert_eq!(stalls_said(&fake), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_hanging_once_a_given_up_ask_is_told_tells_the_person_once() {
+        with_test_database(|config| async move {
+            let (store, other) = opened(&config).await;
+            // What reads whether their words wait, and what leaves it theirs.
+            for table in ["inbox", "work_items"] {
+                let fleet = Fleet::default();
+                let fake = Fake::new(&fleet, true, []);
+                let (c, id) = given_up_untold(&store, &fake, "dm:m1").await;
+                let r = runner(&store, &fake);
+                *fake.holds_saying.lock() = true;
+                let telling = woken(&r, c.id);
+                tokio::time::timeout(FREED, fake.saying.notified())
+                    .await
+                    .expect("it tells the person");
+
+                let hang = hung(&other, table).await;
+                *fake.holds_saying.lock() = false;
+                fake.say_gate.notify_one();
+                let _ = freed(telling).await;
+                assert!(r.running.lock().is_empty(), "{table}");
+                hang.rollback().await.unwrap();
+                let ask = store.item(id).await.unwrap().unwrap();
+                assert_eq!(
+                    (stalls_said(&fake), ask.state, ask.holder),
+                    (1, ItemState::Open, Holder::Boss),
+                    "{table}: told, and not left to them yet"
+                );
+
+                r.swept(Duration::ZERO).await.unwrap();
+                the_persons(store.as_ref(), id).await;
+                assert_eq!(stalls_said(&fake), 1, "{table}: told once");
+                until(|| async { fleet.lock().is_empty() }).await;
+            }
+        })
+        .await;
+    }
+
+    /// What a turn reads its open promises with answers in time, with none,
+    /// while they can't be read, and with them again once they can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn promised_gives_none_while_the_notices_store_hangs_and_them_all_after() {
+        use crate::notices::postgres::PostgresNotices;
+        use crate::notices::{promises::Condition, Limits, Made, NewPromise, NoticeStore};
+
+        with_test_database(|config| async move {
+            let pool = PostgresNotices::build_pool_within(&config, LIMIT).unwrap();
+            let notices = PostgresNotices::with_pool(pool).await.unwrap();
+            let other = PostgresPool::from_config(&config).unwrap();
+            let c = conversation(&MemoryBossStore::default()).await;
+            let made = notices
+                .make(
+                    &NewPromise {
+                        owner: c.key.person.clone(),
+                        agent_id: c.key.agent.clone(),
+                        title: "All merged".into(),
+                        body: "on main".into(),
+                        open: None,
+                        importance: workforce_core::desk::Importance::Normal,
+                        condition: Condition::Prs {
+                            repo: "acme/web".into(),
+                            numbers: vec![412],
+                        },
+                        target: None,
+                        at: Utc::now(),
+                        expires_at: Utc::now() + chrono::TimeDelta::hours(1),
+                    },
+                    1,
+                    Limits {
+                        per_hour: 1,
+                        important_per_hour: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(made, Made::New(_)));
+            let given = || {
+                let asked = promised(Some(&notices as &dyn NoticeStore), &c, chrono_tz::UTC);
+                tokio::time::timeout(FREED, asked)
+            };
+
+            let conn = other.get().await.unwrap();
+            let lock = "BEGIN; LOCK TABLE notices.promises IN ACCESS EXCLUSIVE MODE";
+            let hang = workforce_postgres::HeldTransaction::begin(conn, lock)
+                .await
+                .unwrap();
+            assert_eq!(given().await.expect("it answers in time"), None);
+
+            hang.rollback().await.unwrap();
+            let again = given().await.unwrap().flatten().expect("it waits still");
+            assert!(again.contains("All merged"), "{again}");
+        })
+        .await;
+    }
+
+    /// The store as the hub opens it, and as the identity lifecycle does.
+    #[tokio::test]
+    async fn the_boss_store_limits_its_statements_but_not_the_identity_lifecycles() {
+        with_test_database(|config| async move {
+            let limit = async |pool: &PostgresPool| {
+                let conn = pool.get().await.unwrap();
+                let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                row.get::<_, String>(0)
+            };
+            let store = PostgresBossStore::new(&config).await.unwrap();
+            assert_eq!(limit(store.pool()).await, "30s");
+            let kept = PostgresBossStore::existing(&config).await.unwrap();
+            assert_eq!(limit(kept.expect("it is there").pool()).await, "0");
+        })
+        .await;
+    }
+
+    /// The hub's own way of saying a word once, on the session store it is
+    /// posted in: cut off before the word is there or after, it is said
+    /// once in all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_word_said_once_is_there_once_however_the_session_store_hangs() {
+        use workforce_common::channels::desk::DeliveryKind;
+        use workforce_common::session::SessionStore;
+        use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+
+        with_test_database(|config| async move {
+            let pool = PostgresSessionStore::build_pool_within(&config, LIMIT).unwrap();
+            run_session_migrations(&pool).await.unwrap();
+            let sessions = PostgresSessionStore::with_shared_pool(pool, "desk");
+            let other = PostgresPool::from_config(&config).unwrap();
+            let store = MemoryBossStore::default();
+            let c = conversation(&store).await;
+            let word = Word {
+                text: "I've stopped, and it waits on you.".into(),
+                thread: None,
+                saying: Saying::Answer,
+                event: "stuck:1".into(),
+            };
+            let to = crate::boss::person::told_target(None);
+            // Says it, failing once it is posted when `cut`.
+            let say = async |cut: bool| {
+                deliver::deliver_once(
+                    &store,
+                    &c,
+                    &Cadence::default(),
+                    chrono_tz::UTC,
+                    &word,
+                    |row| {
+                        crate::desk_crew::conversing::cards::has_row(
+                            sessions.as_ref(),
+                            &to.channel,
+                            &c.key.person,
+                            row,
+                        )
+                    },
+                    async |stamp, row: Uuid| {
+                        let outbox = crate::desk_surface::Outbox {
+                            agent_id: "desk",
+                            sessions: sessions.as_ref(),
+                        };
+                        let delivery =
+                            crate::desk_surface::Delivery::text(DeliveryKind::Notice, &word.text)
+                                .stamped(stamp);
+                        crate::desk_surface::deliver_as(
+                            outbox,
+                            &c.key.person,
+                            &to,
+                            delivery,
+                            row.to_string(),
+                        )
+                        .await?;
+                        eyre::ensure!(!cut, "cut off once it was posted");
+                        Ok(())
+                    },
+                )
+                .await
+            };
+            let there = || {
+                let dm = sessions.find(&to.channel, &c.key.person).unwrap();
+                dm.and_then(|dm| sessions.get(&dm.id).unwrap())
+                    .map_or(0, |dm| dm.messages.len())
+            };
+            let conn = other.get().await.unwrap();
+            let lock = "BEGIN; LOCK TABLE sessions.sessions IN ACCESS EXCLUSIVE MODE";
+            let hang = workforce_postgres::HeldTransaction::begin(conn, lock)
+                .await
+                .unwrap();
+            // Let go in the end whatever comes, as the session store's calls
+            // hold their thread and no timeout here could end one.
+            let (seen, mut over) = tokio::sync::oneshot::channel::<()>();
+            let hanging = tokio::spawn(async move {
+                let _ = tokio::time::timeout(FREED, &mut over).await;
+                hang.rollback().await.unwrap();
+            });
+            let e = say(false).await.expect_err("the session store hangs");
+            assert!(workforce_postgres::passes(&e), "{e:#}");
+            seen.send(()).expect("it hangs still");
+            hanging.await.unwrap();
+            assert_eq!(there(), 0);
+
+            let e = say(true).await.expect_err("cut off after it was posted");
+            assert!(e.to_string().contains("once it was posted"), "{e:#}");
+            assert_eq!(there(), 1);
+            say(false).await.unwrap();
+            assert_eq!(there(), 1, "said once");
+        })
+        .await;
+    }
+
+    /// The notices store as the hub opens it.
+    #[tokio::test]
+    async fn the_notices_store_limits_its_statements() {
+        with_test_database(|config| async move {
+            let pool = crate::notices::postgres::PostgresNotices::build_pool(&config).unwrap();
+            let conn = pool.get().await.unwrap();
+            let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), "30s");
+        })
+        .await;
+    }
+
+    /// The other stores a boss's turn waits on, as the hub opens them.
+    #[tokio::test]
+    async fn the_session_and_desk_stores_limit_their_statements() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        with_test_database(|config| async move {
+            for (pool, limit) in [
+                (PostgresSessionStore::build_serving_pool(&config), "2min"),
+                (workforce_desk::store::build_pool(&config), "2min"),
+            ] {
+                let conn = pool.unwrap().get().await.unwrap();
+                let row = conn.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                assert_eq!(row.get::<_, &str>(0), limit);
+            }
+        })
+        .await;
+    }
 }

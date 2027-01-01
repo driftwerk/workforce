@@ -364,6 +364,7 @@ impl DeskStore {
     pub async fn forget_memory(&self, session: Uuid) -> Result<bool> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let known = tx
             .query_opt(
                 "SELECT 1 FROM sessions WHERE id = $1 \
@@ -632,6 +633,7 @@ impl DeskStore {
     pub async fn sweep_memory(&self, retain_days: u32) -> Result<Swept> {
         let mut client = self.pool().get().await?;
         let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let days = i32::try_from(retain_days).unwrap_or(i32::MAX);
         let cap = i64::try_from(SESSION_CAP).unwrap_or(i64::MAX);
         // What goes, and what is past its session's cap, are found first,
@@ -984,7 +986,8 @@ pub(crate) async fn forget_memory_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{build_pool, tests::record_fixture};
+    use crate::store::build_pool;
+    use crate::store::tests::{brief_pool, record_fixture, slowed, still_brief};
     use workforce_postgres::test_support::with_test_pool;
 
     fn exchange(key: &str, ask: &str, ended: Option<DateTime<Utc>>) -> Exchange {
@@ -1033,6 +1036,28 @@ mod tests {
     async fn n(store: &DeskStore, sql: &str, id: Uuid) -> i64 {
         let client = store.pool().get().await.unwrap();
         client.query_one(sql, &[&id]).await.unwrap().get(0)
+    }
+
+    /// DW-1311: the sweep, and forgetting sessions or what is remembered of
+    /// one, outlast the statement limit their pool sets, which holds again
+    /// after.
+    #[tokio::test]
+    async fn sweeping_and_forgetting_outlast_the_statement_limit() {
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            slowed(&pool, "DELETE", &["memory_exchanges", "sessions"]).await;
+            let store = DeskStore::from_pool(pool.clone());
+            let s = record_fixture("acme-web");
+            store.put(&s).await.unwrap();
+            let old = Utc::now() - chrono::Duration::days(200);
+            let long_ago = [exchange("x-old", "long ago", Some(old))];
+            write(&store, s.id, &long_ago, None).await;
+            assert_eq!(store.sweep_memory(180).await.unwrap().gone, 1);
+            assert!(store.forget_memory(s.id).await.unwrap());
+            assert_eq!(store.forget_sessions(&[s.id], "ada").await.unwrap(), 1);
+            still_brief(&pool).await;
+        })
+        .await;
     }
 
     #[tokio::test]

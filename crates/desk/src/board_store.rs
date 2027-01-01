@@ -191,13 +191,15 @@ impl DeskStore {
 
     /// Deletes a board with its tickets; the tickets it had.
     pub async fn delete_board(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        let client = self.pool().get().await?;
-        let rows = client
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let rows = tx
             .query("SELECT id FROM tickets WHERE board = $1", &[&id])
             .await?;
-        client
-            .execute("DELETE FROM boards WHERE id = $1", &[&id])
+        tx.execute("DELETE FROM boards WHERE id = $1", &[&id])
             .await?;
+        tx.commit().await?;
         rows.iter().map(|r| Ok(r.try_get(0)?)).collect()
     }
 

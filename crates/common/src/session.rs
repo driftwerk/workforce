@@ -4241,6 +4241,13 @@ pub trait SessionStore: Send + Sync {
         Ok(sessions)
     }
 
+    /// [`SessionStore::list_for_owner`] for merging or deleting `owner`,
+    /// which nothing gets past until it has answered: a store that holds a
+    /// listing to a time limit lets this one take as long as it needs.
+    fn all_for_owner(&self, owner: &str, limit: usize) -> eyre::Result<Vec<Session>> {
+        self.list_for_owner(owner, limit)
+    }
+
     /// [`SessionStore::list_for_owner`], of the sessions on `channel` or on a
     /// channel under it (`<channel>:…`) alone, so another surface's sessions
     /// never crowd them out of `limit`.

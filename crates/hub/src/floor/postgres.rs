@@ -338,7 +338,8 @@ impl PgFloorStore {
     /// (what turns were asked, did, answered and asked, gists and
     /// paragraphs): how many rows it rewrote.
     pub async fn mask_stored(&self) -> Result<usize> {
-        mask_columns(&**self.pool.get().await?, &FLOOR_COLUMNS).await
+        let mut conn = self.pool.get().await?;
+        mask_columns(&mut conn, &FLOOR_COLUMNS).await
     }
 
     /// Keeps `gist` as `owner`'s of `subject`, unless the one kept was

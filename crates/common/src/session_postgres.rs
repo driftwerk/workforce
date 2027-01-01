@@ -87,6 +87,14 @@ const DEFAULT_TENANT: &str = "default";
 /// again. Any other save is held to the pool's own waits.
 const TURN_END_WAIT: Duration = Duration::from_secs(2 * 60);
 
+/// How long one statement of a serving hub's may take, a wait for a lock
+/// included ([`PostgresSessionStore::build_serving_pool`]): longer than
+/// anyone waits on a read, a search or a save, as a turn whose save fails is
+/// answered again, yet never for ever, as whatever asked holds its thread and
+/// its turn meanwhile. What takes all of an agent's or a person's sessions
+/// at once has no limit ([`workforce_postgres::UNLIMITED`]).
+const STATEMENT_WITHIN: Duration = Duration::from_secs(2 * 60);
+
 /// Postgres backend for the conversation session store. Shared across all
 /// agents on one pool; every query is scoped by `tenant_id` and `agent_id`.
 pub struct PostgresSessionStore {
@@ -181,6 +189,26 @@ impl PostgresSessionStore {
         )
     }
 
+    /// [`Self::build_pool`] for a hub that serves from it: Postgres gives up
+    /// on any one statement after [`STATEMENT_WITHIN`].
+    pub fn build_serving_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        Self::build_pool_within(config, STATEMENT_WITHIN)
+    }
+
+    /// [`Self::build_pool`], each statement held to `within`.
+    pub fn build_pool_within(
+        config: &PostgresConfig,
+        within: Duration,
+    ) -> Result<PostgresPool, PostgresError> {
+        PostgresPool::from_config_with_session_init(
+            config,
+            &[
+                "SET search_path TO sessions, public",
+                &workforce_postgres::statement_limit(within),
+            ],
+        )
+    }
+
     /// Build a schema-pinned pool, run pending migrations once, and return a
     /// store handle scoped to `agent_id`.
     pub async fn new(config: &PostgresConfig, agent_id: impl Into<String>) -> Result<Arc<Self>> {
@@ -234,13 +262,15 @@ impl PostgresSessionStore {
     /// named in this store's schema ([`Self::SCHEMA`]), so Desk's own
     /// records (its `desk` schema's sessions, terminals, rooms, lines) are
     /// never reached whatever the connection's search path. In one
-    /// transaction; the sessions forgotten.
+    /// transaction, however long an agent's whole archive takes; the
+    /// sessions forgotten.
     pub async fn forget_agent(pool: &PostgresPool, agent: &str) -> Result<u64> {
         if agent.is_empty() {
             eyre::bail!("no agent named to forget");
         }
         let mut conn = pool.get().await?;
         let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         let tenant = DEFAULT_TENANT;
         tx.execute(
             "DELETE FROM sessions.session_archive
@@ -297,6 +327,15 @@ impl PostgresSessionStore {
             return Ok(Scoped::Plain(conn));
         }
         let tx = conn.transaction().await?;
+        self.bind_tenant(&tx).await?;
+        Ok(Scoped::Tenant(tx))
+    }
+
+    /// [`Self::scope`] for merging or deleting a person: always one
+    /// transaction, and however long it takes.
+    async fn scope_whole<'a>(&self, conn: &'a mut Object) -> Result<Scoped<'a>> {
+        let tx = conn.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
         self.bind_tenant(&tx).await?;
         Ok(Scoped::Tenant(tx))
     }
@@ -1429,6 +1468,14 @@ impl SessionStore for PostgresSessionStore {
         self.owned(owner, None, limit)
     }
 
+    fn all_for_owner(&self, owner: &str, limit: usize) -> Result<Vec<Session>> {
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope_whole(&mut conn).await?;
+            self.owned_in(scoped, owner, None, limit).await
+        })
+    }
+
     fn list_for_owner_on(&self, owner: &str, channel: &str, limit: usize) -> Result<Vec<Session>> {
         self.owned(owner, Some(channel), limit)
     }
@@ -1529,7 +1576,7 @@ impl SessionStore for PostgresSessionStore {
     fn forget_desk_reads(&self, owner: &str) -> Result<u64> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
-            let scoped = self.scope(&mut conn).await?;
+            let scoped = self.scope_whole(&mut conn).await?;
             let n = scoped
                 .execute(
                     "DELETE FROM desk_reads
@@ -1545,7 +1592,7 @@ impl SessionStore for PostgresSessionStore {
     fn move_desk_reads(&self, from: &str, into: &str) -> Result<u64> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
-            let scoped = self.scope(&mut conn).await?;
+            let scoped = self.scope_whole(&mut conn).await?;
             let n = scoped
                 .execute(
                     "WITH moved AS (DELETE FROM desk_reads
@@ -1568,7 +1615,7 @@ impl SessionStore for PostgresSessionStore {
     fn owners(&self) -> Result<std::collections::BTreeMap<String, usize>> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
-            let scoped = self.scope(&mut conn).await?;
+            let scoped = self.scope_whole(&mut conn).await?;
             let rows = scoped
                 .query(
                     "SELECT owner, COUNT(*) FROM sessions
@@ -1625,6 +1672,7 @@ impl SessionStore for PostgresSessionStore {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
+            tx.batch_execute(workforce_postgres::UNLIMITED).await?;
             self.bind_tenant(&tx).await?;
             let renamed: std::collections::HashSet<uuid::Uuid> = tx
                 .query(
@@ -1663,11 +1711,13 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// One transaction: a delete cut part-way leaves the session to be found
+    /// and deleted again, never its archive with no session to name it.
     fn delete(&self, session_id: &str) -> Result<()> {
         let id = parse_uuid(session_id)?;
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
-            let scoped = self.scope(&mut conn).await?;
+            let scoped = self.scope_whole(&mut conn).await?;
             scoped
                 .execute(
                     "DELETE FROM sessions WHERE id = $1 AND agent_id = $2 AND tenant_id = $3",
@@ -3152,27 +3202,36 @@ impl PostgresSessionStore {
     /// `owner`'s sessions, newest-updated first, at most `limit`: those on
     /// `channel` or a channel under it alone, when it is named.
     fn owned(&self, owner: &str, channel: Option<&str>, limit: usize) -> Result<Vec<Session>> {
-        let owner = owner.to_string();
-        let channel = channel.map(str::to_string);
-        let limit = limit as i64;
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let scoped = self.scope(&mut conn).await?;
-            let rows = scoped
-                .query(
-                    &format!(
-                        "SELECT {SHELL_COLUMNS} FROM sessions
-                         WHERE agent_id = $1 AND owner = $2 AND tenant_id = $4
-                           AND ($5::text IS NULL OR channel = $5
-                                OR starts_with(channel, $5 || ':'))
-                         ORDER BY updated_at DESC LIMIT $3"
-                    ),
-                    &[&self.agent_id, &owner, &limit, &self.tenant_id(), &channel],
-                )
-                .await?;
-            scoped.finish().await?;
-            rows.iter().map(row_to_shell).collect()
+            self.owned_in(scoped, owner, channel, limit).await
         })
+    }
+
+    /// [`Self::owned`], read in `scoped`.
+    async fn owned_in(
+        &self,
+        scoped: Scoped<'_>,
+        owner: &str,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Session>> {
+        let limit = limit as i64;
+        let rows = scoped
+            .query(
+                &format!(
+                    "SELECT {SHELL_COLUMNS} FROM sessions
+                     WHERE agent_id = $1 AND owner = $2 AND tenant_id = $4
+                       AND ($5::text IS NULL OR channel = $5
+                            OR starts_with(channel, $5 || ':'))
+                     ORDER BY updated_at DESC LIMIT $3"
+                ),
+                &[&self.agent_id, &owner, &limit, &self.tenant_id(), &channel],
+            )
+            .await?;
+        scoped.finish().await?;
+        rows.iter().map(row_to_shell).collect()
     }
 
     /// `session` saved, keeping its metadata keys `owned`, waiting `within`
@@ -4064,6 +4123,142 @@ pub(crate) mod tests {
             assert_eq!(again, 0);
             assert!(PostgresSessionStore::forget_agent(&pool, "").await.is_err());
         })
+        .await;
+    }
+
+    /// DW-1311: finding whose sessions there are, and all of one person's to
+    /// merge or delete, outlasts a serving pool's statement limit, which any
+    /// other listing is still held to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finding_a_persons_sessions_outlasts_the_statement_limit() {
+        let limit = Duration::from_millis(500);
+        with_test_pool(
+            |config| {
+                let mut config = config.clone();
+                config.pool_size = 2;
+                PostgresSessionStore::build_pool_within(&config, limit)
+            },
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool.clone(), "desk")
+                    .await
+                    .unwrap();
+                let session = store.get_or_create("cli", "ada", "desk").unwrap();
+                let slow = "ALTER TABLE sessions.sessions RENAME TO kept; \
+                     CREATE VIEW sessions.sessions AS \
+                     WITH slow AS MATERIALIZED (SELECT pg_sleep(1)) \
+                     SELECT k.* FROM sessions.kept k, slow";
+                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
+
+                let cut = store
+                    .list_for_owner("ada", 10)
+                    .expect_err("a listing a turn makes is held to the limit");
+                assert!(workforce_postgres::passes(&cut), "{cut:#}");
+                let all = store.all_for_owner("ada", 10).unwrap();
+                assert_eq!(all.len(), 1);
+                assert_eq!(all[0].id, session.id);
+                assert_eq!(store.owners().unwrap().get("ada"), Some(&1));
+
+                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                for c in [&c1, &c2] {
+                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                    assert_eq!(row.get::<_, &str>(0), "500ms");
+                }
+            },
+        )
+        .await;
+    }
+
+    /// DW-1311: a session whose delete fails part-way is all still there, so
+    /// deleting its person again finds it, and its archive goes with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_that_fails_part_way_leaves_the_session_whole() {
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let store = PostgresSessionStore::with_pool(pool.clone(), "desk")
+                .await
+                .unwrap();
+            let mut session = store.get_or_create("cli", "ada", "desk").unwrap();
+            session.messages.push(user_msg("hello"));
+            store.save(&session).unwrap();
+            store
+                .append_to_archive(&session.id, &session.messages[0])
+                .unwrap();
+            let id: Uuid = session.id.parse().unwrap();
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute(
+                "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+                 CREATE TRIGGER refuse BEFORE DELETE ON sessions.session_archive \
+                 FOR EACH ROW EXECUTE FUNCTION refuse()",
+            )
+            .await
+            .unwrap();
+
+            let refused = store.delete(&session.id).expect_err("its archive stays");
+            assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
+            assert_eq!(store.list_for_owner("ada", 10).unwrap().len(), 1);
+
+            conn.batch_execute("DROP TRIGGER refuse ON sessions.session_archive")
+                .await
+                .unwrap();
+            store.delete(&session.id).unwrap();
+            assert!(store.list_for_owner("ada", 10).unwrap().is_empty());
+            let archived: i64 = conn
+                .query_one(
+                    "SELECT count(*) FROM sessions.session_archive WHERE session_id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(archived, 0);
+        })
+        .await;
+    }
+
+    /// DW-1311: what takes all of a person's or an agent's sessions at once
+    /// outlasts a serving pool's statement limit, which holds again after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whole_owner_and_agent_work_outlasts_the_statement_limit() {
+        let limit = Duration::from_millis(500);
+        with_test_pool(
+            |config| {
+                let mut config = config.clone();
+                config.pool_size = 2;
+                PostgresSessionStore::build_pool_within(&config, limit)
+            },
+            |pool| async move {
+                let store = PostgresSessionStore::with_pool(pool.clone(), "desk")
+                    .await
+                    .unwrap();
+                let session = store.get_or_create("cli", "ada", "desk").unwrap();
+                let gone = store.get_or_create("cli", "cyd", "desk").unwrap();
+                let slow = "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+                     CREATE TRIGGER slow AFTER UPDATE OR DELETE ON sessions.sessions \
+                     FOR EACH STATEMENT EXECUTE FUNCTION slow(); \
+                     CREATE TRIGGER slow AFTER DELETE ON sessions.desk_reads \
+                     FOR EACH STATEMENT EXECUTE FUNCTION slow()";
+                pool.get().await.unwrap().batch_execute(slow).await.unwrap();
+
+                let cut = store
+                    .set_session_label(&session.id, Some("Sums".into()))
+                    .expect_err("a statement on one session is held to the limit");
+                assert!(workforce_postgres::passes(&cut), "{cut:#}");
+                assert_eq!(store.reassign_owner("ada", "bob", "t").unwrap().len(), 1);
+                assert_eq!(store.move_desk_reads("ada", "bob").unwrap(), 0);
+                assert_eq!(store.forget_desk_reads("bob").unwrap(), 0);
+                store.delete(&gone.id).unwrap();
+                assert!(store.get(&gone.id).unwrap().is_none());
+                let forgotten = PostgresSessionStore::forget_agent(&pool, "desk").await;
+                assert_eq!(forgotten.unwrap(), 1);
+
+                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                for c in [&c1, &c2] {
+                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                    assert_eq!(row.get::<_, &str>(0), "500ms");
+                }
+            },
+        )
         .await;
     }
 

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use eyre::Result;
-use tokio_postgres::GenericClient;
+use tokio_postgres::Client;
 use workforce_common::financial;
 
 use crate::store::DeskStore;
@@ -61,8 +61,9 @@ const DESK_COLUMNS: [Column; 4] = [
 /// rows it rewrote. Rows are walked by key a batch at a time, and each is
 /// rewritten only if it still says what was read, so a concurrent write
 /// is never lost. Masked text matches no detector, so a second run
-/// rewrites none.
-pub async fn mask_column(db: &(impl GenericClient + Sync), column: Column) -> Result<usize> {
+/// rewrites none. A batch is looked for through the whole table, and so is
+/// each row it rewrites, so with no limit on either.
+pub async fn mask_column(db: &mut Client, column: Column) -> Result<usize> {
     let Column {
         table,
         key,
@@ -82,7 +83,10 @@ pub async fn mask_column(db: &(impl GenericClient + Sync), column: Column) -> Re
     let mut after = String::new();
     let mut rewritten = 0;
     loop {
-        let rows = db.query(&select, &[&after]).await?;
+        let tx = db.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        let rows = tx.query(&select, &[&after]).await?;
+        tx.commit().await?;
         let Some(last) = rows.last() else {
             return Ok(rewritten);
         };
@@ -90,7 +94,10 @@ pub async fn mask_column(db: &(impl GenericClient + Sync), column: Column) -> Re
         for row in &rows {
             let (id, text): (String, String) = (row.get(0), row.get(1));
             if let Some(masked) = masked(&text, json) {
-                rewritten += db.execute(&update, &[&id, &masked, &text]).await? as usize;
+                let tx = db.transaction().await?;
+                tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+                rewritten += tx.execute(&update, &[&id, &masked, &text]).await? as usize;
+                tx.commit().await?;
             }
         }
     }
@@ -110,7 +117,7 @@ fn masked(text: &str, json: bool) -> Option<String> {
 }
 
 /// Masks every column in `columns`: how many rows it rewrote in all.
-pub async fn mask_columns(db: &(impl GenericClient + Sync), columns: &[Column]) -> Result<usize> {
+pub async fn mask_columns(db: &mut Client, columns: &[Column]) -> Result<usize> {
     let mut rewritten = 0;
     for column in columns {
         rewritten += mask_column(db, *column).await?;
@@ -122,7 +129,8 @@ impl DeskStore {
     /// Masks the identifiers Desk's shared places kept before they masked
     /// what they keep: how many rows it rewrote.
     pub async fn mask_stored(&self) -> Result<usize> {
-        mask_columns(&**self.pool().get().await?, &DESK_COLUMNS).await
+        let mut client = self.pool().get().await?;
+        mask_columns(&mut client, &DESK_COLUMNS).await
     }
 }
 
@@ -131,6 +139,7 @@ mod tests {
     use super::*;
     use crate::rooms::tests::{now_micros, room_fixture};
     use crate::store::build_pool;
+    use crate::store::tests::{brief_pool, slowed, still_brief};
     use workforce_postgres::test_support::with_test_pool;
 
     #[test]
@@ -149,6 +158,41 @@ mod tests {
             Some(r#"{"text":"card •••• 1111"}"#)
         );
         assert_eq!(masked(r#"{"text":"nothing"}"#, true), None);
+    }
+
+    /// DW-1311: looking through a table, and rewriting a row of it, outlast
+    /// the statement limit their pool sets, which holds again after.
+    #[tokio::test]
+    async fn masking_what_is_stored_outlasts_the_statement_limit() {
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool.clone());
+            let room = room_fixture("finance");
+            store.put_room(&room).await.unwrap();
+            slowed(&pool, "UPDATE", &["room_messages"]).await;
+            let mut other = pool.get().await.unwrap();
+            other
+                .execute(
+                    "INSERT INTO room_messages (id, room_id, author, content, hop, created_at) \
+                     VALUES ($1, $2, 'you', 'sort code 12-34-56', 0, $3)",
+                    &[&uuid::Uuid::new_v4(), &room.id, &now_micros()],
+                )
+                .await
+                .unwrap();
+            let tx = other.transaction().await.unwrap();
+            tx.batch_execute("LOCK TABLE room_messages IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            let let_go = async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                tx.commit().await.unwrap();
+            };
+            let (masked, ()) = tokio::join!(store.mask_stored(), let_go);
+            assert_eq!(masked.unwrap(), 1);
+            drop(other);
+            still_brief(&pool).await;
+        })
+        .await;
     }
 
     #[tokio::test]

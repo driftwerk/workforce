@@ -239,27 +239,31 @@ impl DeskStore {
         owner: &str,
         channel: &str,
     ) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                "UPDATE attachments SET owner = $2, channel = $3 WHERE session_id = $1",
-                &[&session_id, &owner, &channel],
-            )
-            .await
-            .context("moving a conversation's files")?;
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        tx.execute(
+            "UPDATE attachments SET owner = $2, channel = $3 WHERE session_id = $1",
+            &[&session_id, &owner, &channel],
+        )
+        .await
+        .context("moving a conversation's files")?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Forget the files kept for session `session_id`: it is gone.
     pub async fn forget_attachments(&self, session_id: &str) -> Result<()> {
-        let client = self.pool().get().await?;
-        client
-            .execute(
-                "DELETE FROM attachments WHERE session_id = $1",
-                &[&session_id],
-            )
-            .await
-            .context("forgetting a conversation's files")?;
+        let mut client = self.pool().get().await?;
+        let tx = client.transaction().await?;
+        tx.batch_execute(workforce_postgres::UNLIMITED).await?;
+        tx.execute(
+            "DELETE FROM attachments WHERE session_id = $1",
+            &[&session_id],
+        )
+        .await
+        .context("forgetting a conversation's files")?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -484,6 +488,32 @@ mod tests {
         let mut bad = ok;
         bad.filename = String::new();
         assert!(bad.invalid().is_some());
+    }
+
+    /// DW-1311: moving a conversation's files and forgetting them read every
+    /// file kept, and outlast the statement limit their pool sets.
+    #[tokio::test]
+    async fn a_conversations_files_outlast_the_statement_limit() {
+        use crate::store::tests::{brief_pool, slowed, still_brief};
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let store = DeskStore::from_pool(pool.clone());
+            let kept = file("report", Origin::Agent, "s1", Utc::now());
+            store.put_attachment(&kept).await.unwrap();
+            slowed(&pool, "UPDATE", &["attachments"]).await;
+            slowed(&pool, "DELETE", &["attachments"]).await;
+
+            store.move_attachments("s1", "tom", "desk").await.unwrap();
+            let theirs = async || {
+                let loose = store.loose_attachments("scout", "desk", "tom", None, None);
+                loose.await.unwrap().len()
+            };
+            assert_eq!(theirs().await, 1);
+            store.forget_attachments("s1").await.unwrap();
+            assert_eq!(theirs().await, 0);
+            still_brief(&pool).await;
+        })
+        .await;
     }
 
     #[tokio::test]

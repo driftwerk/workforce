@@ -45,6 +45,14 @@ impl MigrationRun for Migrations {
 
 const SEARCH_PATH: &str = "SET search_path TO boss, public";
 
+/// How long one statement of the store's may take, a wait for a lock
+/// included. A conversation is held while its turns' statements run, so one
+/// that hangs fails here, and the conversation is let go for its next turn.
+/// The longest it has to let through are a batch of a prune
+/// ([`PRUNE_BATCH`]) and a transcript of [`crate::boss::transcript::MOST`]
+/// bytes.
+const STATEMENT_WITHIN: Duration = Duration::from_secs(30);
+
 /// Rows one prune statement removes, so no delete holds its locks for long.
 const PRUNE_BATCH: i64 = 5_000;
 
@@ -80,7 +88,16 @@ impl PostgresBossStore {
     }
 
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
-        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+        Self::build_pool_within(config, STATEMENT_WITHIN)
+    }
+
+    /// [`Self::build_pool`], each statement held to `within`.
+    pub(crate) fn build_pool_within(
+        config: &PostgresConfig,
+        within: Duration,
+    ) -> Result<PostgresPool, PostgresError> {
+        let limit = workforce_postgres::statement_limit(within);
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH, &limit])
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
@@ -89,9 +106,11 @@ impl PostgresBossStore {
     }
 
     /// The store when its schema is there, as the identity lifecycle opens
-    /// it: no migration is run, so nothing is made.
+    /// it: no migration is run, so nothing is made. Its statements have no
+    /// limit: they take all a person has at once, and hold up no turn.
     pub async fn existing(config: &PostgresConfig) -> Result<Option<Self>> {
-        let pool = Self::build_pool(config).context("building boss store pool")?;
+        let pool = PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+            .context("building boss store pool")?;
         let there: bool = pool
             .get()
             .await?
@@ -99,6 +118,12 @@ impl PostgresBossStore {
             .await?
             .try_get(0)?;
         Ok(there.then_some(Self { pool }))
+    }
+
+    /// The pool it asks, for a test to look at.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PostgresPool {
+        &self.pool
     }
 
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
