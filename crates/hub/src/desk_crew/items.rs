@@ -2483,6 +2483,9 @@ impl CrewHub {
         if let Some(past) = self.runaway_ask_past(i) {
             return past;
         }
+        if let Some(past) = self.unasked_past(i).await {
+            return Some(past);
+        }
         // Parked, it waits for the person to answer or drop it: never
         // closed under them.
         if i.state == OpenState::Parked {

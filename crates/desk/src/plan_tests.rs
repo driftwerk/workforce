@@ -1954,4 +1954,20 @@ mod session_merge {
         let told = merge_refused(&running);
         assert!(told.ends_with(MERGE_INSTEAD), "{told}");
     }
+
+    /// Whatever a merge was refused for, its session isn't told to merge
+    /// over a hold, the person's own merge, or a review they ask for.
+    #[test]
+    fn no_refusal_of_a_merge_reads_as_a_go_to_merge() {
+        for told in [MERGE_INSTEAD, MERGE_PLAINLY, MERGE_AGAIN] {
+            for only in [
+                "only if the session isn't on hold",
+                "the person's rules don't leave the merge to them",
+                "any review included, is done",
+            ] {
+                assert!(told.contains(only), "{only}: {told}");
+            }
+            assert!(!told.contains("  "), "{told}");
+        }
+    }
 }

@@ -1912,6 +1912,16 @@ impl CrewHub {
         done
     }
 
+    /// Sends `action`, a message of Desk's own to a session: done only when
+    /// it is on the session's line. [`Self::perform`] says one kept back
+    /// (the person drives the session, or it was just said) is no failure;
+    /// here that is why it wasn't sent.
+    pub(super) async fn sent(&self, action: &Action, by: By) -> Result<(), String> {
+        let order = super::assignments::Order::default();
+        let done = Box::pin(self.perform_judged(action, by, &order)).await?;
+        done.line.map(|_| ()).ok_or(done.said)
+    }
+
     /// [`Self::perform_judged`] for a boss that runs as one conversation
     /// (`order.conversing`): with the line message it sent, which its tool
     /// reads the delivery of.
