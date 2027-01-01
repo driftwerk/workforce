@@ -32,6 +32,7 @@ use super::work::{asks, waits};
 use crate::desk_crew::conversing::{route, Call};
 use crate::hub_core::live_turns::{Heard as LiveHeard, HeardLog};
 use crate::live_turns::{Beat, Handover};
+use crate::quick_reply::only_thanks;
 use crate::serve::TurnSteps;
 
 /// A turn of a boss's conversation: its id, and the person's words it was
@@ -90,8 +91,9 @@ pub(crate) struct BossTurn {
     /// The keys of the person's words its reply answers, told in another
     /// place than they said them ([`Self::noted_unheard`]).
     unheard: Mutex<Vec<String>>,
-    /// When the person was last sent a quick reply in its DM.
-    quick: Mutex<Option<DateTime<Utc>>>,
+    /// When the person was last sent a quick reply, by where: a thread of
+    /// their DM, or the DM itself (`None`).
+    quick: Mutex<HashMap<Option<String>, DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
     set_up: OnceLock<DateTime<Utc>>,
     /// When its engine first called its model.
@@ -132,6 +134,19 @@ struct Heard {
     taken: Option<DateTime<Utc>>,
     /// Whether an earlier turn was given them too.
     again: bool,
+}
+
+impl Heard {
+    /// The thread of the person's DM they were said in, if any.
+    fn thread(&self) -> Option<String> {
+        super::person::thread_of(&self.dedupe)
+    }
+
+    /// Whether they are for a quick reply in `thread` of the person's DM, or
+    /// the DM itself: said there, and more than thanks ([`only_thanks`]).
+    fn quick_in(&self, thread: Option<&str>) -> bool {
+        self.thread().as_deref() == thread && !only_thanks(&self.text)
+    }
 }
 
 /// The boss's tools whose success reaches the person: only its words told
@@ -277,10 +292,23 @@ impl BossTurn {
         &self.id
     }
 
-    /// Notes that the person was sent a quick reply in its DM at `at`.
-    pub(crate) fn replied_quickly(&self, at: DateTime<Utc>) {
+    /// Notes that the person was sent a quick reply at `at`, in `thread` of
+    /// their DM or the DM itself.
+    pub(crate) fn replied_quickly(&self, thread: Option<String>, at: DateTime<Utc>) {
         self.first_words.lock().get_or_insert(at);
-        *self.quick.lock() = Some(at);
+        self.quick.lock().insert(thread, at);
+    }
+
+    /// Where the person said the words it was given, each place once: a
+    /// thread of their DM, or the DM itself (`None`).
+    pub(crate) fn places(&self) -> Vec<Option<String>> {
+        self.heard.lock().iter().fold(Vec::new(), |mut places, h| {
+            let place = h.thread();
+            if !places.contains(&place) {
+                places.push(place);
+            }
+            places
+        })
     }
 
     /// Notes `told`, what its run last told the person of their words it
@@ -565,14 +593,19 @@ impl BossTurn {
             .collect()
     }
 
-    /// What the person wrote among what was given to the turn in the
-    /// follow-up known as `external_id`, if anything.
-    pub(crate) fn person_words_in(&self, external_id: &str) -> Option<String> {
+    /// What the person wrote in `thread` of their DM, or the DM itself, among
+    /// what was given to the turn in the follow-up known as `external_id`,
+    /// if anything a quick reply answers.
+    pub(crate) fn person_words_in(
+        &self,
+        external_id: &str,
+        thread: Option<&str>,
+    ) -> Option<String> {
         let words: Vec<String> = self
             .heard
             .lock()
             .iter()
-            .filter(|h| h.follow_up.as_deref() == Some(external_id))
+            .filter(|h| h.follow_up.as_deref() == Some(external_id) && h.quick_in(thread))
             .map(|h| h.text.trim().to_string())
             .collect();
         (!words.is_empty()).then(|| words.join("\n\n"))
@@ -588,19 +621,22 @@ impl BossTurn {
             .any(|h| h.follow_up.as_deref() == follow_up && h.spoken)
     }
 
-    /// The person's words, `person`'s, it took in and has told them nothing
-    /// since, as a quick reply hears them at `now`: those of its start, and
+    /// The person's words, `person`'s, said in `thread` of their DM or the DM
+    /// itself, it took in and has told them nothing since, as a quick reply
+    /// there hears them at `now`, mere thanks left out: those of its start, and
     /// of each follow-up by its id, together, as of when the first of them
     /// was said. A follow-up's are taken once `untaken` no longer holds
     /// them; words an earlier turn was given wait only while no quick reply
-    /// came after them.
+    /// came there after them.
     pub(crate) fn waiting_words(
         &self,
         person: &str,
+        thread: Option<&str>,
         untaken: &[LiveHeard],
         now: DateTime<Utc>,
     ) -> Vec<LiveHeard> {
-        let (told, quick) = (*self.told.lock(), *self.quick.lock());
+        let told = *self.told.lock();
+        let quick = self.quick.lock().get(&thread.map(str::to_string)).copied();
         let mut heard = self.heard.lock();
         heard
             .iter_mut()
@@ -613,6 +649,7 @@ impl BossTurn {
                     .is_some_and(|taken| told.is_none_or(|told| told < taken))
             })
             .filter(|h| !h.again || quick.is_none_or(|quick| quick < h.at))
+            .filter(|h| h.quick_in(thread))
             .collect();
         let carried = waiting.iter().fold(Vec::new(), |mut carried, h| {
             if !carried.contains(&h.follow_up.as_deref()) {
@@ -644,7 +681,7 @@ impl BossTurn {
 
     /// Whether it was given the person's words in the follow-up known as
     /// `follow_up`, or at its start when that is `None`.
-    fn given_words(&self, follow_up: Option<&str>) -> bool {
+    pub(super) fn given_words(&self, follow_up: Option<&str>) -> bool {
         self.heard
             .lock()
             .iter()
@@ -1626,7 +1663,7 @@ pub(crate) mod tests {
                 at("dm:m2", 1, "and the PRs?"),
             ],
         );
-        let waiting = turn.waiting_words("kingsley", &[], Utc::now());
+        let waiting = turn.waiting_words("kingsley", None, &[], Utc::now());
         assert_eq!(waiting.len(), 1, "its opening together");
         assert_eq!(waiting[0].text, "what's the status?\n\nand the PRs?");
         assert_eq!(
@@ -1644,13 +1681,14 @@ pub(crate) mod tests {
         });
         turn.hear(&tool("crew.tell_person", false));
         assert_eq!(
-            turn.waiting_words("kingsley", &[], Utc::now()).len(),
+            turn.waiting_words("kingsley", None, &[], Utc::now()).len(),
             1,
             "a working note and a tell that failed answer nothing"
         );
         turn.hear(&tool("crew.tell_person", true));
         assert!(
-            turn.waiting_words("kingsley", &[], Utc::now()).is_empty(),
+            turn.waiting_words("kingsley", None, &[], Utc::now())
+                .is_empty(),
             "told"
         );
         assert!(turn.first_words().is_some());
@@ -1666,11 +1704,11 @@ pub(crate) mod tests {
             origin: None,
         };
         assert!(
-            turn.waiting_words("kingsley", &[untaken], Utc::now())
+            turn.waiting_words("kingsley", None, &[untaken], Utc::now())
                 .is_empty(),
             "untaken, it waits as untaken"
         );
-        let waiting = turn.waiting_words("kingsley", &[], Utc::now());
+        let waiting = turn.waiting_words("kingsley", None, &[], Utc::now());
         assert_eq!(
             waiting
                 .iter()
@@ -1681,24 +1719,39 @@ pub(crate) mod tests {
         );
         assert!(turn.spoken_in(Some("c:1:1")));
         turn.hear(&tool("crew.react", true));
-        assert!(turn.waiting_words("kingsley", &[], Utc::now()).is_empty());
+        assert!(turn
+            .waiting_words("kingsley", None, &[], Utc::now())
+            .is_empty());
 
         let mut again = at("dm:m4", 4, "and now?");
         again.gives = 1;
         let given_again = BossTurn::new("c:2".into(), &[again]);
         assert!(given_again.heard_again());
-        given_again.replied_quickly(t0 + chrono::TimeDelta::seconds(3));
+        given_again.replied_quickly(None, t0 + chrono::TimeDelta::seconds(3));
         assert_eq!(
-            given_again.waiting_words("kingsley", &[], Utc::now()).len(),
+            given_again
+                .waiting_words("kingsley", None, &[], Utc::now())
+                .len(),
             1,
             "a quick reply before them answers nothing"
         );
-        given_again.replied_quickly(t0 + chrono::TimeDelta::seconds(5));
+        given_again.replied_quickly(None, t0 + chrono::TimeDelta::seconds(5));
         assert!(
             given_again
-                .waiting_words("kingsley", &[], Utc::now())
+                .waiting_words("kingsley", None, &[], Utc::now())
                 .is_empty(),
             "an earlier turn's quick reply answered them"
+        );
+
+        let mut there = at("thread:p-1:m5", 0, "and the docs?");
+        there.gives = 1;
+        given_again.followed_up("c:2:1", &[there]);
+        assert_eq!(given_again.places(), [None, Some("p-1".to_string())]);
+        let waits = |thread| given_again.waiting_words("kingsley", thread, &[], Utc::now());
+        assert_eq!(
+            (waits(None).len(), waits(Some("p-1")).len()),
+            (0, 1),
+            "a quick reply in the DM answers nothing said in a thread"
         );
     }
 
@@ -1806,11 +1859,11 @@ pub(crate) mod tests {
         turn.followed_up("c:1:1", &[notice(NoticeKind::TurnEnd), said_in("dm:m2")]);
         turn.followed_up("c:1:2", &[notice(NoticeKind::TurnEnd)]);
         assert_eq!(
-            turn.person_words_in("c:1:1").as_deref(),
+            turn.person_words_in("c:1:1", None).as_deref(),
             Some("can you summarise the board?")
         );
-        assert_eq!(turn.person_words_in("c:1:2"), None);
-        assert_eq!(turn.person_words_in("c:1:3"), None);
+        assert_eq!(turn.person_words_in("c:1:2", None), None);
+        assert_eq!(turn.person_words_in("c:1:3", None), None);
     }
 
     #[test]
