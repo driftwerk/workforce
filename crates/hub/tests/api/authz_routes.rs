@@ -974,20 +974,14 @@ async fn custom_role_update_by_key_round_trips() {
     assert_eq!(s, StatusCode::NOT_FOUND, "unknown role key 404s");
 }
 
-#[tokio::test]
-async fn roles_assign_holder_cannot_mint_system_admin() {
-    let _cells = lock_global_cap_cells().await;
-    wire_fresh_capability_store();
-    let (state, fx) = state_with_fixtures();
-    let admin = fx.token(&fx.admin);
-
-    // A custom role granted `roles_assign` — a deliberate delegation of user
-    // management to a non-admin role.
+/// The token of someone whose custom role holds `roles_assign`: a deliberate
+/// delegation of user management to a non-admin role.
+async fn account_manager(state: &Arc<GatewayState>, admin: &str) -> String {
     let (s, _) = req_json(
         state.clone(),
         "POST",
         "/api/roles",
-        Some(&admin),
+        Some(admin),
         Some(serde_json::json!({ "key": "usermgr", "name": "User Manager" })),
     )
     .await;
@@ -996,7 +990,7 @@ async fn roles_assign_holder_cannot_mint_system_admin() {
         state.clone(),
         "PUT",
         "/api/capabilities/matrix",
-        Some(&admin),
+        Some(admin),
         Some(serde_json::json!({ "changes": [{ "role": "usermgr", "capability": "roles_assign", "decision": "allow" }] })),
     )
     .await;
@@ -1007,19 +1001,29 @@ async fn roles_assign_holder_cannot_mint_system_admin() {
         state.clone(),
         "POST",
         "/api/identities",
-        Some(&admin),
+        Some(admin),
         Some(serde_json::json!({ "display_name": "Mgr", "role": "usermgr" })),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     let mgr_id = mgr["id"].as_str().unwrap();
-    let mgr_token = workforce_hub::jwt::generate_token_with_identity(
+    workforce_hub::jwt::generate_token_with_identity(
         &crate::support::jwt(),
         "Mgr",
         IdentityRole::Member, // the JWT enum is lossy; the live lookup reads role_key
         Some(mgr_id.to_string()),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn roles_assign_holder_cannot_mint_system_admin() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+
+    let mgr_token = account_manager(&state, &admin).await;
 
     // The manager CAN assign a non-admin role (roles_assign works)...
     let victim = format!("/api/identities/{}", fx.member.id);
@@ -1053,6 +1057,250 @@ async fn roles_assign_holder_cannot_mint_system_admin() {
     );
 
     workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+#[tokio::test]
+async fn a_system_admins_account_is_a_system_admins_to_change() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let account = |who: &Identity| format!("/api/identities/{}", who.id);
+    let put = async |token: &str, who: &Identity, body: &serde_json::Value| {
+        let (path, body) = (account(who), Some(body.clone()));
+        status(state.clone(), "PUT", &path, Some(token), body).await
+    };
+    let kept = || {
+        [&fx.admin, &fx.suspended_admin].map(|who| {
+            let now = state.identity_store.as_ref().unwrap().get_by_id(who.id);
+            serde_json::to_value(now.unwrap().unwrap()).unwrap()
+        })
+    };
+
+    let before = kept();
+    let changes = [
+        serde_json::json!({ "email": "new@example.com" }),
+        serde_json::json!({ "status": "suspended" }),
+        serde_json::json!({ "role": "member" }),
+        serde_json::json!({ "linked_ids": { "oidc": "someone" } }),
+    ];
+    for change in &changes {
+        let answer = put(&manager, &fx.admin, change).await;
+        assert_eq!(answer, StatusCode::FORBIDDEN, "{change}");
+        let answer = put(&manager, &fx.member, change).await;
+        assert_eq!(answer, StatusCode::OK, "{change}");
+    }
+    let resumed = serde_json::json!({ "status": "active" });
+    let answer = put(&manager, &fx.suspended_admin, &resumed).await;
+    assert_eq!(answer, StatusCode::FORBIDDEN);
+
+    let into = Some(serde_json::json!({ "into": fx.member.id }));
+    let into_admin = Some(serde_json::json!({ "into": fx.admin.id }));
+    let all = Some(serde_json::json!({}));
+    for (method, path, body) in [
+        ("POST", format!("{}/merge", account(&fx.admin)), into),
+        ("POST", format!("{}/merge", account(&fx.member)), into_admin),
+        ("POST", format!("{}/delete", account(&fx.admin)), all),
+        ("DELETE", account(&fx.admin), None),
+        ("POST", format!("{}/suspend", account(&fx.admin)), None),
+        (
+            "POST",
+            format!("{}/resume", account(&fx.suspended_admin)),
+            None,
+        ),
+    ] {
+        let answer = status(state.clone(), method, &path, Some(&manager), body).await;
+        assert_eq!(answer, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    assert_eq!(kept(), before);
+
+    let renamed = serde_json::json!({ "display_name": "Admin Two" });
+    assert_eq!(put(&manager, &fx.admin, &renamed).await, StatusCode::OK);
+    let email = serde_json::json!({ "email": "admin@example.com" });
+    let answer = put(&admin, &fx.admin, &email).await;
+    assert_eq!(answer, StatusCode::OK);
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+#[tokio::test]
+async fn an_account_made_a_system_admins_meanwhile_is_theirs_to_change() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let store = state.identity_store.clone().unwrap();
+    let id = fx.member.id;
+    let meanwhile = workforce_hub::meanwhile::Meanwhile::new(Arc::clone(&store), move |store| {
+        store
+            .change(id, &mut |who| who.set_role_key("system_admin"))
+            .unwrap();
+    });
+    let skills = tempfile::tempdir().unwrap();
+    let raced = crate::support::GatewayParts::new(
+        workforce_hub::agent_registry::AgentRegistry::from_parts(
+            Default::default(),
+            "default".into(),
+        ),
+        Arc::new(meanwhile),
+        skills.path().to_path_buf(),
+    )
+    .state();
+
+    let path = format!("/api/identities/{id}");
+    let body = serde_json::json!({ "email": "new@example.com" });
+    let answer = status(raced, "PUT", &path, Some(&manager), Some(body)).await;
+
+    assert_eq!(answer, StatusCode::FORBIDDEN);
+    let now = store.get_by_id(id).unwrap().unwrap();
+    assert_eq!(now.email, fx.member.email);
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+/// `change`, asked for the member by an account manager and by an admin while
+/// another person has `links`, is refused, and made once they don't.
+async fn give_what_another_has(links: &[(&str, &str)], change: serde_json::Value) {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let store = state.identity_store.clone().unwrap();
+    let kim = links
+        .iter()
+        .fold(Identity::new("Kim", IdentityRole::Member), |kim, link| {
+            kim.with_linked_id(link.0, link.1)
+        });
+    store.create(&kim).unwrap();
+    let path = format!("/api/identities/{}", fx.member.id);
+    let before = store.get_by_id(fx.member.id).unwrap().unwrap().linked_ids;
+    let body = serde_json::json!({ "linked_ids": change });
+    for token in [&manager, &admin] {
+        let answer = status(state.clone(), "PUT", &path, Some(token), Some(body.clone())).await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{body}");
+    }
+    let after = store.get_by_id(fx.member.id).unwrap().unwrap().linked_ids;
+    assert_eq!(after, before);
+
+    // Once it is no longer theirs, it can be given.
+    store.change_links(kim.id, &|links| links.clear()).unwrap();
+    let answer = status(state.clone(), "PUT", &path, Some(&manager), Some(body)).await;
+    assert_eq!(answer, StatusCode::OK);
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+#[tokio::test]
+async fn a_device_is_one_persons_whatever_its_kind() {
+    use serde_json::json;
+
+    let paired = [("desktop_device:mac", "mac")];
+    for change in [
+        json!({ "desktop_device:mac": "mac" }),
+        json!({ "ios_device:mac": "mac" }),
+        json!({ "voice_device": "mac" }),
+        json!({ "desk": "mac" }),
+        json!({ "Desktop_Device:MAC": "MAC" }),
+        json!({ "tablet:mac": "mac" }),
+        json!({ "desktop_device": "mac:mac" }),
+    ] {
+        give_what_another_has(&paired, change).await;
+    }
+    for held in [("desk", "mac"), ("tablet:mac", "mac")] {
+        give_what_another_has(&[held], json!({ "ios_device:mac": "mac" })).await;
+    }
+}
+
+#[tokio::test]
+async fn a_slack_account_is_one_persons() {
+    use serde_json::json;
+
+    let named = ("note", "slack:U1");
+    give_what_another_has(&[("slack", "U1")], json!({ "slack": "U1" })).await;
+    give_what_another_has(&[("slack", "U1")], json!({ "note": "slack:U1" })).await;
+    give_what_another_has(&[named], json!({ "slack": "U1" })).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_is_one_persons() {
+    give_what_another_has(&[("oidc", "sub-1")], serde_json::json!({ "oidc": "sub-1" })).await;
+}
+
+#[tokio::test]
+async fn an_accounts_id_is_its_own() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let path = format!("/api/identities/{}", fx.member.id);
+    let id = fx.manager.id.to_string();
+    for (token, id) in [(&manager, id.to_uppercase()), (&admin, id)] {
+        let body = serde_json::json!({ "linked_ids": { "note": id } });
+        let answer = status(state.clone(), "PUT", &path, Some(token), Some(body)).await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{id}");
+    }
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
+/// However many accounts came after the one that has it.
+#[tokio::test]
+async fn a_link_is_looked_for_in_every_account() {
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let store = state.identity_store.clone().unwrap();
+    let mut kim = Identity::new("Kim", IdentityRole::Member).with_linked_id("slack", "U1");
+    kim.created_at -= chrono::Duration::days(1);
+    store.create(&kim).unwrap();
+    for n in 0..100 {
+        let who = Identity::new(format!("Person {n}"), IdentityRole::Member);
+        store.create(&who).unwrap();
+    }
+    let path = format!("/api/identities/{}", fx.member.id);
+    let body = serde_json::json!({ "linked_ids": { "slack": "U1" } });
+    let answer = status(state, "PUT", &path, Some(&admin), Some(body)).await;
+    assert_eq!(answer, StatusCode::CONFLICT);
+}
+
+/// Links an account has already, ids nobody is found by and blank ones are no
+/// other account's to hold back.
+#[tokio::test]
+async fn an_edit_keeps_the_links_an_account_has() {
+    use serde_json::json;
+
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let store = state.identity_store.clone().unwrap();
+    let person = |name: &str| {
+        Identity::new(name, IdentityRole::Member)
+            .with_linked_id("slack", "U1")
+            .with_linked_id("jira", "team")
+            .with_linked_id("oidc", "")
+    };
+    let (kim, sam) = (person("Kim"), person("Sam"));
+    store.create(&kim).unwrap();
+    store.create(&sam).unwrap();
+    let path = |who: &Identity| format!("/api/identities/{}", who.id);
+    for (who, links) in [
+        (
+            &kim,
+            json!({ "slack": "U1", "jira": "team", "github": "kim" }),
+        ),
+        (&kim, json!({ "jira": "team" })),
+        (
+            &fx.member,
+            json!({ "jira": "team", "slack": "U2", "oidc": "" }),
+        ),
+    ] {
+        let body = json!({ "linked_ids": links });
+        let answer = status(state.clone(), "PUT", &path(who), Some(&admin), Some(body)).await;
+        assert_eq!(answer, StatusCode::OK, "{links}");
+    }
 }
 
 // ── /api/agents: device-token outcome classification ──────────────────────

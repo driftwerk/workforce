@@ -106,6 +106,14 @@ pub async fn put(client: &(impl GenericClient + Sync), n: &Outgoing) -> Result<b
         == 1)
 }
 
+/// Whether `n` is recorded, as `client` reads it, acked or not.
+pub async fn has(client: &(impl GenericClient + Sync), n: &Outgoing) -> Result<bool> {
+    Ok(client
+        .query_opt("SELECT 1 FROM boss_outbox WHERE id = $1", &[&n.id()])
+        .await?
+        .is_some())
+}
+
 fn owed(r: &Row) -> Result<Owed> {
     Ok(Owed {
         seq: r.try_get("seq")?,

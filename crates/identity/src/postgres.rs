@@ -180,21 +180,29 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
     }
     let (ids, links) = match whom {
         Whom::These(ids) => (ids.to_vec(), Vec::new()),
-        Whom::Linked { links, and } => (
-            vec![and],
+        Whom::Among { links, .. } => (
+            Vec::new(),
             links
                 .iter()
                 .map(|(key, linked)| serde_json::json!({ key: linked }))
                 .collect(),
         ),
+        Whom::Linked { linked, keys, and } => (
+            vec![and],
+            keys.iter()
+                .map(|key| serde_json::json!({ key: linked }))
+                .collect(),
+        ),
     };
+    let is_everyone = matches!(whom, Whom::Among { .. });
     let rows = tx
         .query(
             "SELECT id, display_name, email, password_hash, role, status,
-                    provisioning_source, linked_ids, created_at, updated_at
-             FROM identities WHERE id = ANY($1) OR linked_ids @> ANY($2)
+                    provisioning_source, linked_ids, created_at, updated_at,
+                    linked_ids @> ANY($2) AS may_have
+             FROM identities WHERE $3 OR id = ANY($1) OR linked_ids @> ANY($2)
              ORDER BY id FOR UPDATE",
-            &[&ids, &links],
+            &[&ids, &links, &is_everyone],
         )
         .await
         .context("read identities")?;
@@ -214,6 +222,16 @@ async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<
     }
     match whom {
         Whom::Linked { .. } => ensure_all_read(held),
+        Whom::Among { .. } => {
+            for (row, held) in rows.iter().zip(&held) {
+                eyre::ensure!(
+                    held.has_links_read || !row.try_get::<_, bool>("may_have")?,
+                    "the links of identity {} can't be read",
+                    held.who.id
+                );
+            }
+            Ok(held)
+        }
         _ => Ok(held),
     }
 }
@@ -385,8 +403,8 @@ impl IdentityStore for PostgresIdentityStore {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
             let mut held = hold_identities(&*tx, whom).await?;
-            if change_held(&mut held, change)? {
-                for held in &held {
+            if change_held(&mut held, whom, change)? {
+                for held in held.iter().filter(|held| whom.saves(held.who.id)) {
                     save_identity(&*tx, held).await?;
                 }
                 tx.commit().await?;
@@ -1143,7 +1161,8 @@ mod tests {
     /// Moves the link to `to`, with `held` done while it does.
     fn move_link(store: &PostgresIdentityStore, to: Uuid, held: &mut dyn FnMut()) {
         let whom = Whom::Linked {
-            links: &[("ios_device:d".into(), "d".into())],
+            linked: "d",
+            keys: &["ios_device:d".to_string()],
             and: to,
         };
         let moved = store.change_people(whom, &mut |people| {
@@ -1227,7 +1246,8 @@ mod tests {
             let waits = || {
                 let _on = hub.enter();
                 let whom = Whom::Linked {
-                    links: &[("ios_device:d".into(), "d".into())],
+                    linked: "d",
+                    keys: &["ios_device:d".to_string()],
                     and: sam.id,
                 };
                 store.change_people(whom, &mut |_| Ok(false)).is_err()

@@ -1875,6 +1875,12 @@ const TOPIC: &str = "Questions about the release train";
 /// shown, and the boss isn't told of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
+    // A read that fails is answered alike whatever it was: the log says which.
+    // From info up, as other tests' process-wide logs are: the first set stays.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
     let refused = Unreached::Refused;
     let wrong = parking_lot::Mutex::new(Vec::new());
     let wrong = &wrong;
@@ -1889,6 +1895,7 @@ async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
         (false, Meanwhile::Demoted, refused(PhoneRefused::BossesOnly)),
     ] {
         with_test_pool(build_pool, |pool| async move {
+            eprintln!("case {meanwhile:?}");
             let dir = tempfile::tempdir().unwrap();
             let hub = hub_conversing(pool, dir.path()).await;
             let (conversation, store) = hub.conversation().await;
@@ -1899,12 +1906,21 @@ async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
             let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
             let id = Uuid::new_v4();
             let says = ask(&app, "POST", SAY, json!({ "id": id, "text": "Go on." }));
-            let changes = async {
-                held.begun().await;
-                meanwhile.happens(&hub, phone).await;
-                held.go_on();
-            };
-            let (said, ()) = tokio::join!(says, changes);
+            tokio::pin!(says);
+            // The send goes on by itself while the change is made.
+            tokio::select! {
+                biased;
+                said = &mut says => {
+                    panic!("{meanwhile:?}: answered before its model was asked: {said:?}")
+                }
+                asked = held.asked() => assert!(
+                    asked,
+                    "{meanwhile:?}: its model wasn't asked in time, and the send has no answer"
+                ),
+            }
+            meanwhile.happens(&hub, phone).await;
+            held.go_on();
+            let said = says.await;
 
             let refusal = why.into_response();
             let status = refusal.status();

@@ -10,6 +10,10 @@ use super::*;
 use crate::boss::store::{ChannelState, NoticeState};
 use crate::boss::work::{self, asks};
 
+/// What only the Watch's rounds are sent, of the prompt it is told it is
+/// itself by.
+const TO_THE_WATCH: &str = "You are Watch, a conversation of your own";
+
 /// The id of the person's message `text` in main's DM.
 fn message_of(text: &str) -> String {
     Uuid::new_v5(&Uuid::nil(), text.as_bytes()).to_string()
@@ -99,6 +103,19 @@ async fn helper_on(kept: &Kept, c: &Conversation, text: &str) -> Conversation {
             .find(|h| h.child.as_ref().and_then(|k| k.helps()) == Some(ask))
     })
     .await
+}
+
+/// What the calls of the boss's and its helpers' turns were answered, each
+/// once.
+async fn tools_said(hub: &Hub) -> std::collections::BTreeSet<String> {
+    hub.sent()
+        .await
+        .iter()
+        .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .flat_map(|b| b["messages"].as_array().cloned().unwrap_or_default())
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .collect()
 }
 
 /// What the message saying `said` in the person's DM replies to.
@@ -525,6 +542,104 @@ async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
             let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
             assert!(ask.state.is_open(), "{words} still open");
             assert_eq!(ask.held_by, Some(helper.id), "{words} still its helper's");
+        }
+    })
+    .await;
+}
+
+/// A helper's `crew.tell_person` naming a request it had marked done answers
+/// that one too, beside one it closes: kept as answered, it isn't opened again
+/// should the helper's turn fail, and the person not answered twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_answer_naming_a_request_it_marked_done_is_kept_as_its_answer() {
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let (asked, more) = (
+            "Find why the export is slow.",
+            "And why the import is slow.",
+        );
+        let (handle, other) = (handle_of(&c, asked), handle_of(&c, more));
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
+        )
+        .await;
+        works_on(&hub, &handle).await;
+        says(&hub, &c, asked, true).await;
+        let helper = helper_on(&kept, &c, asked).await;
+        eventually("its helper briefed", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&brief_of(&handle)))
+                .then_some(())
+        })
+        .await;
+
+        hub.calls(
+            more,
+            "crew.helper",
+            json!({
+                "action": "tell",
+                "helper": helper.id.to_string(),
+                "text": "The import too.",
+                "ask": other,
+            }),
+        )
+        .await;
+        // A first word on its own request lets it mark that one done, and the
+        // whole answer to both comes after.
+        let said = "Both are slow on one index.";
+        for (tool, arguments) in [
+            (
+                "crew.tell_person",
+                json!({ "text": "The export is slow on its index.", "ask": [handle] }),
+            ),
+            (
+                "crew.work",
+                json!({ "action": "done", "id": handle, "evidence": "its index is missing" }),
+            ),
+            (
+                "crew.tell_person",
+                json!({ "text": said, "done": true, "ask": [handle, other] }),
+            ),
+        ] {
+            hub.calls("Main: The import too.", tool, arguments).await;
+        }
+        says(&hub, &c, more, true).await;
+
+        super::chained::eventually_or(
+            "told, and what it closed said to it",
+            async || {
+                hub.sent()
+                    .await
+                    .iter()
+                    .any(|b| b.contains("Closed as answered: ask "))
+                    .then_some(())
+            },
+            async || format!("; its calls were answered: {:#?}", tools_said(&hub).await),
+        )
+        .await;
+        let marked = format!("[done] ask {handle}");
+        assert!(
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains(&marked) && b.contains("shown by: its index is missing")),
+            "marked done with crew.work before its answer"
+        );
+        assert_eq!(hub.posted(said), 1);
+        for words in [more, asked] {
+            let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
+            assert_eq!(
+                ask.evidence.as_deref(),
+                Some(asks::HELPER_ANSWERED),
+                "{words} kept as answered"
+            );
         }
     })
     .await;
@@ -979,7 +1094,7 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_to_the_watch_which_ste
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains(back))
+                .any(|b| b.contains(back) && b.contains(TO_THE_WATCH))
                 .then_some(())
         })
         .await;
@@ -1055,6 +1170,115 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_to_the_watch_which_ste
                 "{own}, of its own running, is not its family's"
             );
         }
+    })
+    .await;
+}
+
+/// A helper said where it stood, marked its request done and failed before
+/// it told the person the answer: the request is open again, main's, and the
+/// Watch alone is given it to see to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_a_failed_helper_marked_done_unanswered_is_opened_again_and_given_to_the_watch() {
+    on_postgres(|pool, kept| async move {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let asked = "Find why the export is slow.";
+        let handle = handle_of(&c, asked);
+        hub.calls(
+            asked,
+            "crew.helper",
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
+        )
+        .await;
+        works_on(&hub, &handle).await;
+        let more = "Main: Look at its indexes.";
+        for (tool, arguments) in [
+            (
+                "crew.tell_person",
+                json!({ "text": "The export is slow on its index.", "ask": [handle] }),
+            ),
+            (
+                "crew.work",
+                json!({ "action": "done", "id": handle, "evidence": "its index is missing" }),
+            ),
+        ] {
+            hub.calls(more, tool, arguments).await;
+        }
+        // Its round after those two calls fails.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(more))
+            .and(body_string_contains("shown by: its index is missing"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "error": { "message": "this request can't be served", "type": "invalid_request_error" } }),
+            ))
+            .with_priority(1)
+            .mount(&hub.llm)
+            .await;
+
+        says(&hub, &c, asked, true).await;
+
+        let helper = helper_on(&kept, &c, asked).await;
+        // Main's own turn on the request is over before its helper fails, so
+        // nothing main ends it on is kept as a reply after.
+        for (of, key) in [(c.id, dm(asked)), (helper.id, "helper:brief:1".into())] {
+            eventually("main's turn and its helper's first over", async || {
+                store
+                    .noticed(of, &key)
+                    .await
+                    .unwrap()
+                    .filter(|n| n.state == NoticeState::Done)
+            })
+            .await;
+        }
+        let helper = store.conversation(helper.id).await.unwrap().unwrap();
+        let said = "Look at its indexes.";
+        assert!(crate::boss::helpers::tell(&hub.bosses, &c, &helper, said, None)
+            .await
+            .unwrap());
+        let again = "Open again, marked done but maybe never answered";
+        super::chained::eventually_or(
+            "the Watch given the request opened again",
+            async || {
+                hub.sent()
+                    .await
+                    .iter()
+                    .any(|b| b.contains(again) && b.contains(TO_THE_WATCH))
+                    .then_some(())
+            },
+            async || format!("; its calls were answered: {:#?}", tools_said(&hub).await),
+        )
+        .await;
+        let sent = hub.sent().await;
+        let marked = format!("[done] ask {handle}");
+        assert!(
+            sent.iter()
+                .any(|b| b.contains(more) && b.contains(&marked)),
+            "marked done by its helper before it failed"
+        );
+        assert!(
+            sent.iter()
+                .filter(|b| b.contains(again))
+                .all(|b| b.contains(TO_THE_WATCH) && b.contains(&format!("ask {handle}"))),
+            "given to the Watch alone, by its handle"
+        );
+        let watch = hub.watch().await;
+        assert!(
+            kept.texts(watch.id, "channel")
+                .await
+                .iter()
+                .any(|t| t.contains(again)),
+            "in the Watch's own inbox"
+        );
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert_eq!(now.child.unwrap().state, ChannelState::Archived);
+        let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        assert!(asks::unreplied(&ask), "open, and still owed them: {ask:?}");
+        assert_eq!(ask.held_by, c.holds(), "main's");
     })
     .await;
 }

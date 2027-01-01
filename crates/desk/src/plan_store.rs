@@ -1003,6 +1003,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// DW-1311: deleting a board with its tickets, or a room with its
+    /// messages, outlasts the statement limit its pool sets, which holds
+    /// again after.
+    #[tokio::test]
+    async fn deleting_a_board_or_a_room_outlasts_the_statement_limit() {
+        use crate::store::tests::{brief_pool, slowed, still_brief};
+
+        with_test_pool(brief_pool, |pool| async move {
+            DeskStore::migrate(&pool).await.unwrap();
+            let s = DeskStore::from_pool(pool.clone());
+            let b = board(&s).await;
+            let t = ticket(&s, &b, "Add the cart API").await;
+            let room = crate::rooms::tests::room_fixture("acme");
+            s.put_room(&room).await.unwrap();
+            slowed(&pool, "DELETE", &["boards", "rooms"]).await;
+
+            assert_eq!(s.delete_board(b.id).await.unwrap(), [t.id]);
+            assert!(s.delete_room(room.id).await.unwrap());
+            still_brief(&pool).await;
+        })
+        .await;
+    }
+
     /// A plan write given up while it waits for another hub's leaves no
     /// connection of the pool inside its transaction, where what the next
     /// borrower wrote would be answered as done and never be committed.

@@ -75,6 +75,8 @@ pub const DECISIONS_MAX: usize = 12;
 pub const LINE_MAX: usize = 400;
 /// What a ref's id may be.
 const REF_ID_MAX: usize = 80;
+/// The most refs of a step that aren't pull requests.
+const REFS_MAX: usize = 6;
 
 /// What a ref is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,7 +823,10 @@ fn text_of(v: &Value, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The refs one step names: every pull request, as closing a session reads
+/// them all, and the first [`REFS_MAX`] of the rest.
 fn refs_of(v: &Value) -> Vec<Ref> {
+    let mut others = 0;
     v.get("refs")
         .and_then(Value::as_array)
         .map(|refs| {
@@ -840,7 +845,10 @@ fn refs_of(v: &Value) -> Vec<Ref> {
                         .map(|u| clip(u, 300));
                     Some(Ref { kind, id, url })
                 })
-                .take(6)
+                .filter(|r| {
+                    others += usize::from(r.kind != RefKind::Pr);
+                    r.kind == RefKind::Pr || others <= REFS_MAX
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1199,6 +1207,21 @@ mod tests {
                 .collect(),
             errors: vec![],
         }
+    }
+
+    #[test]
+    fn every_pull_request_a_step_names_is_kept() {
+        let refs: Vec<Value> = (1..=8)
+            .flat_map(|n| {
+                [
+                    serde_json::json!({"kind": "pr", "id": format!("#{n}")}),
+                    serde_json::json!({"kind": "commit", "id": format!("c{n}")}),
+                ]
+            })
+            .collect();
+        let kept = refs_of(&serde_json::json!({ "refs": refs }));
+        let of = |kind: RefKind| kept.iter().filter(|r| r.kind == kind).count();
+        assert_eq!((of(RefKind::Pr), of(RefKind::Commit)), (8, REFS_MAX));
     }
 
     #[test]

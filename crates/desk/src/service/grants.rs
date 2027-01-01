@@ -331,16 +331,25 @@ impl Desk {
         if named.map(grant::BossRef::key).as_deref() != Some(boss) {
             return Err(not_held(None));
         }
+        // One under way under its id is waited for: until it is over, it
+        // may not be in its group yet, or may still fail.
+        if let Some(id) = id {
+            drop(self.start_lock(id).lock_owned().await);
+        }
         // Started already, under the id its plan gave it: that one, as it
         // is now, never a second.
-        if let Some(there) = id.and_then(|id| self.view(id).ok()) {
-            return match there.group.as_ref().is_some_and(|g| g.id == group) {
+        let started = || {
+            let there = id.and_then(|id| self.view(id).ok())?;
+            Some(match there.group.as_ref().is_some_and(|g| g.id == group) {
                 true => Ok(there),
                 false => Err(DeskError::Conflict(format!(
                     "the session {} has started already",
                     there.id
                 ))),
-            };
+            })
+        };
+        if let Some(there) = started() {
+            return there;
         }
         // Its worktree's folder held by something else is gone around for a
         // boss acting fully here.
@@ -375,8 +384,14 @@ impl Desk {
             )
             .in_desks_words()
         };
-        self.start_session(new, id, Some(&party), Some(by), true, deps)
+        match self
+            .start_session(new, id, Some(&party), Some(by), true, deps)
             .await
+        {
+            // Two sent again at once: the other's, started meanwhile.
+            Err(DeskError::Conflict(why)) => started().unwrap_or(Err(DeskError::Conflict(why))),
+            made => made,
+        }
     }
 
     /// Every grant here that names a boss, with why it doesn't serve its

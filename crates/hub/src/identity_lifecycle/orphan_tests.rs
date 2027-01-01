@@ -1103,6 +1103,33 @@ async fn a_category_that_cannot_answer_leaves_the_scan_incomplete_and_the_rest_l
     assert_eq!(found(&scan, lost.id).held[&Category::Sessions], 1);
 }
 
+/// DW-1311: a store that cannot be read may hold what is left, so the
+/// clean-up says that, and not that nothing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_up_that_could_not_read_a_store_never_says_nothing_is_left() {
+    let hub = hub().await;
+    let admin = hub.admin();
+    let id = Uuid::new_v4();
+    let plan = DeletePlan::default();
+    let clean_up = || hub.lifecycle.delete_orphan(id, &plan, &admin, false);
+    let nothing = clean_up().await;
+    assert!(
+        matches!(nothing, Err(LifecycleError::NotFound(_))),
+        "{nothing:?}"
+    );
+    let plans = workforce_common::learning_plan::learning_plans_dir(&hub.service.workspace);
+    let _ = std::fs::remove_dir_all(&plans);
+    std::fs::write(&plans, "not a directory").unwrap();
+
+    let unread = clean_up().await;
+
+    assert!(
+        matches!(&unread, Err(LifecycleError::Failed(why))
+            if why.to_string().contains("learning_plans")),
+        "{unread:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_live_identity_is_read_however_many_pages_they_take() {
     let hub = hub().await;

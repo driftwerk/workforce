@@ -9,6 +9,7 @@
 //! crate, so this module never touches disk at runtime.
 
 use async_trait::async_trait;
+use deadpool_postgres::Object;
 
 use super::{PostgresError, PostgresPool};
 
@@ -106,10 +107,35 @@ impl MigrationSet {
 /// and newer instances serialise on the same key during a rolling deploy.
 const MIGRATION_ADVISORY_LOCK_KEY: i64 = 0x776B_6D67_7261_7465;
 
+/// A pooled connection whose session a migration changes: closed when it is
+/// dropped, as when the migration is given up, unless it was put back as it
+/// was and [`Self::give_back`] lends it again.
+struct Changed(Option<Object>);
+
+impl Changed {
+    fn client(&mut self) -> &mut tokio_postgres::Client {
+        self.0.as_mut().expect("held until it is given back")
+    }
+
+    fn give_back(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for Changed {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(Object::take(conn));
+        }
+    }
+}
+
 /// Applies one or more [`MigrationSet`]s against a shared pool.
 ///
 /// For each set: ensures the target schema exists, sets `search_path`
-/// for the connection, and invokes the embedded refinery runner.
+/// for the connection, and invokes the embedded refinery runner, held to
+/// no `statement_timeout` the pool's connections have: a migration takes as
+/// long as its tables are big.
 /// Schemas are independent — a failure in one set does not roll back
 /// migrations applied to another.
 pub struct MigrationRunner;
@@ -148,8 +174,8 @@ impl MigrationRunner {
 
     async fn apply_sets(pool: &PostgresPool, sets: &[MigrationSet]) -> Result<(), PostgresError> {
         for set in sets {
-            let mut conn = pool.get().await?;
-            let client: &mut tokio_postgres::Client = &mut conn;
+            let mut conn = Changed(Some(pool.get().await?));
+            let client = conn.client();
             // Capture the connection's `search_path` so the `SET search_path TO
             // <schema>` this migration issues does not leak back into the pool.
             // Pool connections are reused, so a connection left on the migration's
@@ -158,18 +184,30 @@ impl MigrationRunner {
             // is a valid `SET` argument, and its value is the server's own (never
             // caller input), so re-applying it is injection-safe.
             let prior_search_path: String = client.query_one("SHOW search_path", &[]).await?.get(0);
+            let prior_limit: String = client
+                .query_one("SHOW statement_timeout", &[])
+                .await?
+                .get(0);
             client
                 .simple_query(&format!(
-                    "CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}",
+                    "SET statement_timeout TO 0; \
+                     CREATE SCHEMA IF NOT EXISTS {schema}; SET search_path TO {schema}",
                     schema = quote_ident(set.schema())
                 ))
                 .await?;
             let run = set.runner.run(client).await;
             // Restore before the connection returns to the pool, even if the
-            // migration failed (a poisoned connection must never re-enter the pool).
+            // migration failed (a poisoned connection must never re-enter the pool:
+            // one that can't be restored, or is given up before it is, is closed).
             let restore = client
-                .simple_query(&format!("SET search_path TO {prior_search_path}"))
+                .simple_query(&format!(
+                    "SET search_path TO {prior_search_path}; \
+                     SET statement_timeout TO '{prior_limit}'"
+                ))
                 .await;
+            if restore.is_ok() {
+                conn.give_back();
+            }
             run?;
             restore?;
             tracing::info!(schema = %set.schema(), "Postgres migrations applied");
@@ -491,6 +529,109 @@ mod pg_tests {
                          after the migration (search_path restored)",
                     );
                 }
+            },
+        )
+        .await;
+    }
+
+    /// A migration that takes longer than the pool lets a statement.
+    struct SlowMigration;
+
+    #[async_trait]
+    impl MigrationRun for SlowMigration {
+        async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+            client.batch_execute("SELECT pg_sleep(1)").await?;
+            Ok(())
+        }
+    }
+
+    /// DW-1311: a migration isn't held to its pool's statement limit, and
+    /// every connection is again once it has run.
+    #[tokio::test]
+    async fn a_migration_outlasts_its_pools_statement_limit_which_holds_again_after() {
+        with_test_pool(
+            |cfg| {
+                let mut cfg = cfg.clone();
+                cfg.pool_size = 2;
+                let limit = crate::statement_limit(std::time::Duration::from_millis(500));
+                PostgresPool::from_config_with_session_init(&cfg, &[&limit])
+            },
+            |pool| async move {
+                let slow = MigrationSet::new("slow", Box::new(SlowMigration));
+                MigrationRunner::run(&pool, &[slow])
+                    .await
+                    .expect("it takes as long as it takes");
+                let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                for c in [&c1, &c2] {
+                    let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+                    assert_eq!(row.get::<_, &str>(0), "500ms");
+                }
+                let error = c1.batch_execute("SELECT pg_sleep(5)").await.unwrap_err();
+                assert!(PostgresError::from(error).is_transient());
+            },
+        )
+        .await;
+    }
+
+    /// A migration that never ends, telling when it began.
+    struct EndlessMigration(std::sync::Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl MigrationRun for EndlessMigration {
+        async fn run(&self, _: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// A migration that leaves its connection where nothing more is taken:
+    /// in a transaction that failed.
+    struct SpoilingMigration;
+
+    #[async_trait]
+    impl MigrationRun for SpoilingMigration {
+        async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
+            client.batch_execute("BEGIN").await?;
+            let failed = client.batch_execute("SELECT 1 / 0").await;
+            assert!(failed.is_err());
+            Ok(())
+        }
+    }
+
+    /// DW-1311: the connection of a migration given up, or that couldn't be
+    /// put back as it was, is never lent again without its limit.
+    #[tokio::test]
+    async fn a_migrations_connection_not_put_back_is_not_lent_again() {
+        with_test_pool(
+            |cfg| {
+                let mut cfg = cfg.clone();
+                cfg.pool_size = 2;
+                let limit = crate::statement_limit(std::time::Duration::from_millis(500));
+                PostgresPool::from_config_with_session_init(&cfg, &[&limit])
+            },
+            |pool| async move {
+                let limited = async |when: &str| {
+                    let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+                    for c in [&c1, &c2] {
+                        let row = c.query_one("SHOW statement_timeout", &[]).await;
+                        assert_eq!(row.expect(when).get::<_, &str>(0), "500ms", "{when}");
+                    }
+                };
+
+                let began = std::sync::Arc::new(tokio::sync::Notify::new());
+                let endless = EndlessMigration(std::sync::Arc::clone(&began));
+                let endless = [MigrationSet::new("endless", Box::new(endless))];
+                tokio::select! {
+                    ended = MigrationRunner::run(&pool, &endless) => panic!("it ended: {ended:?}"),
+                    () = began.notified() => {}
+                }
+                limited("given up").await;
+
+                let spoiling = [MigrationSet::new("spoiling", Box::new(SpoilingMigration))];
+                MigrationRunner::run(&pool, &spoiling)
+                    .await
+                    .expect_err("its connection can't be put back");
+                limited("not put back").await;
             },
         )
         .await;

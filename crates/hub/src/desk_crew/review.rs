@@ -445,11 +445,11 @@ impl CrewHub {
     /// it works: each holds its ticket's slot through it.
     pub(super) async fn reviewing(&self, boss: &str) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
-        for c in self.desk.charges().into_iter().filter(|c| c.boss == boss) {
-            if !self.desk.view(c.session).is_ok_and(|v| v.state.busy()) {
+        for session in self.desk.sessions_of(boss) {
+            if !self.desk.view(session).is_ok_and(|v| v.state.busy()) {
                 continue;
             }
-            if let Ok(Some(l)) = self.desk.store().pr_review_of(c.session).await {
+            if let Ok(Some(l)) = self.desk.store().pr_review_of(session).await {
                 out.extend(l.for_session.map(|s| s.to_string()));
             }
         }

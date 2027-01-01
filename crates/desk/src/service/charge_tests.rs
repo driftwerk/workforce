@@ -1,6 +1,7 @@
 //! Charges end to end in the desk: taking a session on and letting it go,
 //! the person taking the wheel, and the boss's messages waiting for it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2032,6 +2033,59 @@ async fn a_review_that_doesnt_start_leaves_no_link_and_no_worktree_it_made() {
     .await;
 }
 
+/// Two starts under one id, the first held once it has found that id free:
+/// the next waits for it, so the first's failure, and the delete it leaves,
+/// take nothing of the next one's.
+#[tokio::test]
+async fn a_start_that_fails_takes_nothing_of_another_made_meanwhile_under_its_id() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, head) = reviewed_repo(&base);
+        let d = desk(pool, &base).await;
+        d.change_layout(|l| l.create("g-acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let start = |new: crate::model::NewSession| {
+            let d = d.clone();
+            tokio::spawn(async move {
+                let by = By::manager("sarah", "Sarah", "Review it.");
+                d.create_for_as(id, new, &sarah(), by).await
+            })
+        };
+
+        // Held where a review waits for another, its id found free.
+        let held = d.0.review_starts.lock().await;
+        let mut review = start_in(&repo, Some("g-acme"));
+        review.review_of = Some(review_of(&head, None));
+        let first = start(review);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // It fails once it is put in its group, its charge written.
+        d.change_layout(|l| l.delete("g-acme")).await.unwrap();
+
+        let next = start(start_in(&base, None));
+        // Time enough to start, did it not wait.
+        for _ in 0..40 {
+            if next.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(held);
+        first.await.unwrap().unwrap_err();
+        assert_eq!(next.await.unwrap().unwrap().id, id);
+
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert!(d.view(id).is_ok());
+        assert!(d.charge_of(id).is_some_and(|c| c.live()));
+        assert!(d.store().get(id).await.unwrap().is_some(), "its record");
+        assert!(d.store().charge(id).await.unwrap().is_some(), "its charge");
+        assert!(d.0.state.lock().named_starts[&id].upgrade().is_none());
+    })
+    .await;
+}
+
 /// A session's own merge, however it merges (squash, rebase, the API),
 /// pinned to a head or not, runs while a boss acting fully has it unless a
 /// check failed or still runs at its head, or none ran, in its repository
@@ -3429,6 +3483,135 @@ async fn a_push_passed_over_is_still_asked_by_the_persons_standing_orders() {
             passed_over(&d, s, push).await,
             ("ask".into(), crate::plan::PUSH_DIRECTED.into())
         );
+    })
+    .await;
+}
+
+/// A hub that counts what a listing asks it of its bosses.
+struct Counting {
+    main: (&'static str, &'static str),
+    roster: Vec<(&'static str, &'static str)>,
+    overseers: AtomicUsize,
+    names: AtomicUsize,
+}
+
+impl Counting {
+    /// How often it was asked for its overseer and for a name, since last
+    /// read.
+    fn asked(&self) -> (usize, usize) {
+        (
+            self.overseers.swap(0, Ordering::SeqCst),
+            self.names.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crew::Crew for Counting {
+    fn overseer(&self) -> Option<crew::Overseer> {
+        self.overseers.fetch_add(1, Ordering::SeqCst);
+        Some(crew::Overseer {
+            id: self.main.0.into(),
+            name: self.main.1.into(),
+            level: "act".into(),
+            quiet_minutes: 0,
+        })
+    }
+    fn agents(&self) -> Vec<crew::CrewAgent> {
+        self.roster
+            .iter()
+            .map(|(id, name)| crew::CrewAgent {
+                id: id.to_string(),
+                name: name.to_string(),
+                live: None,
+            })
+            .collect()
+    }
+    fn agent_name(&self, id: &str) -> Option<String> {
+        self.names.fetch_add(1, Ordering::SeqCst);
+        self.roster
+            .iter()
+            .find(|(a, name)| *a == id && *name != id)
+            .map(|(_, name)| name.to_string())
+    }
+    fn midnight(&self) -> chrono::DateTime<Utc> {
+        Utc::now()
+    }
+    async fn accept(&self, _: &crew::Suggestion) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A listing asks the hub for its overseer once, and for each boss's name
+/// once, however many sessions they run, and calls each boss what it was
+/// called when asked a session at a time.
+#[tokio::test]
+async fn a_listing_asks_the_hub_once_for_its_overseer_and_once_for_each_bosss_name() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let take = async |boss: &'static str, called: &'static str| {
+            let s = new_session(&d, dir.path()).await;
+            idle(&d, s.id).await;
+            let boss = Party::manager(boss, called);
+            d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+                .await
+                .unwrap();
+            s.id
+        };
+        // The main overseer, one with no name of its own, one gone from
+        // the hub and one Desk knows nothing of any more.
+        let mut sessions = Vec::new();
+        for (boss, called) in [
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("sarah", "Sarah"),
+            ("nameless", "nameless"),
+            ("gone", "Gus"),
+            ("ghost", "Gil"),
+        ] {
+            sessions.push(take(boss, called).await);
+        }
+        d.0.state.lock().charges.names.remove("ghost");
+        let hub = Arc::new(Counting {
+            main: ("sarah", "Sarah"),
+            roster: vec![("sarah", "Sarah"), ("nameless", "nameless")],
+            overseers: AtomicUsize::new(0),
+            names: AtomicUsize::new(0),
+        });
+        let crew: Arc<dyn crew::Crew> = hub.clone();
+        d.answer_lines_with(&crew);
+        let expected = |boss: &str| match boss {
+            "sarah" => "Sarah",
+            "gone" => "Gus",
+            _ => UNNAMED_BOSS,
+        };
+
+        for shown in [false, true] {
+            hub.asked();
+            let views = match shown {
+                true => d.charges_shown(),
+                false => d.charges(),
+            };
+            // Sarah is the overseer itself: no name of hers is asked for.
+            assert_eq!(hub.asked(), (1, 3), "shown: {shown}");
+            assert_eq!(views.len(), sessions.len());
+            for v in views {
+                assert_eq!(v.boss_name, expected(&v.boss), "{}", v.boss);
+                assert_eq!(v.boss_name, d.boss_name(&v.boss), "{}", v.boss);
+            }
+        }
+
+        // One boss's many sessions: its overseer asked once.
+        for session in &sessions[3..] {
+            d.release(*session, &By::you()).await.unwrap();
+        }
+        hub.asked();
+        assert_eq!(d.charges().len(), 3);
+        assert_eq!(hub.asked(), (1, 0));
+        assert_eq!(d.sessions_of("sarah"), sessions[..3]);
+        assert!(d.sessions_of("gone").is_empty(), "let go");
+        assert_eq!(hub.asked(), (0, 0), "no name is asked for");
     })
     .await;
 }

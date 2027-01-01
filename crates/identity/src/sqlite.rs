@@ -263,31 +263,41 @@ impl SqliteIdentityStore {
                     .map(|held| held.wrap_err("Failed to read an identity"))
                     .collect()
             }
-            Whom::Linked { links, and } => {
-                let ids: Vec<_> = links.iter().map(|(_, linked)| linked).collect();
+            Whom::Linked { linked, keys, and } => {
                 let mut stmt = conn.prepare(
                     "SELECT * FROM identities
-                     WHERE id = ?1 OR EXISTS (
-                         SELECT 1 FROM json_each(?2)
-                         WHERE instr(identities.linked_ids, json_each.value) > 0
-                     ) ORDER BY id",
+                     WHERE id = ?1 OR instr(linked_ids, ?2) > 0 ORDER BY id",
                 )?;
                 let held = stmt
-                    .query_map(
-                        params![and.to_string(), serde_json::to_string(&ids)?],
-                        Self::parse_held,
-                    )?
+                    .query_map(params![and.to_string(), linked], Self::parse_held)?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .wrap_err("Failed to read identities")?;
                 let has_link = |who: &Identity| {
-                    links
-                        .iter()
-                        .any(|(key, linked)| who.linked_ids.get(key) == Some(linked))
+                    keys.iter()
+                        .any(|key| who.linked_ids.get(key).is_some_and(|id| id == linked))
                 };
                 let linked = held
                     .into_iter()
                     .filter(|h| h.who.id == and || !h.has_links_read || has_link(&h.who));
                 ensure_all_read(linked.collect())
+            }
+            Whom::Among { links, .. } => {
+                let mut stmt = conn.prepare("SELECT * FROM identities ORDER BY id")?;
+                let held = stmt
+                    .query_map([], |row| {
+                        let stored: String = row.get("linked_ids")?;
+                        Ok((Self::parse_held(row)?, stored))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .wrap_err("Failed to read identities")?;
+                let may_have = |stored: &str| links.iter().any(|(_, id)| stored.contains(id));
+                if let Some((h, _)) = held
+                    .iter()
+                    .find(|(h, stored)| !h.has_links_read && may_have(stored))
+                {
+                    eyre::bail!("the links of identity {} can't be read", h.who.id);
+                }
+                Ok(held.into_iter().map(|(h, _)| h).collect())
             }
         }
     }
@@ -360,17 +370,24 @@ impl IdentityStore for SqliteIdentityStore {
         let pattern = format!("%\"{}\":\"{}\"%", platform, platform_id);
         let mut stmt =
             conn.prepare("SELECT * FROM identities WHERE linked_ids LIKE ?1 ORDER BY id")?;
-        Ok(stmt
-            .query_row(params![pattern], Self::parse_row)
-            .optional()?)
+        // LIKE takes any letter case, and `_` and `%` for any letters.
+        for identity in stmt.query_map(params![pattern], Self::parse_row)? {
+            let identity = identity?;
+            if identity.linked_ids.get(platform).map(String::as_str) == Some(platform_id) {
+                return Ok(Some(identity));
+            }
+        }
+        Ok(None)
     }
 
     fn change_people(&self, whom: Whom<'_>, change: PeopleChange<'_>) -> Result<Vec<Identity>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut held = Self::hold(&tx, whom)?;
-        if change_held(&mut held, change)? {
-            held.iter().try_for_each(|held| Self::save(&tx, held))?;
+        if change_held(&mut held, whom, change)? {
+            held.iter()
+                .filter(|held| whom.saves(held.who.id))
+                .try_for_each(|held| Self::save(&tx, held))?;
             tx.commit()?;
         }
         Ok(held.into_iter().map(|held| held.who).collect())
@@ -981,6 +998,25 @@ mod tests {
         assert!(store.get_by_linked_id("slack", "U2").unwrap().is_none());
         assert!(store.get_by_id(Uuid::new_v4()).unwrap().is_none());
         assert!(store.get_by_email("alex@example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_link_is_found_only_as_it_is_written() {
+        let store = make_store();
+        for (key, id) in [("iosXdevice:mac", "mac"), ("oidc", "aXb"), ("slack", "u1")] {
+            let other = Identity::new("Alex", IdentityRole::Member).with_linked_id(key, id);
+            store.create(&other).unwrap();
+        }
+        let links = [("ios_device:mac", "mac"), ("oidc", "a_b"), ("slack", "U1")];
+        for (key, id) in links {
+            assert!(store.get_by_linked_id(key, id).unwrap().is_none(), "{key}");
+        }
+        for (key, id) in links {
+            let who = Identity::new("Sam", IdentityRole::Member).with_linked_id(key, id);
+            store.create(&who).unwrap();
+            let found = store.get_by_linked_id(key, id).unwrap().unwrap();
+            assert_eq!(found.id, who.id, "{key}");
+        }
     }
 
     #[test]

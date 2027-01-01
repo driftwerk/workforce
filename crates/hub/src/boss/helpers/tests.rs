@@ -6,7 +6,7 @@ use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::session::{InMemorySessionStore, SessionMessage};
 
 use super::*;
-use crate::boss::store::{Child, ItemKind, MemoryBossStore};
+use crate::boss::store::{Child, Holder, ItemKind, MemoryBossStore};
 use crate::boss::BossKey;
 
 fn ask(main: Uuid, dedupe: &str, title: &str, detail: &str) -> WorkItem {
@@ -144,8 +144,18 @@ async fn an_answer_names_the_requests_its_helper_holds_closed_or_open() {
         .unwrap();
     let answers = answering(&store, &helper, &[], true).await.unwrap();
     assert_eq!(ids(answers), [done.id], "the same answer, told again");
+    let named = [work::handle(done.id)];
+    assert_eq!(
+        asks_named(&store, &helper, &named).await,
+        Ok(vec![done.id]),
+        "named, though it marked it done"
+    );
 
     store.hand(done.id, main.id).await.unwrap();
+    assert!(
+        asks_named(&store, &helper, &named).await.is_err(),
+        "closed, and main's"
+    );
     assert!(
         answering(&store, &helper, &[], true)
             .await
@@ -352,6 +362,12 @@ async fn a_reply_in_a_thread_is_heard_by_its_helper_at_work_main_on_watch_s_else
     }
 }
 
+/// Why a turn failed, longer than main is shown of it.
+const FAILURE: &str = "the model provider refused the request: the account this agent runs on \
+     has no credit left for it, and every other account that could have served it is resting \
+     after refusals of its own, so nothing could answer; it is tried again once one of them is \
+     back";
+
 /// A main conversation, its DM kept, beside nothing yet.
 struct Family {
     bosses: Bosses,
@@ -443,6 +459,105 @@ impl Family {
         told.into_iter()
             .map(|n| n.notice.dedupe)
             .filter(|d| channels::event_of(d) == Some(Event::Wrote))
+            .collect()
+    }
+
+    /// The helper main started itself on the person's words `text`, their
+    /// message `id` in the DM, which main heard in a turn of its own, at
+    /// work on its brief in `turn-1`.
+    async fn started_by_main(&self, id: &str, text: &str) -> (Conversation, WorkItem) {
+        let store = self.bosses.store.as_ref();
+        let words = NewNotice {
+            conversation: self.main.id,
+            dedupe: format!("dm:{id}"),
+            ..self.heard("row-1", id, text)
+        };
+        store.record(&words).await.unwrap().unwrap();
+        self.gives_all(&self.main, "main-1").await;
+        store.settle(self.main.id, "main-1").await.unwrap();
+        let ask = store
+            .item(asks::ask_id(self.main.id, &words.dedupe))
+            .await
+            .unwrap()
+            .unwrap();
+        let (helper, briefed) = start(
+            &self.bosses,
+            &self.sessions,
+            &self.main,
+            &ask,
+            "Look it up.",
+            None,
+            chrono_tz::UTC,
+        )
+        .await
+        .unwrap();
+        assert!(briefed);
+        assert_eq!(self.gives_all(&helper, "turn-1").await, 1, "its brief");
+        let ask = store.item(ask.id).await.unwrap().unwrap();
+        assert_eq!(ask.held_by, Some(helper.id));
+        (helper, ask)
+    }
+
+    /// Gives `turn` of `c` all that waits for it, the person's words among
+    /// it on the work list: how many.
+    async fn gives_all(&self, c: &Conversation, turn: &str) -> usize {
+        let store = self.bosses.store.as_ref();
+        let given = store.pending(c.id, 10).await.unwrap();
+        let seqs: Vec<i64> = given.iter().map(|n| n.seq).collect();
+        let given_now = store.give(c.id, &seqs, turn).await.unwrap();
+        asks::track(store, c, &given).await.unwrap();
+        given_now.len()
+    }
+
+    /// `helper` tells the person it is on `ask`, then marks it `state`,
+    /// shown by `shown`.
+    async fn on_it_then(
+        &self,
+        helper: &Conversation,
+        ask: Uuid,
+        state: ItemState,
+        shown: Option<&str>,
+    ) {
+        let store = self.bosses.store.as_ref();
+        let theirs = store.item(ask).await.unwrap().unwrap();
+        answered(&self.bosses, helper, &[theirs], &[], false, "On it.")
+            .await
+            .unwrap();
+        let open = store.item(ask).await.unwrap().unwrap();
+        assert!(open.state.is_open() && open.replied_at.is_some());
+        store
+            .save_item(&WorkItem {
+                state,
+                evidence: shown.map(str::to_string),
+                done_at: (state == ItemState::Done).then(Utc::now),
+                ..open
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// What main is told of its children, in order, once `turn` of
+    /// `helper`'s was lost and it failed.
+    async fn told_once_failed(&self, helper: &Conversation, turn: &str) -> Vec<(Event, String)> {
+        self.told_once(helper, turn, FAILURE).await
+    }
+
+    /// [`Self::told_once_failed`], `helper` failing with `error`.
+    async fn told_once(
+        &self,
+        helper: &Conversation,
+        turn: &str,
+        error: &str,
+    ) -> Vec<(Event, String)> {
+        let store = self.bosses.store.as_ref();
+        store.release(helper.id, Some(turn)).await.unwrap();
+        failed(&self.bosses, helper, error).await.unwrap();
+        let now = store.conversation(helper.id).await.unwrap().unwrap();
+        assert!(is_ended(&now));
+        let told = store.pending(self.main.id, 50).await.unwrap();
+        told.into_iter()
+            .filter_map(|n| Some((channels::event_of(&n.notice.dedupe)?, n.notice.text)))
             .collect()
     }
 
@@ -566,7 +681,7 @@ async fn words_a_helper_answered_before_its_turn_failed_are_not_told_main() {
     );
     asks::track(store, &helper, &given).await.unwrap();
     let theirs = store.item(f.ask_of("row-1", "m2")).await.unwrap().unwrap();
-    let closed = answered(&f.bosses, &helper, &[theirs], true, "It is fine.").await;
+    let closed = answered(&f.bosses, &helper, &[theirs], &[], true, "It is fine.").await;
     assert_eq!(closed.unwrap().len(), 1);
 
     let wrote = f.wrote_once_failed(&helper).await;
@@ -594,7 +709,7 @@ async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
     asks::track(store, &helper, &given).await.unwrap();
     let ask = f.ask_of("row-1", "m1");
     let theirs = store.item(ask).await.unwrap().unwrap();
-    answered(&f.bosses, &helper, &[theirs], false, "On it.")
+    answered(&f.bosses, &helper, &[theirs], &[], false, "On it.")
         .await
         .unwrap();
     let open = store.item(ask).await.unwrap().unwrap();
@@ -619,13 +734,16 @@ async fn words_a_helper_marked_done_and_never_answered_are_main_s_to_answer() {
 }
 
 /// The request a helper was started on is said to main one way as it fails:
-/// done when it answered it, and only as the person's words to answer when
-/// it marked it done and never did.
+/// done when it answered it, and as the person's words, main's alone to
+/// answer, when it marked it done and never did.
 #[tokio::test]
 async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
     for (shown, hears) in [
-        (asks::HELPER_ANSWERED, Event::Answered),
-        ("PR 12 merged", Event::Wrote),
+        (asks::HELPER_ANSWERED, vec![Event::Answered.as_str()]),
+        (
+            "PR 12 merged",
+            vec![Event::Wrote.as_str(), Event::Failing.as_str()],
+        ),
     ] {
         let f = family().await;
         let store = f.bosses.store.as_ref();
@@ -652,12 +770,493 @@ async fn main_hears_a_failed_helper_s_own_request_is_done_or_owed_never_both() {
             .unwrap();
 
         let told = store.pending(f.main.id, 50).await.unwrap();
-        let told: Vec<&str> = told
+        let events: Vec<&str> = told
             .iter()
             .filter_map(|n| channels::event_of(&n.notice.dedupe))
             .map(|event| event.as_str())
             .collect();
-        assert_eq!(told, [hears.as_str()], "said once: {shown}");
+        assert_eq!(events, hears, "said once: {shown}");
+        let mains = told
+            .iter()
+            .any(|n| n.notice.text.contains("Only main answers ask "));
+        assert_eq!(mains, shown != asks::HELPER_ANSWERED, "{shown}: {told:?}");
+    }
+}
+
+/// A helper failed before it was done with the words it was started on: they
+/// are main's to answer, and only main's, so its family is told so first,
+/// then of another it marked done unanswered, and of why it failed.
+#[tokio::test]
+async fn a_request_whose_words_a_failed_helper_left_main_is_main_s_alone_to_answer() {
+    for another in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        f.gives_all(&helper, "turn-1").await;
+        let own = f.ask_of("row-1", "m1");
+        let other = store
+            .add_item(&ask(f.main.id, "dm:m2", "And is it deployed?", ""))
+            .await
+            .unwrap()
+            .id;
+        if another {
+            assert!(store.hand(other, helper.id).await.unwrap());
+            f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+                .await;
+        }
+
+        // Short, so nothing said is cut off.
+        let told = f.told_once(&helper, "turn-1", "its model failed").await;
+
+        let [(Event::Wrote, wrote), (Event::Failing, said)] = told.as_slice() else {
+            panic!("told their words once, and once that it failed: {told:?}");
+        };
+        assert!(wrote.contains(&work::handle(own)), "{wrote}");
+        let mains = format!("Only main answers ask {}.", work::handle(own));
+        assert!(said.contains(&mains), "{said}");
+        assert!(!said.contains("Its request is yours again"), "{said}");
+        assert!(said.contains("its model failed"), "{said}");
+        assert_eq!(said.contains(&work::handle(other)), another, "{said}");
+        let owed = store.item(own).await.unwrap().unwrap();
+        assert!(asks::unreplied(&owed), "{owed:?}");
+        assert_eq!(owed.held_by, None, "main's");
+    }
+}
+
+/// The person's reply under an older request started a helper on it, which
+/// failed before it was done with the reply: main has the reply to answer,
+/// so main alone answers the request too, which comes back to it later. One
+/// left waiting comes back by nothing, so the helper's family is told of it.
+#[tokio::test]
+async fn an_older_request_is_main_s_alone_while_it_has_a_reply_on_it_to_answer() {
+    for state in [ItemState::Open, ItemState::Done, ItemState::Waiting] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let parent = person::row_id(f.main.id, "m1");
+        let own = store
+            .add_item(&ask(f.main.id, "dm:m1", "Why is the export slow?", ""))
+            .await
+            .unwrap()
+            .id;
+        let helper = f.reply(&parent, "m2", "Any luck?").await.unwrap();
+        assert_eq!(helper.child.as_ref().and_then(|k| k.helps()), Some(own));
+        f.gives_all(&helper, "turn-1").await;
+        match state {
+            ItemState::Done => {
+                f.on_it_then(&helper, own, state, Some("its index is missing"))
+                    .await
+            }
+            ItemState::Waiting => {
+                let held = store.item(own).await.unwrap().unwrap();
+                let waiting = WorkItem {
+                    state,
+                    waits_on: Some("its own work".into()),
+                    ..held
+                };
+                store.save_item(&waiting).await.unwrap().unwrap();
+            }
+            _ => {}
+        }
+
+        // Short, so nothing said is cut off.
+        let told = f.told_once(&helper, "turn-1", "its model failed").await;
+
+        let [(Event::Wrote, wrote), (Event::Failing, said)] = told.as_slice() else {
+            panic!("{state:?}: told the reply once, and once that it failed: {told:?}");
+        };
+        let reply = work::handle(f.ask_of(&parent, "m2"));
+        assert!(wrote.contains(&reply), "{state:?}: {wrote}");
+        let own_said = work::handle(own);
+        let mains = said.contains(&format!("Only main answers ask {own_said}."));
+        let again = said.contains(&format!("Its request is yours again (ask {own_said})"));
+        let waits = state == ItemState::Waiting;
+        assert_eq!((mains, again), (!waits, waits), "{state:?}: {said}");
+        assert!(!said.contains("Answer each"), "{state:?}: {said}");
+        asks::after_turn(store, &f.main).await.unwrap();
+        let back = store.item(own).await.unwrap().unwrap();
+        assert!(back.state.is_open() && back.held_by.is_none(), "{back:?}");
+        assert_eq!(back.carry_at.is_some(), !waits, "back to main: {back:?}");
+    }
+}
+
+/// What a failed helper's family is told names its request, and what to do
+/// of it, whatever the length of the error it failed with.
+#[tokio::test]
+async fn a_failed_helper_s_request_is_named_before_why_it_failed() {
+    let f = family().await;
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+
+    let told = f.told_once_failed(&helper, "turn-1").await;
+
+    let [(Event::Failing, said)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    let named = format!(
+        "Its request is yours again (ask {}): tell the person",
+        work::handle(ask.id)
+    );
+    assert!(said.contains(&named), "{said}");
+}
+
+/// Main heard the person's words itself and started a helper on them, so
+/// the helper has none of them to leave main. It said it was on it, marked
+/// their ask done and failed before it told them the answer: main is woken,
+/// never told it is done, and the ask is main's, open and unreplied.
+#[tokio::test]
+async fn a_request_main_gave_a_helper_that_marked_it_done_unanswered_is_main_s_again() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+    f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+        .await;
+
+    let told = f.told_once_failed(&helper, "turn-1").await;
+
+    let [(Event::Failing, said)] = told.as_slice() else {
+        panic!("woken once, and told nothing else: {told:?}");
+    };
+    assert!(
+        said.contains(&format!(
+            "ask {}. Answer each, or drop it",
+            work::handle(ask.id)
+        )) && said.contains("has its answer."),
+        "what to do of it isn't cut off: {said}"
+    );
+    let owed = store.item(ask.id).await.unwrap().unwrap();
+    assert!(asks::unreplied(&owed), "{owed:?}");
+    assert_eq!((owed.evidence, owed.done_at), (None, None));
+    assert_eq!(owed.held_by, None, "main's");
+}
+
+/// The same of one that was left waiting before its helper marked it done:
+/// opened again, it waits on nothing, so it comes back to main.
+#[tokio::test]
+async fn a_request_that_waited_before_it_was_marked_done_unanswered_comes_back_to_main() {
+    for wait in ["waits_on", "watch", "due_at", "person"] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+        let waiting = WorkItem {
+            state: ItemState::Waiting,
+            waits_on: (wait == "waits_on").then(|| "its own work".into()),
+            watch: (wait == "watch").then(Uuid::new_v4),
+            due_at: (wait == "due_at").then(|| Utc::now() + chrono::Duration::days(1)),
+            holder: match wait {
+                "person" => Holder::Person,
+                _ => Holder::Boss,
+            },
+            ..ask.clone()
+        };
+        store.save_item(&waiting).await.unwrap().unwrap();
+        f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+            .await;
+
+        f.told_once_failed(&helper, "turn-1").await;
+
+        asks::after_turn(store, &f.main).await.unwrap();
+        let back = store.item(ask.id).await.unwrap().unwrap();
+        assert!(asks::unreplied(&back), "{wait}: {back:?}");
+        assert_eq!(back.held_by, None, "{wait}: main's");
+        assert!(back.carry_at.is_some(), "{wait}: comes back: {back:?}");
+    }
+}
+
+/// A request marked done unanswered whose words were marked left stays closed
+/// as its helper fails, whether or not their person was told of them or sent
+/// them again yet: they aren't answered twice.
+#[tokio::test]
+async fn a_request_whose_words_were_left_stays_closed_as_its_helper_fails() {
+    use crate::boss::resent::{RESENT, TOLD};
+    for over in [None, Some(TOLD), Some(RESENT)] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let helper = f
+            .reply("row-1", "m1", "Is PR 12 merged yet?")
+            .await
+            .unwrap();
+        f.gives_all(&helper, "turn-1").await;
+        let ask = f.ask_of("row-1", "m1");
+        f.on_it_then(&helper, ask, ItemState::Done, Some("PR 12 merged"))
+            .await;
+        store.leave(helper.id, "switched over").await.unwrap();
+        let left = store.words_left(f.main.id).await.unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        if let Some(note) = over {
+            assert!(store.close_words(left[0].seq, note).await.unwrap());
+        }
+
+        let told = f.told_once_failed(&helper, "turn-1").await;
+
+        assert!(
+            matches!(told.as_slice(), [(Event::Answered, _)]),
+            "{over:?}: {told:?}"
+        );
+        let closed = store.item(ask).await.unwrap().unwrap();
+        assert_eq!(closed.state, ItemState::Done, "{over:?}: {closed:?}");
+    }
+}
+
+/// A request marked done unanswered whose work still goes on waits on that
+/// work as before once opened again, and what read it before it closed closes nothing.
+#[tokio::test]
+async fn a_request_whose_work_goes_on_waits_on_it_still_once_opened_again() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+    let (now, session) = (Utc::now(), Uuid::new_v4().to_string());
+    let on_it = work::waits::waiting_on(&session, now, now + chrono::Duration::hours(1));
+    assert!(store.rewait(&ask, &on_it).await.unwrap());
+    let before = store.item(ask.id).await.unwrap().unwrap();
+    f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+        .await;
+
+    f.told_once_failed(&helper, "turn-1").await;
+
+    let back = store.item(ask.id).await.unwrap().unwrap();
+    assert!(asks::unreplied(&back), "{back:?}");
+    assert_eq!(back.held_by, None, "main's");
+    assert_eq!(back.work_wait(), before.work_wait());
+    assert_eq!(back.work_rev, before.work_rev + 1);
+    let stale = WorkItem {
+        held_by: None,
+        ..before
+    };
+    let closed = store.close_item(&stale, "answered", Utc::now()).await;
+    assert!(!closed.unwrap(), "read before it was opened again");
+}
+
+/// The same of words a helper heard itself in a turn it finished: marked
+/// done in a later one that failed, they are no longer its to leave main.
+#[tokio::test]
+async fn a_request_marked_done_unanswered_in_a_helper_s_later_turn_is_main_s_again() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Is PR 12 merged yet?")
+        .await
+        .unwrap();
+    f.gives_all(&helper, "turn-1").await;
+    store.settle(helper.id, "turn-1").await.unwrap();
+    let ask = f.ask_of("row-1", "m1");
+    f.on_it_then(&helper, ask, ItemState::Done, Some("PR 12 merged"))
+        .await;
+
+    let told = f.told_once_failed(&helper, "turn-2").await;
+
+    assert!(matches!(told.as_slice(), [(Event::Failing, _)]), "{told:?}");
+    let owed = store.item(ask).await.unwrap().unwrap();
+    assert!(asks::unreplied(&owed), "{owed:?}");
+    assert_eq!(owed.held_by, None, "main's");
+}
+
+/// A helper holds two of the person's requests, its own `m1` and `m2`, heard
+/// in a turn it finished.
+async fn with_two(f: &Family) -> (Conversation, Uuid, Uuid) {
+    let store = f.bosses.store.as_ref();
+    let helper = f
+        .reply("row-1", "m1", "Is PR 12 merged yet?")
+        .await
+        .unwrap();
+    let next = f.heard("row-1", "m2", "And is it deployed?");
+    store.record(&next).await.unwrap().unwrap();
+    f.gives_all(&helper, "turn-1").await;
+    store.settle(helper.id, "turn-1").await.unwrap();
+    let (own, other) = (f.ask_of("row-1", "m1"), f.ask_of("row-1", "m2"));
+    for ask in [own, other] {
+        let held = store.item(ask).await.unwrap().unwrap().held_by;
+        assert_eq!(held, Some(helper.id));
+    }
+    (helper, own, other)
+}
+
+/// Every request a helper marked done unanswered in the turn that failed is
+/// main's again, not only the one it was started on, whether that one is
+/// open still or answered.
+#[tokio::test]
+async fn every_request_a_failed_helper_marked_done_unanswered_is_main_s_again() {
+    for own_answered in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, own, other) = with_two(&f).await;
+        if own_answered {
+            f.on_it_then(&helper, own, ItemState::Done, Some(asks::HELPER_ANSWERED))
+                .await;
+        }
+        f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+            .await;
+
+        let told = f.told_once_failed(&helper, "turn-2").await;
+
+        let events: Vec<&str> = told.iter().map(|(e, _)| e.as_str()).collect();
+        let hears = match own_answered {
+            true => vec![Event::Answered.as_str(), Event::Failing.as_str()],
+            false => vec![Event::Failing.as_str()],
+        };
+        assert_eq!(events, hears, "{told:?}");
+        let said = &told.last().unwrap().1;
+        assert!(
+            said.contains(&format!("ask {}.", work::handle(other))),
+            "{said}"
+        );
+        let owed = store.item(other).await.unwrap().unwrap();
+        assert!(asks::unreplied(&owed), "{owed:?}");
+        assert_eq!(owed.held_by, None, "main's");
+        let own = store.item(own).await.unwrap().unwrap();
+        assert_eq!(own.state.is_open(), !own_answered, "{own:?}");
+    }
+}
+
+/// Every request a helper closed in a turn that was kept is main's, so a
+/// later turn that fails opens none of them again.
+#[tokio::test]
+async fn a_request_a_helper_closed_in_a_turn_it_finished_stays_closed_as_it_fails() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, own, other) = with_two(&f).await;
+    f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+        .await;
+
+    channels::settle(&f.bosses, &helper).await.unwrap();
+
+    let held = async |ask| store.item(ask).await.unwrap().unwrap().held_by;
+    assert_eq!(held(other).await, None, "main's");
+    assert_eq!(held(own).await, Some(helper.id), "open, its own still");
+    let told = f.told_once_failed(&helper, "turn-2").await;
+    let [(Event::Failing, said)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    assert!(!said.contains(&work::handle(other)), "{said}");
+    let closed = store.item(other).await.unwrap().unwrap();
+    assert_eq!(closed.state, ItemState::Done);
+    assert_eq!(closed.evidence.as_deref(), Some("deployed"));
+}
+
+/// A helper marked its request done and then told the person the answer,
+/// done: it is answered, and stays closed as the helper fails.
+#[tokio::test]
+async fn a_request_answered_after_it_was_marked_done_stays_closed_as_its_helper_fails() {
+    let f = family().await;
+    let store = f.bosses.store.as_ref();
+    let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+    f.on_it_then(&helper, ask.id, ItemState::Done, Some("PR 12 merged"))
+        .await;
+    let answers = answering(store, &helper, &[], true).await.unwrap();
+    let closed = answered(
+        &f.bosses,
+        &helper,
+        &answers,
+        &[],
+        true,
+        "Yes, it is merged.",
+    )
+    .await
+    .unwrap();
+    assert_eq!(closed, [work::handle(ask.id)]);
+
+    let told = f.told_once_failed(&helper, "turn-1").await;
+
+    assert!(
+        matches!(told.as_slice(), [(Event::Answered, _)]),
+        "{told:?}"
+    );
+    let kept = store.item(ask.id).await.unwrap().unwrap();
+    assert!(asks::answered_whole(&kept), "{kept:?}");
+}
+
+/// An answer that names no request may be to another the helper has, which
+/// it marked done too or a session holds: its own, marked done, isn't kept
+/// as answered, and is main's again as the helper fails.
+#[tokio::test]
+async fn an_unnamed_answer_is_none_to_a_request_marked_done_while_another_is_owed() {
+    for with_a_session in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, own, other) = with_two(&f).await;
+        f.on_it_then(&helper, own, ItemState::Done, Some("PR 12 merged"))
+            .await;
+        if with_a_session {
+            let open = store.item(other).await.unwrap().unwrap();
+            let held = WorkItem {
+                holder: Holder::Session(Uuid::new_v4()),
+                ..open
+            };
+            store.save_item(&held).await.unwrap().unwrap();
+        } else {
+            f.on_it_then(&helper, other, ItemState::Done, Some("deployed"))
+                .await;
+        }
+        let answers = answering(store, &helper, &[], true).await.unwrap();
+
+        let closed = answered(&f.bosses, &helper, &answers, &[], true, "It is.")
+            .await
+            .unwrap();
+
+        assert_eq!(closed, Vec::<String>::new(), "session: {with_a_session}");
+        f.told_once_failed(&helper, "turn-2").await;
+        let owed = store.item(own).await.unwrap().unwrap();
+        assert!(
+            asks::unreplied(&owed),
+            "session: {with_a_session}: {owed:?}"
+        );
+    }
+}
+
+/// An answer that names no request and closes an open one says nothing of
+/// another marked done before it; named, each it names is answered.
+#[tokio::test]
+async fn an_answer_to_one_request_is_none_to_another_marked_done_unless_it_names_it() {
+    for names_both in [false, true] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, own, other) = with_two(&f).await;
+        f.on_it_then(&helper, own, ItemState::Done, Some("PR 12 merged"))
+            .await;
+        let named = match names_both {
+            true => vec![own, other],
+            false => Vec::new(),
+        };
+        let answers = answering(store, &helper, &named, true).await.unwrap();
+        assert_eq!(answers.len(), 2);
+
+        answered(&f.bosses, &helper, &answers, &named, true, "It is.")
+            .await
+            .unwrap();
+
+        let whole = async |ask| asks::answered_whole(&store.item(ask).await.unwrap().unwrap());
+        assert!(whole(other).await, "named: {names_both}");
+        assert_eq!(whole(own).await, names_both);
+    }
+}
+
+/// A request main gave a helper stays closed as the helper fails when it
+/// answered it, dropped it, or main took it back once closed.
+#[tokio::test]
+async fn a_request_main_gave_a_helper_that_is_dealt_with_stays_closed_as_it_fails() {
+    let shown = "PR 12 merged";
+    for (state, evidence, taken_back, hears) in [
+        (ItemState::Done, asks::HELPER_ANSWERED, false, 1),
+        (ItemState::Done, shown, true, 1),
+        (ItemState::Dropped, shown, false, 0),
+    ] {
+        let f = family().await;
+        let store = f.bosses.store.as_ref();
+        let (helper, ask) = f.started_by_main("m1", "Is PR 12 merged yet?").await;
+        f.on_it_then(&helper, ask.id, state, Some(evidence)).await;
+        if taken_back {
+            assert!(store.hand(ask.id, f.main.id).await.unwrap());
+        }
+
+        let told = f.told_once_failed(&helper, "turn-1").await;
+
+        let what = format!("{state:?}, {evidence}, taken back: {taken_back}: {told:?}");
+        assert_eq!(told.len(), hears, "{what}");
+        assert!(told.iter().all(|(e, _)| *e == Event::Answered), "{what}");
+        let closed = store.item(ask.id).await.unwrap().unwrap();
+        assert_eq!(closed.state, state, "{what}");
+        assert_eq!(closed.evidence.as_deref(), Some(evidence), "{what}");
     }
 }
 

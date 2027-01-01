@@ -425,6 +425,19 @@ impl Lifecycle {
         }
         match scan.orphans.into_iter().find(|orphan| orphan.id == id) {
             Some(orphan) => Ok(Person::orphan(id, &orphan.names)),
+            // What could not be read may hold the proof, or what is left.
+            None if !scan.failed.is_empty() => {
+                let unread: Vec<String> = scan
+                    .failed
+                    .iter()
+                    .map(|(category, why)| format!("{} ({why})", category.name()))
+                    .collect();
+                Err(LifecycleError::Failed(eyre::eyre!(
+                    "Whether anything is left under {id} cannot be told, because these could \
+                     not be read: {}; try again",
+                    unread.join(", ")
+                )))
+            }
             None if scan.unproven.iter().any(|u| u.name == id.to_string()) => {
                 Err(LifecycleError::Refused(format!(
                     "Nothing proves {id} was an identity, so what is held under it is left alone"

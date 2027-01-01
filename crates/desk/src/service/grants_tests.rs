@@ -15,6 +15,7 @@ use workforce_postgres::test_support::with_test_pool;
 use super::*;
 use crate::grant::{BossOptions, StoppedFrom};
 use crate::store::build_pool;
+use crate::store::tests::{brief_pool, record_fixture, slowed, still_brief};
 
 async fn engine(pool: workforce_postgres::PostgresPool, dir: &Path, machine: bool) -> Desk {
     DeskStore::migrate(&pool).await.unwrap();
@@ -123,6 +124,62 @@ async fn old_layout(d: &Desk, s: &[Uuid]) {
     d.change_layout(|l| l.create("old-acme", "Acme", &items, None))
         .await
         .unwrap();
+}
+
+/// DW-1311: a machine's first restamp of a session, of its ledger and its
+/// memory, outlasts the statement limit its pool sets, which holds again
+/// after.
+#[tokio::test]
+async fn a_first_restamp_outlasts_the_statement_limit() {
+    use crate::grant_store::{CallRow, Projection};
+
+    with_test_pool(brief_pool, |pool| async move {
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool.clone());
+        let s = record_fixture("acme-api");
+        store.put(&s).await.unwrap();
+        let at = Utc::now() - chrono::Duration::hours(1);
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO memory_exchanges (id, engine, key, session, group_id, project, \
+                   folder, seq, at, ended, asker, ask, answer, steps, indexed_at) \
+                 VALUES (gen_random_uuid(), 'claude', 'k-1', $1, 'old-acme', 'acme-api', \
+                   '/src/acme-api', 1, $2, $2, 'person', 'what broke', 'the build', '[]', $2)",
+                &[&s.id, &at],
+            )
+            .await
+            .unwrap();
+        slowed(&pool, "UPDATE", &["ledger", "memory_exchanges"]).await;
+
+        let named = vec![(s.id, "g-acme".to_string())];
+        let layout = Layout::default();
+        let projection = Projection {
+            layout: &layout,
+            named: named.clone(),
+            all: named,
+            granted: vec!["g-acme".into()],
+        };
+        let call = CallRow {
+            caller: "desk".into(),
+            boss: None,
+            group: Some("g-acme".into()),
+            tool: "grant.put",
+            input: "{}".into(),
+            input_hash: "h-1".into(),
+            outcome: "ok",
+            said: None,
+            result: json!({}),
+        };
+        let written = store
+            .write_grants(&[], None, Some(projection), &call)
+            .await
+            .unwrap();
+        assert_eq!(written.restamped, [s.id]);
+        still_brief(&pool).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1026,6 +1083,61 @@ async fn a_plan_proposed_again_takes_its_sessions_over_and_a_lapse_ends_no_turn(
             d.view(s).unwrap().state,
             crate::model::SessionState::Working
         );
+    })
+    .await;
+}
+
+/// Its home heard no answer and sends the start again, the first still under
+/// way: both are the one session, never a start refused while it runs.
+#[tokio::test]
+async fn a_plans_start_sent_again_while_it_starts_is_that_session() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = engine(pool.clone(), dir.path(), true).await;
+        super::tests::eventually("who runs what", async || d.charges_loaded().then_some(())).await;
+        let group = crate::grant::plan_key(Uuid::new_v4());
+        let grant = json!({"grantVersion": 1, "revision": 1, "name": "Speed up recall",
+                           "boss": "local:desk", "level": "act", "sees": "everything",
+                           "members": []});
+        put(&d, &group, grant).await;
+        let start = |id: Uuid| {
+            let mut new = super::given_tests::asking(dir.path(), "acme-7", "Fix the login");
+            new.group = Some(group.clone());
+            let d = d.clone();
+            tokio::spawn(async move {
+                d.create_held(new, "local:desk", Some(id), false, None, None)
+                    .await
+            })
+        };
+
+        // Held where it looks for a session of its id.
+        let id = Uuid::new_v4();
+        let mut client = pool.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let (first, again) = (start(id), start(id));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(d.view(id).is_err() && !first.is_finished() && !again.is_finished());
+        held.commit().await.unwrap();
+        for started in [first, again] {
+            assert_eq!(started.await.unwrap().unwrap().id, id);
+        }
+
+        // Held once it is on Desk, and not yet in its plan's grant.
+        let id = Uuid::new_v4();
+        let held = d.0.grant_write.lock().await;
+        let first = start(id);
+        super::tests::eventually("its record", async || d.view(id).ok()).await;
+        assert!(d.view(id).unwrap().group.is_none());
+        let again = start(id);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!first.is_finished() && !again.is_finished());
+        drop(held);
+        for started in [first, again] {
+            assert_eq!(started.await.unwrap().unwrap().id, id);
+        }
     })
     .await;
 }

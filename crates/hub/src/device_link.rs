@@ -122,7 +122,18 @@ pub(crate) fn is_device_link(key: &str, device_id: &str) -> bool {
     lookup_keys(device_id).any(|known| known == key)
 }
 
-/// The identity holding `device_id`, under whichever key it was linked.
+/// Whether the hub finds a person by what is linked under `key`: a sign-in, a
+/// Slack account, or a device of any kind.
+pub(crate) fn finds_a_person(key: &str) -> bool {
+    let kind = key.split(':').next().unwrap_or(key);
+    lookup_kinds()
+        .chain(crate::verified_email::Source::ALL.map(|source| source.link()))
+        .any(|known| known.eq_ignore_ascii_case(kind))
+}
+
+/// The identity holding `device_id`, under whichever key it was linked:
+/// its own `{kind}:{device_id}` key, or one kind's single slot as pairing
+/// used to record it (including the `desk` alias Desk once paired under).
 fn holder_of(store: &dyn IdentityStore, device_id: &str) -> Option<Identity> {
     try_holder_of(store, device_id).ok().flatten()
 }
@@ -216,9 +227,10 @@ fn change_holders(
     person: uuid::Uuid,
     change: PeopleChange<'_>,
 ) -> eyre::Result<()> {
-    let links = links_to(device_id);
+    let keys: Vec<String> = lookup_keys(device_id).collect();
     let whom = Whom::Linked {
-        links: &links,
+        linked: device_id,
+        keys: &keys,
         and: person,
     };
     store.change_people(whom, change)?;

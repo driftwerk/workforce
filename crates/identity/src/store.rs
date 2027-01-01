@@ -32,15 +32,29 @@ pub type PeopleChange<'a> = &'a mut dyn FnMut(&mut [Identity]) -> Result<bool>;
 pub enum Whom<'a> {
     /// These, in this order.
     These(&'a [Uuid]),
-    /// Everyone with one of `links`, each a key and what is under it, and
-    /// `and` too.
+    /// Everyone linked to `linked` under one of `keys`, and `and` too.
     Linked {
-        links: &'a [(String, String)],
+        linked: &'a str,
+        keys: &'a [String],
         and: Uuid,
+    },
+    /// `one`, changed with everyone else held too: no one else is saved. It
+    /// fails when the links of one who may have one of `links` can't be read.
+    Among {
+        one: Uuid,
+        links: &'a [(String, String)],
     },
 }
 
 impl Whom<'_> {
+    /// Whether a change saves `id`, held by this.
+    pub(crate) fn saves(&self, id: Uuid) -> bool {
+        match self {
+            Self::Among { one, .. } => *one == id,
+            _ => true,
+        }
+    }
+
     /// Whether this can be more than one identity.
     #[cfg(feature = "postgres")]
     pub(crate) fn are_several(&self) -> bool {
@@ -60,14 +74,21 @@ pub(crate) struct Held {
 
 /// Make `change` to `held`, and answer whether to save them. Someone whose
 /// links can't be read can only be suspended.
-pub(crate) fn change_held(held: &mut [Held], change: PeopleChange<'_>) -> Result<bool> {
+pub(crate) fn change_held(
+    held: &mut [Held],
+    whom: Whom<'_>,
+    change: PeopleChange<'_>,
+) -> Result<bool> {
     let mut people: Vec<_> = held.iter().map(|h| h.who.clone()).collect();
     if !change(&mut people)? {
         return Ok(false);
     }
-    let is_alone = held.len() == 1;
+    let is_alone = held.iter().filter(|h| whom.saves(h.who.id)).count() == 1;
     let now = Utc::now();
     for (held, mut who) in held.iter_mut().zip(people) {
+        if !whom.saves(held.who.id) {
+            continue;
+        }
         let is_suspension = is_alone
             && held.who.status != IdentityStatus::Suspended
             && who.status == IdentityStatus::Suspended
@@ -327,7 +348,8 @@ pub(crate) mod contract {
                             });
                         }
                         let whom = Whom::Linked {
-                            links: &KEYS.map(|key| (key.into(), "phone".into())),
+                            linked: "phone",
+                            keys: &KEYS.map(String::from),
                             and: to,
                         };
                         store.change_people(whom, &mut |holders| {
@@ -349,7 +371,8 @@ pub(crate) mod contract {
             assert_eq!(now.iter().filter(|who| holds(who)).count(), 1, "{now:?}");
         }
         let nobodys = Whom::Linked {
-            links: &KEYS.map(|key| (key.into(), "tablet".into())),
+            linked: "tablet",
+            keys: &KEYS.map(String::from),
             and: Uuid::new_v4(),
         };
         let nobody = stores[0].change_people(nobodys, &mut |_| Ok(true)).unwrap();
@@ -469,7 +492,8 @@ pub(crate) mod contract {
         assert!(store.change_links(id, &|links| links.clear()).is_err());
 
         let linked = Whom::Linked {
-            links: &[("ios_device".into(), "phone".into())],
+            linked: "phone",
+            keys: &["ios_device".to_string()],
             and: id,
         };
         let mut is_begun = false;

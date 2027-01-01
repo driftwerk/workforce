@@ -2587,6 +2587,7 @@ impl CrewHub {
                     (boss && !asked) || apart(|| super::closing::nothing_to_lose(&was)).await;
                 done.resumable = was.cli_session_id.is_some();
                 let name = was.label().to_string();
+                let (closer, why) = (by.party.id.clone(), by.reason.clone());
                 let ended = match asked {
                     true => apart(|| d.end_asked(*session, by)).await,
                     false => apart(|| d.end(*session, Some(by))).await,
@@ -2612,6 +2613,15 @@ impl CrewHub {
                     }
                     Err(e) => return Err(plain(e)),
                 }
+                // Every close comes this way: why is there to read.
+                tracing::info!(
+                    session = %was.id,
+                    %name,
+                    by = %closer,
+                    why = why.as_deref().unwrap_or("no reason given"),
+                    asked,
+                    "a session was closed"
+                );
                 if asked {
                     apart(|| self.clear_for_close(&was)).await;
                 }

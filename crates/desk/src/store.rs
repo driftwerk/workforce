@@ -12,7 +12,7 @@ use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
 };
 
-use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, SessionChange};
+use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed, Untold};
 use crate::model::{Approvals, Engine, Origin, SessionRecord, SessionState, View};
 use crate::pool::DeskPool;
 use crate::reads::ReadPlace;
@@ -23,10 +23,23 @@ mod embedded {
 
 pub const SCHEMA: &str = "desk";
 
+/// How long one statement of the store's may take, a wait for a lock
+/// included: longer than anyone waits on one, yet never for ever, as a
+/// boss's conversation is held while its turn asks the store. What takes
+/// all there is of something at once has no limit
+/// ([`workforce_postgres::UNLIMITED`]): sweeping, forgetting, restamping and
+/// re-indexing session memory, forgetting sessions, a person's merge or
+/// erasure and the prune of what was done on the computer, deleting a board
+/// or a room, and masking what was kept in plain text.
+const STATEMENT_WITHIN: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
 pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
     PostgresPool::from_config_with_session_init(
         &config.small(),
-        &["SET search_path TO desk, public"],
+        &[
+            "SET search_path TO desk, public",
+            &workforce_postgres::statement_limit(STATEMENT_WITHIN),
+        ],
     )
 }
 
@@ -41,6 +54,9 @@ pub struct DeskStore {
     /// Said to by every change here to a phone or what it may do, for the
     /// phones connected through this copy of the hub.
     pub(crate) phones: tokio::sync::watch::Sender<()>,
+    /// Has the next commit that tells a boss of a change lose its answer.
+    #[cfg(test)]
+    pub(crate) lose_commit: parking_lot::Mutex<Option<LostCommit>>,
 }
 
 impl DeskStore {
@@ -54,6 +70,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         })
     }
 
@@ -72,6 +90,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         })
     }
 
@@ -92,6 +112,8 @@ impl DeskStore {
             access_version: Default::default(),
             notices: OnceLock::new(),
             phones: Default::default(),
+            #[cfg(test)]
+            lose_commit: Default::default(),
         }
     }
 
@@ -138,43 +160,85 @@ impl DeskStore {
     }
 
     /// [`Self::put`], with the notices `change` makes for the bosses that
-    /// hear of it in the same transaction.
-    pub async fn put_noticed(
+    /// hear of it in the same transaction, unless an earlier try told them.
+    pub(crate) async fn put_noticed(
         &self,
         r: &SessionRecord,
-        change: Option<&SessionChange>,
+        change: Option<&Untold>,
     ) -> Result<()> {
-        match self.addressed(change.map(Noticed::Session)).await {
-            None => put_on(&**self.pool().get().await?, r).await,
-            Some(notices) => {
-                self.with_notices(&*notices, async |tx| put_on(tx, r).await)
-                    .await
+        let noticed = change.map(|untold| Noticed::Session(&untold.change));
+        let Some((untold, notices)) = change.zip(self.addressed(noticed).await) else {
+            return put_on(&**self.pool().get().await?, r).await;
+        };
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        // First: it waits for an earlier try still being committed.
+        put_on(&*tx, r).await?;
+        let notices = match told_before(&mut tx, untold).await? {
+            Some(told) => told,
+            None => {
+                record_notices(&mut tx, &*notices).await?;
+                Arc::from(notices)
             }
-        }
+        };
+        self.commit_told(tx, untold, notices).await
     }
 
     /// Records the notices `change` makes, apart from the change itself:
     /// ones that can't be written are an error here, as nothing else is, and
     /// so is a boss that can't be looked up now but may be later
-    /// ([`BossNotices::all_listening`]).
-    pub(crate) async fn notice(&self, change: &SessionChange) -> Result<()> {
+    /// ([`BossNotices::all_listening`]). None when an earlier try told them.
+    pub(crate) async fn notice(&self, untold: &Untold) -> Result<()> {
         let Some(bosses) = self.notices.get() else {
             return Ok(());
         };
         let Some(listening) = bosses.all_listening().await? else {
             return Ok(());
         };
-        match listening.address(Noticed::Session(change)).await {
-            None => Ok(()),
-            Some(notices) => {
-                let mut client = self.pool().get().await?;
-                let tx = client.transaction().await?;
+        let Some(notices) = listening.address(Noticed::Session(&untold.change)).await else {
+            return Ok(());
+        };
+        let mut client = self.pool().get().await?;
+        let mut tx = client.transaction().await?;
+        let notices = match told_before(&mut tx, untold).await? {
+            Some(told) => told,
+            None => {
                 notices.record(&tx).await?;
-                tx.commit().await?;
-                notices.committed().await;
-                Ok(())
+                Arc::from(notices)
             }
+        };
+        self.commit_told(tx, untold, notices).await
+    }
+
+    /// Commits `tx`, which tells `untold` by `notices`, and wakes who they
+    /// are for. A commit that fails may be written all the same: what it
+    /// told is kept with `untold`, for the next try to look for.
+    async fn commit_told(
+        &self,
+        tx: deadpool_postgres::Transaction<'_>,
+        untold: &Untold,
+        notices: Arc<dyn Addressed>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let lost = self.lose_commit.lock().take();
+        #[cfg(test)]
+        if lost == Some(LostCommit::Unwritten) {
+            tx.rollback().await?;
+            untold.may_be_told(notices);
+            return Err(LostCommit::error());
         }
+        let committed = tx.commit().await.map_err(eyre::Report::from);
+        #[cfg(test)]
+        let committed = match lost {
+            Some(_) => committed.and(Err(LostCommit::error())),
+            None => committed,
+        };
+        if let Err(e) = committed {
+            untold.may_be_told(notices);
+            return Err(e);
+        }
+        notices.committed().await;
+        Ok(())
     }
 
     /// Has the bosses that run as one conversation hear of what is
@@ -263,13 +327,15 @@ impl DeskStore {
     }
 }
 
-/// [`DeskStore::forget_sessions`] within `tx`.
+/// [`DeskStore::forget_sessions`] within `tx`, whose statements have no
+/// limit from here on.
 pub(crate) async fn forget_in(
     tx: &tokio_postgres::Transaction<'_>,
     ids: &[Uuid],
     owner: &str,
     memory: crate::memory_store::Memory,
 ) -> Result<u64> {
+    tx.batch_execute(workforce_postgres::UNLIMITED).await?;
     // What session memory holds of them, while their records are still
     // known to tombstone; a session only cleared away keeps it.
     if memory == crate::memory_store::Memory::Forget {
@@ -420,6 +486,53 @@ pub fn told_later(e: &eyre::Report) -> bool {
             .any(|state| state.code().starts_with("53"))
 }
 
+/// What an earlier try told of `untold`, when one did though its commit
+/// failed: its notices were written together, so they are all there.
+async fn told_before(
+    tx: &mut Transaction<'_>,
+    untold: &Untold,
+) -> Result<Option<Arc<dyn Addressed>>> {
+    for notices in untold.may_have_told() {
+        let look = tx.savepoint("boss_told").await?;
+        match notices.recorded(&look).await {
+            Ok(told) => {
+                look.commit().await?;
+                if told {
+                    return Ok(Some(notices));
+                }
+            }
+            // The next try may see.
+            Err(e) if workforce_postgres::passes(&e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    session = %untold.change.session.id,
+                    error = format!("{e:#}"),
+                    "whether a change's notices were recorded can't be read: its bosses may be told twice"
+                );
+                look.rollback().await?;
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A commit whose answer a test has the store lose.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LostCommit {
+    /// What it committed is written.
+    Written,
+    /// It never reached the database.
+    Unwritten,
+}
+
+#[cfg(test)]
+impl LostCommit {
+    fn error() -> eyre::Report {
+        PostgresError::Connection("lost by the test".into()).into()
+    }
+}
+
 /// Records `notices` on `tx`, the transaction of the change they report.
 /// Ones that can't be written are let go, said, and the change is written
 /// all the same: a boss's inbox never keeps Desk from recording.
@@ -508,6 +621,49 @@ pub(crate) mod tests {
     use super::*;
     use chrono::{Duration, SubsecRound, Utc};
     use workforce_postgres::test_support::with_test_pool;
+
+    /// The store's pool, each statement held to half a second, of the two
+    /// connections [`still_brief`] looks at.
+    pub(crate) fn brief_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
+        let mut config = config.clone();
+        config.pool_size = 2;
+        let limit = workforce_postgres::statement_limit(std::time::Duration::from_millis(500));
+        PostgresPool::from_config_with_session_init(
+            &config,
+            &["SET search_path TO desk, public", &limit],
+        )
+    }
+
+    /// Has every `event` (`UPDATE` or `DELETE`) on `tables` take a second
+    /// from here on: longer than [`brief_pool`] lets it.
+    pub(crate) async fn slowed(pool: &PostgresPool, event: &str, tables: &[&str]) {
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "CREATE OR REPLACE FUNCTION public.slow() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$",
+            )
+            .await
+            .unwrap();
+        for table in tables {
+            client
+                .batch_execute(&format!(
+                    "CREATE TRIGGER slow_{event} AFTER {event} ON desk.{table} \
+                     FOR EACH STATEMENT EXECUTE FUNCTION public.slow()"
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Checks that both connections of a [`brief_pool`] have its limit.
+    pub(crate) async fn still_brief(pool: &PostgresPool) {
+        let (c1, c2) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        for c in [&c1, &c2] {
+            let row = c.query_one("SHOW statement_timeout", &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), "500ms");
+        }
+    }
 
     pub(crate) fn record_fixture(name: &str) -> SessionRecord {
         // To the microsecond: Postgres keeps no finer, so a nanosecond

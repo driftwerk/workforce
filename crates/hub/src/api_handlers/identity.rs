@@ -167,6 +167,75 @@ fn guard_system_admin_grant(
     Ok(())
 }
 
+/// Whether `caller`, who manages accounts, may change how `who` signs in,
+/// their devices, role or status: a System Admin's are a System Admin's to
+/// change.
+fn may_change_account(caller: &crate::authz::Principal, who: &Identity) -> bool {
+    who.role != IdentityRole::SystemAdmin
+        || crate::authz::is_effective_admin(caller.role, caller.status)
+}
+
+const SYSTEM_ADMINS_ACCOUNT: &str = "Only a System Admin may change a System Admin's account";
+
+/// Whether two accounts' links, each a key and an id, give both a name in
+/// common: a linked id is a name by itself and as `key:id`. An id nobody is
+/// found by, a Jira team's say, may be several accounts'.
+fn share_a_name((key, id): (&str, &str), (held_key, held): (&str, &str)) -> bool {
+    let finds = crate::device_link::finds_a_person;
+    if id.eq_ignore_ascii_case(held) {
+        return finds(key) || finds(held_key);
+    }
+    let (named, held_named) = (format!("{key}:{id}"), format!("{held_key}:{held}"));
+    id.eq_ignore_ascii_case(&held_named)
+        || named.eq_ignore_ascii_case(held)
+        || named.eq_ignore_ascii_case(&held_named)
+}
+
+/// What an account goes by is its own: refuse a link that `after` has and
+/// `before` didn't if it gives them another account's id, or a sign-in, a
+/// Slack account or a device linked there, whatever kind it is linked as.
+fn ensure_links_are_free(
+    people: &[Identity],
+    before: &Identity,
+    after: &Identity,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let given: Vec<(&str, &str)> = after
+        .linked_ids
+        .iter()
+        .filter(|(key, id)| !id.trim().is_empty() && before.linked_ids.get(*key) != Some(*id))
+        .map(|(key, id)| (key.as_str(), id.as_str()))
+        .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    for who in people.iter().filter(|who| who.id != after.id) {
+        let account = who.id.to_string();
+        for &link in &given {
+            let is_taken = link.1.eq_ignore_ascii_case(&account)
+                || who
+                    .linked_ids
+                    .iter()
+                    .any(|(key, id)| share_a_name(link, (key, id)));
+            if !is_taken {
+                continue;
+            }
+            let is_their_device = device_link::is_device_link(link.0, link.1)
+                && who
+                    .linked_ids
+                    .iter()
+                    .any(|(key, id)| id == link.1 && device_link::is_device_link(key, id));
+            return Err(err(
+                StatusCode::CONFLICT,
+                match is_their_device {
+                    true => "This device is linked to someone else. Remove it there first.",
+                    false => "That link belongs to another account. Remove it there first, or ask a System Admin to.",
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Allow SystemAdmin or Manager. Used by stats endpoints that expose
 /// other-user data (leaderboards, per-agent breakdowns).
 pub(crate) fn require_admin_or_manager(
@@ -551,6 +620,16 @@ impl UpdateIdentityRequest {
         })
     }
 
+    /// Whether this can give someone a link.
+    fn gives_links(&self) -> bool {
+        self.linked_ids.is_some()
+            || self
+                .link_changes
+                .iter()
+                .flatten()
+                .any(|(_, id)| id.is_some())
+    }
+
     /// Every link that makes someone a holder of a device this names.
     fn links_to_its_devices(&self) -> Vec<(String, String)> {
         let replacing = self.linked_ids.iter().flatten();
@@ -562,26 +641,6 @@ impl UpdateIdentityRequest {
             .flat_map(|(_, id)| device_link::links_to(id))
             .collect()
     }
-}
-
-fn devices_of(links: &HashMap<String, String>) -> impl Iterator<Item = &String> {
-    links
-        .iter()
-        .filter(|(key, id)| device_link::is_device_link(key, id))
-        .map(|(_, id)| id)
-}
-
-/// Whether `links`, in place of what `who` has, add a device one of `people`
-/// other than them holds.
-fn adds_anothers(people: &[Identity], who: &Identity, links: &HashMap<String, String>) -> bool {
-    devices_of(links)
-        .filter(|device| !devices_of(&who.linked_ids).any(|held| held == *device))
-        .any(|device| {
-            people
-                .iter()
-                .filter(|other| other.id != who.id)
-                .any(|other| devices_of(&other.linked_ids).any(|held| held == device))
-        })
 }
 
 pub async fn update_identity(
@@ -607,30 +666,24 @@ pub async fn update_identity(
     }
     let device_links = req.links_to_its_devices();
     let ids = [uuid];
-    // Whoever holds a device the edit names is held with the person, so that
-    // no other edit or pairing gives it away meanwhile.
-    let whom = match device_links.is_empty() {
-        true => Whom::These(&ids),
-        false => Whom::Linked {
+    // A link is checked against everyone's, so everyone is held with the
+    // person: no other edit or pairing gives it away meanwhile.
+    let whom = match req.gives_links() {
+        false => Whom::These(&ids),
+        true => Whom::Among {
+            one: uuid,
             links: &device_links,
-            and: uuid,
         },
     };
     let mut prior_role = String::new();
     let mut prior_status = IdentityStatus::Active;
-    let mut is_anothers = false;
+    let mut refused = None;
     let changed = store.change_people(whom, &mut |people| {
         let Some(at) = people.iter().position(|who| who.id == uuid) else {
             return Ok(false);
         };
-        let links = req.links_of(&people[at]);
-        is_anothers = links
-            .as_ref()
-            .is_some_and(|links| adds_anothers(people, &people[at], links));
-        if is_anothers {
-            return Ok(false);
-        }
-        let now = &mut people[at];
+        let before = people[at].clone();
+        let mut now = before.clone();
         prior_role = now.effective_role_key().to_string();
         prior_status = now.status;
         if let Some(name) = &req.display_name {
@@ -645,15 +698,29 @@ pub async fn update_identity(
         if let Some(status) = &req.status {
             now.status = IdentityStatus::from_str_lossy(status);
         }
-        if let Some(mut links) = links {
+        if let Some(mut links) = req.links_of(&before) {
             // The verified email is a sign-in's to write, never an edit's.
             crate::verified_email::keep_stored_verified(&now.linked_ids, &mut links);
             now.linked_ids = links;
         }
+        if !may_change_account(&caller, &before)
+            && (now.email != before.email
+                || now.effective_role_key() != before.effective_role_key()
+                || now.status != before.status
+                || now.linked_ids != before.linked_ids)
+        {
+            refused = Some(err(StatusCode::FORBIDDEN, SYSTEM_ADMINS_ACCOUNT));
+            return Ok(false);
+        }
+        if let Err(taken) = ensure_links_are_free(people, &before, &now) {
+            refused = Some(taken);
+            return Ok(false);
+        }
         // Suspended here as through the lifecycle: the verified email goes.
         if now.status == IdentityStatus::Suspended {
-            crate::verified_email::forget_verified_email(now);
+            crate::verified_email::forget_verified_email(&mut now);
         }
+        people[at] = now;
         Ok(true)
     });
     let changed = changed.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
@@ -661,11 +728,8 @@ pub async fn update_identity(
         .into_iter()
         .find(|who| who.id == uuid)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
-    if is_anothers {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "This device is linked to someone else. Remove it there first.",
-        ));
+    if let Some(refused) = refused {
+        return Err(refused);
     }
     record_role_change(
         caller.identity_id,

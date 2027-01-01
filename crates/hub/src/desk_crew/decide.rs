@@ -650,9 +650,23 @@ impl CrewHub {
         slots: &mut HashMap<String, Arc<tokio::sync::Semaphore>>,
         cleared: &mut Cleared,
     ) -> Outcome {
-        let Ok(view) = self.desk.view(id) else {
-            return Outcome::NotOurs;
-        };
+        match self.desk.view(id) {
+            Ok(view) => self.looked(view, asked, tx, cancel, slots, cleared),
+            Err(_) => Outcome::NotOurs,
+        }
+    }
+
+    /// [`Self::look_at`], by `view` as it was read: what it waits on may
+    /// have been answered since.
+    fn looked(
+        self: &Arc<Self>,
+        view: SessionView,
+        asked: &mut HashSet<Uuid>,
+        tx: &mpsc::UnboundedSender<Said>,
+        cancel: &CancellationToken,
+        slots: &mut HashMap<String, Arc<tokio::sync::Semaphore>>,
+        cleared: &mut Cleared,
+    ) -> Outcome {
         let Some(p) = view.pending.clone() else {
             return Outcome::NotOurs;
         };
@@ -769,13 +783,16 @@ impl CrewHub {
                 .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(AT_ONCE))),
         );
         // A dialog's questions, held at their start: answered, not allowed.
-        if self.desk.asks_in_dialog(view.id) {
+        if view.asks_in_dialog {
             tokio::spawn(async move {
                 tokio::select! {
                     () = cancel.cancelled() => {}
                     () = async {
                         let _slot = slot.acquire().await;
-                        crew.answer_dialog(&view, &p, &boss).await
+                        // Closed since it was looked at: nobody is asked.
+                        if crew.desk.dialog_open(view.id, p.id) {
+                            crew.answer_dialog(&view, &p, &boss).await;
+                        }
                     } => {}
                 }
             });
@@ -792,6 +809,34 @@ impl CrewHub {
             crew.tell(&tx, &view, &p, boss, decided);
         });
         Outcome::Deciding
+    }
+
+    /// [`Self::looked`] at `view`, to the end of the call it hands its
+    /// request to: what it says waits.
+    #[cfg(test)]
+    pub(super) async fn looked_through(self: &Arc<Self>, view: SessionView) -> Vec<String> {
+        let (tx, mut said) = mpsc::unbounded_channel();
+        let mut slots = HashMap::new();
+        self.looked(
+            view,
+            &mut HashSet::new(),
+            &tx,
+            &CancellationToken::new(),
+            &mut slots,
+            &mut Cleared::new(),
+        );
+        drop(tx);
+        // The call's task holds its boss's slots until it ends.
+        for slot in slots.into_values() {
+            while Arc::strong_count(&slot) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let mut waits = Vec::new();
+        while let Some(s) = said.recv().await {
+            waits.push(s.why);
+        }
+        waits
     }
 
     /// Tells the decide loop how `boss`'s decision on `view`'s request `p`

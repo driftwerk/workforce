@@ -45,6 +45,14 @@ impl MigrationRun for Migrations {
 
 const SEARCH_PATH: &str = "SET search_path TO boss, public";
 
+/// How long one statement of the store's may take, a wait for a lock
+/// included. A conversation is held while its turns' statements run, so one
+/// that hangs fails here, and the conversation is let go for its next turn.
+/// The longest it has to let through are a batch of a prune
+/// ([`PRUNE_BATCH`]) and a transcript of [`crate::boss::transcript::MOST`]
+/// bytes.
+const STATEMENT_WITHIN: Duration = Duration::from_secs(30);
+
 /// Rows one prune statement removes, so no delete holds its locks for long.
 const PRUNE_BATCH: i64 = 5_000;
 
@@ -80,7 +88,16 @@ impl PostgresBossStore {
     }
 
     pub fn build_pool(config: &PostgresConfig) -> Result<PostgresPool, PostgresError> {
-        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+        Self::build_pool_within(config, STATEMENT_WITHIN)
+    }
+
+    /// [`Self::build_pool`], each statement held to `within`.
+    pub(crate) fn build_pool_within(
+        config: &PostgresConfig,
+        within: Duration,
+    ) -> Result<PostgresPool, PostgresError> {
+        let limit = workforce_postgres::statement_limit(within);
+        PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH, &limit])
     }
 
     pub async fn new(config: &PostgresConfig) -> Result<Self> {
@@ -89,9 +106,11 @@ impl PostgresBossStore {
     }
 
     /// The store when its schema is there, as the identity lifecycle opens
-    /// it: no migration is run, so nothing is made.
+    /// it: no migration is run, so nothing is made. Its statements have no
+    /// limit: they take all a person has at once, and hold up no turn.
     pub async fn existing(config: &PostgresConfig) -> Result<Option<Self>> {
-        let pool = Self::build_pool(config).context("building boss store pool")?;
+        let pool = PostgresPool::from_config_with_session_init(&config.small(), &[SEARCH_PATH])
+            .context("building boss store pool")?;
         let there: bool = pool
             .get()
             .await?
@@ -99,6 +118,12 @@ impl PostgresBossStore {
             .await?
             .try_get(0)?;
         Ok(there.then_some(Self { pool }))
+    }
+
+    /// The pool it asks, for a test to look at.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PostgresPool {
+        &self.pool
     }
 
     pub async fn with_pool(pool: PostgresPool) -> Result<Self> {
@@ -259,6 +284,51 @@ async fn added_as(tx: &Transaction<'_>, item: &WorkItem) -> Result<WorkItem> {
     })
 }
 
+/// [`BossStore::save_item`], by `client`.
+async fn saved_in(
+    client: &(impl GenericClient + Sync),
+    item: &WorkItem,
+) -> Result<Option<WorkItem>> {
+    let kept = "($13::text = $19 OR (waits_on = $19 AND $13::text IS NULL))";
+    client
+        .query_opt(
+            &format!(
+                "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
+                     detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
+                     waits_on = CASE WHEN {kept} THEN waits_on ELSE $13 END, \
+                     due_at = CASE WHEN {kept} THEN due_at ELSE $14 END, \
+                     evidence = $15, done_at = $16, name = $18, updated_at = now() \
+                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
+                 RETURNING *"
+            ),
+            &[
+                &item.id,
+                &item.conversation,
+                &item.parent,
+                &item.position,
+                &item.kind.as_str(),
+                &item.title,
+                &item.detail,
+                &item.state.as_str(),
+                &item.holder.to_string(),
+                &item.ticket,
+                &item.pr,
+                &item.watch,
+                &item.waits_on,
+                &item.due_at,
+                &item.evidence,
+                &item.done_at,
+                &item.held_by,
+                &item.name,
+                &WORK_WAIT,
+            ],
+        )
+        .await?
+        .as_ref()
+        .map(item_of)
+        .transpose()
+}
+
 /// [`PostgresBossStore::handed`], inside the caller's transaction `tx`,
 /// under its family's [`hands_locked`].
 async fn handed_in(
@@ -279,9 +349,9 @@ async fn handed_in(
         return Ok(false);
     };
     hands_locked(tx, family).await?;
-    let Some(root) = tx
+    let Some((root, by)) = tx
         .query_opt(
-            "SELECT w.conversation FROM work_items w JOIN conversations c \
+            "SELECT w.conversation, w.held_by FROM work_items w JOIN conversations c \
                  ON c.id = $2 AND (c.id = w.conversation \
                      OR (c.parent = w.conversation AND c.channel_state = 'open')) \
              WHERE w.id = $1 AND (NOT $3 OR w.held_by IS NOT DISTINCT FROM $4) \
@@ -289,7 +359,7 @@ async fn handed_in(
             &[&item, &to, &from.is_some(), &from.flatten()],
         )
         .await?
-        .map(|row| row.try_get::<_, Uuid>(0))
+        .map(|row| -> Result<(Uuid, Option<Uuid>)> { Ok((row.try_get(0)?, row.try_get(1)?)) })
         .transpose()?
     else {
         return Ok(false);
@@ -312,13 +382,17 @@ async fn handed_in(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let kept_by = by.filter(|_| to == root);
     tx.execute(
         "INSERT INTO charges (session, conversation, root) \
-         SELECT unnest($1::text[]), $2, $3 \
+         SELECT s.id, $2::uuid, $3::uuid FROM unnest($1::text[]) AS s(id) \
+         WHERE NOT EXISTS (SELECT 1 FROM work_items w \
+             WHERE w.conversation = $3::uuid AND w.held_by = $4::uuid \
+                 AND w.state NOT IN ('done', 'dropped') AND w.holder = 'session:' || s.id) \
          ON CONFLICT (session) DO UPDATE SET conversation = EXCLUDED.conversation, \
              since = now() \
          WHERE charges.root = EXCLUDED.root",
-        &[&sessions, &to, &root],
+        &[&sessions, &to, &root, &kept_by],
     )
     .await?;
     Ok(true)
@@ -581,6 +655,17 @@ pub async fn record_in(
         )
         .await?
         .map(|row| row.get(0)))
+}
+
+/// Whether `notice` is recorded, as `client` reads it, taken or not.
+pub async fn recorded_in(client: &(impl GenericClient + Sync), notice: &NewNotice) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM boss.inbox WHERE conversation = $1 AND dedupe = $2",
+            &[&notice.conversation, &notice.dedupe],
+        )
+        .await?
+        .is_some())
 }
 
 /// Keeps `digest` on `client`, inside the caller's transaction when it is
@@ -2817,43 +2902,24 @@ impl BossStore for PostgresBossStore {
     }
 
     async fn save_item(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
-        let kept = "($13::text = $19 OR (waits_on = $19 AND $13::text IS NULL))";
-        Ok(self
-            .many(
-                &format!(
-                    "UPDATE work_items SET parent = $3, position = $4, kind = $5, title = $6, \
-                     detail = $7, state = $8, holder = $9, ticket = $10, pr = $11, watch = $12, \
-                     waits_on = CASE WHEN {kept} THEN waits_on ELSE $13 END, \
-                     due_at = CASE WHEN {kept} THEN due_at ELSE $14 END, \
-                     evidence = $15, done_at = $16, name = $18, updated_at = now() \
-                 WHERE id = $1 AND conversation = $2 AND held_by IS NOT DISTINCT FROM $17 \
-                 RETURNING *"
-                ),
-                &[
-                    &item.id,
-                    &item.conversation,
-                    &item.parent,
-                    &item.position,
-                    &item.kind.as_str(),
-                    &item.title,
-                    &item.detail,
-                    &item.state.as_str(),
-                    &item.holder.to_string(),
-                    &item.ticket,
-                    &item.pr,
-                    &item.watch,
-                    &item.waits_on,
-                    &item.due_at,
-                    &item.evidence,
-                    &item.done_at,
-                    &item.held_by,
-                    &item.name,
-                    &WORK_WAIT,
-                ],
-                item_of,
-            )
-            .await?
-            .pop())
+        let client = self.pool.get().await?;
+        saved_in(&**client, item).await
+    }
+
+    async fn save_taken(&self, item: &WorkItem) -> Result<Option<WorkItem>> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        // Before the item is locked, as every hand of the family locks it.
+        hands_locked(&tx, item.conversation).await?;
+        let Some(saved) = saved_in(&*tx, item).await? else {
+            return Ok(None);
+        };
+        handed_in(&tx, item.id, Some(item.held_by), item.conversation).await?;
+        tx.commit().await?;
+        Ok(Some(WorkItem {
+            held_by: None,
+            ..saved
+        }))
     }
 
     async fn name_item(

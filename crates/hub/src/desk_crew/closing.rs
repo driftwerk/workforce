@@ -10,6 +10,12 @@
 //!   ticket it was given done, or its boss judged its last turn done at Act
 //!   fully ([`super::idle`]; kept past a restart while nothing happened in
 //!   it since), or it sat a day with nothing open.
+//! - **Unknown is open.** A pull request its account names that Desk can't
+//!   read ([`Unread`]) keeps it open, whatever else merged or finished:
+//!   every one named is read. A bare number placed by the folder alone is a
+//!   guess: merged or closed, it counts only with Desk's own link of it to
+//!   the session, the folder on its branch, or its head in the folder's
+//!   reflog.
 //! - **Started for a pull request** ([`StartedFor`]): one started to review
 //!   it is done once its verdict is recorded (by the plan watch, or by its
 //!   boss with `crew.record_review`), or the pull request merged, closed or
@@ -61,6 +67,7 @@ use workforce_desk::update::{ClosedKind, ClosedSession};
 
 use super::actions::Action;
 use super::github_seen::Pull;
+use super::plan_watch::pr_ref;
 use super::review::full_name;
 use super::workspace::{self, folder, held, origin_of, pull_ref};
 use super::{name_of, AgentService, CrewHub};
@@ -76,8 +83,6 @@ pub(crate) const SETTLE: chrono::Duration = chrono::Duration::minutes(10);
 const IDLE_HOURS: i64 = 24;
 /// How long the person's last input keeps a session theirs here.
 const HANDS_OFF_HOURS: i64 = 2;
-/// The most pull requests one session's account names that are read.
-const PULLS_MAX: usize = 5;
 
 /// Why a session's work is done, as the person reads it after a dash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +178,87 @@ pub(crate) fn pull_finished(of: &StartedFor, pull: Option<&Pull>) -> Option<Fini
     }
 }
 
+/// The pull requests a session's account names.
+#[derive(Debug, Default)]
+pub(crate) struct Named {
+    /// Those placed in a repository (`owner/name`), each as GitHub says
+    /// now (none where it couldn't be read).
+    pub pulls: Vec<(String, u64, Option<Pull>)>,
+    /// Those Desk can't place in a repository, as the account names them.
+    pub unplaced: Vec<String>,
+    /// Those named by number alone, placed in the folder's repository: a
+    /// guess. As closing reads them ([`CrewHub::closing_pulls`]), only
+    /// those nothing else confirms.
+    pub guessed: Vec<(String, u64)>,
+    /// The account itself couldn't be read, so what it names isn't known.
+    pub account_unread: bool,
+}
+
+impl Named {
+    /// Those Desk can't say the standing of.
+    pub(crate) fn unread(&self) -> Vec<Unread> {
+        let unsaid = self
+            .pulls
+            .iter()
+            .filter(|(_, _, p)| p.is_none())
+            .map(|(repo, n, _)| Unread::Unsaid(format!("{repo}#{n}")));
+        let unplaced = self.unplaced.iter().cloned().map(Unread::Unplaced);
+        // One open holds it as open, one unsaid as unsaid.
+        let unconfirmed = self
+            .pulls
+            .iter()
+            .filter(|(repo, n, p)| {
+                p.as_ref().is_some_and(|p| !p.open)
+                    && self.guessed.iter().any(|(r, g)| r == repo && g == n)
+            })
+            .map(|(repo, n, _)| Unread::Unconfirmed(format!("{repo}#{n}")));
+        unsaid
+            .chain(unplaced)
+            .chain(unconfirmed)
+            .chain(self.account_unread.then_some(Unread::Account))
+            .collect()
+    }
+}
+
+/// A pull request Desk can't say the standing of: it may be open, so its
+/// session stays open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// GitHub couldn't say how this one (`owner/name#n`) stands.
+    Unsaid(String),
+    /// Which repository this one is in isn't known: as the account names it.
+    Unplaced(String),
+    /// This one (`owner/name#n`) is merged or closed, but only the folder
+    /// says its number means that repository's.
+    Unconfirmed(String),
+    /// What the session's account names couldn't be read.
+    Account,
+}
+
+impl Unread {
+    fn why(&self) -> String {
+        match self {
+            Self::Unsaid(pr) => format!("GitHub couldn't say how its PR {pr} stands"),
+            Self::Unplaced(id) => {
+                format!("Desk can't tell which repository the PR it names as \"{id}\" is in")
+            }
+            Self::Unconfirmed(pr) => {
+                format!("it names a PR by number alone, and nothing confirms that is {pr}")
+            }
+            Self::Account => "the pull requests its account names couldn't be read".into(),
+        }
+    }
+}
+
+/// Why each of `unread` keeps its session open, each named.
+fn unread_why(unread: &[Unread]) -> String {
+    unread
+        .iter()
+        .map(Unread::why)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Why the work of a session isn't done yet, as its boss's log says it:
 /// from its tickets, what it was started for (`of`, its pull request as
 /// GitHub says it, `pull`), and the pull requests its account names.
@@ -180,7 +266,7 @@ pub(crate) fn not_finished_why(
     tickets: &[TicketState],
     of: Option<&StartedFor>,
     pull: Option<&Pull>,
-    pulls: &[(u64, Option<Pull>)],
+    named: &Named,
 ) -> String {
     if tickets.iter().any(still_open) {
         return "its ticket is still open".into();
@@ -197,14 +283,16 @@ pub(crate) fn not_finished_why(
             }
         },
         None => {
-            if let Some((n, _)) = pulls
+            if let Some((_, n, _)) = named
+                .pulls
                 .iter()
-                .find(|(_, p)| p.as_ref().is_some_and(|p| p.open))
+                .find(|(_, _, p)| p.as_ref().is_some_and(|p| p.open))
             {
                 return format!("its PR #{n} is still open");
             }
-            if let Some((n, _)) = pulls.iter().find(|(_, p)| p.is_none()) {
-                return format!("GitHub couldn't say how its PR #{n} stands");
+            let unread = named.unread();
+            if !unread.is_empty() {
+                return unread_why(&unread);
             }
             "nothing says its work is done: no PR of its merged, no ticket of its done, no word from its boss that its last turn finished it, and it hasn't sat a day".into()
         }
@@ -293,35 +381,33 @@ fn asking(v: &SessionView) -> bool {
 }
 
 /// Why a session's work is done, from what is known of it: any ticket
-/// still open, or pull request still open, is work left; then a merged
-/// pull request, its tickets all done, or (when every pull request was
-/// read) its boss's word or a day idle.
+/// still open, pull request still open, or one Desk can't read, is work
+/// left; then a merged pull request, its tickets all done, its boss's word
+/// or a day idle.
 pub(crate) fn finished(
     tickets: &[TicketState],
-    pulls: &[(u64, Option<Pull>)],
+    named: &Named,
     said: Option<&str>,
     idle: bool,
 ) -> Option<Finished> {
     if tickets.iter().any(still_open)
-        || pulls
+        || named
+            .pulls
             .iter()
-            .any(|(_, p)| p.as_ref().is_some_and(|p| p.open))
+            .any(|(_, _, p)| p.as_ref().is_some_and(|p| p.open))
+        || !named.unread().is_empty()
     {
         return None;
     }
-    if let Some((n, _)) = pulls
+    if let Some((_, n, _)) = named
+        .pulls
         .iter()
-        .find(|(_, p)| p.as_ref().is_some_and(|p| p.merged))
+        .find(|(_, _, p)| p.as_ref().is_some_and(|p| p.merged))
     {
         return Some(Finished::Merged(*n));
     }
     if tickets.contains(&TicketState::Done) {
         return Some(Finished::Ticket);
-    }
-    // A pull request GitHub couldn't say may be open still: neither its
-    // boss's word nor a quiet day closes it.
-    if pulls.iter().any(|(_, p)| p.is_none()) {
-        return None;
     }
     if let Some(why) = said {
         return Some(Finished::Said(why.to_string()));
@@ -605,11 +691,11 @@ impl CrewHub {
                 return;
             }
         };
-        let (why, pull, pulls) = match &of {
-            Some(_) if tickets.iter().any(still_open) => (None, None, Vec::new()),
+        let (why, pull, named) = match &of {
+            Some(_) if tickets.iter().any(still_open) => (None, None, Named::default()),
             Some(of) => {
                 let pull = self.pull_for(service, of).await;
-                (pull_finished(of, pull.as_ref()), pull, Vec::new())
+                (pull_finished(of, pull.as_ref()), pull, Named::default())
             }
             None => {
                 // A word kept from before the hub started again counts only
@@ -632,11 +718,11 @@ impl CrewHub {
                         .desk
                         .person_input_at(v.id)
                         .is_none_or(|at| now - at >= a_day);
-                let pulls = self.pulls_of(service, v).await;
+                let named = self.closing_pulls(service, v).await;
                 (
-                    finished(&tickets, &pulls, said.as_deref(), idle),
+                    finished(&tickets, &named, said.as_deref(), idle),
                     None,
-                    pulls,
+                    named,
                 )
             }
         };
@@ -651,18 +737,23 @@ impl CrewHub {
             why => why,
         };
         let Some(why) = why else {
-            let not = not_finished_why(&tickets, of.as_ref(), pull.as_ref(), &pulls);
+            let not = not_finished_why(&tickets, of.as_ref(), pull.as_ref(), &named);
             self.kept_open(boss, v, &not);
             return;
         };
-        let (open, kept) = self.left_behind(service, v, of.as_ref()).await;
-        // The newer session carries its pull requests with its ticket.
+        let (open, unread, kept) = self.left_behind(service, v, of.as_ref()).await;
+        // The newer session carries its open pull requests with its ticket;
+        // one Desk can't read keeps it open all the same.
         let open = match why {
             Finished::Superseded => Vec::new(),
             _ => open,
         };
         if let Some(n) = open.first() {
             self.kept_open(boss, v, &format!("its PR #{n} is still open"));
+            return;
+        }
+        if !unread.is_empty() {
+            self.kept_open(boss, v, &unread_why(&unread));
             return;
         }
         // Looked at again just now: still where it was.
@@ -915,8 +1006,9 @@ impl CrewHub {
                 return Some("Its tickets couldn't be read, so it stays open for now.".into());
             }
         }
-        let (open, kept) = self.left_behind(&service, v, of.as_ref()).await;
-        // A newer session carries its ticket, and its pull requests with it.
+        let (open, unread, kept) = self.left_behind(&service, v, of.as_ref()).await;
+        // A newer session carries its ticket, and its open pull requests with
+        // it; one Desk can't read keeps it open all the same.
         let open = match self.superseded(v.id).await {
             true => Vec::new(),
             false => open,
@@ -925,6 +1017,9 @@ impl CrewHub {
             return Some(format!(
                 "Its PR #{n} is still open: it stays open until that's merged or closed."
             ));
+        }
+        if !unread.is_empty() {
+            return Some(format!("It stays open: {}.", unread_why(&unread)));
         }
         kept.map(|kept| format!("It stays open ({kept}): nothing is closed that would lose work."))
     }
@@ -976,18 +1071,18 @@ impl CrewHub {
             .filter_map(|t| t.session.as_deref()?.parse::<Uuid>().ok());
         let plan_ids: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
         let mut superseded = Vec::new();
-        for c in self.desk.charges().into_iter().filter(|c| c.boss == boss) {
-            if current.contains(&c.session.to_string()) {
+        for session in self.desk.sessions_of(boss) {
+            if current.contains(&session.to_string()) {
                 continue;
             }
             let on_plan = self
                 .desk
                 .store()
-                .linked_tickets(&[c.session])
+                .linked_tickets(&[session])
                 .await
                 .is_ok_and(|ts| ts.iter().any(|t| plan_ids.contains(&t.id)));
-            if on_plan && self.superseded(c.session).await {
-                superseded.push(c.session);
+            if on_plan && self.superseded(session).await {
+                superseded.push(session);
             }
         }
         for id in finished.chain(superseded.iter().copied()) {
@@ -1098,37 +1193,47 @@ impl CrewHub {
 
     /// What closing `v`, started for `of`, leaves behind, read as
     /// `service`: its pull requests still open (its account's, and the one
-    /// it was started to fix or merge; never one it reviews), and why its
-    /// folder keeps it open ([`held`]), its merged ones' heads counting as
+    /// it was started to fix or merge; never one it reviews), those of them
+    /// Desk can't read, and why its folder keeps it open ([`held`]), its merged ones' heads counting as
     /// pushed.
     pub(super) async fn left_behind(
         &self,
         service: &Arc<AgentService>,
         v: &SessionView,
         of: Option<&StartedFor>,
-    ) -> (Vec<u64>, Option<String>) {
-        let named = self.pulls_of(service, v).await;
+    ) -> (Vec<u64>, Vec<Unread>, Option<String>) {
+        let named = self.closing_pulls(service, v).await;
         let linked = match of {
             Some(of) => self.pull_for(service, of).await,
             None => None,
         };
-        let open = match of {
-            Some(StartedFor::Review(_)) => Vec::new(),
+        let (open, unread) = match of {
+            Some(StartedFor::Review(_)) => (Vec::new(), Vec::new()),
             _ => {
                 let mut open: Vec<u64> = named
+                    .pulls
                     .iter()
-                    .filter_map(|(n, p)| p.as_ref().filter(|p| p.open).map(|_| *n))
+                    .filter_map(|(_, n, p)| p.as_ref().filter(|p| p.open).map(|_| *n))
                     .chain(linked.iter().filter(|p| p.open).map(|p| p.number))
                     .collect();
                 open.sort_unstable();
                 open.dedup();
-                open
+                let mut unread = named.unread();
+                // The one it was started to fix or merge, named or not.
+                if let (Some(of), None) = (of, &linked) {
+                    let pr = Unread::Unsaid(format!("{}#{}", full_name(of.pr()), of.number()));
+                    if !unread.contains(&pr) {
+                        unread.push(pr);
+                    }
+                }
+                (open, unread)
             }
         };
         let merged = merged_heads(
             named
+                .pulls
                 .iter()
-                .filter_map(|(_, p)| p.as_ref())
+                .filter_map(|(_, _, p)| p.as_ref())
                 .chain(linked.as_ref()),
         );
         // What a review wrote in the worktree Desk made it read in, and
@@ -1145,7 +1250,7 @@ impl CrewHub {
             true => workspace::tracked_folder(&v.cwd).await,
             false => folder(&v.cwd).await,
         };
-        (open, held(&f, &merged))
+        (open, unread, held(&f, &merged))
     }
 
     /// The pull request `session` was started for, as Desk linked it.
@@ -1236,7 +1341,8 @@ impl CrewHub {
         let (pulls, changes) = match self.overseer_of_session(v.id) {
             Some((service, _)) => {
                 let of = self.started_for(v.id).await.ok().flatten();
-                self.left_behind(&service, v, of.as_ref()).await
+                let (open, _, changes) = self.left_behind(&service, v, of.as_ref()).await;
+                (open, changes)
             }
             None => (Vec::new(), held(&folder(&v.cwd).await, &[])),
         };
@@ -1302,30 +1408,19 @@ impl CrewHub {
             })
     }
 
-    /// The pull requests `v`'s account names, each as GitHub says now
-    /// (none where it couldn't be read).
-    pub(super) async fn pulls_of(
-        &self,
-        service: &Arc<AgentService>,
-        v: &SessionView,
-    ) -> Vec<(u64, Option<Pull>)> {
-        self.pulls_named(service, v)
-            .await
-            .into_iter()
-            .map(|(_, n, p)| (n, p))
-            .collect()
-    }
-
-    /// [`Self::pulls_of`], each with its repository (`owner/name`). Named
-    /// is all they are: one may be another session's work.
-    pub(super) async fn pulls_named(
-        &self,
-        service: &Arc<AgentService>,
-        v: &SessionView,
-    ) -> Vec<(String, u64, Option<Pull>)> {
+    /// The pull requests `v`'s account names: every one, each as GitHub
+    /// says now, and those Desk can't place. Named is all they are: one may
+    /// be another session's work.
+    pub(super) async fn pulls_of(&self, service: &Arc<AgentService>, v: &SessionView) -> Named {
+        let mut named = Named::default();
         let account = match self.desk.session_account(v.id).await {
             Ok(Some(a)) => a,
-            _ => return Vec::new(),
+            Ok(None) => return named,
+            Err(e) => {
+                tracing::info!(session = %v.id, error = %e, "a session's account couldn't be read");
+                named.account_unread = true;
+                return named;
+            }
         };
         let refs: Vec<(String, Option<String>)> = account
             .done
@@ -1335,23 +1430,82 @@ impl CrewHub {
             .map(|r| (r.id.clone(), r.url.clone()))
             .collect();
         if refs.is_empty() {
-            return Vec::new();
+            return named;
         }
         let origin = origin_of(&v.cwd).await;
         let mut seen: Vec<(String, u64)> = Vec::new();
+        // Those some mention places without the folder's help.
+        let mut addressed: Vec<(String, u64)> = Vec::new();
         for (id, url) in refs {
-            if let Some(p) = pull_ref(&id, url.as_deref(), origin.as_deref()) {
-                if !seen.contains(&p) {
-                    seen.push(p);
+            addressed.extend(pull_ref(&id, url.as_deref(), None));
+            match pull_ref(&id, url.as_deref(), origin.as_deref()) {
+                Some(p) if !seen.contains(&p) => seen.push(p),
+                None if !named.unplaced.contains(&id) => named.unplaced.push(id),
+                _ => {}
+            }
+        }
+        named.guessed = seen
+            .iter()
+            .filter(|p| !addressed.contains(p))
+            .cloned()
+            .collect();
+        for (repo, n) in seen {
+            let pull = self.pull(service, &repo, n).await;
+            named.pulls.push((repo, n, pull));
+        }
+        named
+    }
+
+    /// [`Self::pulls_of`] as closing `v` reads it: of the merged or closed
+    /// ones named by number alone, only those nothing confirms stay guessed.
+    async fn closing_pulls(&self, service: &Arc<AgentService>, v: &SessionView) -> Named {
+        let mut named = self.pulls_of(service, v).await;
+        let mut guessed = Vec::new();
+        for (repo, n) in std::mem::take(&mut named.guessed) {
+            let pull = named
+                .pulls
+                .iter()
+                .find(|(r, m, _)| *r == repo && *m == n)
+                .and_then(|(_, _, p)| p.as_ref());
+            if let Some(p) = pull.filter(|p| !p.open) {
+                if !self.confirmed(v, &repo, n, p).await {
+                    guessed.push((repo, n));
                 }
             }
         }
-        let mut out = Vec::new();
-        for (repo, n) in seen.into_iter().take(PULLS_MAX) {
-            let pull = self.pull(service, &repo, n).await;
-            out.push((repo, n, pull));
+        named.guessed = guessed;
+        named
+    }
+
+    /// Whether something besides `v`'s folder's remote says `repo#n` is its
+    /// own: Desk's link of the two, its folder on that branch now, or its
+    /// head one the folder was at. Neither of the last two says anything of
+    /// one from a branch every checkout passes through ([`workspace::trunk`]).
+    async fn confirmed(&self, v: &SessionView, repo: &str, n: u64, pull: &Pull) -> bool {
+        if let Some(pr) = pr_ref(repo, n) {
+            if self
+                .desk
+                .store()
+                .sessions_of_pull(&pr)
+                .await
+                .is_ok_and(|kept| kept.contains(&v.id))
+            {
+                return true;
+            }
         }
-        out
+        if let Some(b) = pull.branch.as_deref() {
+            if workspace::trunk(&v.cwd, b).await {
+                return false;
+            }
+            if workspace::on_branch(&v.cwd, repo, b).await {
+                return true;
+            }
+        }
+        // It left the branch as it merged, as sessions do.
+        match pull.head.as_deref() {
+            Some(head) => workspace::was_at(&v.cwd, repo, head).await,
+            None => false,
+        }
     }
 }
 
@@ -1386,51 +1540,81 @@ mod tests {
         })
     }
 
+    /// The account names these, each in `acme/web`.
+    fn named(pulls: &[(u64, Option<Pull>)]) -> Named {
+        Named {
+            pulls: pulls
+                .iter()
+                .map(|(n, p)| ("acme/web".to_string(), *n, p.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn done_is_its_pr_merged_its_tickets_done_its_word_or_a_day_with_nothing_open() {
         use TicketState::*;
         assert_eq!(
-            finished(&[], &[(12, pull(false, true))], None, false),
+            finished(&[], &named(&[(12, pull(false, true))]), None, false),
             Some(Finished::Merged(12))
         );
         assert_eq!(
-            finished(&[Done, Dropped], &[], None, false),
+            finished(&[Done, Dropped], &named(&[]), None, false),
             Some(Finished::Ticket)
         );
         assert_eq!(
-            finished(&[], &[], Some("the fix shipped"), false),
+            finished(&[], &named(&[]), Some("the fix shipped"), false),
             Some(Finished::Said("the fix shipped".into()))
         );
-        assert_eq!(finished(&[], &[], None, true), Some(Finished::Idle));
+        assert_eq!(finished(&[], &named(&[]), None, true), Some(Finished::Idle));
         assert_eq!(
-            finished(&[], &[], None, false),
+            finished(&[], &named(&[]), None, false),
             None,
             "nothing says it's done"
         );
         // Anything open is work left, whatever else is done.
-        assert_eq!(finished(&[Done, Review], &[], Some("done"), true), None);
+        assert_eq!(
+            finished(&[Done, Review], &named(&[]), Some("done"), true),
+            None
+        );
         assert_eq!(
             finished(
                 &[Done],
-                &[(3, pull(false, true)), (4, pull(true, false))],
+                &named(&[(3, pull(false, true)), (4, pull(true, false))]),
                 None,
                 true
             ),
             None
         );
-        // A pull request closed unmerged isn't its work merged; one GitHub
-        // couldn't say leaves the rest to decide.
-        assert_eq!(finished(&[], &[(5, pull(false, false))], None, false), None);
+        // A pull request closed unmerged isn't its work merged.
         assert_eq!(
-            finished(&[Done], &[(6, None)], None, false),
-            Some(Finished::Ticket)
+            finished(&[], &named(&[(5, pull(false, false))]), None, false),
+            None
         );
-        assert_eq!(finished(&[], &[(6, None)], None, false), None);
-        assert_eq!(finished(&[], &[(6, None)], Some("done"), true), None);
-        assert_eq!(
-            finished(&[], &[(6, None), (7, pull(false, true))], None, true),
-            Some(Finished::Merged(7))
-        );
+        // One Desk can't read may be open: nothing closes it, not another
+        // merged, its ticket done, its boss's word or a quiet day.
+        for unread in [
+            named(&[(6, None)]),
+            named(&[(6, None), (7, pull(false, true))]),
+            Named {
+                unplaced: vec!["#6".into()],
+                ..named(&[(7, pull(false, true))])
+            },
+            Named {
+                account_unread: true,
+                ..Default::default()
+            },
+            Named {
+                guessed: vec![("acme/web".into(), 7)],
+                ..named(&[(7, pull(false, true))])
+            },
+        ] {
+            assert_eq!(
+                finished(&[Done], &unread, Some("done"), true),
+                None,
+                "{unread:?}"
+            );
+        }
     }
 
     fn review(head: &str, recorded: bool) -> StartedFor {
@@ -1496,32 +1680,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            not_finished_why(&[Doing], Some(&fix), Some(&open), &[]),
+            not_finished_why(&[Doing], Some(&fix), Some(&open), &Named::default()),
             "its ticket is still open"
         );
         assert_eq!(
-            not_finished_why(&[], Some(&fix), Some(&open), &[]),
+            not_finished_why(&[], Some(&fix), Some(&open), &Named::default()),
             "its PR #7 is still open"
         );
         assert_eq!(
-            not_finished_why(&[], Some(&review("abc", false)), Some(&open), &[]),
+            not_finished_why(
+                &[],
+                Some(&review("abc", false)),
+                Some(&open),
+                &Named::default()
+            ),
             "no verdict of its review is recorded, and its PR #7 is still open at the head it read"
         );
         assert_eq!(
-            not_finished_why(&[], Some(&fix), None, &[]),
+            not_finished_why(&[], Some(&fix), None, &Named::default()),
             "GitHub couldn't say how its PR #7 stands"
         );
         assert_eq!(
-            not_finished_why(&[], None, None, &[(3, pull(true, false))]),
+            not_finished_why(&[], None, None, &named(&[(3, pull(true, false))])),
             "its PR #3 is still open"
         );
         assert_eq!(
-            not_finished_why(&[], None, None, &[(4, None)]),
-            "GitHub couldn't say how its PR #4 stands"
+            not_finished_why(
+                &[],
+                None,
+                None,
+                &Named {
+                    unplaced: vec!["#9".into()],
+                    ..named(&[(3, pull(false, true)), (4, None)])
+                }
+            ),
+            "GitHub couldn't say how its PR acme/web#4 stands; Desk can't tell which repository the PR it names as \"#9\" is in"
         );
-        assert!(
-            not_finished_why(&[Done], None, None, &[]).starts_with("nothing says its work is done")
-        );
+        assert!(not_finished_why(&[Done], None, None, &Named::default())
+            .starts_with("nothing says its work is done"));
     }
 
     #[test]

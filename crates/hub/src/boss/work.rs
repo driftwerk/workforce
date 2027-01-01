@@ -95,6 +95,8 @@ text_enum!(Act {
 struct Change {
     add: Vec<WorkItem>,
     save: Vec<WorkItem>,
+    /// The item said done that is already.
+    already: Option<Uuid>,
     said: String,
 }
 
@@ -1030,6 +1032,7 @@ fn change(
             match item.state {
                 ItemState::Done => {
                     return Ok(Change {
+                        already: Some(item.id),
                         said: format!("Already done: {}", line(item)),
                         ..Change::default()
                     })
@@ -1254,8 +1257,27 @@ impl WorkTool {
             };
             self.store.add_item(&held).await.map_err(unkept)?;
         }
+        // What main says is done of a helper's is main's from then on, or that
+        // helper's failure would take it for one it closed unanswered.
+        let takes = |item: &WorkItem| {
+            conversation.child.is_none() && item.held_by.is_some() && asks::is_ask(item)
+        };
+        let already = change.already;
+        for item in items.iter().filter(|i| already == Some(i.id) && takes(i)) {
+            self.store
+                .hand_from(item.id, item.held_by, conversation.id)
+                .await
+                .map_err(unkept)?;
+        }
         for item in &change.save {
-            if self.store.save_item(item).await.map_err(unkept)?.is_none() {
+            let takes = takes(item)
+                && item.state == ItemState::Done
+                && items.iter().any(|i| i.id == item.id && i.state.is_open());
+            let saved = match takes {
+                true => self.store.save_taken(item).await,
+                false => self.store.save_item(item).await,
+            };
+            if saved.map_err(unkept)?.is_none() {
                 return Err(self.unsaved(&conversation, item).await);
             }
         }

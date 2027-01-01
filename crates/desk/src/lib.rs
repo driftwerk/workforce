@@ -206,8 +206,8 @@ pub use service::{
     NewTicket, StartText, TicketPatch, TicketQuery, TicketView,
 };
 pub use service::{
-    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
-    StartRefused, Started,
+    BossLimits, Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView,
+    Regrouped, StartRefused, Started,
 };
 pub use service::{CommentPost, FileBytes, PostVia, READ_FRESH};
 pub use service::{EffectView, HandoverView, MoveAsk, MoveCommit, MoveDone, MovePreview, SentNote};

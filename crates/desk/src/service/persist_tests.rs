@@ -3,6 +3,8 @@
 //! written beside others (VEL-190).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,7 +23,7 @@ use crate::boss_notice::{Addressed, BossNotices, Listening, Noticed};
 use crate::crew::{By, Party};
 use crate::memory_store::Memory;
 use crate::model::{Engine, SessionPatch, SessionState};
-use crate::store::{build_pool, told_later};
+use crate::store::{build_pool, told_later, LostCommit};
 
 /// Gives up for a moment's reason: what failed is worth trying again.
 const PASSING: &str = "40001";
@@ -842,6 +844,113 @@ async fn a_notice_its_inbox_refuses_is_told_later_or_let_go_when_it_never_can_be
                 .unwrap()
                 .get(0);
             assert_eq!(said, told, "{code}");
+        }
+    })
+    .await;
+}
+
+/// A session that changes hands each time who hears of it is looked up: its
+/// next boss hears, and is woken.
+#[derive(Clone, Default)]
+struct HandedOn {
+    looked_up: Arc<AtomicUsize>,
+    woken: Arc<parking_lot::Mutex<Vec<String>>>,
+    boss: String,
+}
+
+#[async_trait]
+impl BossNotices for HandedOn {
+    async fn listening(&self) -> Option<Box<dyn Listening>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl Listening for HandedOn {
+    async fn address(&self, noticed: Noticed<'_>) -> Option<Box<dyn Addressed>> {
+        let Noticed::Session(_) = noticed else {
+            return None;
+        };
+        let n = self.looked_up.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Self {
+            boss: format!("boss {n}"),
+            ..self.clone()
+        }))
+    }
+}
+
+#[async_trait]
+impl Addressed for HandedOn {
+    async fn record(&self, tx: &tokio_postgres::Transaction<'_>) -> eyre::Result<()> {
+        tx.execute("INSERT INTO inbox (boss) VALUES ($1)", &[&self.boss])
+            .await?;
+        Ok(())
+    }
+
+    async fn recorded(&self, tx: &tokio_postgres::Transaction<'_>) -> eyre::Result<bool> {
+        let told = tx
+            .query_opt("SELECT 1 FROM inbox WHERE boss = $1", &[&self.boss])
+            .await?;
+        Ok(told.is_some())
+    }
+
+    async fn committed(&self) {
+        self.woken.lock().push(self.boss.clone());
+    }
+}
+
+/// The answer to a commit is lost, and the session has another boss by the
+/// next try: told with the change or after it was refused, one boss hears of
+/// it, and is woken. One that was never written is told all the same.
+#[tokio::test]
+async fn a_notice_whose_commit_was_lost_is_told_once_though_the_session_changed_hands() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, id) = watched(&pool, dir.path()).await;
+        d.change(id, |r, _| r.state = SessionState::Working);
+        d.persisted().await;
+        sql(&pool, "CREATE TABLE inbox (n BIGSERIAL, boss TEXT)").await;
+        let bosses = HandedOn::default();
+        d.store().notice_bosses_with(Arc::new(bosses.clone()));
+
+        for refused in [false, true] {
+            if refused {
+                sql(
+                    &pool,
+                    "ALTER TABLE sessions ADD CONSTRAINT never_done \
+                     CHECK (state <> 'done') NOT VALID",
+                )
+                .await;
+            }
+            for lost in [LostCommit::Written, LostCommit::Unwritten] {
+                sql(&pool, "DELETE FROM inbox").await;
+                bosses.woken.lock().clear();
+                let before = bosses.looked_up.load(Ordering::SeqCst);
+                *d.store().lose_commit.lock() = Some(lost);
+                d.change(id, |r, _| {
+                    r.state = SessionState::Done;
+                    r.last_reply = Some("All green.".into());
+                });
+                d.change(id, |r, _| r.state = SessionState::Working);
+                eventually("all written", async || {
+                    d.flush(Duration::from_secs(5)).await.then_some(())
+                })
+                .await;
+                let at = format!("refused {refused}, {lost:?}");
+                assert_eq!(*d.store().lose_commit.lock(), None, "{at}: lost");
+                let looked_up = bosses.looked_up.load(Ordering::SeqCst) - before;
+                assert!(looked_up >= 2, "{at}: tried again");
+                let client = pool.get().await.unwrap();
+                let told: Vec<String> = client
+                    .query("SELECT boss FROM inbox ORDER BY n", &[])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                assert_eq!(told.len(), 1, "{at}: {told:?}");
+                assert_eq!(*bosses.woken.lock(), told, "{at}");
+            }
         }
     })
     .await;

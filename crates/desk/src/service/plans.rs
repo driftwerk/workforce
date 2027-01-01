@@ -140,6 +140,13 @@ pub struct PlanDetail {
     pub facts: Vec<goal::Fact>,
 }
 
+/// What one pass over the plans has asked the hub of how many sessions their
+/// bosses run at once: once for each boss and group its plans are in, which
+/// is all the answer depends on. Asking reads every agent's config. Kept no
+/// longer than the pass: the next one reads them afresh.
+#[derive(Debug, Default)]
+pub struct BossLimits(HashMap<(String, Option<String>), Option<usize>>);
+
 /// A plan a boss proposes.
 #[derive(Debug, Clone)]
 pub struct NewPlan {
@@ -504,6 +511,14 @@ impl Desk {
     }
 
     async fn plan_summary(&self, p: Plan) -> Result<PlanSummary, DeskError> {
+        self.plan_summary_in(p, &mut BossLimits::default()).await
+    }
+
+    async fn plan_summary_in(
+        &self,
+        p: Plan,
+        limits: &mut BossLimits,
+    ) -> Result<PlanSummary, DeskError> {
         let tickets = self.plan_tickets(p.id).await?;
         let budget = self.applied(&p).await?.budget;
         Ok(PlanSummary {
@@ -513,7 +528,7 @@ impl Desk {
             progress: plan::progress(&tickets, |s| self.session_busy(s)),
             budget,
             held: self.plan_held(&p),
-            limit: self.plan_limit(&p),
+            limit: self.plan_limit(&p, limits),
             ask: self.plan_ask(&p).await?,
             plan: p,
         })
@@ -538,8 +553,13 @@ impl Desk {
     }
 
     /// How many sessions `p` runs at once ([`PlanSummary::limit`]).
-    fn plan_limit(&self, p: &Plan) -> Option<usize> {
-        self.crew()?.boss_limit(p).map(|l| p.limit(l))
+    fn plan_limit(&self, p: &Plan, limits: &mut BossLimits) -> Option<usize> {
+        let group = self.live_group(p).map(str::to_string);
+        let boss = *limits
+            .0
+            .entry((p.boss.clone(), group))
+            .or_insert_with(|| self.crew().and_then(|c| c.boss_limit(p)));
+        boss.map(|l| p.limit(l))
     }
 
     /// What holds `p`'s new starts now, while it is open.
@@ -558,6 +578,17 @@ impl Desk {
         state: Option<PlanState>,
         group: Option<&str>,
     ) -> Result<Vec<PlanSummary>, DeskError> {
+        self.plans_in(state, group, &mut BossLimits::default())
+            .await
+    }
+
+    /// [`Self::plans`] as part of one pass over the plans, which `limits` is.
+    pub async fn plans_in(
+        &self,
+        state: Option<PlanState>,
+        group: Option<&str>,
+        limits: &mut BossLimits,
+    ) -> Result<Vec<PlanSummary>, DeskError> {
         let mut out = Vec::new();
         for p in self.0.store.plans(state).await.map_err(internal)? {
             let ours = match group {
@@ -566,7 +597,7 @@ impl Desk {
                 Some(g) => p.group.as_deref() == Some(g),
             };
             if ours {
-                out.push(self.plan_summary(p).await?);
+                out.push(self.plan_summary_in(p, limits).await?);
             }
         }
         Ok(out)
@@ -574,11 +605,28 @@ impl Desk {
 
     /// A plan in full.
     pub async fn plan(&self, id: Uuid) -> Result<PlanDetail, DeskError> {
+        self.plan_in(id, &mut BossLimits::default()).await
+    }
+
+    /// [`Self::plan`] as part of one pass over the plans, which `limits` is.
+    pub async fn plan_in(
+        &self,
+        id: Uuid,
+        limits: &mut BossLimits,
+    ) -> Result<PlanDetail, DeskError> {
         let p = self.plan_of(id).await?;
-        self.plan_detail(p).await
+        self.plan_detail_in(p, limits).await
     }
 
     async fn plan_detail(&self, p: Plan) -> Result<PlanDetail, DeskError> {
+        self.plan_detail_in(p, &mut BossLimits::default()).await
+    }
+
+    async fn plan_detail_in(
+        &self,
+        p: Plan,
+        limits: &mut BossLimits,
+    ) -> Result<PlanDetail, DeskError> {
         let (tickets, runs, starting) = self.plan_rows(p.id).await?;
         let ours: HashSet<Uuid> = tickets.iter().map(|t| t.id).collect();
         let views = self.views(tickets).await?;
@@ -651,7 +699,7 @@ impl Desk {
                 progress: plan::progress(&rows, |s| self.session_busy(s)),
                 budget: applied.budget.clone(),
                 held: self.plan_held(&p),
-                limit: self.plan_limit(&p),
+                limit: self.plan_limit(&p, limits),
                 ask: self.plan_ask(&p).await?,
                 plan: p,
             },

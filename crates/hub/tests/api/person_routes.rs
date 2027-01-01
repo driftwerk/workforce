@@ -281,7 +281,6 @@ async fn a_device_two_already_share_stays_editable() {
     for body in [
         json!({ "display_name": "Samira" }),
         json!({ "link_changes": { "ios_device:d": "d" } }),
-        json!({ "link_changes": { "ios_device": "d" } }),
         json!({ "linked_ids": { "ios_device:d": "d" } }),
         json!({ "link_changes": { "ios_device:d": null, "ios_device": null } }),
     ] {
@@ -309,7 +308,8 @@ async fn a_device_removed_from_one_can_be_added_to_another() {
     assert_eq!(kept(store.as_ref(), &sam).linked_ids["ios_device:d"], "d");
 }
 
-/// Two admins' edits add one device to two people at once, over and over.
+/// Two admins' edits add one device, or one Slack account, to two people at
+/// once, over and over.
 async fn added_to_two_at_once(store: Arc<dyn IdentityStore>) {
     let hub = AdminsHub::of(store.clone()).await;
     for round in 0..8 {
@@ -318,7 +318,11 @@ async fn added_to_two_at_once(store: Arc<dyn IdentityStore>) {
         let alex = Identity::new("Alex", IdentityRole::Member);
         store.create(&sam).unwrap();
         store.create(&alex).unwrap();
-        let body = json!({ "link_changes": { format!("ios_device:{device}"): device } });
+        let link = match round % 2 {
+            0 => (format!("ios_device:{device}"), device),
+            _ => ("slack".to_string(), format!("U{round}")),
+        };
+        let body = json!({ "link_changes": { link.0: link.1 } });
 
         let (first, second) = tokio::join!(hub.put(&sam, body.clone()), hub.put(&alex, body));
 
@@ -369,5 +373,29 @@ async fn a_device_is_not_added_while_its_holder_cannot_be_told() {
     let (status, _) = hub.put(&sam, added).await;
 
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(kept(store.as_ref(), &sam).linked_ids.is_empty());
+}
+
+#[tokio::test]
+async fn a_link_given_away_meanwhile_is_not_added() {
+    let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+    let kim = Identity::new("Kim", IdentityRole::Member);
+    let sam = Identity::new("Sam", IdentityRole::Member);
+    store.create(&kim).unwrap();
+    store.create(&sam).unwrap();
+    let to = kim.id;
+    let meanwhile = Meanwhile::new(Arc::clone(&store), move |store| {
+        store
+            .change_links(to, &|links| {
+                links.insert("slack".into(), "U1".into());
+            })
+            .unwrap();
+    });
+    let hub = AdminsHub::of(Arc::new(meanwhile)).await;
+
+    let added = json!({ "link_changes": { "slack": "U1" } });
+    let (status, answer) = hub.put(&sam, added).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert!(kept(store.as_ref(), &sam).linked_ids.is_empty());
 }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::adopt::{self, External, HubInternal};
 use crate::asking::{self, Asked, Call, Denied, Reading};
 use crate::background::{Background, CutOff, Reported, TaskKind};
-use crate::boss_notice::{Happened, SessionChange};
+use crate::boss_notice::{Happened, SessionChange, Untold};
 use crate::claude::{self, Hook};
 use crate::codex::{self, AppServer, CodexEvent, Seen};
 use crate::crew::{self, By, Event, Kind, Party};
@@ -121,8 +121,8 @@ mod codex_resume_tests;
 mod ledger;
 mod plans;
 pub use plans::{
-    Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView, Regrouped,
-    StartRefused, Started,
+    BossLimits, Changed, NewPlan, OnDrop, PlanDetail, PlanEdit, PlanSummary, PlanTicketView,
+    Regrouped, StartRefused, Started,
 };
 mod end_asked;
 #[cfg(test)]
@@ -933,6 +933,9 @@ struct State {
     devin_runs: HashMap<Uuid, devin_sessions::Run>,
     /// Held while a session's run ends, by session ([`Desk::run_lock`]).
     run_ending: HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
+    /// Held while a session named before it starts is being started, by
+    /// session ([`Desk::start_lock`]).
+    named_starts: HashMap<Uuid, Weak<tokio::sync::Mutex<()>>>,
     /// How long a run's end takes, in tests: what shows a quick resume
     /// waiting for it.
     #[cfg(test)]
@@ -3022,7 +3025,10 @@ impl Desk {
                 }
             });
         }
-        self.persist(Persist::Put(Box::new(r), change.map(Box::new)));
+        self.persist(Persist::Put(
+            Box::new(r),
+            change.map(|c| Box::new(Untold::of(c))),
+        ));
         let closed = view.state == SessionState::Closed;
         if before
             .as_ref()
@@ -3325,7 +3331,8 @@ impl Desk {
 
     /// What `program args` prints, on stdout and on stderr, run as the
     /// person's sessions are; `None` when it can't be run or doesn't answer
-    /// in time.
+    /// in time. What it starts (a wrapper script's children) ends with it
+    /// ([`workforce_common::own_session`]).
     async fn cli_says(&self, program: &Path, args: &[&str]) -> Option<(String, String)> {
         self.cli_says_in(program, args, &self.0.env).await
     }
@@ -3337,14 +3344,11 @@ impl Desk {
         args: &[&str],
         env: &BTreeMap<String, String>,
     ) -> Option<(String, String)> {
-        let run = tokio::process::Command::new(program)
-            .args(args)
-            .env_clear()
-            .envs(env)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        let out = tokio::time::timeout(SIGN_IN_WAIT, run).await.ok()?.ok()?;
+        let mut run = tokio::process::Command::new(program);
+        run.args(args).env_clear().envs(env);
+        let out = workforce_common::own_session::output(run, None, SIGN_IN_WAIT)
+            .await
+            .ok()??;
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Some((text(&out.stdout), text(&out.stderr)))
     }
@@ -4244,6 +4248,21 @@ impl Desk {
         st.records.contains_key(&id) || st.forgotten.contains(&id)
     }
 
+    /// Held through each start of session `id`, and through the undoing of
+    /// one that fails: a next start under that id waits for it. Two at once
+    /// would each find the id free, and the one that failed would delete
+    /// what the other wrote. Kept only while a start has it.
+    pub(super) fn start_lock(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut st = self.0.state.lock();
+        st.named_starts.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = st.named_starts.get(&id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock: Arc<tokio::sync::Mutex<()>> = Arc::default();
+        st.named_starts.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+
     /// Starts `new`; `deps`: its folder's dependencies are installed as it
     /// starts ([`crate::deps`]): a plan's ticket, its folder vouched for by
     /// the plan's approval, or a folder the person chose.
@@ -4261,6 +4280,10 @@ impl Desk {
             return Err(DeskError::Invalid("a session needs a name".into()));
         }
         let named = id.is_some();
+        let _starting = match id {
+            Some(id) => Some(self.start_lock(id).lock_owned().await),
+            None => None,
+        };
         let id = match id {
             Some(id) if self.had(id) => {
                 return Err(DeskError::Conflict(format!(
@@ -12033,6 +12056,41 @@ mod tests {
         fn local(&self, plan: LocalPlan, payload: Value, account: crate::usage::LocalAccount) {
             self.0.lock().push((plan, payload, account));
         }
+    }
+
+    /// Desk's own reads of a CLI end what a wrapper script starts, not the
+    /// wrapper alone ([`workforce_common::own_session`] has the other ways a
+    /// run ends).
+    #[tokio::test]
+    async fn a_read_of_a_cli_ends_what_its_wrapper_started() {
+        with_test_pool(build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let d = desk(pool, dir.path()).await;
+            let wrapper = dir.path().join("wrapper-cli");
+            // What it starts says it lived three seconds on, then ends.
+            workforce_common::executable::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\ncd '{}' || exit 1\n\
+                     (: > started; sleep 3; : > lived) &\n\
+                     while [ ! -e started ]; do sleep 0.05; done\n\
+                     echo answered\n",
+                    dir.path().display()
+                ),
+            )
+            .unwrap();
+            let env = BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+            let said = tokio::time::timeout(
+                Duration::from_secs(10),
+                d.cli_says_in(&wrapper, &["--version"], &env),
+            )
+            .await
+            .expect("the read hung");
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            assert!(!dir.path().join("lived").exists(), "it ran on");
+            assert_eq!(said.map(|(out, _)| out), Some("answered\n".to_string()));
+        })
+        .await;
     }
 
     /// A stand-in for both CLIs that answers who it is signed in as, and

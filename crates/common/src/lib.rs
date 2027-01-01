@@ -32,6 +32,8 @@ pub mod metabase_schema;
 #[cfg(feature = "postgres")]
 pub mod metabase_schema_postgres;
 pub mod open_files;
+#[cfg(unix)]
+pub mod own_session;
 pub mod pagination;
 pub mod permissions;
 pub mod persistence;
@@ -69,6 +71,7 @@ pub mod session;
 pub mod session_migrate;
 #[cfg(feature = "postgres")]
 pub mod session_postgres;
+mod session_user_rows;
 pub mod settings;
 pub mod shadow;
 #[cfg(feature = "postgres")]
