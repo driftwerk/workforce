@@ -1,6 +1,6 @@
 //! The pull requests each session opened, in Postgres
-//! (`session_opened_pulls`, VEL-215): every one of them, for as long as the
-//! session is kept.
+//! (`session_opened_pulls`, VEL-215): every one of them, kept past a removal
+//! as `session_pulls` is, so an Undo brings the session back with them.
 
 use eyre::Result;
 use uuid::Uuid;

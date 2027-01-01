@@ -478,8 +478,9 @@ pub(crate) async fn worktrees(cwd: &str) -> Vec<String> {
 }
 
 /// The branches the folder `cwd` committed on since `since` (Unix seconds),
-/// as its HEAD's reflog tells it, by the name each was pushed to `origin`
-/// under. A [`trunk`] and a branch never pushed are left out.
+/// as its HEAD's reflog tells it, by each name `origin` has for one: its
+/// upstream's and its own. A [`trunk`] and a branch never pushed are left
+/// out.
 pub(crate) async fn worked_on(cwd: &str, since: i64) -> Vec<String> {
     let dir = Path::new(cwd);
     if !dir.is_dir() {
@@ -508,15 +509,13 @@ pub(crate) async fn worked_on(cwd: &str, since: i64) -> Vec<String> {
         let upstream = upstream.as_deref().and_then(|u| u.strip_prefix("origin/"));
         for name in upstream.into_iter().chain([branch.as_str()]) {
             let tracked = format!("refs/remotes/origin/{name}");
-            if !trunk(cwd, name).await
+            if !pushed.iter().any(|p| p == name)
+                && !trunk(cwd, name).await
                 && git(dir, &["rev-parse", "--verify", "-q", &tracked])
                     .await
                     .is_ok()
             {
-                if !pushed.iter().any(|p| p == name) {
-                    pushed.push(name.to_string());
-                }
-                break;
+                pushed.push(name.to_string());
             }
         }
     }
@@ -539,7 +538,10 @@ fn committed_on(log: &str, on: Option<&str>, since: i64) -> Vec<String> {
         if at.is_some_and(|at| at < since) {
             break;
         }
-        if what.starts_with("commit") || what.starts_with("cherry-pick") {
+        if ["commit", "cherry-pick", "revert"]
+            .iter()
+            .any(|made| what.starts_with(made))
+        {
             if let Some(b) = on.as_ref().filter(|b| !branches.contains(b)) {
                 branches.push(b.clone());
             }

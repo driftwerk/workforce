@@ -396,11 +396,6 @@ pub(crate) async fn forget_in(
         &[&ids],
     )
     .await?;
-    tx.execute(
-        "DELETE FROM session_opened_pulls WHERE session_id = ANY($1)",
-        &[&ids],
-    )
-    .await?;
     Ok(tx
         .execute("DELETE FROM sessions WHERE id = ANY($1)", &[&ids])
         .await?)

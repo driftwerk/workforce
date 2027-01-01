@@ -1619,6 +1619,15 @@ async fn what_a_session_opened_keeps_it_open_though_its_account_says_nothing() {
             &pushed,
             &["update-ref", "refs/remotes/origin/fix-71", "HEAD"],
         );
+        // Its upstream is another branch, and it was pushed without `-u`.
+        git(
+            &pushed,
+            &["update-ref", "refs/remotes/origin/release", "HEAD~1"],
+        );
+        git(
+            &pushed,
+            &["branch", "-q", "--set-upstream-to=origin/release"],
+        );
 
         let main = base.join("web-main");
         repo(&main, "git@github.com:acme/web.git");
@@ -1649,7 +1658,8 @@ async fn what_a_session_opened_keeps_it_open_though_its_account_says_nothing() {
             (&opened, "its PR #70 is still open"),
             (
                 &branch,
-                "GitHub couldn't say whether its branch fix-71 has a PR open",
+                "GitHub couldn't say whether its branch release has a PR open; GitHub \
+                 couldn't say whether its branch fix-71 has a PR open",
             ),
         ];
         for (s, why) in kept {
@@ -1733,7 +1743,7 @@ async fn a_session_a_newer_one_took_its_ticket_from_closes() {
                 .then_some(())
         })
         .await;
-        let pr = workforce_desk::plan::PrRef::new("acme", "web", 61);
+        let pr = PrRef::new("acme", "web", 61);
         d.store().opened_pull_put(newer.id, &pr).await.unwrap();
         eventually("the superseded one closed", async || {
             (state(&d, old.id) == SessionState::Closed).then_some(())

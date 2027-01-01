@@ -1081,8 +1081,10 @@ impl CrewHub {
                 let n = u64::try_from(pr.number).ok()?;
                 Some((format!("{}/{}", pr.owner, pr.repo), n))
             }));
+            // Never a bare number only that session's folder places.
             if let Ok(v) = self.desk.view(id) {
-                carried.extend(self.placed(&v).await.1);
+                let (named, placed) = self.placed(&v).await;
+                carried.extend(placed.into_iter().filter(|p| !named.guessed.contains(p)));
             }
         }
         open.retain(|(repo, n)| {
@@ -1300,7 +1302,7 @@ impl CrewHub {
         let (mut open, mut unread) = match of {
             Some(StartedFor::Review(_)) => (Vec::new(), Vec::new()),
             _ => {
-                let mut open: Vec<(String, u64)> = named
+                let open: Vec<(String, u64)> = named
                     .pulls
                     .iter()
                     .filter_map(|(r, n, p)| p.as_ref().filter(|p| p.open).map(|_| (r.clone(), *n)))
