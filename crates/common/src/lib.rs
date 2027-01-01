@@ -32,6 +32,8 @@ pub mod metabase_schema;
 #[cfg(feature = "postgres")]
 pub mod metabase_schema_postgres;
 pub mod open_files;
+#[cfg(unix)]
+pub mod own_session;
 pub mod pagination;
 pub mod permissions;
 pub mod persistence;

@@ -1665,40 +1665,35 @@ fn probe_session_store_writable() -> Result<(), String> {
 /// unwritable store means per-turn amnesia, which is as broken as a
 /// missing binary.
 pub async fn probe_cli() -> CliHealth {
-    let probe = async {
-        let mut cmd = Command::new("claude");
-        cmd.arg("--version");
-        cmd.kill_on_drop(true);
-        match cmd.output().await {
-            Ok(out) if out.status.success() => {
-                if let Err(reason) = probe_session_store_writable() {
-                    return CliHealth::Missing {
-                        reason: format!(
-                            "session store unwritable — every /cc turn would lose context: {reason}. \
-                             Fix the $HOME/.claude mount ownership (chown to the hub uid)."
-                        ),
-                    };
-                }
-                CliHealth::Available {
-                    version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                }
+    let mut cmd = Command::new("claude");
+    cmd.arg("--version");
+    // Ended with everything it started: `claude` may be a wrapper script.
+    match workforce_common::own_session::output(cmd, None, Duration::from_secs(5)).await {
+        Ok(Some(out)) if out.status.success() => {
+            if let Err(reason) = probe_session_store_writable() {
+                return CliHealth::Missing {
+                    reason: format!(
+                        "session store unwritable — every /cc turn would lose context: {reason}. \
+                         Fix the $HOME/.claude mount ownership (chown to the hub uid)."
+                    ),
+                };
             }
-            Ok(out) => CliHealth::Missing {
-                reason: format!(
-                    "exit {}: {}",
-                    out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-            },
-            Err(e) => CliHealth::Missing {
-                reason: format!("spawn failed ({}): {e}", e.kind()),
-            },
+            CliHealth::Available {
+                version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            }
         }
-    };
-    match tokio::time::timeout(Duration::from_secs(5), probe).await {
-        Ok(h) => h,
-        Err(_) => CliHealth::Missing {
+        Ok(Some(out)) => CliHealth::Missing {
+            reason: format!(
+                "exit {}: {}",
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        },
+        Ok(None) => CliHealth::Missing {
             reason: "claude --version timed out after 5s".to_string(),
+        },
+        Err(e) => CliHealth::Missing {
+            reason: format!("spawn failed ({}): {e}", e.kind()),
         },
     }
 }
