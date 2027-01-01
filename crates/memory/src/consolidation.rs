@@ -589,12 +589,16 @@ mod tests {
             make_memory(content, MemoryLayer::Episodic, 0.5, 1, tags)
         };
         let engine = ConsolidationEngine::new(ConsolidationConfig::default());
-        let cluster = cluster_from(vec![
+        let sources = vec![
             of("one", vec!["rust", &aloud]),
             of("two", vec!["rust", &typed]),
             of("three", vec!["rust", &typed]),
-        ]);
-        let joined = engine.consolidate_cluster(&cluster, &AgentId::new("test-agent"));
+            of("apart", vec!["tea", &typed]),
+        ];
+        let clusters = engine.cluster_by_tags(&sources);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].source_memories.len(), 3);
+        let joined = engine.consolidate_cluster(&clusters[0], &AgentId::new("test-agent"));
         assert_eq!(joined.tags, ["rust", "consolidated", &typed, &aloud]);
     }
 }

@@ -4088,6 +4088,10 @@ pub(crate) async fn process_admitted(
     let asked =
         session.add_user_message_with_trust(message, external_id, attachments.clone(), trust_level);
     session.came_from(origin);
+    // A turn that carries on a person's request is from where that was.
+    if let Some(origins) = workforce_agent::origins::current() {
+        origins.take_in(crate::message_origin::answered(&session, None));
+    }
     crate::boss::closing::mark_round(&mut session, &asked, None);
     let _phoned = crate::desk_crew::phone_words::picked_up(service, &session, message);
     let request = carry_on::taken(
