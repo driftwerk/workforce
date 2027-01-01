@@ -160,6 +160,59 @@ impl Main {
         (helper, ask)
     }
 
+    /// The person says `asked` in a new thread of their DM, whose helper
+    /// closes on [`TABLE`]: the message of the DM the thread is on.
+    async fn asked_in_a_thread(&self, asked: &str) -> Uuid {
+        use workforce_common::channels::desk::{
+            dm_thread_channel, DeskPlace, DeskTarget, DeskTurn, DeskTurnContext,
+        };
+        let parent = Uuid::new_v4();
+        crate::desk_surface::deliver_as(
+            &self.overseer,
+            PERSON,
+            &DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
+            crate::desk_surface::Delivery::told("Ticket 3 is merged.", None),
+            parent.to_string(),
+        )
+        .await
+        .unwrap();
+        let channel = dm_thread_channel(&parent.to_string());
+        let thread = self
+            .overseer
+            .sessions
+            .get_or_create(&channel, PERSON, "desk")
+            .unwrap();
+        says_once(&self.llm, asked, TABLE).await;
+        let message = Uuid::new_v4();
+        let turn = DeskTurn {
+            message: Some(message),
+            ..DeskTurn::legacy(&channel).unwrap()
+        };
+        let context = DeskTurnContext::new(turn, &channel, None, false, None, "r-1".into());
+        let words = crate::boss::person::Words {
+            id: message.to_string(),
+            text: asked,
+            shown: asked,
+            mark: context.turn.mark(),
+            trust: None,
+            via: crate::boss::person::Via::desk(&context.turn.place),
+            files: &[],
+            unseen: None,
+            spoken: false,
+        };
+        let given = crate::boss::person::given(
+            &self.crew.state,
+            &self.overseer,
+            &thread.id,
+            PERSON,
+            &context,
+            words,
+        )
+        .await;
+        assert_eq!(given, Some(Ok(())), "the helper's to take");
+        parent
+    }
+
     /// The rows where main tells the person in `thread` of their DM, or in
     /// the DM.
     fn rows_in(&self, thread: Option<&str>) -> Vec<SessionMessage> {
@@ -508,56 +561,11 @@ async fn a_thread_s_turn_replies_in_the_thread_alone() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_given_the_person_s_words_replies_under_their_message_with_its_closing_words() {
-    use workforce_common::channels::desk::{
-        dm_thread_channel, DeskPlace, DeskTarget, DeskTurn, DeskTurnContext,
-    };
     with_stores(|pool, store| async move {
         let main = Main::running(pool, &store).await;
-        let parent = Uuid::new_v4();
-        crate::desk_surface::deliver_as(
-            &main.overseer,
-            PERSON,
-            &DeskTarget::of_turn(&DeskPlace::Dm { thread: None }, DESK_CHANNEL, None, false),
-            crate::desk_surface::Delivery::told("Ticket 3 is merged.", None),
-            parent.to_string(),
-        )
-        .await
-        .unwrap();
-        let channel = dm_thread_channel(&parent.to_string());
-        let thread = main
-            .overseer
-            .sessions
-            .get_or_create(&channel, PERSON, "desk")
-            .unwrap();
-        let asked = "Which tickets are still open?";
-        says_once(&main.llm, asked, TABLE).await;
-        let message = Uuid::new_v4();
-        let turn = DeskTurn {
-            message: Some(message),
-            ..DeskTurn::legacy(&channel).unwrap()
-        };
-        let context = DeskTurnContext::new(turn, &channel, None, false, None, "r-1".into());
-        let words = crate::boss::person::Words {
-            id: message.to_string(),
-            text: asked,
-            shown: asked,
-            mark: context.turn.mark(),
-            trust: None,
-            via: crate::boss::person::Via::desk(&context.turn.place),
-            files: &[],
-            unseen: None,
-            spoken: false,
-        };
-        let given = crate::boss::person::given(
-            &main.crew.state,
-            &main.overseer,
-            &thread.id,
-            PERSON,
-            &context,
-            words,
-        )
-        .await;
-        assert_eq!(given, Some(Ok(())), "the helper's to take");
+        let parent = main
+            .asked_in_a_thread("Which tickets are still open?")
+            .await;
 
         let rows = eventually("its reply in main's DM", async || {
             Some(main.rows(&main.c)).filter(|rows| told(rows).contains(&TABLE))
@@ -575,6 +583,52 @@ async fn a_helper_given_the_person_s_words_replies_under_their_message_with_its_
             "under the message their thread is on"
         );
         assert_eq!(told(&rows).iter().filter(|t| **t == TABLE).count(), 1);
+    })
+    .await;
+}
+
+/// What a helper answers the person in main's DM is the latest reply on the
+/// row of its thread in the list of threads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_s_answer_in_main_s_dm_is_the_latest_reply_of_its_thread_in_the_list() {
+    with_stores(|pool, store| async move {
+        let main = Main::running(pool, &store).await;
+        let parent = main
+            .asked_in_a_thread("Which tickets are still open?")
+            .await
+            .to_string();
+        let sessions = main.overseer.sessions.as_ref();
+        let dm = main.c.id.to_string();
+        let answer = eventually("its reply kept in main's DM", async || {
+            let reply = main
+                .rows(&main.c)
+                .into_iter()
+                .find(|m| m.content == TABLE)?;
+            sessions.read_archive_message(&dm, &reply.id).unwrap()
+        })
+        .await;
+
+        let speaker = workforce_desk::Speaker::agent("desk", "Desk");
+        let reading = crate::desk_threads::Reading {
+            store: sessions,
+            speaker: &speaker,
+            owner: PERSON,
+            floor: None,
+            retired: HashMap::new(),
+        };
+        let page = workforce_desk::ThreadsPage::default();
+        let (listed, _) = crate::desk_threads::listed(&reading, &page, |_| false).unwrap();
+        let thread = listed
+            .threads
+            .iter()
+            .find(|t| t.parent == parent)
+            .expect("the thread is listed");
+        let snippet = thread.snippet.as_ref().expect("its latest reply");
+        assert!(
+            snippet.text.starts_with("Grouped by state:"),
+            "the answer is its latest reply: {snippet:?}"
+        );
+        assert_eq!(thread.last_at, answer.timestamp);
     })
     .await;
 }
