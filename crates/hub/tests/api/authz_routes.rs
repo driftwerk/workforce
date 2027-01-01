@@ -1136,7 +1136,10 @@ async fn an_account_made_a_system_admins_meanwhile_is_theirs_to_change() {
     let id = fx.member.id;
     let meanwhile = workforce_hub::meanwhile::Meanwhile::new(Arc::clone(&store), move |store| {
         store
-            .change(id, &mut |who| who.set_role_key("system_admin"))
+            .change(id, &mut |who| {
+                who.set_role_key("system_admin");
+                Ok(true)
+            })
             .unwrap();
     });
     let skills = tempfile::tempdir().unwrap();
