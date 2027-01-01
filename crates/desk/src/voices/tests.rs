@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body as Sent};
@@ -766,6 +766,134 @@ async fn nothing_is_spoken_while_it_cant_be_counted_or_the_phone_cant_be_read() 
             (503, "phone_unavailable")
         );
         assert!(home.provider.heard.lock().is_empty());
+    })
+    .await;
+}
+
+/// Reads who holds the hub, for 3 s each time while it is `slow`.
+fn slowly(slow: &Arc<AtomicBool>) -> crate::phone::HoldsHub {
+    let slow = Arc::clone(slow);
+    Arc::new(move |_| {
+        if slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Ok(true)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentence_is_spoken_though_the_phone_is_read_too_slowly_for_a_while() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, Provider::default()).await;
+        home.moved().await;
+        let slow = Arc::new(AtomicBool::new(false));
+        let phone = Phone::connect(home.desk.clone(), home.phone.id(), slowly(&slow));
+        let app = served(&home.desk, &phone.await.unwrap(), &home.provider);
+        let says = async || {
+            let say = json!({ "place": HUB, "agent": "nova", "text": "Hi." });
+            ask(&app, "POST", "/api/desk/voices/say", say).await
+        };
+
+        slow.store(true, Ordering::SeqCst);
+        assert_eq!(says().await, (StatusCode::OK, json!("Hi.")));
+        let voice = json!({ "provider": "fish_audio", "voice": FISH });
+        let chosen = json!({ "place": HUB, "agent": "nova", "voice": voice, "speed": 1.0 });
+        for (method, path, body) in [
+            ("PUT", "/api/desk/voices/agent", chosen),
+            ("POST", "/api/desk/voices/sample", voice),
+        ] {
+            let refused = ask(&app, method, path, body).await;
+            assert_eq!(code(&refused), (503, "phone_unavailable"), "{path}");
+        }
+
+        // Read last longer ago than that may count.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(code(&says().await), (503, "phone_unavailable"));
+        assert_eq!(home.provider.heard.lock().len(), 1);
+
+        slow.store(false, Ordering::SeqCst);
+        assert_eq!(says().await.0, StatusCode::OK);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_spoken_to_a_phone_changed_here_since_it_was_read() {
+    with_test_pool(build_pool, |pool| async move {
+        let home = home(pool, Provider::default()).await;
+        home.moved().await;
+        assert_eq!(home.says("nova", "Hi.").await.0, StatusCode::OK);
+        // No phone can be read, though one can be removed.
+        let store = home.desk.store();
+        let mut client = store.pool().get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE desk_phone_switches IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        assert!(store.phone_remove(PERSON, home.phone.id()).await.unwrap());
+        assert_eq!(
+            code(&home.says("nova", "Hi.").await),
+            (503, "phone_unavailable")
+        );
+        held.rollback().await.unwrap();
+        assert_eq!(
+            code(&home.says("nova", "Hi.").await),
+            (403, "phone_removed")
+        );
+        assert_eq!(home.provider.heard.lock().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn how_long_a_sentence_took_is_logged_and_whether_the_phone_gave_it_up() {
+    with_test_pool(build_pool, |pool| async move {
+        let (log, _logging) = Captured::on_this_thread();
+        let held = Provider {
+            holds: Some(Notify::new()),
+            ..Provider::default()
+        };
+        let home = home(pool, held).await;
+        home.moved().await;
+        let say = json!({ "place": HUB, "agent": "nova", "text": "Purple giraffes." });
+        let starts = async || {
+            let (app, say) = (home.app.clone(), say.clone());
+            let said =
+                tokio::spawn(async move { ask(&app, "POST", "/api/desk/voices/say", say).await });
+            while home.provider.speaking.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            said
+        };
+        let logged = || {
+            let text = log.text();
+            let lines = text
+                .lines()
+                .filter(|l| l.contains("a sentence for a phone"));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let said = starts().await;
+        home.provider.holds.as_ref().unwrap().notify_one();
+        assert_eq!(said.await.unwrap().0, StatusCode::OK);
+        let given_up = starts().await;
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+
+        let lines = logged();
+        assert_eq!(lines.len(), 2, "one each: {lines:?}");
+        for (line, ended) in [
+            (&lines[0], "gave_up=false status=200"),
+            (&lines[1], "gave_up=true"),
+        ] {
+            let parts = ["standing_ms=", "voices_ms=", "counted_ms=", "provider_ms="];
+            let all = [ended, "bytes=16", "provider=\"fish_audio\""];
+            for part in parts.into_iter().chain(all) {
+                assert!(line.contains(part), "{part} in {line}");
+            }
+            for never in ["giraffes", FISH, "nova"] {
+                assert!(!line.contains(never), "{never}");
+            }
+        }
     })
     .await;
 }
