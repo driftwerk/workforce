@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+use workforce_agent::origins::TurnOrigins;
 use workforce_agent::runner::{ProgressEvent, RunResult, StreamDiscardReason, ToolInvocation};
 use workforce_agent::security::monitor::keeps_its_own;
 use workforce_common::channels::desk::{DeskMark, Weight};
@@ -23,12 +24,13 @@ use workforce_common::marks::Marks;
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore, WordsAt,
 };
+use workforce_core::origin::MessageOrigin;
 
 use super::liveness::Liveness;
 use super::store::{BossStore, Conversation, NewNotice, Notice, NoticeKind, WorkItem};
-use super::work::asks;
+use super::work::{asks, waits};
 use crate::desk_crew::conversing::{route, Call};
-use crate::hub_core::live_turns::Heard as LiveHeard;
+use crate::hub_core::live_turns::{Heard as LiveHeard, HeardLog};
 use crate::live_turns::{Beat, Handover};
 use crate::serve::TurnSteps;
 
@@ -53,6 +55,10 @@ pub(crate) struct BossTurn {
     heard_at: Mutex<Option<DateTime<Utc>>>,
     /// The phones whose words it was given.
     phones: Mutex<HashSet<Uuid>>,
+    /// Where the person's words it was given came from.
+    origins: Arc<TurnOrigins>,
+    /// What the person says into its live turn, once it is live.
+    log: OnceLock<HeardLog>,
     /// Whether it was given a notice that matters ([`super::dm::weight`]).
     given_important: AtomicBool,
     /// Whether it was given a helper's brief on the person's ask it helps
@@ -81,6 +87,9 @@ pub(crate) struct BossTurn {
     /// What its run last told the person of their words it left
     /// unanswered, without finishing them ([`Self::noted_told`]).
     told_them: Mutex<Option<String>>,
+    /// The keys of the person's words its reply answers, told in another
+    /// place than they said them ([`Self::noted_unheard`]).
+    unheard: Mutex<Vec<String>>,
     /// When the person was last sent a quick reply in its DM.
     quick: Mutex<Option<DateTime<Utc>>>,
     /// When its run was set up and handed to its engine.
@@ -104,6 +113,8 @@ pub(crate) struct BossTurn {
     /// How many turns in a row ran out of rounds before it, when all it was
     /// given is to go on from them.
     out_of_rounds: AtomicU32,
+    /// What it heard and did of the work for the person's requests.
+    work: Arc<Mutex<waits::TurnWork>>,
 }
 
 /// The person's words a turn was given, by their notice's key, and the
@@ -214,6 +225,8 @@ impl BossTurn {
             thread: Mutex::default(),
             heard_at: Mutex::default(),
             phones: Mutex::default(),
+            origins: Arc::default(),
+            log: OnceLock::new(),
             given_important: AtomicBool::default(),
             briefed: AtomicBool::default(),
             briefed_again: AtomicBool::default(),
@@ -226,6 +239,7 @@ impl BossTurn {
             first_words: Mutex::default(),
             told: Mutex::default(),
             told_them: Mutex::default(),
+            unheard: Mutex::default(),
             quick: Mutex::default(),
             set_up: OnceLock::new(),
             first_call: OnceLock::new(),
@@ -236,6 +250,7 @@ impl BossTurn {
             round: AtomicU32::default(),
             most_rounds: OnceLock::new(),
             out_of_rounds: AtomicU32::default(),
+            work: Arc::default(),
         }
     }
 
@@ -248,9 +263,12 @@ impl BossTurn {
             thread: Mutex::new(unanswered.thread()),
             heard_at: Mutex::new(unanswered.heard_at()),
             phones: Mutex::new(unanswered.phones()),
+            origins: TurnOrigins::of(unanswered.origins.so_far()),
+            log: OnceLock::new(),
             given_important: AtomicBool::new(unanswered.given_important.load(Ordering::Relaxed)),
             briefed: AtomicBool::new(unanswered.briefed()),
             out_of_rounds: AtomicU32::new(unanswered.out_of_rounds.load(Ordering::Relaxed)),
+            work: Arc::clone(&unanswered.work),
             ..Self::bare(id)
         })
     }
@@ -275,6 +293,13 @@ impl BossTurn {
     /// ([`Self::noted_told`]).
     pub(crate) fn told_them(&self) -> Option<String> {
         self.told_them.lock().clone()
+    }
+
+    /// Notes `keys`, of the person's words its reply answers where they
+    /// didn't say them: it left those unanswered, whatever it told them
+    /// there before ([`super::reply`]).
+    pub(crate) fn noted_unheard(&self, keys: Vec<String>) {
+        *self.unheard.lock() = keys;
     }
 
     /// Notes that it told the person something at `at`.
@@ -402,6 +427,24 @@ impl BossTurn {
         self.phones.lock().extend(super::inbox::phones(words));
     }
 
+    /// Where the person's words it was given came from, as it is given them.
+    pub(crate) fn origins(&self) -> Arc<TurnOrigins> {
+        Arc::clone(&self.origins)
+    }
+
+    /// Notes that the follow-up given as `give`, handed to its run, holds
+    /// words of the person's from `origins`: its own once the run has it,
+    /// where the run says.
+    pub(crate) fn followed_from(&self, give: &str, origins: Vec<MessageOrigin>) {
+        let id = super::inbox::given_as(give);
+        match self.work(|w| w.untaken()) {
+            Some(untaken) => self
+                .origins
+                .take_in_once(origins, move || !untaken.waits(&id)),
+            None => self.origins.take_in(origins),
+        }
+    }
+
     /// The phones whose words it was given.
     pub(crate) fn phones(&self) -> HashSet<Uuid> {
         self.phones.lock().clone()
@@ -432,6 +475,29 @@ impl BossTurn {
     /// `given`, given to the turn as the follow-up known as `external_id`.
     pub(crate) fn followed_up(&self, external_id: &str, given: &[Notice]) {
         self.given(Some(external_id), given);
+    }
+
+    /// Notes that `words`, given to the turn, reach it in the result of a
+    /// call: before they are given, so no stop of an earlier message cuts it
+    /// from then on.
+    pub(crate) fn hears_beside(&self, words: &[Notice]) {
+        if let Some(log) = self.log.get() {
+            words
+                .iter()
+                .for_each(|n| log.beside(super::inbox::heard_as(n.seq)));
+        }
+    }
+
+    /// What it was known to have when it was stopped for one message of the
+    /// person's ([`HeardLog::cut_knowing`]).
+    pub(crate) fn cut_knowing(&self) -> Option<Vec<String>> {
+        self.log.get()?.cut_knowing()
+    }
+
+    /// Notes that what the person says into the turn, once it is live, is
+    /// kept in `log`.
+    pub(crate) fn hears_in(&self, log: HeardLog) {
+        let _ = self.log.set(log);
     }
 
     /// The turn went live at `now` ([`Liveness::begin`]).
@@ -570,6 +636,7 @@ impl BossTurn {
                     user: person.to_string(),
                     external_id: follow_up.map(str::to_string),
                     at: of.iter().map(|h| h.at).min()?,
+                    origin: None,
                 })
             })
             .collect()
@@ -626,6 +693,19 @@ impl BossTurn {
         if given.iter().any(super::inbox::beside) {
             self.beside.lock().push(follow_up.map(str::to_string));
         }
+        self.work.lock().carried(
+            given
+                .iter()
+                .filter(|n| n.notice.kind == NoticeKind::CarryOn)
+                .filter_map(|n| {
+                    n.notice
+                        .about
+                        .as_deref()?
+                        .strip_prefix("item:")?
+                        .parse::<Uuid>()
+                        .ok()
+                }),
+        );
     }
 
     /// Notes what the turn says between its calls from `event`, one of its
@@ -704,7 +784,8 @@ impl BossTurn {
     /// or of the ask a helper's turn was briefed on, still its own, waits on
     /// a reply, or was told no answer in a round that gave it other notices
     /// beside them, whose closing words reach no one
-    /// ([`super::reply::untold`]); one it handed to a helper is the
+    /// ([`super::reply::untold`]), or is answered by a reply told in another
+    /// place ([`Self::noted_unheard`]); one it handed to a helper is the
     /// helper's to answer. Asks that can't be read are left to come back as
     /// any open ask does ([`asks::after_turn`]).
     pub(crate) async fn closing(
@@ -714,6 +795,7 @@ impl BossTurn {
         result: &RunResult,
     ) -> Closing {
         let untold = super::reply::untold(store, c, self, result).await;
+        let unheard = self.unheard.lock().clone();
         let owed: Vec<String> = self
             .asks(store, c, result)
             .await
@@ -725,7 +807,9 @@ impl BossTurn {
                     .and_then(Option::as_ref)
                     .is_some_and(|ask| {
                         ask.held_by == c.holds()
-                            && (asks::unreplied(ask) || untold.contains(&a.key))
+                            && (asks::unreplied(ask)
+                                || untold.contains(&a.key)
+                                || (ask.state.is_open() && unheard.contains(&a.key)))
                     })
             })
             .map(|a| a.key)
@@ -814,6 +898,11 @@ impl BossTurn {
         *self.begun.lock() = at;
     }
 
+    /// `f` of what it heard and did of the work for the person's requests.
+    pub(crate) fn work<T>(&self, f: impl FnOnce(&mut waits::TurnWork) -> T) -> T {
+        f(&mut self.work.lock())
+    }
+
     /// Whether it replied to `ask`, or closed it: either since it began.
     fn answered(&self, ask: &WorkItem) -> bool {
         ask.replied_at
@@ -849,6 +938,7 @@ impl BossTurn {
                         weight: Some(Weight::Important),
                         ..DeskMark::default()
                     }),
+                    origin: None,
                 }
             })
             .collect()
@@ -1012,8 +1102,8 @@ pub(crate) fn unanswered(c: &Conversation, owed: &[String], told: Option<&str>) 
     let reaching = match super::helpers::is_helper(c) {
         true => "under their message as your reply".to_string(),
         false => format!(
-            "as your reply where they wrote last; answer what they wrote anywhere else with \
-             crew.tell_person, naming its thread, or {} for the DM",
+            "as your reply where they wrote the last of these; answer what they wrote anywhere \
+             else with crew.tell_person, naming its thread, or {} for the DM",
             super::person::DM
         ),
     };
@@ -1071,6 +1161,13 @@ pub(crate) const GO_ON: &str =
 fn out_of_rounds(notice: &NewNotice) -> Option<u32> {
     let (times, _) = notice.dedupe.strip_prefix(OUT_OF_ROUNDS)?.split_once(':')?;
     times.parse().ok()
+}
+
+/// The turn `notice` has another go on from, if it says one ran out of
+/// rounds.
+pub(crate) fn goes_on_from(notice: &NewNotice) -> Option<&str> {
+    let (_, turn) = notice.dedupe.strip_prefix(OUT_OF_ROUNDS)?.split_once(':')?;
+    Some(turn)
 }
 
 /// What the person is told when a turn left their words unanswered and the
@@ -1479,7 +1576,8 @@ pub(crate) mod tests {
         }
         assert!(said.contains("crew.tell_person"), "{said}");
         assert!(
-            said.contains("naming its thread, or dm for the DM"),
+            said.contains("where they wrote the last of these")
+                && said.contains("naming its thread, or dm for the DM"),
             "{said}"
         );
     }
@@ -1565,6 +1663,7 @@ pub(crate) mod tests {
             user: "kingsley".into(),
             external_id: Some("c:1:1".into()),
             at: t0,
+            origin: None,
         };
         assert!(
             turn.waiting_words("kingsley", &[untaken], Utc::now())

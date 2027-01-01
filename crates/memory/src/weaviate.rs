@@ -109,6 +109,9 @@ pub struct WeaviateStore {
     previous: std::sync::OnceLock<std::sync::Arc<dyn MemoryStore>>,
     /// Maps the hub's certainty onto the scale thresholds are tuned on.
     score_map: Vec<(f32, f32)>,
+    /// Held while a memory's tags are read and written back, and while the
+    /// scope's are written.
+    tagging: tokio::sync::Mutex<()>,
 }
 
 /// Where a recall's query vector comes from.
@@ -358,6 +361,7 @@ impl WeaviateStore {
             rerank_candidates: 30,
             previous: std::sync::OnceLock::new(),
             score_map: Vec::new(),
+            tagging: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1891,6 +1895,36 @@ impl MemoryStore for WeaviateStore {
         Ok(())
     }
 
+    /// Weaviate adds to no list in one step: the tags are read and written
+    /// with no [`Self::add_tag`] of this hub's between. Another replica's may
+    /// still come between, as with any of its writes.
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let _tagging = self.tagging.lock().await;
+        let rows = self
+            .get_rows(format!(
+                r#"{{ Get {{ {collection}(where: {{ path: ["memoryId"], operator: Equal, valueText: "{id}" }}, limit: 1) {{ tags _additional {{ id }} }} }} }}"#,
+                collection = self.collection,
+                id = graphql_escape(&id.0),
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let held: Vec<String> = row["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
+        if let (Some(object), Some(tags)) = (
+            row["_additional"]["id"].as_str(),
+            crate::store::with_new(&held, &tags),
+        ) {
+            self.patch_tags(object, tags).await?;
+        }
+        Ok(())
+    }
+
     async fn identity_memories(&self, owner: &AgentId, identity: &str) -> Result<Vec<MemoryId>> {
         Ok(self
             .identity_objects(owner, identity)
@@ -1955,6 +1989,8 @@ impl MemoryStore for WeaviateStore {
         let mut tagged = std::collections::BTreeSet::new();
         let mut after = String::new();
         loop {
+            // A page is patched with the tags it was read with.
+            let _tagging = self.tagging.lock().await;
             let page = self
                 .get_rows(format!(
                     r#"{{ Get {{ {collection}(limit: {SCAN_PAGE}{after}) {{ owner memoryId tags _additional {{ id }} }} }} }}"#,

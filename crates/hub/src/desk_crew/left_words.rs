@@ -11,6 +11,9 @@
 //! they stay open, for the next sweep. A boss switched back stays paused
 //! until none are left.
 //!
+//! A phone's message its person is told of is over for that phone too, as
+//! one its agent has: its app doesn't send it again by itself.
+//!
 //! A follow-up kept in a DM that was over before a turn took it up has the
 //! same line, under the same id ([`CrewHub::tell_unread`]).
 
@@ -28,7 +31,9 @@ use workforce_common::session::{
 use workforce_desk::crew;
 use workforce_desk::goal::YOU_ANSWERED;
 use workforce_desk::open_item::{OpenItem, OpenState};
+use workforce_desk::phone_message_store::{MessageState, Named};
 
+use super::deliver::sent_from;
 use super::CrewHub;
 use crate::boss::again_id;
 use crate::boss::channels::{
@@ -179,7 +184,12 @@ impl CrewHub {
         if let Some(teller) = teller {
             teller.release().await;
         }
-        told.map(|()| true)
+        let of: Vec<Named> = told?.iter().filter_map(|id| sent_from(id)).collect();
+        let (agent, phones) = (service.agent_id.as_str(), self.desk.store());
+        phones
+            .phone_messages_ended(agent, &of, MessageState::Failed, None)
+            .await?;
+        Ok(true)
     }
 
     /// Tells the person of their words marked in the family of `main`, a
@@ -284,6 +294,10 @@ impl CrewHub {
             return Ok(());
         };
         let (note, had) = self.word_became(bosses, service, main, &now, last).await?;
+        // One sent again is followed as that one, or in the turn that has it.
+        if note != RESENT {
+            self.phones_told(&main.key.agent, &now, had).await?;
+        }
         if !had {
             let seqs: Vec<i64> = now.iter().map(|n| n.seq).collect();
             return store.close_unheard(main.id, &seqs, note).await;
@@ -291,6 +305,24 @@ impl CrewHub {
         // The last says what became of the rest until they are closed too.
         for n in &now {
             store.close_words(n.seq, note).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps for the phones they came from that `words` of the person's to
+    /// `agent` are over: as a turn that `had` them left them, else failed.
+    async fn phones_told(&self, agent: &str, words: &[Notice], had: bool) -> Result<()> {
+        let sent = words
+            .iter()
+            .filter_map(|n| Via::of_dedupe(own_key(&n.notice.dedupe)))
+            .filter_map(|(_, mark)| sent_from(mark));
+        let (of, phones): (Vec<Named>, _) = (sent.collect(), self.desk.store());
+        if !had {
+            let failed = MessageState::Failed;
+            return phones.phone_messages_ended(agent, &of, failed, None).await;
+        }
+        for of in of {
+            phones.phone_message_over(agent, of).await?;
         }
         Ok(())
     }
@@ -526,13 +558,15 @@ impl CrewHub {
 
 /// Keeps the line of each of `kept` in `over` that nothing answered there
 /// and its person didn't delete, unless the conversation it went on in on
-/// `channel` has it, if only to show it, as a boss's does with one it took.
+/// `channel` has it, if only to show it, as a boss's does with one it took:
+/// those that have a line.
 fn unread_lines(
     service: &AgentService,
     over: &Session,
     channel: &str,
     kept: &[String],
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut told = Vec::new();
     let sessions = service.sessions.as_ref();
     let (agent, person) = (service.agent_id.as_str(), over.owner.as_str());
     let now = sessions.get_or_create(channel, person, agent)?;
@@ -553,6 +587,7 @@ fn unread_lines(
         if message_in_chain(sessions, &over.id, &line_id)?.is_some() {
             line_id = unread_id(&format!("{}:{id}", over.id));
         }
+        told.push(id.clone());
         if message_in_chain(sessions, &head.id, &line_id)?.is_some() {
             continue;
         }
@@ -562,7 +597,7 @@ fn unread_lines(
         );
         dm::keep_once(sessions, head.id.parse()?, &line(line_id, &text))?;
     }
-    Ok(())
+    Ok(told)
 }
 
 /// The id of the DM's row saying that no turn took up the message kept as

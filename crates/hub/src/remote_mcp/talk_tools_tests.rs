@@ -302,6 +302,7 @@ async fn a_talk_picked_up_after_a_restart_is_still_held() {
             bill_to: None,
         },
         &delivery,
+        None,
         crate::slack_manager::RESUME_PROMPT,
     )
     .await

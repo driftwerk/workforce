@@ -962,6 +962,7 @@ async fn a_turn_on_a_message_sent_again_reads_it_once() {
                 place: Some(workforce_common::channels::desk::DeskPlace::Dm { thread: None }),
                 queue: false,
                 id: Some(again_id(id).to_string()),
+                origin: None,
             };
             let applied = live.apply(&on, copy.into()).await;
             (applied.applied(), live.follow_ups(&on))
@@ -974,6 +975,77 @@ async fn a_turn_on_a_message_sent_again_reads_it_once() {
         let sent = again_id(id).to_string();
         let turns = dm(&hub).messages;
         assert_eq!(turns.iter().filter(|m| m.asks(&sent)).count(), 1);
+    })
+    .await;
+}
+
+/// A message sent again as the turn before it is ending waits for that turn,
+/// and the turn it then begins takes another copy of it for its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_again_as_a_turn_ends_waits_for_it_and_is_read_once() {
+    use workforce_agent::tools::approval::SelfServe;
+    use workforce_nats::chat::TurnControl;
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, main) = started(dir.path(), pool, &kept).await;
+        let mut app = App::on(&hub).await;
+        let id = Uuid::new_v4();
+        let telling = untold(&hub, &main).await;
+        left_waiting(&hub, &main, &persons(&main, id, SAID), CLASSIC).await;
+        let slow = std::time::Duration::from_secs(3);
+        crate::desk_crew::tests::answers_after(&hub.llm, SAID, slow).await;
+        let on = dm(&hub).id;
+        let before = hub
+            .overseer
+            .begin_live_turn(&on, SelfServe::Unanswerable, None);
+        let (ending, inbox) = before.await.unwrap();
+        // As a run that is over leaves its turn: nothing reads on.
+        drop(inbox);
+        ending.over();
+        let live = &hub.overseer.live_turns;
+        let copied = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(rounds_on(&hub, SAID).await, 0, "it waits");
+            drop(ending);
+            eventually("the next turn live", async || {
+                live.running(&on).then_some(())
+            })
+            .await;
+            let copy = TurnControl::FollowUp {
+                text: SAID.into(),
+                user: PERSON.into(),
+                place: Some(workforce_common::channels::desk::DeskPlace::Dm { thread: None }),
+                queue: false,
+                id: Some(again_id(id).to_string()),
+                origin: None,
+            };
+            let applied = live.apply(&on, copy.into()).await;
+            (applied.applied(), live.follow_ups(&on))
+        };
+        let (_, (applied, taken)) = tokio::join!(app.send(id, SAID), copied);
+        assert!(applied, "it is the turn's");
+        assert!(taken.is_empty(), "no follow-up: {taken:?}");
+        telling.release().await;
+        assert_eq!(rounds_on(&hub, SAID).await, 1);
+    })
+    .await;
+}
+
+/// Words marked as left are none that the person said since: a Stop holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_not_held_off_by_words_marked_as_left() {
+    on_both(|name, store| async move {
+        let key = BossKey::main(BOSS, PERSON);
+        let main = store.ensure(Uuid::new_v4(), &key).await.unwrap();
+        let first = persons(&main, Uuid::new_v4(), FIRST);
+        let first = store.record(&first).await.unwrap().unwrap();
+        let later = persons(&main, Uuid::new_v4(), LATER);
+        store.record(&later).await.unwrap().unwrap();
+        let stopped = store.stop_unless_said_since(main.id, first).await;
+        assert!(!stopped.unwrap(), "{name}: said since");
+        store.leave(main.id, HANDED_BACK).await.unwrap();
+        let stopped = store.stop_unless_said_since(main.id, first).await;
+        assert!(stopped.unwrap(), "{name}");
     })
     .await;
 }
@@ -1113,6 +1185,7 @@ async fn a_message_left_in_a_dm_that_is_over_has_one_line() {
                 user: PERSON.into(),
                 external_id: Some(sent.to_string()),
                 at: Utc::now(),
+                origin: None,
             };
             live.heard(&over).unwrap().unread(said);
             if besides == ToldThenMoved {
@@ -2107,6 +2180,7 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
             "another's",
             "handed on",
             "under it",
+            "at work",
         ];
         for how in had.into_iter().chain(["untouched"]) {
             let said = persons(&main, Uuid::new_v4(), how);
@@ -2131,7 +2205,7 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
                         dedupe: "carry_on:1".into(),
                         ..persons(&main, Uuid::new_v4(), "")
                     };
-                    assert!(store.carry(id, at).await.unwrap(), "{name}");
+                    assert!(store.carry(id, None, at).await.unwrap(), "{name}");
                     let fired = store.fire_carry(id, at, Some(&back)).await;
                     assert!(fired.unwrap().is_some(), "{name}");
                 }
@@ -2161,6 +2235,12 @@ async fn an_ask_taken_up_stays_as_its_words_are_closed() {
                         ..open
                     };
                     store.add_item(&part).await.unwrap();
+                }
+                "at work" => {
+                    let (since, session) = (open.created_at, Uuid::new_v4().to_string());
+                    let due = since + Duration::hours(1);
+                    let wait = crate::boss::work::waits::waiting_on(&session, since, due);
+                    assert!(store.rewait(&open, &wait).await.unwrap(), "{name}");
                 }
                 _ => {}
             }

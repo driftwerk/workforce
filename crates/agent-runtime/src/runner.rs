@@ -1000,6 +1000,9 @@ pub struct SessionContext {
     /// The run's [`crate::personal`] flag, carried so a bank call in the
     /// spawned task marks its run, and what keeps things there sees it.
     pub personal: Option<Arc<crate::personal::RunPersonal>>,
+    /// The turn's [`crate::origins`], carried so what a tool keeps in the
+    /// spawned task is kept as come from where its messages did.
+    pub origins: Option<Arc<crate::origins::TurnOrigins>>,
     /// [`ON_ITS_OWN`], carried so what a turn starts is gated as the turn is.
     pub on_its_own: OnItsOwn,
     /// [`CURRENT_RUN_SOURCE`], carried so an approval routed from the
@@ -1065,6 +1068,7 @@ impl SessionContext {
             work: workforce_common::work_use::current(),
             content_guard: caller_content_guard(),
             personal: crate::personal::current(),
+            origins: crate::origins::current(),
             on_its_own: on_its_own(),
             run_source: current_run_source(),
         }
@@ -1105,6 +1109,7 @@ impl SessionContext {
         let work = self.work;
         let content_guard = self.content_guard;
         let personal = self.personal;
+        let origins = self.origins;
         let layers: [(&'static tokio::task::LocalKey<String>, Option<String>, bool); 14] = [
             (&CURRENT_ARTIFACT_SCOPE, self.artifact_scope, false),
             (&CURRENT_MEMORY_FENCE, self.memory_fence, false),
@@ -1177,6 +1182,12 @@ impl SessionContext {
         };
         let inner = with_on_its_own(self.on_its_own, with_content_guard(content_guard, inner));
         let inner = with_run_source(self.run_source, inner);
+        // Boxed, as the layers above.
+        let inner: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>> =
+            match origins {
+                Some(origins) => Box::pin(crate::origins::within(origins, inner)),
+                None => Box::pin(inner),
+            };
         CURRENT_CHAT_ORIGIN.scope(self.chat, inner).await
     }
 }
@@ -1212,6 +1223,7 @@ impl SessionContext {
         let desk = self.desk;
         let work = self.work;
         let personal = self.personal;
+        let origins = self.origins;
         // A talk's alone: elsewhere a skill runs with no guard, and what it
         // asks to post in Slack is kept as a draft for the person.
         let content_guard = self
@@ -1251,6 +1263,10 @@ impl SessionContext {
             None => outer(),
         };
         let outer = move || crate::personal::sync_within(personal, outer);
+        let outer = move || match origins {
+            Some(origins) => crate::origins::sync_within(origins, outer),
+            None => outer(),
+        };
         let outer = move || CURRENT_DESK.sync_scope(desk, outer);
         let outer = move || workforce_common::work_use::sync_within_opt(work, outer);
         let outer = move || match content_guard {
@@ -9399,6 +9415,8 @@ mod tests {
             content_guard: Some(Arc::new(crate::security::monitor::ContentGuard::default())),
             // A bank call in the spawned task marks the run it is part of.
             personal: Some(Arc::default()),
+            // What a tool keeps says where the turn's messages came from.
+            origins: Some(Arc::default()),
             // What the turn starts is gated as the turn is.
             on_its_own: Some(Arc::new(KeptInMemory::default())),
             // What it asks says the unattended work it is part of.
@@ -9426,6 +9444,10 @@ mod tests {
         assert!(Arc::ptr_eq(
             after.personal.as_ref().unwrap(),
             original.personal.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            after.origins.as_ref().unwrap(),
+            original.origins.as_ref().unwrap()
         ));
         assert_eq!(after.memory_fence, original.memory_fence);
         assert_eq!(after.id, original.id);

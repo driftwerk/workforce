@@ -11,6 +11,7 @@ pub mod ffmpeg;
 pub mod follow_through;
 pub mod llm;
 pub mod model_router;
+pub mod origins;
 pub mod personal;
 pub mod rollover;
 pub mod run_source;

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use serde_json::Value;
 
-use super::{check_env, Desk, DeskError, Live, Persist, RestorePolicy};
+use super::{check_env, Desk, DeskError, Live, Persist, RestorePolicy, State};
 use crate::claude::{self, Hook};
 use crate::holder::{Held, Holder};
 use crate::model::DeskEvent;
@@ -261,15 +261,29 @@ impl Desk {
             .ok_or(DeskError::NotFound)
     }
 
-    /// Saves and announces a terminal.
-    fn save_terminal(&self, mut r: TerminalRecord) {
+    /// Changes a terminal as it is now, unless it was closed.
+    fn change_terminal(
+        &self,
+        id: Uuid,
+        f: impl FnOnce(&mut TerminalRecord),
+    ) -> Result<TerminalView, DeskError> {
+        let mut st = self.0.state.lock();
+        let mut r = st.terminals.get(&id).cloned().ok_or(DeskError::NotFound)?;
+        f(&mut r);
+        Ok(self.save_terminal(&mut st, r))
+    }
+
+    /// Saves and announces a terminal, under the lock it was changed under:
+    /// what it writes leaves in the order the terminal changed.
+    fn save_terminal(&self, st: &mut State, mut r: TerminalRecord) -> TerminalView {
         r.updated_at = Utc::now();
-        self.0.state.lock().terminals.insert(r.id, r.clone());
-        let view = self.terminal_view(&r);
-        let _ = self.0.persist.send(Persist::Terminal(Box::new(r)));
+        st.terminals.insert(r.id, r.clone());
+        let view = TerminalView::of(&r, st.terminal_ptys.get(&r.id));
+        self.persist(Persist::Terminal(Box::new(r)));
         self.announce(DeskEvent::Terminal {
-            terminal: Box::new(view),
+            terminal: Box::new(view.clone()),
         });
+        view
     }
 
     pub fn attach_terminal(&self, id: Uuid) -> Result<Arc<Pty>, DeskError> {
@@ -326,20 +340,20 @@ impl Desk {
             created_at: now,
             updated_at: now,
         };
-        self.open_terminal(r).await
+        self.open_terminal(r, false).await
     }
 
     pub fn update_terminal(&self, id: Uuid, p: TerminalPatch) -> Result<TerminalView, DeskError> {
-        let mut r = self.terminal_record(id)?;
-        if let Some(name) = p.name {
-            let name = name.trim();
-            if name.is_empty() {
-                return Err(DeskError::Invalid("a terminal needs a name".into()));
-            }
-            r.name = name.to_string();
+        self.terminal_record(id)?;
+        let name = p.name.map(|n| n.trim().to_string());
+        if name.as_deref() == Some("") {
+            return Err(DeskError::Invalid("a terminal needs a name".into()));
         }
-        self.save_terminal(r);
-        self.terminal(id)
+        self.change_terminal(id, |r| {
+            if let Some(name) = name {
+                r.name = name;
+            }
+        })
     }
 
     /// Opens a terminal that isn't running again, where it last was and
@@ -360,7 +374,7 @@ impl Desk {
         }
         r.state = TerminalState::Running;
         r.exit_code = None;
-        self.open_terminal(r).await
+        self.open_terminal(r, true).await
     }
 
     /// Ends a terminal's shell and forgets it. What ran in it is stopped
@@ -376,6 +390,7 @@ impl Desk {
                 .filter(|(_, l)| l.terminal == Some(id))
                 .map(|(s, _)| *s)
                 .collect();
+            self.persist(Persist::DeleteTerminal(id));
             (st.terminal_ptys.remove(&id), hosted)
         };
         if let Some(pty) = pty {
@@ -384,7 +399,6 @@ impl Desk {
         for session in hosted {
             self.end_terminal_session(session, true);
         }
-        let _ = self.0.persist.send(Persist::DeleteTerminal(id));
         self.announce(DeskEvent::TerminalRemoved { id });
         Ok(())
     }
@@ -411,7 +425,12 @@ impl Desk {
         }
     }
 
-    async fn open_terminal(&self, r: TerminalRecord) -> Result<TerminalView, DeskError> {
+    /// Opens `r`, or opens it `again`: not one closed meanwhile.
+    async fn open_terminal(
+        &self,
+        mut r: TerminalRecord,
+        again: bool,
+    ) -> Result<TerminalView, DeskError> {
         let spec = self.terminal_spawn(&r);
         // Claude Code started here by hand reads its theme from its config:
         // set to follow the terminal's light or dark, unless the person set one.
@@ -427,11 +446,24 @@ impl Desk {
         });
         let (pty, exit) = self.start_pty(&spec, meta).await?;
         let id = r.id;
-        self.0.state.lock().terminal_ptys.insert(id, Arc::new(pty));
+        let view = {
+            let mut st = self.0.state.lock();
+            match st.terminals.get(&id) {
+                // Renamed while it opened.
+                Some(now) => r.name.clone_from(&now.name),
+                None if again => {
+                    drop(st);
+                    pty.kill();
+                    return Err(DeskError::NotFound);
+                }
+                None => {}
+            }
+            st.terminal_ptys.insert(id, Arc::new(pty));
+            self.save_terminal(&mut st, r)
+        };
         tokio::spawn(self.clone().on_terminal_exit(id, exit));
-        self.save_terminal(r);
         tracing::info!(%id, "desk terminal opened");
-        self.terminal(id)
+        Ok(view)
     }
 
     async fn on_terminal_exit(self, id: Uuid, exit: oneshot::Receiver<Exit>) {
@@ -455,15 +487,14 @@ impl Desk {
         for session in hosted {
             self.end_terminal_session(session, false);
         }
-        let Ok(mut r) = self.terminal_record(id) else {
-            return;
-        };
-        if let Some(cwd) = cwd {
-            r.cwd = cwd;
-        }
-        r.state = TerminalState::Exited;
-        r.exit_code = code.and_then(|c| i32::try_from(c).ok());
-        self.save_terminal(r);
+        // Closed meanwhile, there is nothing to say it of.
+        let _ = self.change_terminal(id, |r| {
+            if let Some(cwd) = cwd {
+                r.cwd = cwd;
+            }
+            r.state = TerminalState::Exited;
+            r.exit_code = code.and_then(|c| i32::try_from(c).ok());
+        });
     }
 
     /// Loads the terminals; takes back the ones the holder kept and reopens
@@ -496,24 +527,16 @@ impl Desk {
                         .lock()
                         .terminal_ptys
                         .insert(r.id, Arc::new(pty));
+                    let _ = self.change_terminal(r.id, |r| r.state = TerminalState::Running);
+                    // Watched once it is said to run: an exit is said after.
                     tokio::spawn(self.clone().on_terminal_exit(r.id, exit));
-                    self.save_terminal(TerminalRecord {
-                        state: TerminalState::Running,
-                        ..r
-                    });
                 }
                 _ if r.state == TerminalState::Running => {
                     if self.0.opts.restore == RestorePolicy::Off {
-                        self.save_terminal(TerminalRecord {
-                            state: TerminalState::Lost,
-                            ..r
-                        });
+                        let _ = self.change_terminal(r.id, |r| r.state = TerminalState::Lost);
                     } else if let Err(e) = self.reopen_terminal(r.id).await {
                         tracing::warn!(id = %r.id, error = %e, "desk terminal could not be reopened");
-                        self.save_terminal(TerminalRecord {
-                            state: TerminalState::Lost,
-                            ..r
-                        });
+                        let _ = self.change_terminal(r.id, |r| r.state = TerminalState::Lost);
                     }
                 }
                 _ => {}
@@ -891,7 +914,7 @@ impl Desk {
                 continue;
             };
             if r.cwd != cwd {
-                self.save_terminal(TerminalRecord { cwd, ..r });
+                let _ = self.change_terminal(id, |r| r.cwd = cwd);
             }
         }
     }

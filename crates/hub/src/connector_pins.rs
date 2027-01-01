@@ -225,6 +225,7 @@ fn primary(connector: &str) -> Option<&'static str> {
         "freeagent" => "skills/freeagent/workspaces/default/refresh_token",
         "elevenlabs" => "skills/elevenlabs/api_key",
         "fish_audio" => "skills/fish_audio/api_key",
+        "seedance" => "skills/seedance/api_key",
         "seedream" => "skills/seedream/api_key",
         _ => return None,
     })

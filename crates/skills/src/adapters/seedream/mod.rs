@@ -98,15 +98,7 @@ fn specs() -> Vec<Spec> {
 
 async fn image(access: Access, input: Value) -> Result<Order> {
     let prompt = needed(&input, "prompt")?.to_string();
-    let ids: Vec<String> = match &input["images"] {
-        Value::Null => Vec::new(),
-        Value::Array(all) => all
-            .iter()
-            .map(|v| v.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| eyre::eyre!("images is a list of artifact ids"))?,
-        _ => bail!("images is a list of artifact ids"),
-    };
+    let ids = model_ark::ids(&input["images"])?;
     if ids.len() > MAX_INPUTS {
         bail!("Seedream works from at most {MAX_INPUTS} images");
     }

@@ -97,8 +97,8 @@ impl PhoneIntake {
 
     /// What the turn leaves to be kept, taken out of what it heard, each
     /// phone's message looked at first. One not looked at within
-    /// [`LOOKED_WITHIN`], or that came since, isn't kept: its sender says it
-    /// again.
+    /// [`LOOKED_WITHIN`], or that came since, isn't kept, and is one the turn
+    /// may not have: its sender says it again.
     pub(crate) async fn left(&self) -> Vec<Heard> {
         let mut may = Vec::new();
         let looks = async {
@@ -114,11 +114,17 @@ impl PhoneIntake {
         if tokio::time::timeout(LOOKED_WITHIN, looks).await.is_err() {
             tracing::warn!(agent_id = %self.service.agent_id, "what phones said into a turn couldn't all be looked at as it ended");
         }
-        let mut left = self.heard.take();
-        left.retain(|heard| {
-            let id = heard.external_id.as_ref();
-            from_phone(heard).is_none() || id.is_some_and(|id| may.contains(id))
-        });
+        let (left, unkept): (Vec<Heard>, Vec<Heard>) =
+            self.heard.take().into_iter().partition(|heard| {
+                let id = heard.external_id.as_ref();
+                from_phone(heard).is_none() || id.is_some_and(|id| may.contains(id))
+            });
+        for id in unkept
+            .iter()
+            .filter_map(|heard| heard.external_id.as_deref())
+        {
+            self.heard.judged(id, false);
+        }
         left
     }
 

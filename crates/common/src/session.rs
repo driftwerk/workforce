@@ -480,6 +480,9 @@ pub struct TranscriptEntry {
     /// where the store keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// Where the message came from ([`SessionMessage::origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
     /// Where the message is in the archive's order: higher was archived
     /// later, across every session of a thread. A store that keeps no such
     /// order, or an entry read from the live transcript, has none.
@@ -952,6 +955,11 @@ pub struct SessionMessage {
     /// belongs to, who said it, and why it was delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk: Option<crate::channels::desk::DeskMark>,
+    /// The app a person's message came from and whether it was spoken or
+    /// typed; on an answer, those of the message it answers. `None` on what
+    /// no person sent (a job's, a notice), and on rows kept before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<workforce_core::origin::MessageOrigin>,
 }
 
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary";
@@ -1100,6 +1108,7 @@ impl SessionMessage {
             trust_level,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -1157,6 +1166,7 @@ impl SessionMessage {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -2212,6 +2222,13 @@ impl Session {
         id
     }
 
+    /// Keeps the message last added as come from `origin`.
+    pub fn came_from(&mut self, origin: Option<workforce_core::origin::MessageOrigin>) {
+        if let Some(message) = self.messages.last_mut() {
+            message.origin = origin;
+        }
+    }
+
     /// Add an assistant message.
     pub fn add_assistant_message(&mut self, content: &str, tokens: u32) -> String {
         self.add_assistant_message_with_id(Uuid::new_v4().to_string(), content, tokens)
@@ -2237,6 +2254,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let id = msg.id.clone();
         self.total_tokens += tokens as u64;
@@ -2259,6 +2277,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         self.total_tokens += msg.tokens as u64;
         self.messages.push(msg);
@@ -2296,6 +2315,7 @@ impl Session {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             self.total_tokens += new_tokens as u64;
             self.messages.insert(0, msg);
@@ -3109,6 +3129,7 @@ impl Session {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         new_messages.push(summary_msg);
 
@@ -3396,12 +3417,12 @@ impl std::str::FromStr for ThreadHitCursor {
 /// The most matches of one thread a search of Desk threads gives.
 pub const THREAD_HITS_MAX: usize = 5;
 
-/// What a search of a person's Desk DM threads, and of the messages they
-/// are on, asks for: messages matching `query` (web search syntax), said by
-/// `by`, in the thread on `thread`, before `before` and after `after`, in
-/// no thread on a parent `left_out` names, asides (notes, notices,
-/// reactions) only with `notes` and a boss's working note never; at most
-/// `threads` threads, from `from`.
+/// What a search of a person's Desk DM threads, of the messages they are on
+/// and of the answers to those in the DM, asks for: messages matching
+/// `query` (web search syntax), said by `by`, in the thread on `thread`,
+/// before `before` and after `after`, in no thread on a parent `left_out`
+/// names, asides (notes, notices, reactions) only with `notes` and a boss's
+/// working note never; at most `threads` threads, from `from`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadSearch {
     pub query: String,
@@ -3416,12 +3437,14 @@ pub struct ThreadSearch {
 }
 
 /// A message a search of Desk threads found: of the thread on `parent`, the
-/// parent itself (`anchor`) or one of the thread's own; `best` is where its
-/// thread's best match places the thread.
+/// parent itself (`anchor`), an answer to it kept in the DM (`answer`) or
+/// one of the thread's own; `best` is where its thread's best match places
+/// the thread.
 #[derive(Debug, Clone)]
 pub struct ThreadHit {
     pub parent: String,
     pub anchor: bool,
+    pub answer: bool,
     pub entry: TranscriptEntry,
     pub best: ThreadHitCursor,
 }
@@ -4421,9 +4444,46 @@ pub trait SessionStore: Send + Sync {
         Ok(ArchivePage { messages, has_more })
     }
 
+    /// The answers in `owner`'s Desk DM with this store's agent, whatever
+    /// session of it holds them, each once, oldest first: the agent's
+    /// messages that answer a message there
+    /// ([`DeskMark::answers`](crate::channels::desk::DeskMark::answers)).
+    /// One read of the DM, for every thread on it at once.
+    ///
+    /// This one reads the DM's whole transcript; a store that can pick them
+    /// out overrides it.
+    fn desk_answers(&self, owner: &str) -> eyre::Result<Vec<TranscriptEntry>> {
+        const MAX_DEPTH: usize = 50;
+        let mut next = self.find(crate::channels::desk::DESK_CHANNEL, owner)?;
+        let mut answers: HashMap<String, TranscriptEntry> = HashMap::new();
+        for _ in 0..MAX_DEPTH {
+            let Some(session) = next.take() else { break };
+            let page = self.read_archive_page(&session.id, None, usize::MAX)?;
+            // A successor's live copy gives way to the row first said.
+            answers.extend(
+                page.messages
+                    .into_iter()
+                    .filter(|e| {
+                        e.role == MessageRole::Assistant
+                            && e.tool_metadata.is_none()
+                            && e.desk.as_ref().is_some_and(|mark| mark.answers().is_some())
+                    })
+                    .map(|e| (e.id.clone(), e)),
+            );
+            next = match session.prev_session_id() {
+                Some(prev) => self.get(prev)?,
+                None => None,
+            };
+        }
+        let mut answers: Vec<TranscriptEntry> = answers.into_values().collect();
+        answers.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
+        Ok(answers)
+    }
+
     /// The matches of `search` in `owner`'s Desk DM threads with this
-    /// store's agent and in the messages of their DM those threads are on,
-    /// grouped by thread: at most [`THREAD_HITS_MAX`] of each of at most
+    /// store's agent, in the messages of their DM those threads are on and
+    /// in the answers to those there ([`Self::desk_answers`]), grouped by
+    /// thread: at most [`THREAD_HITS_MAX`] of each of at most
     /// `search.threads + 1` threads, the thread with the best match first,
     /// each thread's best first. A match is what a person or the agent
     /// said, never a tool row or a turn's failure, in a thread whose parent
@@ -7078,6 +7138,7 @@ pub fn message_to_transcript_entry(session_id: &str, msg: &SessionMessage) -> Tr
         token_usage,
         desk: msg.desk.clone(),
         external_id: msg.external_id.clone(),
+        origin: msg.origin,
         seq: None,
     }
 }
@@ -7619,6 +7680,7 @@ pub(crate) fn assert_delete_person_message_contract(store: &dyn SessionStore, ar
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     };
     let asked = Uuid::new_v4();
     let mut first = say(MessageRole::User, "pineapple plans");
@@ -7781,6 +7843,7 @@ pub(crate) fn assert_set_aside_contract(store: &dyn SessionStore, archived: bool
         trust_level: None,
         actor: None,
         desk: None,
+        origin: None,
     };
     let contents = |store: &dyn SessionStore, id: &str| {
         let archive: Vec<String> = store
@@ -7904,6 +7967,59 @@ pub(crate) fn assert_set_aside_contract(store: &dyn SessionStore, archived: bool
             strings(&["[Compaction Summary] all of it", "a reminder"])
         )
     );
+}
+
+#[cfg(test)]
+pub(crate) fn assert_origin_contract(store: &dyn SessionStore) {
+    use workforce_core::origin::{App, MessageOrigin, Mode};
+    let from = |text: &str, origin: Option<MessageOrigin>| SessionMessage {
+        origin,
+        ..SessionMessage::user(text, None, None, None)
+    };
+    let aloud = MessageOrigin::new(App::Iphone, Mode::Voice);
+    let typed = MessageOrigin::new(App::Desk, Mode::Text);
+    let mut session = store.get_or_create("desk", "origins", "agent-a").unwrap();
+    let said = [
+        from("spoken into a phone", Some(aloud)),
+        from("typed on a Mac", Some(typed)),
+        from("the nightly report is due", None),
+    ];
+    for message in &said {
+        store.append_to_archive(&session.id, message).unwrap();
+        session.messages.push(message.clone());
+    }
+    store.save(&session).unwrap();
+
+    let origins = |id: &str| -> Vec<Option<MessageOrigin>> {
+        let page = store.read_archive_page(id, None, 50).unwrap();
+        page.messages.iter().map(|m| m.origin).collect()
+    };
+    assert_eq!(origins(&session.id), [Some(aloud), Some(typed), None]);
+    let live = store.get(&session.id).unwrap().unwrap();
+    assert_eq!(live.messages[0].origin, Some(aloud));
+    let one = store
+        .read_archive_message(&session.id, &said[1].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.origin, Some(typed));
+
+    // An edit from another device is that device's.
+    let edited = from(
+        "dictated instead",
+        Some(MessageOrigin::new(App::Desk, Mode::Dictated)),
+    );
+    let set_aside = store
+        .set_aside_from(
+            &session.id,
+            &SetAside {
+                from: &said[1].id,
+                newest: &said[2].id,
+                replacement: Some(&edited),
+            },
+        )
+        .unwrap();
+    assert_eq!(set_aside.entries[0].origin, Some(typed));
+    assert_eq!(origins(&session.id), [Some(aloud), edited.origin]);
 }
 
 #[cfg(test)]
@@ -8656,6 +8772,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         let asked = say(MessageRole::User, "q");
         let (tool, a, next, b) = (
@@ -8695,6 +8812,28 @@ mod tests {
         };
         let later = [a, named.clone()];
         assert_eq!(replies_to(&asked, &later), vec![named.id]);
+    }
+
+    #[test]
+    fn a_message_keeps_where_it_came_from() {
+        assert_origin_contract(&InMemorySessionStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        assert_origin_contract(&JsonlSessionStore::new(dir.path()).unwrap());
+    }
+
+    /// A message kept before origins were, or by a newer hub with an app
+    /// this one doesn't know, still loads.
+    #[test]
+    fn a_message_of_no_known_origin_loads() {
+        use workforce_core::origin::{App, Mode};
+        let mut kept = serde_json::to_value(SessionMessage::user("hi", None, None, None)).unwrap();
+        assert!(kept.get("origin").is_none());
+        let old: SessionMessage = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(old.origin, None);
+        kept["origin"] = serde_json::json!({ "app": "watch", "mode": "voice" });
+        let newer: SessionMessage = serde_json::from_value(kept).unwrap();
+        let origin = newer.origin.unwrap();
+        assert_eq!((origin.app, origin.mode), (App::Unknown, Mode::Voice));
     }
 
     #[test]
@@ -10383,6 +10522,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         }
     }
 
@@ -10516,6 +10656,7 @@ mod tests {
                 trust_level: None,
                 actor: None,
                 desk: None,
+                origin: None,
             };
             store.append_to_archive(sid, &m).expect("archive");
         }
@@ -10670,6 +10811,7 @@ mod tests {
             trust_level: None,
             actor: None,
             desk: None,
+            origin: None,
         };
         session.messages.push(msg);
         store.save(&session).expect("save failed");
@@ -11878,6 +12020,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11902,6 +12045,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11926,6 +12070,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11950,6 +12095,7 @@ mod tests {
                 desk: None,
                 external_id: None,
                 seq: None,
+                origin: None,
             })
             .collect();
 
@@ -11982,6 +12128,7 @@ mod tests {
             trust_level: Some(TrustLevel::Paired),
             actor: None,
             desk: None,
+            origin: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains(r#""trust_level":"paired""#));

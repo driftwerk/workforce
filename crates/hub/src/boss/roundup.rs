@@ -207,6 +207,86 @@ fn waiting_aside(cadence: &Cadence, held: Vec<Held>, listed: &HashSet<Uuid>) -> 
     (held, elsewhere)
 }
 
+/// What is left to tell of `held`, once what the person muted is out of it.
+struct Sifted {
+    held: Vec<Held>,
+    /// What came of a session while it was muted: folded in unsaid.
+    unsaid: Vec<Uuid>,
+    /// The handles of all that is left out ([`held_handle`]).
+    quiet: HashSet<String>,
+}
+
+/// `held` of `c` without what is about sessions the person muted: a card
+/// of one muted now stays held as it is, for a roundup after the mute.
+async fn sift(hands: &dyn Hands, c: &Conversation, held: Vec<Held>) -> Sifted {
+    let mut sifted = Sifted {
+        held: Vec::new(),
+        unsaid: Vec::new(),
+        quiet: HashSet::new(),
+    };
+    for h in held {
+        if session_of(h.about.as_deref()).is_some_and(|s| hands.hushed(c, s, h.at)) {
+            sifted.quiet.insert(held_handle(&h));
+            sifted.unsaid.push(h.id);
+            continue;
+        }
+        match h.about.as_deref() {
+            Some(about) if hands.muted(c, about).await => {
+                sifted.quiet.insert(held_handle(&h));
+            }
+            _ => sifted.held.push(h),
+        }
+    }
+    sifted
+}
+
+/// `activity` of `c`: what is told, and apart, what came of sessions while
+/// the person had them muted.
+fn heard(hands: &dyn Hands, c: &Conversation, activity: Vec<Notice>) -> (Vec<Notice>, Vec<Notice>) {
+    activity.into_iter().partition(|n| {
+        !session_of(n.notice.about.as_deref())
+            .is_some_and(|s| hands.hushed(c, s, n.recorded_at) || hands.hushed(c, s, n.notice.at))
+    })
+}
+
+/// The sessions `quiet` is about that `told` isn't.
+fn quiet_alone(quiet: &[Notice], told: &[Notice]) -> HashSet<String> {
+    let named = |ns: &[Notice]| -> HashSet<String> {
+        ns.iter()
+            .filter_map(|n| session_of(n.notice.about.as_deref()))
+            .map(str::to_string)
+            .collect()
+    };
+    let told = named(told);
+    named(quiet)
+        .into_iter()
+        .filter(|s| !told.contains(s))
+        .collect()
+}
+
+/// `w` without its lines about a session `muted` says is, or that cover
+/// anything of the handles `quiet`, which came of a muted one: what else
+/// such a line covers the hub says in its own words. With any such line,
+/// its headline, which may say the same, is the hub's plain one.
+fn unmuted(w: &Written, quiet: &HashSet<String>, muted: &dyn Fn(&str) -> bool) -> Written {
+    let lines: Vec<Line> = w
+        .lines
+        .iter()
+        .filter(|l| {
+            !l.session.as_deref().is_some_and(muted) && !l.covers.iter().any(|h| quiet.contains(h))
+        })
+        .cloned()
+        .collect();
+    Written {
+        slot: w.slot.clone(),
+        headline: match lines.len() == w.lines.len() {
+            true => w.headline.clone(),
+            false => String::new(),
+        },
+        lines,
+    }
+}
+
 /// The first line of `text`, at most [`LINE_CHARS`].
 fn first_line(text: &str) -> String {
     text.lines()
@@ -336,6 +416,8 @@ pub(crate) struct Beside {
     pub decided: Vec<BossDecision>,
     /// Whether it acts fully, so it recommends nothing.
     pub full: bool,
+    /// Whether any was left out, as of a session the person muted.
+    pub muted: bool,
 }
 
 /// [`Beside`] as a roundup says it: its lines, the routine decisions
@@ -350,6 +432,8 @@ pub(crate) struct Aside {
     pub closed: Option<ClosedLine>,
     /// How many things wait on the person.
     pub waiting: usize,
+    /// [`Beside::muted`].
+    pub muted: bool,
 }
 
 impl Aside {
@@ -418,6 +502,7 @@ impl Aside {
             decisions,
             closed: closed_line(&b.decided),
             waiting,
+            muted: b.muted,
         }
     }
 
@@ -564,7 +649,7 @@ async fn open(
     let Some(last) = settled(store, c).await? else {
         return Ok(None);
     };
-    let held = store.held(c.id).await?;
+    let held = sift(hands, c, store.held(c.id).await?).await.held;
     let Some(due) =
         due(&cadence, last, now, &tz).or_else(|| flush(&cadence, &held, last, now, &tz))
     else {
@@ -631,7 +716,8 @@ async fn gather(
 }
 
 /// The notice that gives `due`, a roundup of `c` by `settings` with
-/// `held`, to its boss at `now`, when it has something to tell.
+/// `held`, to its boss at `now`, when it has something to tell: never what
+/// sessions did while the person had them muted.
 async fn notice_of(
     store: &dyn BossStore,
     hands: &dyn Hands,
@@ -642,7 +728,7 @@ async fn notice_of(
     now: DateTime<Utc>,
 ) -> Result<Option<NewNotice>> {
     let g = gather(hands, c, settings, due.since, now, held).await?;
-    let activity = store.activity(c.id, due.since, now).await?;
+    let (activity, _) = heard(hands, c, store.activity(c.id, due.since, now).await?);
     let says = !activity.is_empty() || g.held.iter().any(for_roundup) || g.aside.says();
     let link = |s: &str| hands.session_link(c, s);
     let to = writer(store, c).await?;
@@ -688,7 +774,7 @@ pub(crate) async fn now(
         at,
         since: last.unwrap_or_else(|| before(&cadence, at, &tz)),
     };
-    let held = store.held(c.id).await?;
+    let held = sift(hands, c, store.held(c.id).await?).await.held;
     let Some(notice) = notice_of(store, hands, c, (&cadence, &tz), &due, held, at).await? else {
         return Ok(Asked::Nothing(format!(
             "Nothing new since {}.",
@@ -730,9 +816,17 @@ fn since(
     })
 }
 
+/// What became of a roundup being posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Posting {
+    Posted,
+    /// All it had to say was of sessions the person muted since it was
+    /// made: kept told, and nothing posted.
+    Muted,
+}
+
 /// Posts `slot`, a roundup of `c`, in the boss's words where `written` has
-/// them, and keeps it told with what it folded in, under `claim`. Whether
-/// it was.
+/// them, and keeps it told with what it folded in, under `claim`.
 async fn post(
     store: &dyn BossStore,
     hands: &dyn Hands,
@@ -740,7 +834,7 @@ async fn post(
     slot: &RoundupSlot,
     written: Option<&Written>,
     claim: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Posting> {
     let (cadence, tz) = super::updates::settings(store, hands, c)
         .await
         .ok_or_else(|| eyre!("its boss no longer runs it as one conversation"))?;
@@ -751,13 +845,44 @@ async fn post(
         .map(|r| r.due_at)
         .find(|at| *at < slot.due_at);
     let since = since(slot, earlier, &cadence, &tz);
-    let activity = store.activity(c.id, since, slot.due_at).await?;
+    let (activity, silent) = heard(hands, c, store.activity(c.id, since, slot.due_at).await?);
     let now = store.now().await?;
-    let held = still_held(store, hands, c).await?;
+    let Sifted {
+        held,
+        unsaid,
+        mut quiet,
+    } = sift(hands, c, still_held(store, hands, c).await?).await;
+    quiet.extend(silent.iter().map(notice_handle));
+    let alone = quiet_alone(&silent, &activity);
+    let boss_lines = written.map_or(0, |w| w.lines.len());
+    let written =
+        written.map(|w| unmuted(w, &quiet, &|s| alone.contains(s) || hands.hushed(c, s, now)));
     let g = gather(hands, c, (&cadence, &tz), since, now, held).await?;
-    let a = assemble(since, &g.held, &activity, &g.aside, written, &|s| {
-        hands.session_link(c, s)
-    });
+    let muted = g.aside.muted
+        || !quiet.is_empty()
+        || written.as_ref().is_some_and(|w| w.lines.len() < boss_lines);
+    let a = assemble(
+        since,
+        &g.held,
+        &activity,
+        &g.aside,
+        written.as_ref(),
+        &|s| hands.session_link(c, s),
+    );
+    let row = row_id(c.id, &slot.slot);
+    let folded: Vec<Uuid> = a
+        .folded
+        .into_iter()
+        .chain(g.listed.iter().map(|h| h.id))
+        .chain(unsaid)
+        .collect();
+    if muted && a.roundup.is_empty() && g.aside.closed.is_none() {
+        // Its claim settled all the same, or each sweep would take it again.
+        store
+            .tell_roundup(slot.id, claim, &row.to_string(), &folded)
+            .await?;
+        return Ok(Posting::Muted);
+    }
     let roundup = Roundup {
         next: cadence::next_roundup(&cadence, now.max(slot.due_at), &tz),
         ..a.roundup
@@ -771,7 +896,6 @@ async fn post(
         closed: g.aside.closed.into_iter().collect(),
         ..Default::default()
     };
-    let row = row_id(c.id, &slot.slot);
     let cards: Vec<Uuid> = g
         .listed
         .iter()
@@ -787,14 +911,10 @@ async fn post(
     {
         hands.post_card(c, &card, h.id).await?;
     }
-    let folded: Vec<Uuid> = a
-        .folded
-        .into_iter()
-        .chain(g.listed.iter().map(|h| h.id))
-        .collect();
     store
         .tell_roundup(slot.id, claim, &row.to_string(), &folded)
-        .await
+        .await?;
+    Ok(Posting::Posted)
 }
 
 /// `c`'s held rows, those whose card the person answered meanwhile, or
@@ -896,7 +1016,11 @@ pub(crate) async fn by_boss(
         ));
     };
     match post(store, hands, c, &slot, Some(written), claim).await {
-        Ok(_) => Ok("Posted the roundup.".into()),
+        Ok(Posting::Posted) => Ok("Posted the roundup.".into()),
+        Ok(Posting::Muted) => Ok(
+            "Not posted: all it had to say was of sessions the person muted. Nothing more to do."
+                .into(),
+        ),
         Err(e) => {
             if let Err(e) = store.release_roundup(slot.id, claim).await {
                 tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "a boss's roundup claim couldn't be released");

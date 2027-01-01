@@ -57,6 +57,7 @@ mod github_seen;
 mod goal;
 mod goal_check;
 mod handed;
+pub(crate) mod mutes;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;
@@ -108,7 +109,7 @@ pub(crate) mod relayed_decide;
 pub(crate) mod relayed_work;
 pub(crate) mod remote_asks;
 pub(crate) mod remote_decide;
-mod review;
+pub(crate) mod review;
 pub(crate) mod rich;
 mod runaway;
 mod scope;
@@ -324,7 +325,8 @@ pub struct CrewHub {
     /// turn's reply then isn't also kept as a question of its own.
     asked_person: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The asks at Act fully already checked against the person's own
-    /// instructions, by boss and matter, and when.
+    /// instructions, by boss and matter, and when, while the bosses' store
+    /// can't keep them for every replica.
     asks_checked: Mutex<HashMap<String, DateTime<Utc>>>,
     /// The boss turns, by key, that gave a session an instruction having
     /// read outside content, and what they had read: their instructions in
@@ -608,6 +610,11 @@ pub(crate) fn for_state(state: &Arc<GatewayState>) -> Option<Arc<CrewHub>> {
         .iter()
         .filter_map(Weak::upgrade)
         .find(|c| Arc::ptr_eq(&c.state, state))
+}
+
+/// Every crew running in this process.
+fn crews() -> Vec<Arc<CrewHub>> {
+    CREWS.lock().iter().filter_map(Weak::upgrade).collect()
 }
 
 /// The crew whose bosses keep their conversations in `store`, if the desk

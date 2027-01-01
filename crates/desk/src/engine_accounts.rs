@@ -479,6 +479,17 @@ pub fn default_of(accounts: &[Account], engine: Engine) -> Option<Uuid> {
         .map(|a| a.id)
 }
 
+/// The account a session that isn't running starts on next, its record
+/// naming `account`: once that one was removed, its engine's default, as
+/// removing it said. A copy of the record made before may have been written
+/// after.
+pub fn still_kept(accounts: &[Account], engine: Engine, account: Option<Uuid>) -> Option<Uuid> {
+    match account {
+        Some(id) if !accounts.iter().any(|a| a.id == id) => default_of(accounts, engine),
+        kept => kept,
+    }
+}
+
 /// What a session's switch to another account does, by what it is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

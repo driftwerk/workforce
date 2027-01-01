@@ -16,8 +16,9 @@ use eyre::{Context, Result};
 use tracing::{debug, info, warn};
 
 use workforce_agent::llm::provider::LlmProvider;
+use workforce_agent::origins::{within, TurnOrigins};
 use workforce_agent::runner::CURRENT_USER_ID;
-use workforce_common::session::SessionMessage;
+use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_core::types::AgentId;
 use workforce_memory::store::MemoryStore;
 
@@ -281,30 +282,39 @@ async fn scan_session(
         let channel_clone = channel.clone();
         let session_id_clone = session_id.clone();
         let model_clone = opts.model.clone();
+        let said = TurnOrigins::of(
+            std::iter::once(turn.user)
+                .chain(turn.between.iter())
+                .filter(|m| m.role == MessageRole::User)
+                .filter_map(|m| m.origin),
+        );
         let written = CURRENT_USER_ID
-            .scope(identity_id.clone(), async move {
-                extract_and_store(
-                    llm_for_extract,
-                    store_for_extract,
-                    agent_id_clone,
-                    &channel_clone,
-                    Some(session_id_clone),
-                    message_ids,
-                    Some(event_time),
-                    &user_message,
-                    &agent_response,
-                    &turn_messages,
-                    model_clone,
-                    None,
-                    None,
-                    // No live injection during historical backfill; recall
-                    // hit/miss events it emits carry the original (old) turn
-                    // time, so they fall outside recent dashboard windows.
-                    &[],
-                    workforce_lessons::lessons::ExtractionPolicy::default(),
-                )
-                .await
-            })
+            .scope(
+                identity_id.clone(),
+                within(said, async move {
+                    extract_and_store(
+                        llm_for_extract,
+                        store_for_extract,
+                        agent_id_clone,
+                        &channel_clone,
+                        Some(session_id_clone),
+                        message_ids,
+                        Some(event_time),
+                        &user_message,
+                        &agent_response,
+                        &turn_messages,
+                        model_clone,
+                        None,
+                        None,
+                        // No live injection during historical backfill; recall
+                        // hit/miss events it emits carry the original (old) turn
+                        // time, so they fall outside recent dashboard windows.
+                        &[],
+                        workforce_lessons::lessons::ExtractionPolicy::default(),
+                    )
+                    .await
+                }),
+            )
             .await
             .unwrap_or_else(|e| {
                 warn!(error = %e, "extract_and_store failed during backfill");
@@ -344,8 +354,9 @@ pub fn format_report(report: &BackfillReport) -> String {
                 current_owner = Some(lesson.owner.as_str());
             }
             out.push_str(&format!("\n\n  {}. {}", i + 1, lesson.content));
-            if !lesson.tags.is_empty() {
-                out.push_str(&format!("\n     tags: {}", lesson.tags.join(", ")));
+            let tags = workforce_memory::origin::without(lesson.tags.clone());
+            if !tags.is_empty() {
+                out.push_str(&format!("\n     tags: {}", tags.join(", ")));
             }
             if let Some(ref sid) = lesson.source_session_id {
                 out.push_str(&format!("\n     session: {sid}"));

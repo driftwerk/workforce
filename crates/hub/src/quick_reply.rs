@@ -835,6 +835,7 @@ mod tests {
             user: "u1".into(),
             external_id: None,
             at,
+            origin: None,
         }
     }
 
@@ -974,6 +975,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         }];
         let read = Duration::from_millis(3_000);
         let to = QuickTo {
@@ -1040,6 +1042,7 @@ mod tests {
             user: person.clone(),
             external_id: None,
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?")]));
         let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1188,6 +1191,7 @@ mod tests {
             user: person.clone(),
             external_id: external_id.map(str::to_string),
             at: Utc::now(),
+            origin: None,
         };
         let holds = Arc::new(parking_lot::Mutex::new(vec![heard("is it out yet?", None)]));
         let to = QuickTo {

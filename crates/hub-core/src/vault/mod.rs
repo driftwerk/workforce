@@ -29,7 +29,7 @@ use crate::hub_core::vault_audit::{value_fingerprint, AuditAction, AuditEntry};
 pub use file::FileVault;
 #[cfg(feature = "postgres")]
 pub use open::uses_postgres;
-pub use open::{open_agent, open_configured_agent, open_global, open_readers};
+pub use open::{open_agent, open_configured_agent, open_global, open_readers, read_agent, Unread};
 
 const MASTER_KEY_LEN: usize = 32;
 

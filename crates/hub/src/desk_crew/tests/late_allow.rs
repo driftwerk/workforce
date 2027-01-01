@@ -27,7 +27,7 @@ use super::relayed_decide::{
     ask, counted, grant, pending, post, pre, relayed, waits_on_person, SARAH,
 };
 use super::served::native;
-use super::ships::{checks_say, head_of, pull_request};
+use super::ships::{checks_say, head_of, no_check_applies, pull_request};
 use super::*;
 
 /// devbox, Sarah's session on `acme/web`'s #7 running there.
@@ -340,6 +340,15 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
         let prompt = given["prompt"].as_str().unwrap();
         assert!(
             prompt.contains(workforce_desk::plan::MERGE_CHECKED),
+            "{prompt}"
+        );
+        // Only the wording: passed checks don't make it a plain ALLOW, as the
+        // person may ask for more. No rule of theirs is kept here, and none
+        // kept at her home is in what her call is given.
+        let rule = "a rule of the person's asks for a review";
+        assert!(prompt.contains(rule), "{prompt}");
+        assert!(
+            prompt.contains("a review you recorded on yours isn't known here"),
             "{prompt}"
         );
         b.decided(
@@ -663,8 +672,68 @@ async fn an_allow_of_a_merge_whose_checks_cant_be_read_is_refused() {
             }
             assert_eq!(behavior(&out), "deny", "{out}");
             assert!(refused(&out), "{out}");
+            assert!(
+                out.to_string().contains(workforce_desk::plan::MERGE_AGAIN),
+                "its session is told when it may merge, whole: {out}"
+            );
         }
         assert_eq!(allowed, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// DW-1222: a merge no check applies to is her home's to decide, told so,
+/// and her allow of it runs, by her decision call or late; one Desk can no
+/// longer tell that of doesn't, either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_of_a_merge_no_check_applies_to_runs_only_while_desk_can_tell() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        let none = || no_check_applies(&b.base, &b.head);
+        let untold = || {
+            std::fs::remove_file(b.base.join("github/repos_acme_web_branches_main")).unwrap();
+        };
+        let cant_tell = "Desk can't tell whether any applies";
+
+        for told in [true, false] {
+            none();
+            let asked = ask(&b.url, &b.merge());
+            pending(&b.d, b.session, &b.merge()).await;
+            let given = b.handed().await;
+            let prompt = given["prompt"].as_str().unwrap();
+            assert!(
+                prompt.contains("no check applies to what acme/web#7 changes")
+                    && !prompt.contains(workforce_desk::plan::MERGE_CHECKED),
+                "{prompt}"
+            );
+            if !told {
+                untold();
+            }
+            let id = &given["decideId"];
+            b.decided(id, "ALLOW: only a runbook", Some(json!([])))
+                .await;
+            let out = answered(asked).await;
+            match told {
+                true => assert_eq!(behavior(&out), "allow", "{out}"),
+                false => {
+                    assert_eq!(behavior(&out), "deny", "{out}");
+                    assert!(out.to_string().contains(cant_tell), "{out}");
+                }
+            }
+        }
+
+        none();
+        let (asked, a) = b.left_asking().await;
+        untold();
+        let out = b.allow(a, json!([])).await;
+        assert_ne!(out["status"], "ok", "{out}");
+        assert!(out.to_string().contains(cant_tell), "{out}");
+        assert!(b.still_waits(a) && !asked.is_finished());
+        none();
+        let out = b.allow(a, json!([])).await;
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(behavior(&answered(asked).await), "allow");
     })
     .await;
 }
@@ -753,6 +822,34 @@ async fn a_merge_not_written_out_goes_back_to_its_session_told_how() {
                 .await;
             assert_eq!(behavior(&answered(asked).await), "allow", "{command}");
         }
+    })
+    .await;
+}
+
+/// A merge Desk can't tell, allowed by her decision call: refused, and its
+/// session is told how to ask it and, whole, when it may merge at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_whose_merge_desk_cant_tell_isnt_told_just_to_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        super::decides_at_once::directed(&b.d).await;
+        checks_say(&b.base, &b.head, "completed", r#""success""#);
+        let asked = ask(&b.url, "N=7; gh pr merge $N --squash");
+        let given = b.handed().await;
+        b.decided(
+            &given["decideId"],
+            "ALLOW: its checks passed",
+            Some(json!([])),
+        )
+        .await;
+        let out = answered(asked).await;
+        assert_eq!(behavior(&out), "deny", "{out}");
+        assert!(
+            out.to_string()
+                .contains(workforce_desk::plan::MERGE_PLAINLY),
+            "{out}"
+        );
     })
     .await;
 }

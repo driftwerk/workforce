@@ -108,7 +108,11 @@ impl CrewHub {
 
     /// `item`'s opening popup, while it waits on the person in their list
     /// and its source pops up right away.
+    /// None of one that came while its session was muted.
     async fn opening(&self, i: &OpenItem) -> Option<Sending> {
+        if self.item_hushed(i) {
+            return None;
+        }
         let n = self
             .needs_shown(i, Utc::now())
             .filter(|n| n.state == NeedsState::Open)?;
@@ -141,7 +145,8 @@ impl CrewHub {
     }
 
     /// Settles every popup of an item that no longer waits on the person
-    /// (closed or snoozed), on every computer: how many it settled.
+    /// (closed or snoozed, or its session muted), on every computer: how
+    /// many it settled.
     /// First-wins in the ledger, so replicas settling at once settle each
     /// once.
     pub(crate) async fn settle_alerts(&self) -> usize {
@@ -172,7 +177,11 @@ impl CrewHub {
         let now = Utc::now();
         let waits_not: HashSet<Uuid> = items
             .iter()
-            .filter(|i| i.state == OpenState::Closed || i.snoozed_until.is_some_and(|t| t > now))
+            .filter(|i| {
+                i.state == OpenState::Closed
+                    || i.snoozed_until.is_some_and(|t| t > now)
+                    || self.item_muted(i)
+            })
             .map(|i| i.id)
             .collect();
         Self::dismiss_popups(
@@ -223,7 +232,8 @@ impl CrewHub {
         }
     }
 
-    /// The person's Needs you list, in the order it is shown.
+    /// The person's Needs you list, in the order it is shown: what is about
+    /// a session they muted is left out until that is over.
     pub(crate) async fn needs_listed(&self) -> Result<Vec<NeedsItem>, String> {
         let now = Utc::now();
         let items = self
@@ -235,6 +245,7 @@ impl CrewHub {
         Ok(listed(
             items
                 .iter()
+                .filter(|i| i.state == OpenState::Closed || !self.item_muted(i))
                 .filter_map(|i| self.needs_shown(i, now))
                 .collect(),
         ))

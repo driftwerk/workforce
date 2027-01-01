@@ -11,9 +11,10 @@ use workforce_common::settings::{AgentVaultConfig, WorkforceConfig};
 
 use super::file::audit_log_path;
 use super::targets::{
-    agent_target, canonical_file, configured_agent_target, global_target, VaultTarget,
+    agent_target, canonical_file, configured_agent_target, global_target, VaultTarget, GLOBAL_SCOPE,
 };
 use super::{FileVault, Vault, VaultError};
+use crate::hub_core::layout::agent_workspace;
 use crate::hub_core::vault_audit::VaultAuditLog;
 
 #[cfg(feature = "postgres")]
@@ -102,6 +103,99 @@ pub async fn open_readers(
         )),
         BackendKind::Postgres => read_postgres(config, agent.as_ref(), global.as_ref()).await,
     }
+}
+
+/// Why [`read_agent`] can't say what an agent's vault keeps.
+#[derive(Debug)]
+pub enum Unread {
+    /// The agent's own vault, or its own key: no other agent's is affected.
+    Agent(eyre::Report),
+    /// Its file was never imported into the hub's Postgres.
+    Unmigrated,
+    /// What every agent's vault needs: the hub's key, its database.
+    Shared(eyre::Report),
+}
+
+/// What agent `agent_id`'s own vault keeps, for a hub that hasn't it open:
+/// the agent isn't loaded, or runs without its vault. Creates nothing, and
+/// opens no connections of its own: on Postgres it is read through the hub's
+/// one store. Only to be read: a write through a file's copy would be lost
+/// to the agent's own. `None` when it keeps nothing of its own: its vault is
+/// off, not there yet, or the hub's.
+pub async fn read_agent(
+    config: &WorkforceConfig,
+    agent_id: &str,
+    agent_vault: Option<&AgentVaultConfig>,
+    workspace: Option<&str>,
+) -> Result<Option<Arc<Vault>>, Unread> {
+    let workspace = agent_workspace(Path::new(&config.hub.data_dir), agent_id, workspace);
+    let target = agent_target(config, agent_id, agent_vault, &workspace)
+        .filter(|target| target.scope != GLOBAL_SCOPE);
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    match backend_kind(config).map_err(Unread::Shared)? {
+        BackendKind::File => {
+            let own_key = agent_vault.is_some_and(|v| v.key_file.is_some());
+            // Deriving a file's key takes a while.
+            tokio::task::spawn_blocking(move || read_agent_file(&target, own_key))
+                .await
+                .map_err(|e| Unread::Shared(e.into()))?
+        }
+        BackendKind::Postgres => read_agent_scope(config, &target).await,
+    }
+}
+
+fn read_agent_file(target: &VaultTarget, own_key: bool) -> Result<Option<Arc<Vault>>, Unread> {
+    if !target.file.is_file() {
+        return Ok(None);
+    }
+    let key = Vault::read_master_key(target.key_file.as_deref(), &target.data_dir)
+        .and_then(|key| key.ok_or_else(|| eyre::eyre!("the vault key isn't there")))
+        .map_err(|e| match own_key {
+            true => Unread::Agent(e),
+            false => Unread::Shared(e),
+        })?;
+    FileVault::open(&target.file, &key)
+        .map(|file| Some(Arc::new(Vault::from(file))))
+        .map_err(Unread::Agent)
+}
+
+#[cfg(feature = "postgres")]
+async fn read_agent_scope(
+    config: &WorkforceConfig,
+    target: &VaultTarget,
+) -> Result<Option<Arc<Vault>>, Unread> {
+    let store = postgres_store(config).await.map_err(Unread::Shared)?;
+    read_scope(&store, target).await
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn read_agent_scope(
+    config: &WorkforceConfig,
+    target: &VaultTarget,
+) -> Result<Option<Arc<Vault>>, Unread> {
+    open_postgres_target(config, target)
+        .await
+        .map(Some)
+        .map_err(Unread::Shared)
+}
+
+/// `target`'s scope as Postgres has it now, never created.
+#[cfg(feature = "postgres")]
+async fn read_scope(
+    store: &Arc<PgStore>,
+    target: &VaultTarget,
+) -> Result<Option<Arc<Vault>>, Unread> {
+    let there = store.scope_initialised(&target.scope).await;
+    if !there.map_err(Unread::Shared)? {
+        return match target.file.exists() {
+            true => Err(Unread::Unmigrated),
+            false => Ok(None),
+        };
+    }
+    let vault = store.current_vault(&target.scope).await;
+    vault.map(Some).map_err(Unread::Shared)
 }
 
 /// `target`'s file as it stands, when it and its key exist.
@@ -418,6 +512,60 @@ mod tests {
         assert!(open_readers(&config, Some("nobody")).await.is_err());
     }
 
+    /// An agent's own damaged file is its own trouble, a missing hub key
+    /// everyone's; one with no vault, or on the hub's, keeps nothing.
+    #[tokio::test]
+    async fn an_agents_vault_is_read_as_it_is_and_says_whose_trouble_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config_with(tmp.path(), true);
+        assert!(read_agent(&config, "a", None, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        let workspace = tmp.path().join("agents/a");
+        let vault = open_agent(&config, "a", None, &workspace)
+            .await
+            .unwrap()
+            .unwrap();
+        vault.set("k", "v").unwrap();
+        let read = read_agent(&config, "a", None, None).await.unwrap().unwrap();
+        assert_eq!(read.get("k").as_deref(), Some("v"));
+
+        let off = AgentVaultConfig {
+            enabled: Some(false),
+            ..AgentVaultConfig::default()
+        };
+        assert!(read_agent(&config, "a", Some(&off), None)
+            .await
+            .unwrap()
+            .is_none());
+        let hubs = AgentVaultConfig {
+            path: Some(tmp.path().join("vault.enc").to_string_lossy().into_owned()),
+            ..AgentVaultConfig::default()
+        };
+        open_global(&config).await.unwrap().unwrap();
+        assert!(read_agent(&config, "a", Some(&hubs), None)
+            .await
+            .unwrap()
+            .is_none());
+
+        std::fs::write(workspace.join("vault.enc"), "not a vault").unwrap();
+        assert!(matches!(
+            read_agent(&config, "a", None, None).await,
+            Err(Unread::Agent(_))
+        ));
+        let mut elsewhere = config.clone();
+        elsewhere.vault.key_file = Some(tmp.path().join("no-key").to_string_lossy().into_owned());
+        if std::env::var_os("WORKFORCE_VAULT_KEY").is_none() {
+            assert!(matches!(
+                read_agent(&elsewhere, "a", None, None).await,
+                Err(Unread::Shared(_))
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn unknown_backend_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -545,7 +693,16 @@ mod tests {
                 .unwrap();
                 let tmp = tempfile::tempdir().unwrap();
                 let target = target(tmp.path(), "agent:a");
+                assert!(read_scope(&store, &target).await.unwrap().is_none());
+                assert!(
+                    !store.scope_initialised(&target.scope).await.unwrap(),
+                    "reading creates none"
+                );
                 std::fs::write(&target.file, b"legacy").unwrap();
+                assert!(matches!(
+                    read_scope(&store, &target).await,
+                    Err(Unread::Unmigrated)
+                ));
 
                 let err = open_postgres(&store, &target).await.err().unwrap();
                 assert!(matches!(
@@ -560,6 +717,8 @@ mod tests {
                 let reopened = open_postgres(&store, &target).await.unwrap();
                 assert!(Arc::ptr_eq(&vault, &reopened));
                 assert_eq!(reopened.get("k").as_deref(), Some("v"));
+                let read = read_scope(&store, &target).await.unwrap().unwrap();
+                assert_eq!(read.get("k").as_deref(), Some("v"));
             })
             .await;
         }

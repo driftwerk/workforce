@@ -165,7 +165,7 @@ async fn a_transcript_is_deleted_only_when_asked_and_never_while_it_runs() {
         let was = closed_external("app-36", "cc-3", None);
         let claude = claude_listing(dir.path(), Some(&[]));
         let d = desk_at_home(pool, dir.path(), Some(&home), claude, &[&was]).await;
-        let store = DeskStore::from_pool(d.0.store.pool().clone());
+        let store = d.0.store.afresh();
         let removed = d
             .remove(was.id, Removal { transcript: true })
             .await
@@ -184,6 +184,83 @@ async fn a_transcript_is_deleted_only_when_asked_and_never_while_it_runs() {
             Err(DeskError::Conflict(_))
         ));
         assert_eq!(d.list().len(), 1);
+    })
+    .await;
+}
+
+/// By the time a late removal is written, its conversation may have gone on
+/// somewhere Desk can't see: what it holds is never deleted then.
+#[tokio::test]
+async fn a_transcript_whose_removal_is_written_late_stays_and_is_said_to() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let files = ["cc-5", "cc-6"].map(|cli| claude_transcript(&home, cli));
+        let [one, other] =
+            [("app-5", "cc-5"), ("app-6", "cc-6")].map(|(name, cli)| SessionRecord {
+                updated_at: Utc::now() - chrono::Duration::days(3),
+                ..closed_external(name, cli, None)
+            });
+        let claude = claude_listing(dir.path(), Some(&[]));
+        let d = desk_at_home(
+            pool.clone(),
+            dir.path(),
+            Some(&home),
+            claude,
+            &[&one, &other],
+        )
+        .await;
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            pool.get().await.unwrap().batch_execute(&sql).await.unwrap();
+        };
+        let sent = async |id: Uuid| {
+            eventually("its removal sent", async || {
+                d.0.state.lock().forgotten.contains(&id).then_some(())
+            })
+            .await;
+            super::persist_tests::wait_over().await;
+        };
+        rename("hidden_sessions", "hidden_gone").await;
+
+        // Asked for one, and as the finished are cleared.
+        let removing = tokio::spawn({
+            let (d, id) = (d.clone(), one.id);
+            async move { d.remove(id, Removal { transcript: true }).await }
+        });
+        sent(one.id).await;
+        let removed = removing.await.unwrap().unwrap();
+        let clearing = tokio::spawn({
+            let d = d.clone();
+            async move {
+                d.clear_finished(Clearing {
+                    older_than_days: 1,
+                    dry_run: false,
+                    transcripts: true,
+                })
+                .await
+            }
+        });
+        sent(other.id).await;
+        let cleared = clearing.await.unwrap().unwrap();
+        for (done, file) in [(removed, &files[0]), (cleared, &files[1])] {
+            assert_eq!((done.removed, done.transcripts), (1, 0));
+            let path = file.canonicalize().unwrap().display().to_string();
+            assert!(done.kept.contains(&path), "{:?}", done.kept);
+            let note = done.note.expect("it says so");
+            assert!(note.contains("isn't written yet"), "{note}");
+            assert!(note.contains(&path), "{note}");
+        }
+
+        rename("hidden_gone", "hidden_sessions").await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        for id in [one.id, other.id] {
+            assert!(d.0.store.get(id).await.unwrap().is_none());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for file in &files {
+            assert!(file.is_file(), "deleted once its removal was written");
+        }
     })
     .await;
 }
@@ -912,7 +989,7 @@ async fn a_session_a_boss_closed_is_removed_keeping_its_transcript_and_comes_bac
         };
         let claude = claude_listing(dir.path(), Some(&[]));
         let d = desk_at_home(pool, dir.path(), Some(&home), claude, &[&was]).await;
-        let store = DeskStore::from_pool(d.0.store.pool().clone());
+        let store = d.0.store.afresh();
         let kept = d.remove_closed(was.id).await.unwrap().unwrap();
         // Written once it says so: nothing waits on the queue.
         assert!(d.view(was.id).is_err());

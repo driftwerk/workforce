@@ -323,11 +323,13 @@ const SLACK_HELD: &[&str] = &[
     "skills/slack/workspaces/default/user_token",
     "skills/slack/workspaces/default/scopes",
     "skills/slack/workspaces/default/team",
+    "skills/slack/workspaces/default/team_before",
     "skills/slack/workspaces/default/team_id",
     "skills/slack/workspaces/default/user",
     "skills/slack/workspaces/default/user_id",
     "skills/slack/workspaces/default/url",
     "skills/slack/workspaces/default/client_id",
+    "skills/slack/workspaces/default/client_secret",
 ];
 const DATADOG_HELD: &[&str] = &[
     "skills/datadog/api_key",
@@ -356,6 +358,17 @@ const FISH_AUDIO_FIELDS: &[Field] = &[secret(
     "api_key",
 )];
 const FISH_AUDIO_HELD: &[&str] = &["skills/fish_audio/api_key"];
+const SEEDANCE_FIELDS: &[Field] = &[
+    secret("api_key", "API key", "skills/seedance/api_key", "api_key"),
+    optional(plain(
+        "region",
+        "Region",
+        "Where the key was made: asia (the usual), eu or china",
+        "skills/seedance/region",
+        "region",
+    )),
+];
+const SEEDANCE_HELD: &[&str] = &["skills/seedance/api_key", "skills/seedance/region"];
 const SEEDREAM_FIELDS: &[Field] = &[
     secret("api_key", "API key", "skills/seedream/api_key", "api_key"),
     optional(plain(
@@ -540,11 +553,13 @@ pub const CATALOG: &[Connector] = &[
             "user_token",
             "scopes",
             "team",
+            "team_before",
             "team_id",
             "user",
             "user_id",
             "url",
             "client_id",
+            "client_secret",
         ],
         primary_sub: "user_token",
         site: None,
@@ -695,6 +710,23 @@ pub const CATALOG: &[Connector] = &[
         site: None,
         name_hint: "Studio",
         extras: &[("skills/fish_audio/speech_model", "speech_model")],
+        renewal: None,
+        reads_only: false,
+    },
+    Connector {
+        id: "seedance",
+        name: "Seedance",
+        about: "Videos your agents make from words and images. What they make is charged to your ByteDance ModelArk account.",
+        sign_in: SignIn::Fields,
+        fields: SEEDANCE_FIELDS,
+        held: SEEDANCE_HELD,
+        primary: "skills/seedance/api_key",
+        prefix: Some("skills/seedance/workspaces/"),
+        subs: &["api_key", "region"],
+        primary_sub: "api_key",
+        site: None,
+        name_hint: "Studio",
+        extras: &[("skills/seedance/video_model", "video_model")],
         renewal: None,
         reads_only: false,
     },

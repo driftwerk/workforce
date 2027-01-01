@@ -634,6 +634,15 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
             })
             .map(|input| (input, true))
             .collect(),
+        // Muted only by a session of its own scope.
+        super::super::mutes::NAME => vec![
+            (json!({}), false),
+            (json!({ "session_id": s, "for": "hour" }), true),
+            (
+                json!({ "session_id": s, "project": true, "for": "off" }),
+                true,
+            ),
+        ],
         // Always the person's yes, and even then never another scope's.
         super::super::tickets::DELETE => {
             vec![(json!({ "ticket": other.ticket, "reason": r }), true)]

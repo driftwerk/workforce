@@ -20,6 +20,7 @@ pub const ADAPTERS: &[&str] = &[
     "sendgrid",
     "elevenlabs",
     "fish_audio",
+    "seedance",
     "seedream",
     "hubspot",
     "notion",
@@ -220,6 +221,9 @@ const NAMED: &[(&str, bool)] = &[
     ("fish_audio.workspaces", true),
     ("fish_audio.models", true),
     ("fish_audio.voices", true),
+    ("seedance.workspaces", true),
+    ("seedance.models", true),
+    ("seedance.status", true),
     ("seedream.workspaces", true),
     ("seedream.models", true),
 ];
@@ -398,6 +402,7 @@ mod tests {
             "elevenlabs.sound_effect",
             "elevenlabs.music",
             "fish_audio.speech",
+            "seedance.video",
             "seedream.image",
             "nameless",
         ] {

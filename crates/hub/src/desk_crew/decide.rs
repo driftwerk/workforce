@@ -101,9 +101,13 @@ never cut short, with what the session is for and where it stands, and the class
 A session's own merge of a pull request other than by gh pr merge (GitHub's merge API by curl, a \
 script that calls it), and its push straight to a default branch that its pull requests merge into, \
 are DENY: a session merges its own pull request with gh pr merge pinned to its head \
-(--match-head-commit) once every check passed there, which Desk checks itself; no review needs to \
-approve it first. Such a merge comes to you only when the person has standing directives: ALLOW it \
-unless one holds it. \
+(--match-head-commit), whose checks Desk reads itself. ",
+    super::watcher::who_merges!(),
+    ". Such a merge \
+comes to you when the person has standing directives, or when its session runs on another computer \
+than yours, whether they have any or not: ALLOW it unless one holds it, the \
+session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
+is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \
 A request that only reads (CI status, PR checks, logs, git status or diff) is ALLOW, even while the \
 session is held: a hold stops new work, never reading. Never answer that you can't see the \
 request: it is all here. The fenced blocks are the session's own words (its request, its last \
@@ -426,6 +430,7 @@ pub(super) fn decide_loop(
                         crew.left_by_served(&by.party.id, view.id, *approval);
                         crew.leave(
                             &by.party.id,
+                            Some(view.id),
                             Left::YoursAgain {
                                 session: view.label().to_string(),
                                 of: view.pending.as_ref().map(|p| of_request(view, p, None)),
@@ -957,18 +962,22 @@ impl CrewHub {
         if !refused && s.answerable && !s.retry {
             self.served_waits(&s.boss, s.approval);
         }
+        // One said of a muted session's request reached nobody: it never
+        // stands for another session's.
+        let quiet = self.muted_requests();
         let said = told
-            .values()
-            .any(|(b, w)| *b == s.boss && w.last() == Some(&s.why));
+            .iter()
+            .any(|(id, (b, w))| *b == s.boss && w.last() == Some(&s.why) && !quiet.contains(id));
         let reasons = before.into_iter().chain([s.why.clone()]).collect();
         told.insert(s.approval, (s.boss.clone(), reasons));
         if !s.retry {
             tracing::warn!(session = %s.session, request = %s.approval, boss = %s.boss, why = %s.why, "a request waits, and no decision call is deciding it");
         }
         match s.left {
-            Some(left) if !said => self.leave(&s.boss, left).await,
+            Some(left) if !said => self.leave(&s.boss, Some(s.session), left).await,
             Some(left) if left.of().is_some() && super::relayed_decide::relayed_party(&s.boss) => {
-                self.leave(&s.boss, left.told_already()).await;
+                self.leave(&s.boss, Some(s.session), left.told_already())
+                    .await;
             }
             _ => {}
         }
@@ -1041,22 +1050,31 @@ impl CrewHub {
 
     /// What `view`'s own merge of a pull request in request `p` is at Act
     /// fully under `boss`: refused while a check failed or still runs at
-    /// its head, or none ran ([`workforce_desk::Desk::merge_refused`]); else
-    /// allowed at once, or, while the person has standing directives, none:
-    /// the boss decides it by them.
+    /// its head, or none ran though one applies to its changes
+    /// ([`workforce_desk::Desk::merge_check`]); else allowed at once, or,
+    /// while the person has standing directives, the boss's to decide by
+    /// them: an error, with what it is told of the merge's checks when none
+    /// applies.
     async fn own_merge(
         &self,
         view: &SessionView,
         p: &PendingApproval,
         boss: &str,
-    ) -> Option<Verdict> {
-        match self.desk.merge_refused(view.id, p).await {
-            Some(why) => Some(Verdict::Deny {
-                why,
-                instead: workforce_desk::plan::MERGE_INSTEAD.into(),
-            }),
-            None => (!self.desk.directed(boss).await)
-                .then(|| Verdict::Allow(workforce_desk::plan::MERGE_CHECKED.into())),
+    ) -> Result<Verdict, Option<String>> {
+        use workforce_desk::plan::{MergeCheck, MERGE_CHECKED, MERGE_INSTEAD};
+        let none = match self.desk.merge_check(view.id, p).await {
+            MergeCheck::Refused(why) => {
+                return Ok(Verdict::Deny {
+                    why,
+                    instead: MERGE_INSTEAD.into(),
+                });
+            }
+            MergeCheck::NoneApply(why) => Some(why),
+            MergeCheck::Passed => None,
+        };
+        match self.desk.directed(boss).await {
+            true => Err(none),
+            false => Ok(Verdict::Allow(none.unwrap_or_else(|| MERGE_CHECKED.into()))),
         }
     }
 
@@ -1229,9 +1247,17 @@ impl CrewHub {
             ))
         };
         let reads = only_reads && risky.is_none();
+        // What the boss is told of a merge's checks, when none applies.
+        let mut unchecked = None;
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
-            (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
+            (false, Class::GhPrMerge) => match self.own_merge(view, p, boss).await {
+                Ok(v) => Some(v),
+                Err(none) => {
+                    unchecked = none;
+                    None
+                }
+            },
             (false, _) if past => self.own_push(boss).await,
             (false, _) => match self.own_allow(view, boss, risky.as_deref(), covered).await {
                 Some(v) => Some(v),
@@ -1269,10 +1295,18 @@ impl CrewHub {
                 let mut prompt = self
                     .decision_prompt(boss, view, p, class, &decider.oversight)
                     .await;
+                if let Some(why) = unchecked {
+                    prompt.push_str(&format!(
+                        "\n\nDesk read this merge's checks: {why}. Where no check applies, none \
+                         passed and none is still to come."
+                    ));
+                }
                 if let Some(why) = &checked {
                     prompt.push_str(&format!(
                         "\n\nDesk checked it already and would allow it ({why}). It is asked of you \
-                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it."
+                         as it can't be taken back: ALLOW it unless a directive or a hold forbids it, or a \
+                         rule of the person's asks for a review, or anything else, first that \
+                         nothing here shows is done."
                     ));
                 }
                 Some(prompt)
@@ -1660,14 +1694,91 @@ impl CrewHub {
             .push_kind(view.id, p.id, boss)
             .map(|k| format!("Desk read its push as: {} (own_branch is the session's own branch to origin).\n\n", k.as_str()))
             .unwrap_or_default();
+        let merges = class == Class::GhPrMerge;
         let class = format!(
             "Desk read its class as: {} (the riskiest step in it; other is what Desk can't read for certain).\n\n",
             class.as_str()
         );
+        let merge = match merges {
+            true => self.merge_facts(boss, view.id).await,
+            false => String::new(),
+        };
         format!(
-            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{}\n\n{}{prefs}",
+            "{MARK} A session you oversee asks to do this. Decide it now.\n\n{codex}{devin}{push}{class}{merge}{}\n\n{}{prefs}",
             super::watcher::reported(&session.to_string(), "the session"),
             super::watcher::reported(&request.to_string(), "its request, whole"),
+        )
+    }
+
+    /// What Desk itself knows that bears on `session`'s merge under `boss`:
+    /// the hold it keeps on it, and the newest review it recorded of each
+    /// pull request reviewed for the session's work, at which head.
+    pub(super) async fn merge_facts(&self, boss: &str, session: Uuid) -> String {
+        let store = self.desk.store();
+        let hold = match self.hold_on(session).await {
+            Ok(Some(_)) => "the session is on hold".to_string(),
+            Ok(None) => match store.hold_closed(session).await {
+                Ok(Some(h)) => {
+                    let closed = store.open_item(h.question).await.ok().flatten();
+                    let how = closed
+                        .and_then(|i| i.closed_why)
+                        .map(|w| format!(" (“{}”)", workforce_desk::crew::one_line(&w, 200)))
+                        .unwrap_or_default();
+                    format!("the session was on hold until the person answered, and that question is closed now{how}: unless their answer reached you and lets it merge, it is still held")
+                }
+                Ok(None) => {
+                    "no hold on the session is kept (one given only in words isn't known here)"
+                        .into()
+                }
+                Err(e) => {
+                    tracing::info!(%session, error = %format!("{e:#}"), "a session's ended hold couldn't be read for its merge");
+                    "whether the session was held couldn't be read".into()
+                }
+            },
+            Err(why) => why,
+        };
+        let unread = |e: eyre::Report| {
+            tracing::info!(%session, error = %format!("{e:#}"), "the reviews of a session's work couldn't be read for its merge");
+            "its reviews couldn't be read".to_string()
+        };
+        let mut reviews: Vec<String> = Vec::new();
+        match store.pr_reviews_for(session).await {
+            Ok(links) => {
+                let mut seen = HashSet::new();
+                for l in links.iter().filter(|l| l.boss == boss) {
+                    if !seen.insert(l.pr.to_string()) {
+                        continue;
+                    }
+                    reviews.push(match store.pr_review_newest(boss, &l.pr).await {
+                        Ok(Some(r)) => format!(
+                            "the newest review recorded of {} is {}, at head {}",
+                            l.pr,
+                            if r.clean {
+                                "clean"
+                            } else {
+                                "asking for changes"
+                            },
+                            r.head_sha
+                        ),
+                        Ok(None) => format!("no review of {} is recorded", l.pr),
+                        Err(e) => unread(e),
+                    });
+                }
+            }
+            Err(e) => reviews.push(unread(e)),
+        }
+        if reviews.is_empty() {
+            reviews.push("no review of its work is recorded".into());
+        }
+        if workforce_desk::grant::is_served(boss) {
+            reviews.push(
+                "that is what this computer has: a review you recorded on yours isn't known here"
+                    .into(),
+            );
+        }
+        format!(
+            "Desk's own facts of this merge: {hold}; {}.\n\n",
+            reviews.join("; ")
         )
     }
 
@@ -1738,7 +1849,8 @@ impl CrewHub {
     /// without it: here as one needs-you item a boss, kept current and
     /// closed once a decision goes through ([`Self::decides_again`]); at
     /// home for a boss relayed from there. One no call could decide
-    /// ([`Undecided::Never`]) is an item of its own.
+    /// ([`Undecided::Never`]) is an item of its own. Of a session the person
+    /// muted it is one line in the DM, never the item, which would pop up.
     async fn say_undecided(
         &self,
         boss: &str,
@@ -1754,10 +1866,11 @@ impl CrewHub {
         }
         let (session, ask) = (view.label().to_string(), quoted(&shown(p)));
         let fix = undecided_fix(name, &session, undecided);
-        if super::relayed_decide::relayed_party(boss) {
+        if super::relayed_decide::relayed_party(boss) || self.desk.muted(view.id).is_some() {
             let why = format!("{failed}. To fix it: {fix}");
             self.leave(
                 boss,
+                Some(view.id),
                 Left::Slow {
                     session,
                     ask,
@@ -1814,11 +1927,16 @@ impl CrewHub {
 
     /// Says what `boss` leaves to the person in its DM: here, or at home
     /// for the home's own boss of a machine's sessions, whose home's next
-    /// take says it in its DM there ([`super::relayed_decide`]).
-    pub(super) async fn leave(&self, boss: &str, left: Left) {
+    /// take says it in its DM there ([`super::relayed_decide`]). It is of
+    /// the session `about`: while the person has that muted, it is there to
+    /// read and no more ([`Self::say_quietly`]).
+    pub(super) async fn leave(&self, boss: &str, about: Option<Uuid>, left: Left) {
         match super::relayed_decide::relayed_party(boss) {
-            true => self.relayed_note(boss, left),
-            false => self.tell_dm(boss, &left.words(), Saying::NeedsYou).await,
+            true => self.relayed_note(boss, left, self.about_muted(about)),
+            false => {
+                self.tell_dm(boss, about, &left.words(), Saying::NeedsYou)
+                    .await
+            }
         }
     }
 
@@ -1827,8 +1945,16 @@ impl CrewHub {
     /// ([`Self::said_in_conversation`]); else in the person's conversation
     /// with `boss` off Desk, when a turn of theirs there is what says it
     /// ([`crate::desk_surface::notice`]). A boss relayed from its home hears
-    /// only what it leaves ([`Self::leave`]).
-    pub(super) async fn tell_dm(&self, boss: &str, text: &str, saying: Saying) {
+    /// only what it leaves ([`Self::leave`]). Of the session `about`, when
+    /// it is about one: while the person has that muted, it is only there to
+    /// read ([`Self::say_quietly`]).
+    pub(crate) async fn tell_dm(
+        &self,
+        boss: &str,
+        about: Option<Uuid>,
+        text: &str,
+        saying: Saying,
+    ) {
         if super::relayed_decide::relayed_party(boss) {
             tracing::info!(%boss, "only what a boss relayed from its home leaves to the person is said there");
             return;
@@ -1837,6 +1963,10 @@ impl CrewHub {
         // leaves to the person goes up as an ask ([`Self::left_by_served`]).
         if workforce_desk::grant::is_served(boss) {
             tracing::info!(%boss, text, "a remote boss's request waits on the person");
+            return;
+        }
+        if self.about_muted(about) {
+            self.say_quietly(boss, text).await;
             return;
         }
         if self.said_in_conversation(boss, text, saying).await {
