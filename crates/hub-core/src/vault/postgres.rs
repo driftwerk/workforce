@@ -496,6 +496,18 @@ impl PgStore {
         Ok(opened)
     }
 
+    /// [`Self::vault`], as the database has it now: one open already may be
+    /// a moment old.
+    pub async fn current_vault(self: &Arc<Self>, scope: &str) -> Result<Arc<Vault>> {
+        let vault = self.vault(scope).await?;
+        for cache in self.live_caches() {
+            if cache.scope == scope {
+                self.sync_scope(&cache).await?;
+            }
+        }
+        Ok(vault)
+    }
+
     fn live_vault(&self, scope: &str) -> Option<Arc<Vault>> {
         let mut vaults = self.vaults.lock();
         vaults.retain(|_, vault| vault.strong_count() > 0);
@@ -1232,7 +1244,8 @@ fn unreadable(scope: &str) -> eyre::Report {
 }
 
 /// The stored entries `ops` touch. A row that doesn't decrypt counts as
-/// absent, so a normal write can replace it, but [`VaultOp::Insert`] can't.
+/// absent, so a normal write can replace it, but [`VaultOp::Insert`] and
+/// [`VaultOp::Claim`] can't.
 async fn current_entries(
     client: &impl GenericClient,
     keyring: &Keyring,
@@ -1259,7 +1272,7 @@ async fn current_entries(
         .collect();
     let lost = |op: &VaultOp<'_>| {
         let mac = keyring.active.path_mac(scope, op.path());
-        matches!(op, VaultOp::Insert { .. })
+        matches!(op, VaultOp::Insert { .. } | VaultOp::Claim { .. })
             && !entries.contains_key(op.path())
             && rows.iter().any(|row| {
                 row.try_get::<_, &[u8]>("path_mac")
@@ -1619,6 +1632,11 @@ mod tests {
             assert!(lost(restarted.stored("desk/links/phones").unwrap_err()));
             let inserted = restarted.insert_with_actor("desk/links/phones", "new", actor);
             assert!(lost(inserted.unwrap_err()));
+            let claim = VaultOp::Claim {
+                path: "desk/links/phones",
+                value: "new",
+            };
+            assert!(lost(restarted.apply(&[claim], actor).unwrap_err()));
             assert_eq!(count(&pool, row).await, 1, "it is left as it was");
 
             restarted.set("desk/links/phones", "again").unwrap();

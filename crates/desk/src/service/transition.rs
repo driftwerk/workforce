@@ -383,9 +383,9 @@ pub(super) fn turn_ops(
 const TASK_CHARS: usize = 120;
 
 /// How a turn that ended on `reply` without asking the person ended:
-/// finished, failed, or on its usage limit. What Claude Code said of an API
-/// error that ended it (`StopFailure`, the transcript) comes first; the
-/// reply's words only when it said nothing. A session in another terminal,
+/// finished, failed, or on its usage limit. Only what its CLI said of an
+/// error that ended it (`StopFailure`, the transcript) makes it a failure or
+/// a limit, never the reply's words. A session in another terminal,
 /// whose turns Desk reads from its transcript and not its hooks, is read
 /// for an ask here, by the rules alone.
 pub(super) fn finished(
@@ -398,12 +398,9 @@ pub(super) fn finished(
         Some(crate::limit::TurnFailure::Failed(_)) => return (Outcome::Failed, line(), None),
         None => {}
     }
-    match (asking::read(reply), crew::outcome_of(Ok(reply))) {
-        (_, (Outcome::Limit, line, _)) => (Outcome::Limit, line, None),
-        (Reading::Asks(asked), _) if now.state == SessionState::Idle => {
-            asking_outcome(reply, &asked)
-        }
-        (_, (_, line, _)) => (Outcome::Finished, line, None),
+    match asking::read(reply) {
+        Reading::Asks(asked) if now.state == SessionState::Idle => asking_outcome(reply, &asked),
+        _ => (Outcome::Finished, line(), None),
     }
 }
 
@@ -756,7 +753,7 @@ mod tests {
                 Transition::Finished {
                     reply: "You've hit your usage limit.",
                 },
-                Some((Kind::Limit, "hit its usage limit")),
+                Some((Kind::Finished, "finished · You've hit your usage limit.")),
             ),
             (
                 Transition::Stopped { closed: false },
@@ -787,6 +784,22 @@ mod tests {
                 "{t:?}"
             );
         }
+        // On its limit once its CLI says that ended it, whatever the words.
+        let mut limited = now.clone();
+        limited.failure = Some(crate::limit::TurnFailure::Limit(
+            crate::limit::LimitHit::in_words(""),
+        ));
+        let got = Desk::session_events(
+            &mut State::default(),
+            &[Transition::Finished { reply: "" }],
+            &limited,
+        );
+        assert_eq!(
+            got.iter()
+                .map(|e| (e.kind, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(Kind::Limit, "hit its usage limit")]
+        );
         let mut st = State::default();
         st.acted.insert(now.id);
         assert!(

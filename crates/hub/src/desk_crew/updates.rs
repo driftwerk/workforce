@@ -18,6 +18,7 @@
 //!   one that doesn't fit is the row's). The text's decision lines, what
 //!   it kept and what still waits are the rows' own words. Off, failed or
 //!   past the day's ceiling, all of it is written plainly from the rows.
+//!   So is all of it past the writer's bound ([`WRITE_WITHIN`]).
 //! - **Where.** At Act and Act fully the update is its own message
 //!   (`DeliveryKind::Update`). At Watch and Suggest it is handed to a
 //!   check-in, whose message (with its suggestions) is the one post; with
@@ -182,6 +183,10 @@ pub(super) struct Batch {
     pub for_you: Vec<OpenItem>,
     restated: Vec<(Uuid, bool)>,
     pub told: HashMap<Uuid, Told>,
+    /// What a session said while the person had it muted, that none of it
+    /// tells: kept as told ([`CrewHub::keep_quieted`]), so it isn't news
+    /// once the mute is over.
+    pub quieted: HashMap<Uuid, Told>,
     /// Suggestions its quiet check-ins made, or notes on finished
     /// sessions, wait for the next update.
     noted: bool,
@@ -272,6 +277,7 @@ impl Batch {
             for_you,
             restated,
             told,
+            quieted: self.quieted,
             noted: self.noted && needs,
             open: self.open,
             held: self.held,
@@ -286,12 +292,51 @@ impl CrewHub {
         *self.update_writer.lock() = Some(writer);
     }
 
+    /// How often a wake-up or a look's check-in has waited for a held
+    /// update.
+    #[cfg(test)]
+    pub(super) fn update_waits(&self) -> usize {
+        self.update_waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Shortens [`WRITE_WITHIN`], for tests.
+    #[cfg(test)]
+    pub(super) fn set_update_write_within(&self, within: std::time::Duration) {
+        *self.update_write_within.lock() = within;
+    }
+
     /// `n` of the crew's minutes: whole minutes but in tests.
     pub(crate) fn minutes(&self, n: u32) -> Duration {
         Duration::from_std(self.timing.minute).unwrap_or_default() * n as i32
     }
 
+    /// `a`, an account of a session, with nothing it did while the person
+    /// had that session muted.
+    fn heard_of(&self, a: &Account) -> Account {
+        let mut heard = a.clone();
+        heard.done.retain(|d| !self.desk.hushed(a.session, d.at));
+        heard
+    }
+
+    /// Keeps what `b` found said by sessions while the person had them
+    /// muted as told, no update telling it.
+    pub(super) async fn keep_quieted(
+        &self,
+        boss: &str,
+        state: &UpdateState,
+        b: &Batch,
+    ) -> eyre::Result<()> {
+        if b.quieted.is_empty() {
+            return Ok(());
+        }
+        let mut told = state.told.clone();
+        told.extend(b.quieted.clone());
+        self.desk.store().update_regather(boss, &told).await
+    }
+
     /// What `service`'s next update would say, from `state`, at `now`.
+    /// Nothing that came of a session while the person had it muted is in
+    /// it, then or later.
     pub(super) async fn batch(
         &self,
         service: &AgentService,
@@ -324,10 +369,12 @@ impl CrewHub {
         let mut change = Change::None;
         let mut sessions = Vec::new();
         let mut told = state.told.clone();
+        let mut quieted = HashMap::new();
         for v in &views {
-            let Some(a) = accounts.iter().find(|a| a.session == v.id) else {
+            let Some(whole) = accounts.iter().find(|a| a.session == v.id) else {
                 continue;
             };
+            let a = &self.heard_of(whole);
             let was = state.told.get(&v.id);
             let mut c = update::changed(was, a, state.since);
             let mut new: Vec<Done> = update::done_since(was, a, state.since)
@@ -346,7 +393,16 @@ impl CrewHub {
                     new = all.into_iter().cloned().collect();
                 }
             }
-            told.insert(v.id, Told::of(a));
+            // What comes next, or what it waits on, said while it was muted.
+            let quiet = self.desk.hushed(v.id, whole.written_at);
+            if quiet && new.is_empty() {
+                c = Change::None;
+            }
+            let says = Told::of(whole);
+            if quiet && c == Change::None && was != Some(&says) {
+                quieted.insert(v.id, says.clone());
+            }
+            told.insert(v.id, says);
             if c == Change::None {
                 continue;
             }
@@ -389,6 +445,7 @@ impl CrewHub {
             .unwrap_or_default()
             .into_iter()
             .filter(|d| d.at > last && d.at <= now && d.undone_at.is_none())
+            .filter(|d| !d.session.is_some_and(|s| self.desk.hushed(s, d.at)))
             // Without the composer, an answer to a session was said at once.
             .filter(|d| composed || d.need != Need::Question)
             .collect();
@@ -399,6 +456,7 @@ impl CrewHub {
                 .unwrap_or_default()
                 .iter()
                 .filter(|i| i.closed_at.is_some_and(|at| at > last && at <= now))
+                .filter(|i| !i.closed_at.is_some_and(|at| self.item_quiet_at(i, at)))
                 .filter_map(super::items::kept_line)
                 .collect(),
             false => Vec::new(),
@@ -421,6 +479,9 @@ impl CrewHub {
             .collect();
         let open: Vec<OpenItem> = all_open
             .iter()
+            // Nor of a session they muted: what it asked meanwhile has a
+            // card of its own, put to them silently once the mute is over.
+            .filter(|i| !self.item_quiet(i))
             // The person in that session now: theirs, nothing said of it,
             // nor counted as said again.
             .filter(|i| {
@@ -476,6 +537,7 @@ impl CrewHub {
             for_you,
             restated,
             told,
+            quieted,
             noted,
             open: all_open,
             held,
@@ -485,7 +547,8 @@ impl CrewHub {
     /// The session paragraphs and decision lines of `b`: the cheap
     /// model's in the boss's voice when it is on and may be asked, else
     /// plainly from the rows; any it leaves out (or writes out of bounds)
-    /// plainly too.
+    /// plainly too, as is all of it past the model's bound
+    /// ([`WRITE_WITHIN`]).
     pub(super) async fn composed(
         &self,
         boss: &str,
@@ -518,6 +581,7 @@ impl CrewHub {
         acted.sort_by_key(|d| d.at);
         let something = !b.sessions.is_empty() || !acted.is_empty();
         if let (true, Some(writer), true) = (o.updates.enabled, writer, something) {
+            let by = tokio::time::Instant::now() + *self.update_write_within.lock();
             let billing = writer.billing(boss).await;
             if self.desk.update_take(billing).await.unwrap_or(false) {
                 let input: Vec<(Uuid, String, &Account, Vec<&Done>)> = b
@@ -536,13 +600,10 @@ impl CrewHub {
                     .collect();
                 user.push_str(&update::composer_held(&held));
                 user.push_str(&update::composer_decisions(&acted));
-                let made = writer
-                    .write_billed(boss, owner, update::COMPOSER_SYSTEM, &user)
+                let made = self
+                    .write_by(&*writer, billing, by, boss, owner, &user)
                     .await;
-                self.desk
-                    .update_paid(billing, made.as_ref().map(|(_, s)| *s).map_err(|_| ()))
-                    .await;
-                match made.map(|(answer, _)| answer) {
+                match made {
                     Ok(answer) => match update::parse_composed(&answer) {
                         Some(got) => written = got,
                         None => tracing::info!(
@@ -563,13 +624,10 @@ impl CrewHub {
                     && self.desk.update_take(billing).await.unwrap_or(false)
                 {
                     user.push_str(&update::reask_for(&long, &broken));
-                    let made = writer
-                        .write_billed(boss, owner, update::COMPOSER_SYSTEM, &user)
+                    let made = self
+                        .write_by(&*writer, billing, by, boss, owner, &user)
                         .await;
-                    self.desk
-                        .update_paid(billing, made.as_ref().map(|(_, s)| *s).map_err(|_| ()))
-                        .await;
-                    match made.map(|(a, _)| update::parse_composed(&a)) {
+                    match made.map(|a| update::parse_composed(&a)) {
                         Ok(Some(again)) => {
                             written = update::merge_composed(std::mem::take(&mut written), again)
                         }
@@ -605,6 +663,33 @@ impl CrewHub {
         let decisions = update::decision_lines(&b.decisions, &written.decisions);
         let headline = written.headline.as_deref().and_then(update::headline_line);
         (sessions, decisions, headline, written.said)
+    }
+
+    /// `writer`'s answer to `user` for `boss`'s update, failed past `by`:
+    /// its call paid as taken under `billing` (one cut short was made),
+    /// given back only when it failed.
+    async fn write_by(
+        &self,
+        writer: &dyn UpdateWriter,
+        billing: workforce_desk::account::Billing,
+        by: tokio::time::Instant,
+        boss: &str,
+        owner: &str,
+        user: &str,
+    ) -> eyre::Result<String> {
+        let made = tokio::time::timeout_at(
+            by,
+            writer.write_billed(boss, owner, update::COMPOSER_SYSTEM, user),
+        )
+        .await;
+        let paid = match &made {
+            Ok(Ok((_, served))) => Ok(*served),
+            Ok(Err(_)) => Err(()),
+            Err(_) => Ok(None),
+        };
+        self.desk.update_paid(billing, paid).await;
+        made.map_err(|_| eyre::eyre!("the update's writer ran past its bound"))?
+            .map(|(answer, _)| answer)
     }
 
     /// What of `c`'s items for `b`'s sessions breaks the writing contract
@@ -899,6 +984,17 @@ impl CrewHub {
         }
     }
 
+    /// One look at every boss's update, as the loop makes it: whether each
+    /// had one of its own, rather than finding its update held.
+    #[cfg(test)]
+    pub(crate) async fn look_at_update_once(&self) -> bool {
+        let mut looked = true;
+        for (service, o) in self.overseers() {
+            looked &= self.look_at_update(&service, &o).await;
+        }
+        looked
+    }
+
     /// As [`Self::look_at_updates`], each boss's look in a task of its own:
     /// one whose check-in waits for its busy mind ([`super::mind`]) holds
     /// no other boss's update, nor the loop, back.
@@ -912,31 +1008,46 @@ impl CrewHub {
     }
 
     /// Looks at `service`'s update; false, with nothing done, while
-    /// another look holds it.
+    /// another look or a wake-up holds it.
     async fn look_at_update(&self, service: &Arc<AgentService>, o: &Oversight) -> bool {
         let boss = service.agent_id.to_string();
         // One look at a boss's update at a time: a wake-up's check-in may
         // be writing it.
-        let Some(_one) = Updating::begin(&self.updating, &boss) else {
-            return false;
+        let handed = {
+            let Some(_one) = Hold::begin(&self.updating, &self.updated, &boss) else {
+                return false;
+            };
+            // What the person settled in a session themselves is no longer
+            // theirs to answer here.
+            self.settle_in_sessions(&boss).await;
+            self.update_of(service, o).await
         };
-        // What the person settled in a session themselves is no longer
-        // theirs to answer here.
-        self.settle_in_sessions(&boss).await;
-        if let Err(e) = self.update_of(service, o).await {
+        // Its check-in waits for the boss's mind, which a wake-up may hold
+        // while it waits for this gather: let go of the update first.
+        let checked = match handed {
+            // One check-in of its own queued for a boss's update at a time.
+            Ok(true) => match Hold::begin(&self.handing, &self.updated, &boss) {
+                Some(_queued) => self.in_check_in(service, o).await,
+                None => Ok(()),
+            },
+            done => done.map(|_| ()),
+        };
+        if let Err(e) = checked {
             tracing::warn!(agent = %service.agent_id, error = %format!("{e:#}"), "a boss's update failed");
         }
         true
     }
 
-    async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
+    /// Looks at `service`'s update: whether it is handed to a check-in of
+    /// its own, which runs once the look lets go.
+    async fn update_of(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<bool> {
         let boss = service.agent_id.as_str();
         // A boss that runs as one conversation tells the person itself.
         if !self.runs_classic(boss) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(owner) = self.person(Some(service)) else {
-            return Ok(());
+            return Ok(false);
         };
         let now = Utc::now();
         let store = self.desk.store();
@@ -956,7 +1067,7 @@ impl CrewHub {
                 state.pending = None;
             } else if held && p.sent.is_none() {
                 self.poke_at_release(boss);
-                return Ok(());
+                return Ok(false);
             } else {
                 return self.resume(service, &owner, o, &state, p).await;
             }
@@ -969,11 +1080,14 @@ impl CrewHub {
             }
             (Some(_), Some(_)) => true,
             (Some(since), None) if !held => {
-                return self.catch_up(service, &owner, o, &state, since).await;
+                return self
+                    .catch_up(service, &owner, o, &state, since)
+                    .await
+                    .map(|()| false);
             }
             (Some(_), None) => {
                 self.poke_at_release(boss);
-                return Ok(());
+                return Ok(false);
             }
             (None, None) => false,
         };
@@ -1008,15 +1122,18 @@ impl CrewHub {
             // All of it waits for the roundup, or for the person's asking:
             // routed, and nothing goes now.
             store.update_routed(boss, now, &b.told).await?;
-            return Ok(());
+            return Ok(false);
         }
         let gather_since = match (b.change, state.gather_since) {
-            (Change::None, None) => return Ok(()),
+            (Change::None, None) => {
+                self.keep_quieted(boss, &state, &b).await?;
+                return Ok(false);
+            }
             (Change::None, Some(_)) => {
                 // What was gathered no longer says anything (undone, or
                 // told another way): nothing to send.
                 store.update_regather(boss, &b.told).await?;
-                return Ok(());
+                return Ok(false);
             }
             (c, since) => {
                 let result = c == Change::Result;
@@ -1028,7 +1145,7 @@ impl CrewHub {
         };
         if away || held {
             self.poke_at_release(boss);
-            return Ok(());
+            return Ok(false);
         }
         let read = service
             .sessions
@@ -1048,7 +1165,7 @@ impl CrewHub {
             now,
             (every, max_wait, gap),
         ) {
-            return Ok(());
+            return Ok(false);
         }
         let (level, _) = self.level_now(boss, o);
         let p = self.pend(boss, &owner, o, &b, now, !level.acts()).await?;
@@ -1300,7 +1417,8 @@ impl CrewHub {
 
     /// Sends the pending `p`, as it was written: handed to a check-in while
     /// one may run (it ran already when its check-in answered), else as an
-    /// update of its own.
+    /// update of its own. Whether it waits for a check-in of its own,
+    /// once the look lets go ([`Self::in_check_in`]).
     async fn resume(
         &self,
         service: &Arc<AgentService>,
@@ -1308,32 +1426,22 @@ impl CrewHub {
         o: &Oversight,
         state: &UpdateState,
         p: Pending,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         let boss = service.agent_id.as_str();
         // Its check-in answered it already: only what follows is left.
         if p.handed && p.sent.is_some() {
-            return self.told(service, owner, state, &p).await;
+            return self.told(service, owner, state, &p).await.map(|()| false);
         }
         if p.handed {
-            // A check-in that answered it before a restart was its post.
-            let answered = self
-                .desk
-                .store()
-                .latest_check_in(boss)
-                .await
-                .ok()
-                .flatten()
-                .filter(|c| c.prompt.contains(&marker(&p)))
-                .and_then(|c| c.reply);
-            if let Some(reply) = answered {
-                return self.answered(service, owner, state, &p, &reply).await;
+            if let Some(done) = self.posted_unmarked(service, owner, state, &p).await {
+                return done.map(|()| false);
             }
             if matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
-                return self.in_check_in(service, owner, o, state, p).await;
+                return Ok(true);
             }
             // The check-ins are spent: the update goes out on its own.
         }
-        self.send(service, owner, state, p).await
+        self.send(service, owner, state, p).await.map(|()| false)
     }
 
     /// The prompt's part that hands `p` to a check-in, found again by its
@@ -1350,15 +1458,16 @@ impl CrewHub {
     }
 
     /// What a wake-up's check-in at Watch or Suggest also carries: the
-    /// boss's update, written now from what changed, as its one post. None
-    /// when nothing changed, or another look is writing it.
+    /// boss's update, as its one post, once a look gathering it is done:
+    /// the one handed to a check-in, or one written now from what changed.
+    /// None when nothing changed.
     pub(super) async fn update_for_wake(
         &self,
-        service: &AgentService,
+        service: &Arc<AgentService>,
         o: &Oversight,
-    ) -> Option<(Pending, String, Updating<'_>)> {
+    ) -> Option<(Pending, String, Hold<'_>)> {
         let boss = service.agent_id.as_str();
-        let one = Updating::begin(&self.updating, boss)?;
+        let one = self.updating_for(boss, "a wake-up's check-in").await?;
         let owner = self.person(Some(service))?;
         let now = Utc::now();
         let state = self.desk.store().update_state(boss, now).await.ok()?;
@@ -1367,7 +1476,15 @@ impl CrewHub {
             return None;
         }
         let p = match state.pending.clone() {
-            Some(p) if p.handed && p.sent.is_none() => p,
+            Some(p) if p.handed && p.sent.is_none() => {
+                match self.posted_unmarked(service, &owner, &state, &p).await {
+                    Some(done) => {
+                        warn_unmarked(done);
+                        return None;
+                    }
+                    None => p,
+                }
+            }
             Some(_) => return None,
             None => {
                 let b = self.batch(service, o, &state, now, None).await;
@@ -1392,46 +1509,129 @@ impl CrewHub {
         let Some(owner) = self.person(Some(service)) else {
             return;
         };
-        let state = match self.desk.store().update_state(boss, Utc::now()).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "a boss's update state couldn't be read");
-                return;
+        warn_unmarked(
+            async {
+                let state = self.desk.store().update_state(boss, Utc::now()).await?;
+                self.answered(service, &owner, &state, p, reply).await
             }
-        };
-        if let Err(e) = self.answered(service, &owner, &state, p, reply).await {
-            tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
-        }
+            .await,
+        );
     }
 
-    /// Hands `p` to a check-in of its own at Watch or Suggest: its message,
-    /// with its suggestions, is the update.
-    async fn in_check_in(
+    /// Gives `service`'s handed update a check-in of its own at Watch or
+    /// Suggest: its message, with its suggestions, is the update. Under the
+    /// boss's mind it takes the update again and reads it afresh: one a
+    /// wake-up carried meanwhile, or one the hour's check-ins no longer
+    /// allow, is left be.
+    async fn in_check_in(&self, service: &Arc<AgentService>, o: &Oversight) -> eyre::Result<()> {
+        let boss = service.agent_id.as_str();
+        self.yield_to_person(boss).await;
+        self.with_mind(boss, "a check-in", async {
+            let (Some(_one), Some(owner)) = (
+                self.updating_for(boss, "the update's own check-in").await,
+                self.person(Some(service)),
+            ) else {
+                return Ok(());
+            };
+            let state = self.desk.store().update_state(boss, Utc::now()).await?;
+            let Some(p) = state
+                .pending
+                .clone()
+                .filter(|p| p.handed && p.sent.is_none())
+            else {
+                return Ok(());
+            };
+            if let Some(done) = self.posted_unmarked(service, &owner, &state, &p).await {
+                return done;
+            }
+            if !matches!(self.budget(boss, o).await, Ok(Budget::Open)) {
+                return Ok(());
+            }
+            let (level, _) = self.level_now(boss, o);
+            let prompt = format!(
+                "{CHECK_IN} {} (You oversee the crew at level {}.) {}",
+                Self::handing(&p),
+                level.as_str(),
+                match self.unbound_given(boss, o) {
+                    true => Self::boss_hint(o),
+                    false => Self::level_hint(level, o),
+                },
+            );
+            // A check-in like any other: it counts against the hour's.
+            match self
+                .check_in_on(service, &owner, "wake", &prompt, 0, None, false)
+                .await
+            {
+                Ok(reply) => self.answered(service, &owner, &state, &p, &reply).await,
+                Err(_) => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// Tells handed `p` once it was posted but never marked told: in the DM
+    /// by its request id (a send whose mark failed), or answered by the
+    /// check-in that carried it (a restart between, a failed mark), as its
+    /// row keeps it or, before the row has its reply, as the DM does. None
+    /// while it is still to post; an error when that can't be read.
+    async fn posted_unmarked(
         &self,
         service: &Arc<AgentService>,
         owner: &str,
-        o: &Oversight,
         state: &UpdateState,
-        p: Pending,
-    ) -> eyre::Result<()> {
-        let (level, _) = self.level_now(service.agent_id.as_str(), o);
-        let prompt = format!(
-            "{CHECK_IN} {} (You oversee the crew at level {}.) {}",
-            Self::handing(&p),
-            level.as_str(),
-            match self.unbound_given(service.agent_id.as_str(), o) {
-                true => Self::boss_hint(o),
-                false => Self::level_hint(level, o),
-            },
-        );
-        // A check-in like any other: it counts against the hour's.
-        if let Some(reply) = self
-            .check_in_on(service, owner, "wake", &prompt, 0, None, false)
-            .await
-        {
-            self.answered(service, owner, state, &p, &reply).await?;
+        p: &Pending,
+    ) -> Option<eyre::Result<()>> {
+        match super::away::posted_for(service, owner, &p.id.to_string()) {
+            Ok(Some(_)) => return Some(self.send(service, owner, state, p.clone()).await),
+            Ok(None) => {}
+            Err(e) => return Some(Err(e)),
         }
-        Ok(())
+        let reply = self
+            .desk
+            .store()
+            .answered_check_in(
+                service.agent_id.as_str(),
+                &marker(p),
+                p.cutoff.unwrap_or_default(),
+            )
+            .await
+            .and_then(|kept| match kept.and_then(|c| c.reply) {
+                Some(reply) => Ok(Some(reply)),
+                None => super::away::answered_after(service, owner, &marker(p)),
+            });
+        match reply {
+            Ok(Some(reply)) => Some(self.answered(service, owner, state, p, &reply).await),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// `boss`'s update, taken once the look holding it lets go: only ever
+    /// waited for under the boss's mind, which a look never waits on while
+    /// it holds the update. None past [`GATHER_WAIT`].
+    async fn updating_for(&self, boss: &str, what: &str) -> Option<Hold<'_>> {
+        let taken = async {
+            loop {
+                let freed = self.updated.notified();
+                if let Some(one) = Hold::begin(&self.updating, &self.updated, boss) {
+                    return one;
+                }
+                #[cfg(test)]
+                self.update_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                freed.await;
+            }
+        };
+        let taken = tokio::time::timeout(GATHER_WAIT, taken).await.ok();
+        if taken.is_none() {
+            tracing::warn!(
+                %boss,
+                %what,
+                waited_secs = GATHER_WAIT.as_secs(),
+                "a boss's update stayed held past the wait for it; this goes on without it"
+            );
+        }
+        taken
     }
 
     /// A check-in answered `reply` for `p`: what of its decisions, what it
@@ -1498,20 +1698,10 @@ impl CrewHub {
     ) -> eyre::Result<()> {
         let boss = service.agent_id.as_str();
         let id = p.id.to_string();
-        let found = p.sent.clone().or_else(|| {
-            super::conversing::cards::conversation_of(
-                service.sessions.as_ref(),
-                DESK_CHANNEL,
-                owner,
-            )
-            .and_then(|s| {
-                s.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.desk.as_ref().and_then(|d| d.request_id.as_deref()) == Some(&id))
-                    .map(|m| m.id.clone())
-            })
-        });
+        let found = match p.sent.clone() {
+            Some(m) => Some(m),
+            None => super::away::posted_for(service, owner, &id)?,
+        };
         let mut extras = Extras {
             update: Some(p.update.clone()),
             away: p.away.clone(),
@@ -1637,6 +1827,12 @@ impl CrewHub {
                 return;
             }
         };
+        // Of a session the person muted: there to read, and in no update.
+        let (muted, made): (Vec<_>, Vec<_>) =
+            made.into_iter().partition(|s| self.suggestion_muted(s));
+        for s in &muted {
+            self.suggest_quietly(boss, s).await;
+        }
         if made.is_empty() {
             return;
         }
@@ -1790,27 +1986,55 @@ fn marker(p: &Pending) -> String {
     format!("update {}", p.id)
 }
 
-/// A boss's update being looked at, by one look at a time; let go when
-/// dropped.
-pub(super) struct Updating<'a>(
-    &'a parking_lot::Mutex<std::collections::HashSet<String>>,
-    String,
-);
+/// The longest a wake-up waits for a look's gather before it goes on
+/// without the update.
+const GATHER_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
-impl<'a> Updating<'a> {
-    fn begin(
-        set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
-        boss: &str,
-    ) -> Option<Self> {
-        set.lock()
-            .insert(boss.to_string())
-            .then(|| Self(set, boss.to_string()))
+/// The longest an update's writer takes over one update, its re-ask
+/// included, before the update is written plainly. A gather writes at
+/// most twice (a roundup with nothing to say, then the update), so its
+/// writing is done within [`GATHER_WAIT`]. What else it does (held
+/// answers sent, a session restarted, the billing looked up) is not
+/// bounded here: a wake-up that waits past it goes without the update.
+pub(super) const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
+const _: () = assert!(2 * WRITE_WITHIN.as_secs() < GATHER_WAIT.as_secs());
+
+/// A failed marking of a check-in's update as told, warned of.
+fn warn_unmarked(done: eyre::Result<()>) {
+    if let Err(e) = done {
+        tracing::warn!(error = %format!("{e:#}"), "marking a check-in's update told failed");
     }
 }
 
-impl Drop for Updating<'_> {
+/// A boss's key in one of the crew's sets (its update being looked at, its
+/// update's check-in queued), held by one at a time; let go when dropped,
+/// waking whatever waits for it ([`CrewHub::updating_for`]). Held in
+/// memory: one `[desk]` hub per desk store.
+pub(super) struct Hold<'a> {
+    set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
+    freed: &'a tokio::sync::Notify,
+    boss: String,
+}
+
+impl<'a> Hold<'a> {
+    fn begin(
+        set: &'a parking_lot::Mutex<std::collections::HashSet<String>>,
+        freed: &'a tokio::sync::Notify,
+        boss: &str,
+    ) -> Option<Self> {
+        set.lock().insert(boss.to_string()).then(|| Self {
+            set,
+            freed,
+            boss: boss.to_string(),
+        })
+    }
+}
+
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        self.0.lock().remove(&self.1);
+        self.set.lock().remove(&self.boss);
+        self.freed.notify_waiters();
     }
 }
 

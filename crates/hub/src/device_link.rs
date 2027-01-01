@@ -172,6 +172,17 @@ pub(crate) fn is_desktop_device(store: &dyn IdentityStore, device_id: &str) -> b
     desktop_holder(store, device_id).is_ok_and(|holder| holder.is_some())
 }
 
+/// The kind `device_id` is held as when that is no default: someone said so
+/// then, the device as it paired or whoever linked it.
+pub(crate) fn kind_said(store: &dyn IdentityStore, device_id: &str) -> Option<&'static str> {
+    let holder = holder_of(store, device_id)?;
+    DEVICE_KINDS
+        .iter()
+        .copied()
+        .filter(|kind| *kind != DEFAULT_DEVICE_KIND)
+        .find(|kind| held_as(&holder, kind, device_id))
+}
+
 /// The person `device_id` was paired with as a desktop (Desk) device, or the
 /// store's error when it couldn't answer.
 pub(crate) fn desktop_holder(
@@ -500,7 +511,14 @@ pub(crate) fn auto_link_device_to_identity(
         .with_linked_id(device_link_key(device_kind, device_id), device_id);
     release_device(store, device_id, identity.id)?;
     let id_str = identity.id.to_string();
-    store.create(&identity)?;
+    if let Err(e) = store.create(&identity) {
+        // Another device's approval may have made the account meanwhile: an
+        // email is one account's, so this one goes on it.
+        if store.get_by_email(hint)?.is_none() {
+            return Err(e);
+        }
+        return auto_link_device_to_identity(store, hint, device_id, device_kind);
+    }
     info!(
         identity_id = %id_str,
         email = hint,
@@ -741,6 +759,80 @@ mod tests {
         let identity = Identity::new(email, IdentityRole::Member).with_email(email);
         store.create(&identity).unwrap();
         identity
+    }
+
+    /// A store in which another device's approval makes the account just after
+    /// this one has looked for it.
+    struct MadeMeanwhile {
+        inner: SqliteIdentityStore,
+        looked: std::sync::atomic::AtomicBool,
+    }
+
+    impl IdentityStore for MadeMeanwhile {
+        fn create(&self, identity: &Identity) -> eyre::Result<()> {
+            self.inner.create(identity)
+        }
+        fn get_by_id(&self, id: uuid::Uuid) -> eyre::Result<Option<Identity>> {
+            self.inner.get_by_id(id)
+        }
+        fn get_by_email(&self, email: &str) -> eyre::Result<Option<Identity>> {
+            let found = self.inner.get_by_email(email)?;
+            if !self.looked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                auto_link_device_to_identity(&self.inner, email, "first", "desktop_device")?;
+            }
+            Ok(found)
+        }
+        fn get_by_linked_id(&self, platform: &str, id: &str) -> eyre::Result<Option<Identity>> {
+            self.inner.get_by_linked_id(platform, id)
+        }
+        fn update(&self, identity: &Identity) -> eyre::Result<()> {
+            self.inner.update(identity)
+        }
+        fn change_links(
+            &self,
+            id: uuid::Uuid,
+            change: workforce_identity::store::LinksChange<'_>,
+        ) -> eyre::Result<bool> {
+            self.inner.change_links(id, change)
+        }
+        fn delete(&self, id: uuid::Uuid) -> eyre::Result<()> {
+            self.inner.delete(id)
+        }
+        fn list(
+            &self,
+            filter: &workforce_identity::store::IdentityFilter,
+        ) -> eyre::Result<Vec<Identity>> {
+            self.inner.list(filter)
+        }
+        fn count_filtered(
+            &self,
+            filter: &workforce_identity::store::IdentityFilter,
+        ) -> eyre::Result<usize> {
+            self.inner.count_filtered(filter)
+        }
+    }
+
+    #[test]
+    fn two_first_devices_of_one_email_are_one_persons() {
+        let store = MadeMeanwhile {
+            inner: SqliteIdentityStore::in_memory().unwrap(),
+            looked: Default::default(),
+        };
+        let (id, _) =
+            auto_link_device_to_identity(&store, "sam@example.com", "second", "ios_device")
+                .unwrap()
+                .expect("linked");
+
+        let sam = store.inner.get_by_id(id.parse().unwrap()).unwrap().unwrap();
+        for (kind, device) in [("desktop_device", "first"), ("ios_device", "second")] {
+            let key = device_link_key(kind, device);
+            assert_eq!(
+                sam.linked_ids.get(&key).map(String::as_str),
+                Some(device),
+                "{:?}",
+                sam.linked_ids
+            );
+        }
     }
 
     #[test]

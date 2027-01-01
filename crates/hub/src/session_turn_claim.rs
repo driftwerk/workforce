@@ -18,12 +18,26 @@ use workforce_common::session::SessionStore;
 /// becomes claimable within minutes.
 const TURN_CLAIM_TTL_SECS: u64 = 900;
 
+/// How long a caller waits on a claim's release: a release a busy pool or a
+/// lost connection held up goes on after its caller moved on, so a turn's
+/// end is held up no longer than a write is.
+const RELEASE_AWAITED: Duration = Duration::from_secs(30);
+
+/// How long a claim's release is tried while it fails for a moment's reason
+/// (a busy pool, a lost connection, a restart): given up, the claim holds
+/// the session from every replica until its TTL, so it is tried for most
+/// of that. The first wait between tries; each later one doubles, up to
+/// [`RELEASE_WAIT_MOST`].
+const RELEASE_FOR: Duration = Duration::from_secs(10 * 60);
+const RELEASE_FIRST: Duration = Duration::from_secs(1);
+const RELEASE_WAIT_MOST: Duration = Duration::from_secs(15);
+
 use crate::hub_core::live_turns::TURN_STILL_RUNNING;
 
 /// Refusal because another hub instance holds a live claim for the session.
 /// Carries what the store knows about the holder so callers can render an
 /// honest wait ("frees within ~Ns") or defer instead of failing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TurnClaimHeld {
     pub holder: Option<String>,
     pub expires_in_secs: Option<u64>,
@@ -58,6 +72,8 @@ pub(crate) struct SessionTurnClaim {
     session_id: String,
     claim_id: String,
     renewer: tokio::task::JoinHandle<()>,
+    /// Whether it was released already, so its drop leaves it be.
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl SessionTurnClaim {
@@ -110,7 +126,27 @@ impl SessionTurnClaim {
     /// no-op.
     pub(crate) async fn release(&self) {
         self.renewer.abort();
-        release_claim(&self.sessions, &self.session_id, &self.claim_id).await;
+        if !self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            release_claim(&self.sessions, &self.session_id, &self.claim_id).await;
+        }
+    }
+
+    /// [`Self::release`] from blocking code off a runtime's workers: the
+    /// claim let go, and the store waited on, now; tried once with no
+    /// runtime.
+    pub(crate) fn release_blocking(self) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime.block_on(self.release()),
+            Err(_) => {
+                self.renewer.abort();
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+                release_blocking(self.sessions.as_ref(), &self.session_id, &self.claim_id);
+            }
+        }
     }
 
     /// Fail a turn still in setup once `cancel` is set, releasing the claim
@@ -173,6 +209,7 @@ impl SessionTurnClaim {
             session_id: session_id.to_string(),
             claim_id,
             renewer,
+            released: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -180,45 +217,197 @@ impl SessionTurnClaim {
 impl Drop for SessionTurnClaim {
     fn drop(&mut self) {
         self.renewer.abort();
+        if *self.released.get_mut() {
+            return;
+        }
         let sessions = Arc::clone(&self.sessions);
         let session_id = std::mem::take(&mut self.session_id);
         let claim_id = std::mem::take(&mut self.claim_id);
-        let release = move || release_blocking(sessions.as_ref(), &session_id, &claim_id);
-        // Drop can run on a runtime worker; the store call blocks, so hand it
-        // to the blocking pool when one exists.
+        // Drop can run on a runtime worker; the store call blocks, so it is
+        // tried from the blocking pool when there is a runtime, once here
+        // when there is none.
         match tokio::runtime::Handle::try_current() {
-            Ok(_) => {
-                tokio::task::spawn_blocking(release);
+            Ok(runtime) => {
+                runtime.spawn(released(sessions, session_id, claim_id));
             }
-            Err(_) => release(),
+            Err(_) => release_blocking(sessions.as_ref(), &session_id, &claim_id),
         }
-    }
-}
-
-/// Release `claim_id` on `session_id` and wait for the store. A superseded or
-/// already-released id is a no-op, so this is safe beside the guard's own
-/// release on drop.
-pub(crate) async fn release_claim(
-    sessions: &Arc<dyn SessionStore>,
-    session_id: &str,
-    claim_id: &str,
-) {
-    let (sessions, session_id, claim_id) = (
-        Arc::clone(sessions),
-        session_id.to_string(),
-        claim_id.to_string(),
-    );
-    if let Err(e) = tokio::task::spawn_blocking(move || {
-        release_blocking(sessions.as_ref(), &session_id, &claim_id)
-    })
-    .await
-    {
-        warn!(error = %e, "Releasing session turn claim did not complete");
     }
 }
 
 fn release_blocking(sessions: &dyn SessionStore, session_id: &str, claim_id: &str) {
     if let Err(e) = sessions.release_turn_claim(session_id, claim_id) {
         warn!(error = %e, session_id = %session_id, "Releasing session turn claim failed");
+    }
+}
+
+/// Release `claim_id` on `session_id` and wait for the store, for
+/// [`RELEASE_AWAITED`] at most: a release still being tried then lands after
+/// the caller moves on. A superseded or already-released id is a no-op, so
+/// this is safe beside the guard's own release on drop.
+pub(crate) async fn release_claim(
+    sessions: &Arc<dyn SessionStore>,
+    session_id: &str,
+    claim_id: &str,
+) {
+    let releasing = tokio::spawn(released(
+        Arc::clone(sessions),
+        session_id.to_string(),
+        claim_id.to_string(),
+    ));
+    match tokio::time::timeout(RELEASE_AWAITED, releasing).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(error = %e, "Releasing session turn claim did not complete"),
+        Err(_) => warn!(
+            session_id = %session_id,
+            "Releasing session turn claim goes on after its turn moved on"
+        ),
+    }
+}
+
+/// Releases `claim_id` on `session_id`, tried again while it fails in a way
+/// that may pass; once the process begins shutting down, tried no more after
+/// a failure, the drain's release of every claim the process holds having
+/// the last word.
+async fn released(sessions: Arc<dyn SessionStore>, session_id: String, claim_id: String) {
+    let release = {
+        let session_id = session_id.clone();
+        move || sessions.release_turn_claim(&session_id, &claim_id)
+    };
+    match tried(
+        release,
+        RELEASE_FOR,
+        RELEASE_FIRST,
+        crate::shutdown::begun(),
+    )
+    .await
+    {
+        Tried::Done => {}
+        Tried::Failed(e) => {
+            warn!(error = %format!("{e:#}"), session_id = %session_id, "Releasing session turn claim failed");
+        }
+        Tried::Stopped => {
+            tracing::info!(session_id = %session_id, "Releasing session turn claim is left to the shutdown's release of every claim");
+        }
+    }
+}
+
+/// How a write tried again while it failed for a moment's reason ended.
+enum Tried {
+    Done,
+    /// It failed in a way that won't pass, or still failed once its time
+    /// was spent, or its try came apart.
+    Failed(eyre::Report),
+    /// `stop` came, or the runtime went, before it landed.
+    Stopped,
+}
+
+/// Tries `write` from the blocking pool until it lands, fails in a way that
+/// won't pass, `budget` is spent waiting `first` and then twice as long each
+/// time, or `stop` comes: always once, and none again once it has.
+async fn tried(
+    write: impl Fn() -> Result<()> + Clone + Send + 'static,
+    budget: Duration,
+    first: Duration,
+    stop: impl std::future::Future<Output = ()>,
+) -> Tried {
+    let until = tokio::time::Instant::now() + budget;
+    let mut wait = first;
+    tokio::pin!(stop);
+    loop {
+        let error = match tokio::task::spawn_blocking(write.clone()).await {
+            Ok(Ok(())) => return Tried::Done,
+            Ok(Err(e)) => e,
+            Err(e) if e.is_cancelled() => return Tried::Stopped,
+            Err(e) => return Tried::Failed(e.into()),
+        };
+        if !workforce_postgres::passes(&error) || tokio::time::Instant::now() + wait > until {
+            return Tried::Failed(error);
+        }
+        warn!(error = %format!("{error:#}"), retry_in = ?wait, "Releasing session turn claim failed for a moment's reason; trying again");
+        tokio::select! {
+            biased;
+            () = &mut stop => return Tried::Stopped,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(RELEASE_WAIT_MOST);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use workforce_postgres::PostgresError;
+
+    use super::*;
+
+    const BUDGET: Duration = Duration::from_secs(2);
+    const FIRST: Duration = Duration::from_millis(10);
+
+    /// The tries of a write that fails as `fails` says its `n`th try does.
+    fn counted(
+        fails: fn(u32) -> Option<PostgresError>,
+    ) -> (
+        Arc<AtomicU32>,
+        impl Fn() -> Result<()> + Clone + Send + 'static,
+    ) {
+        let tries = Arc::new(AtomicU32::new(0));
+        let counting = Arc::clone(&tries);
+        let write = move || match fails(counting.fetch_add(1, Ordering::SeqCst)) {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        };
+        (tries, write)
+    }
+
+    /// DW-1302: a release is tried again through a busy pool, a lost
+    /// connection and a restart, and given up at once on what won't pass.
+    #[tokio::test]
+    async fn a_release_is_tried_again_through_what_passes_only() {
+        let (tries, write) = counted(|n| match n {
+            0 => Some(PostgresError::Starved("no slot".into())),
+            1 => Some(PostgresError::Connection("reset".into())),
+            2 => Some(PostgresError::Interrupted("shutting down".into())),
+            _ => None,
+        });
+        let landed = tried(write, BUDGET, FIRST, std::future::pending()).await;
+        assert!(matches!(landed, Tried::Done));
+        assert_eq!(tries.load(Ordering::SeqCst), 4);
+
+        let (tries, write) = counted(|_| Some(PostgresError::Pool("closed".into())));
+        let refused = tried(write, BUDGET, FIRST, std::future::pending()).await;
+        assert!(matches!(refused, Tried::Failed(_)));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
+
+    /// DW-1302: a shutdown ends a release being tried again, cleanly, and
+    /// one asked once it has is still tried, once.
+    #[tokio::test]
+    async fn a_shutdown_ends_a_release_being_tried_again() {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (tries, write) = counted(|_| Some(PostgresError::Starved("no slot".into())));
+        let releasing = tokio::spawn({
+            let stop = stop.clone();
+            async move { tried(write, BUDGET, FIRST, stop.cancelled_owned()).await }
+        });
+        tokio::time::sleep(FIRST * 5).await;
+        stop.cancel();
+        let ended = tokio::time::timeout(BUDGET, releasing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ended, Tried::Stopped));
+        assert!(tries.load(Ordering::SeqCst) >= 1);
+
+        let (tries, write) = counted(|_| None);
+        let landed = tried(write, BUDGET, FIRST, std::future::ready(())).await;
+        assert!(matches!(landed, Tried::Done));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+
+        let (tries, write) = counted(|_| Some(PostgresError::Starved("no slot".into())));
+        let stopped = tried(write, BUDGET, FIRST, std::future::ready(())).await;
+        assert!(matches!(stopped, Tried::Stopped));
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
     }
 }

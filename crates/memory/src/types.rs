@@ -308,6 +308,9 @@ pub struct MemoryFilter {
     pub visibility: Option<Visibility>,
     /// Filter by tags (any match).
     pub tags: Option<Vec<String>>,
+    /// Only return memories made from a message from any of these
+    /// ([`crate::origin`]), beside whatever `tags` asks; empty for any.
+    pub origins: Vec<workforce_core::origin::MessageOrigin>,
     /// Tags whose presence on a memory should exclude it from results.
     ///
     /// Applied AFTER the underlying recall: the store fetches a small

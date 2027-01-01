@@ -53,6 +53,7 @@ fn assignment(r: &Row) -> Result<Assignment> {
         repo: r.try_get(8)?,
         targets: r.try_get(9)?,
         irreversible: r.try_get(10)?,
+        merges_only: None,
         urgent: r.try_get(11)?,
         claims: r.try_get(12)?,
         state: AssignmentState::parse(&state)?,
@@ -268,7 +269,7 @@ impl DeskStore {
         client
             .query(
                 &select(&format!(
-                    "WHERE a.boss = $1 AND (a.state IN {LIVE} OR (NOT $2 AND a.sent_at >= $3)) \
+                    "WHERE a.boss = $1 AND (a.state IN {LIVE} OR (NOT $2 AND COALESCE(a.closed_at, a.sent_at) >= $3)) \
                      ORDER BY a.sent_at DESC LIMIT 200"
                 )),
                 &[&boss, &live_only, &since],
@@ -394,6 +395,36 @@ impl DeskStore {
                      RETURNING {COLUMNS}, NULL::timestamptz"
                 ),
                 &[&id, &state.as_str(), &by, &why],
+            )
+            .await?
+            .as_ref()
+            .map(assignment)
+            .transpose()
+    }
+
+    /// Closes assignment `id` as done, by its boss and why, when it is
+    /// still in the state `was` its work was checked in, and `ticket`, when
+    /// that is what showed it finished, is still in Done. The row as it now
+    /// is; none when either changed meanwhile: nothing is closed.
+    pub async fn assignment_close_checked(
+        &self,
+        id: Uuid,
+        was: AssignmentState,
+        ticket: Option<Uuid>,
+        why: &str,
+    ) -> Result<Option<Assignment>> {
+        let client = self.pool().get().await?;
+        client
+            .query_opt(
+                &format!(
+                    "UPDATE boss_assignments a SET state = 'done', closed_at = now(), \
+                     closed_by = 'boss', closed_why = $3 \
+                     WHERE a.id = $1 AND a.state = $2 AND a.state IN {LIVE} \
+                     AND ($4::uuid IS NULL OR EXISTS \
+                     (SELECT 1 FROM tickets t WHERE t.id = $4 AND t.state = 'done')) \
+                     RETURNING {COLUMNS}, NULL::timestamptz"
+                ),
+                &[&id, &was.as_str(), &why, &ticket],
             )
             .await?
             .as_ref()
@@ -873,6 +904,53 @@ mod tests {
                 assert_eq!(kept, 1, "{one:?} {two:?}");
                 assert_eq!(store.assignments_of(&boss, true).await.unwrap().len(), 1);
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_checked_close_needs_the_state_that_was_checked() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let mut a = order("boss", Uuid::new_v4(), "Dispatch release 4.");
+            a.state = AssignmentState::Held;
+            store.assignment_reserve(&a, None).await.unwrap();
+            let close = async |was, ticket| {
+                store
+                    .assignment_close_checked(a.id, was, ticket, "It is live.")
+                    .await
+                    .unwrap()
+            };
+            // It went out between the check and the close.
+            assert!(close(AssignmentState::Open, None).await.is_none());
+            // The ticket that showed it finished isn't in Done any more.
+            let gone = Some(Uuid::new_v4());
+            assert!(close(AssignmentState::Held, gone).await.is_none());
+            let kept = store.assignment(a.id).await.unwrap().unwrap();
+            assert_eq!(kept.state, AssignmentState::Held);
+            let closed = close(AssignmentState::Held, None).await.unwrap();
+            assert_eq!(closed.state, AssignmentState::Done);
+            assert_eq!(closed.closed_by.as_deref(), Some("boss"));
+            assert!(close(AssignmentState::Held, None).await.is_none(), "once");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_last_days_closed_ones_are_by_when_they_closed() {
+        with_test_pool(crate::store::build_pool, |pool| async move {
+            let store = DeskStore::with_pool(pool).await.unwrap();
+            let mut a = order("boss", Uuid::new_v4(), "Dispatch release 4.");
+            a.sent_at = Utc::now() - chrono::TimeDelta::days(21);
+            store.assignment_reserve(&a, None).await.unwrap();
+            store
+                .assignment_close(a.id, AssignmentState::Done, "person", "It is live.")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(store.assignments_of("boss", true).await.unwrap().is_empty());
+            let all = store.assignments_of("boss", false).await.unwrap();
+            assert_eq!(all.len(), 1, "sent weeks ago, closed today");
         })
         .await;
     }

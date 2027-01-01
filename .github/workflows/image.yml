@@ -47,9 +47,23 @@ jobs:
         run: |
           npm --prefix ui ci
           npm --prefix ui run build
+      # The machine kept being lost while the hub compiled (DW-1313), most
+      # likely out of memory. Only a help: without it, build as before.
+      - name: Give the build room to swap
+        continue-on-error: true
+        uses: ./.github/actions/swap
+      # Held to the runner's memory only with that swap to spill into: held
+      # without it, a build that fits today could be killed.
       - name: Build the release binary
         run: |
-          cargo build --release -p workforce-cli
+          held=()
+          if grep -q '^/mnt/build\.swap[[:space:]]' /proc/swaps && .github/scripts/held-to-memory.sh true; then
+            held=(.github/scripts/held-to-memory.sh)
+            echo "Swap added: the build is held below the runner's memory."
+          else
+            echo "::warning::No swap added, or no way to hold the build: building without a memory limit."
+          fi
+          "${held[@]}" .github/scripts/log-memory.sh cargo build --release -p workforce-cli
           mkdir -p bins
           cp target/release/workforce bins/workforce
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

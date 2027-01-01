@@ -11,7 +11,9 @@ WorkingDirectory=/opt/workforce
 ExecStart=/usr/local/bin/workforce serve --config /opt/workforce/workforce.toml
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=30
+# Longer than the hub's own stop may take: up to drain_timeout_secs (60 by
+# default) for turns under way, then about a minute to hand on and save.
+TimeoutStopSec=150
 
 # Environment
 Environment=RUST_LOG=info

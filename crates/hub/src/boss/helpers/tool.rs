@@ -1,7 +1,7 @@
-//! `crew.helper` (DW-1231 §2.3): main starts a helper on one of the
-//! person's asks, tells a running one what the person added, stops one
-//! they called off, and lists them. Each call answers at once: the helper
-//! runs beside main, and main hears when it ends.
+//! `crew.helper` (DW-1231 §2.3): main, or Watch beside it, starts a helper
+//! on one of the person's asks, tells a running one what the person added,
+//! stops one they called off, and lists them. Each call answers at once: the
+//! helper runs beside main, and Watch hears when it ends.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -22,7 +22,7 @@ use crate::desk_crew::CrewHub;
 
 pub const NAME: &str = "crew.helper";
 
-const DESCRIPTION: &str = "Your helpers: yourself, at work on one of the person's requests beside you, each a conversation of its own with your tools and rules, running at the same time as you and your other helpers. Start one for a request that needs more than a quick answer (ask: the handle given with their words; brief: what to do, in your words): it answers the person under their message and ends, and you hear when it does. Tell a running one what the person added (helper, text; ask hands it another of their messages too), stop one they called off (helper), or list them. From main only.";
+const DESCRIPTION: &str = "Your helpers: yourself, at work on one of the person's requests beside you, each a conversation of its own with your tools and rules, running at the same time as you and your other helpers. Start one for a request that needs more than a quick answer (ask: the handle given with their words; name: a short name for the work in plain words, at most 60 characters, shown wherever it is listed; brief: what to do, in your words): it answers the person under their message and ends, and you hear when it does. Tell a running one what the person added (helper, text; ask hands it another of their messages too), stop one they called off (helper), or list them. From main only.";
 
 text_enum!(Act {
     Start => "start",
@@ -55,6 +55,8 @@ struct Reached<'a> {
     crew: &'a Arc<CrewHub>,
     bosses: &'a Bosses,
     main: Conversation,
+    /// The conversation whose turn this is: main, or Watch beside it.
+    by: Conversation,
 }
 
 impl HelperTool {
@@ -71,19 +73,28 @@ impl HelperTool {
             .map_err(|_| "action is start, tell, stop or list.".to_string())?;
         let crew = self.crew.upgrade().ok_or(NOT_RUNNING)?;
         let bosses = crew.bosses().ok_or(NOT_RUNNING)?;
-        let main = crate::boss::this_turns(self.store.as_ref())
+        let caller = crate::boss::this_turns(self.store.as_ref())
             .await
             .map_err(unread)?
             .filter(|c| c.key.agent == self.agent)
             .ok_or(
                 "Helpers are started beside your boss conversation, and this turn isn't one of it.",
             )?;
-        if is_helper(&main) {
-            return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
-        }
-        if main.child.is_some() {
-            return Err("Only your main conversation starts and steers helpers: tell it what you need with crew.channel tell and wake: true.".into());
-        }
+        let main = match caller.child.as_ref().map(|k| (k.watch, k.parent)) {
+            None => caller.clone(),
+            Some((true, main)) => self
+                .store
+                .conversation(main)
+                .await
+                .map_err(unread)?
+                .ok_or(NOT_RUNNING)?,
+            Some(_) if is_helper(&caller) => {
+                return Err("You are a helper: do this request's work here; only main starts or steers helpers.".into());
+            }
+            Some(_) => {
+                return Err("Only your main conversation and Watch start and steer helpers: tell Watch what you need with crew.channel tell and wake: true.".into());
+            }
+        };
         let service = crew.service(&self.agent).ok_or(NOT_RUNNING)?;
         if crate::boss::remote::is_remote(&service, &main) {
             return Err("Helpers are kept beside a conversation on the person's own Desk, not a Desk group's elsewhere: do this work here.".into());
@@ -92,6 +103,7 @@ impl HelperTool {
             crew: &crew,
             bosses,
             main,
+            by: caller,
         };
         match act {
             Act::Start => started(&r, input).await,
@@ -113,6 +125,8 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
             ask.state.as_str()
         ));
     }
+    let named = work::work_name(text(input, "name").unwrap_or_default())
+        .map_err(|why| format!("Not started: {why}"))?;
     held_elsewhere(r, &ask, "Not started", |h| {
         h.child.as_ref().and_then(|c| c.helps()) == Some(ask.id)
     })
@@ -121,6 +135,11 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         return Err(format!("Not started: {FULL}"));
     }
     let service = r.crew.service(&r.main.key.agent).ok_or(NOT_RUNNING)?;
+    let ask = store
+        .name_item(ask.id, r.main.id, &named)
+        .await
+        .map_err(unkept)?
+        .unwrap_or(ask);
     let brief = text(input, "brief").unwrap_or_default();
     let tz = r.crew.desk().timezone();
     let (helper, briefed) = super::start(
@@ -129,6 +148,7 @@ async fn started(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         &r.main,
         &ask,
         brief,
+        None,
         tz,
     )
     .await
@@ -167,7 +187,7 @@ async fn told(r: &Reached<'_>, input: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    match super::tell(r.bosses, &r.main, &helper, said, handed.as_ref())
+    match super::tell(r.bosses, &r.by, &helper, said, handed.as_ref())
         .await
         .map_err(unkept)?
     {
@@ -246,14 +266,11 @@ async fn held_elsewhere(
         return Ok(());
     };
     let held = channels::name_of(store, other.id).await.map_err(unread)?;
-    let tool = match is_helper(&other) {
-        true => format!("{NAME} tell"),
-        false => "crew.channel tell and wake: true".into(),
+    let instead = match is_helper(&other) {
+        true => format!("tell it with {NAME} tell"),
+        false => "it is yours again once that conversation lets it go".into(),
     };
-    Err(format!(
-        "{not}: {held} acts on “{}”; tell it with {tool}.",
-        ask.title
-    ))
+    Err(format!("{not}: {held} acts on “{}”; {instead}.", ask.title))
 }
 
 /// The ask of the person's `input` names, on main's list.
@@ -326,6 +343,7 @@ impl Tool for HelperTool {
             "properties": {
                 "action": { "type": "string", "enum": ["start", "tell", "stop", "list"] },
                 "ask": { "type": "string", "description": "start: the person's message it answers, by the handle given with their words; tell: another of theirs to hand it too" },
+                "name": { "type": "string", "description": "start, needed: a short name for this piece of work in plain words, at most 60 characters; their message keeps their own words" },
                 "brief": { "type": "string", "description": "start: what to do, in your words" },
                 "helper": { "type": "string", "description": "tell, stop: the helper, by its id" },
                 "text": { "type": "string", "description": "tell: what to tell it" }

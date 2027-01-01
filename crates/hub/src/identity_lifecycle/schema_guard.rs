@@ -579,6 +579,7 @@ const CLAIMS: &[(&str, &str, &str, Claim)] = &[
     ("hub", "notice_prefs", "owner", By(C::Notifications)),
     ("hub", "promises", "owner", By(C::Notifications)),
     ("hub", "bulk_jobs", "owner", By(C::MailJobs)),
+    ("hub", "video_jobs", "owner", By(C::VideoJobs)),
     ("hub", "intents", "person", By(C::KnowHow)),
     ("hub", "provenance", "person", By(C::KnowHow)),
     ("hub", "records", "person", By(C::DecisionRecords)),

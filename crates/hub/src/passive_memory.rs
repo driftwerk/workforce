@@ -451,7 +451,7 @@ fn build_memory(
     message_ids: &[String],
     event: ExtractedEvent,
 ) -> Memory {
-    let mut tags = event.tags;
+    let mut tags = workforce_memory::origin::without(event.tags);
     tags.push("source:passive".to_string());
     tags.push(format!("date:{date}"));
     if let Some(e) = event.emotion.as_ref().filter(|s| !s.is_empty()) {

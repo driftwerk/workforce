@@ -34,6 +34,111 @@ pub(crate) fn begin_turn_record(
     }
 }
 
+/// A turn's record, its session's claim, and the scheduler's messaging
+/// context once it is set, held by a setup whose run's task hasn't taken
+/// them over: given up when the setup is dropped first, as a turn cut while
+/// it sets up is, so no sweep runs it again and no later job is stamped
+/// with its place. The claim is let go only once the record is closed, so
+/// no turn after it begins on the session while the record is open.
+pub(crate) struct Unhanded {
+    sessions: Arc<dyn workforce_common::session::SessionStore>,
+    session_id: String,
+    token: String,
+    claim_id: String,
+    claim: Option<crate::session_turn_claim::SessionTurnClaim>,
+    context: Option<(Arc<dyn crate::hosts::SchedulerHost>, String)>,
+}
+
+impl Unhanded {
+    pub(crate) fn opened(
+        sessions: &Arc<dyn workforce_common::session::SessionStore>,
+        session_id: &str,
+        token: &str,
+        claim: crate::session_turn_claim::SessionTurnClaim,
+    ) -> Self {
+        Self {
+            sessions: Arc::clone(sessions),
+            session_id: session_id.to_string(),
+            token: token.to_string(),
+            claim_id: claim.claim_id().to_string(),
+            claim: Some(claim),
+            context: None,
+        }
+    }
+
+    /// The id of the session's claim it holds.
+    pub(crate) fn claim_id(&self) -> &str {
+        &self.claim_id
+    }
+
+    /// Notes that `scheduler`'s messaging context was set for `key`.
+    pub(crate) fn set_context(
+        &mut self,
+        scheduler: &Arc<dyn crate::hosts::SchedulerHost>,
+        key: &str,
+    ) {
+        self.context = Some((Arc::clone(scheduler), key.to_string()));
+    }
+
+    /// The run's task takes them over: the claim, for it to hold.
+    pub(crate) fn handed(mut self) -> crate::session_turn_claim::SessionTurnClaim {
+        self.claim.take().expect("held until handed or given up")
+    }
+
+    /// Gives them up now, as a setup that stops itself does ([`Self::given_up`]),
+    /// waiting on it; dropped meanwhile, it goes on as a dropped one does.
+    pub(crate) async fn close(mut self) {
+        if let Some((scheduler, key)) = self.context.clone() {
+            scheduler.clear_messaging_context(&key).await;
+            self.context = None;
+        }
+        let given_up = self.given_up();
+        if let Err(e) = tokio::task::spawn_blocking(given_up).await {
+            tracing::warn!(error = %e, session_id = %self.session_id, "a stopped setup's turn record couldn't be closed");
+        }
+    }
+
+    /// What gives up its record and claim, run as one: the record closed,
+    /// unless the hub is shutting down, whose restart resumes it, and only
+    /// then the claim let go, waited on.
+    fn given_up(&mut self) -> impl FnOnce() + Send + 'static {
+        let (sessions, session_id, token, claim) = (
+            Arc::clone(&self.sessions),
+            self.session_id.clone(),
+            self.token.clone(),
+            self.claim.take(),
+        );
+        move || {
+            if !crate::shutdown::in_progress() {
+                crate::serve::stop_turn_record(&sessions, &session_id, &token);
+            }
+            if let Some(claim) = claim {
+                claim.release_blocking();
+            }
+        }
+    }
+}
+
+impl Drop for Unhanded {
+    fn drop(&mut self) {
+        if self.claim.is_none() {
+            return;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        if let (Some((scheduler, key)), Some(runtime)) = (self.context.take(), &runtime) {
+            runtime.spawn(async move { scheduler.clear_messaging_context(&key).await });
+        }
+        let given_up = self.given_up();
+        // The store calls block: on the blocking pool when there is one.
+        match runtime {
+            Some(runtime) => {
+                runtime.spawn_blocking(given_up);
+            }
+            None => given_up(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_task_telemetry_from_result(
     store: &dyn TelemetryStore,
@@ -307,6 +412,20 @@ pub(crate) fn add_redacted_assistant_message(
     session: &mut Session,
     response: &str,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
+) {
+    let origin = crate::message_origin::answered(session, desk.and_then(|desk| desk.turn.message));
+    add_answer(session, response, desk, reply_id, origin);
+}
+
+/// [`add_redacted_assistant_message`], in answer to the message from
+/// `origin`.
+pub(crate) fn add_answer(
+    session: &mut Session,
+    response: &str,
+    desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) {
     let masked = workforce_common::financial::scrubbed(response);
     let tokens = estimate_tokens(&masked);
@@ -322,12 +441,14 @@ pub(crate) fn add_redacted_assistant_message(
         false => mark,
     };
     session.add_assistant_message_with_id(
-        id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        id.or_else(|| reply_id.map(str::to_string))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         &masked,
         tokens,
     );
     if let Some(reply) = session.messages.last_mut() {
         reply.desk = mark;
+        reply.origin = origin;
     }
 }
 
@@ -481,6 +602,8 @@ pub(crate) fn settle_served(
     route: crate::agent_turn::RouteTag,
     reserved: workforce_common::session::ReservedContext,
     desk: Option<&workforce_common::channels::desk::DeskTurnContext>,
+    reply_id: Option<&str>,
+    origin: Option<workforce_core::origin::MessageOrigin>,
 ) -> Option<&'static str> {
     // A spoken reply can be nothing but a direction: said, but with nothing to
     // read, and so nothing to keep. Tools it ran still need their message.
@@ -488,7 +611,7 @@ pub(crate) fn settle_served(
         && result.response.trim().is_empty()
         && result.tool_invocations.is_empty();
     if !nothing_to_read {
-        add_redacted_assistant_message(session, &result.response, desk);
+        add_answer(session, &result.response, desk, reply_id, origin);
         crate::boss::closing::weigh(session, result);
     }
     if desk.is_some() || session.is_boss_conversation() {
@@ -567,6 +690,7 @@ pub(crate) fn keep_heard(
         }
         if let Some(said) = session.messages.last_mut() {
             said.timestamp = follow_up.at;
+            said.origin = follow_up.origin;
             said.desk = desk.map(|desk| workforce_common::channels::desk::DeskMark {
                 speaker: Some(workforce_common::channels::desk::DeskSpeaker::Person),
                 ..desk.turn.place.mark()
@@ -598,17 +722,18 @@ pub(crate) fn read_by_run(
 /// Once `over` (the turn's task has ended, however), keeps the follow-ups
 /// still in `heard`: those of a turn stopped or cut short, which no end path
 /// took. They are added to the session's transcript and its archive as they
-/// arrived.
+/// arrived, a phone's only when it may still speak into the turn.
 pub(crate) async fn keep_heard_left(
     over: tokio_util::sync::CancellationToken,
-    heard: crate::hub_core::live_turns::HeardLog,
+    intake: crate::desk_crew::phone_intake::PhoneIntake,
     sessions: Arc<dyn workforce_common::session::SessionStore>,
     session_id: String,
     trust_level: Option<workforce_common::trust::TrustLevel>,
     desk: Option<workforce_common::channels::desk::DeskTurnContext>,
 ) {
     over.cancelled().await;
-    let left = heard.take();
+    let heard = intake.heard();
+    let left = intake.left().await;
     if left.is_empty() {
         heard.kept();
         return;
@@ -667,6 +792,9 @@ pub(crate) fn keep_failed_turn(
     session: &mut Session,
     turn: FailedTurn<'_>,
 ) {
+    // Read before its follow-ups are kept: it failed the message it began on.
+    let asked = turn.desk.and_then(|desk| desk.turn.message);
+    let origin = crate::message_origin::answered(session, asked);
     let unsaved = |session: &Session| {
         session
             .messages
@@ -705,9 +833,10 @@ pub(crate) fn keep_failed_turn(
         None if session.is_boss_conversation() => failed_note(turn.ran),
         None => None,
     };
-    let Some(failure) = failure else {
+    let Some(mut failure) = failure else {
         return;
     };
+    failure.origin = origin;
     if let Err(e) = sessions.append_to_archive(&session.id, &failure) {
         tracing::warn!(error = %e, "Failed to archive a turn's failure");
     }
@@ -820,5 +949,206 @@ fn archive_row(
         trust_level: None,
         actor: None,
         desk: Some(mark),
+        origin: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_turn_claim::SessionTurnClaim;
+    use std::collections::{BTreeMap, HashMap};
+    use workforce_common::session::{
+        ArchivePage, DeletedMessage, InMemorySessionStore, InterruptedTurn, JournalEntry,
+        RedactionStats, SessionContextUsage, SessionExport, SessionSearchResult, SessionStats,
+        SessionStore, SetAside, SetAsideRows, ToolCallRecord, TranscriptEntry,
+    };
+
+    fn opened(sessions: &Arc<dyn SessionStore>, session: &Session) -> (Unhanded, String) {
+        let token = sessions
+            .begin_turn(&session.id, None, &TurnPrincipal::default())
+            .unwrap();
+        let claim = SessionTurnClaim::acquire_or_held(sessions, &session.id).unwrap();
+        (
+            Unhanded::opened(sessions, &session.id, &token, claim),
+            token,
+        )
+    }
+
+    /// A store keeping what was done to its turns, in order: each turn
+    /// record ended, which takes it `slow`, and turn claim released.
+    #[derive(Default)]
+    struct Ordered {
+        inner: InMemorySessionStore,
+        slow: std::time::Duration,
+        ending: std::sync::atomic::AtomicBool,
+        done: parking_lot::Mutex<Vec<&'static str>>,
+    }
+
+    impl Ordered {
+        /// Until both were done, the order they were.
+        async fn both_done(&self) -> Vec<&'static str> {
+            let both = async {
+                while self.done.lock().len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), both)
+                .await
+                .expect("given up on the blocking pool");
+            self.done.lock().clone()
+        }
+    }
+
+    macro_rules! delegated {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+            $(fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.inner.$name($($arg),*)
+            })*
+        };
+    }
+
+    impl SessionStore for Ordered {
+        fn end_turn(&self, session_id: &str, token: &str) -> eyre::Result<bool> {
+            self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.slow);
+            let ended = self.inner.end_turn(session_id, token);
+            self.done.lock().push("record ended");
+            ended
+        }
+
+        fn release_turn_claim(&self, session_id: &str, claim_id: &str) -> eyre::Result<()> {
+            self.done.lock().push("claim released");
+            self.inner.release_turn_claim(session_id, claim_id)
+        }
+
+        delegated! {
+        find(channel: &str, owner: &str) -> eyre::Result<Option<Session>>;
+        get_or_create(channel: &str, owner: &str, agent_id: &str) -> eyre::Result<Session>;
+        save(session: &Session) -> eyre::Result<()>;
+        begin_turn(session_id: &str, message_id: Option<&str>, principal: &TurnPrincipal) -> eyre::Result<String>;
+        live_turns(session_ids: &[String]) -> eyre::Result<HashMap<String, String>>;
+        journal_append(session_id: &str, entry: &JournalEntry) -> eyre::Result<()>;
+        journal(session_id: &str) -> eyre::Result<Vec<JournalEntry>>;
+        journal_clear(session_id: &str) -> eyre::Result<()>;
+        journals(prefix: &str) -> eyre::Result<Vec<String>>;
+        merge_metadata(session_id: &str, patch: serde_json::Map<String, serde_json::Value>, remove: &[&str]) -> eyre::Result<()>;
+        take_pass(session_id: &str, passes: u32) -> eyre::Result<bool>;
+        claim_store_owned(session_id: &str, key: &str) -> eyre::Result<Option<serde_json::Value>>;
+        settle_store_owned(session_id: &str, key: &str, value: Option<serde_json::Value>) -> eyre::Result<bool>;
+        interrupted_turns() -> eyre::Result<Vec<InterruptedTurn>>;
+        get(session_id: &str) -> eyre::Result<Option<Session>>;
+        list(channel: Option<&str>, limit: usize) -> eyre::Result<Vec<Session>>;
+        owners() -> eyre::Result<BTreeMap<String, usize>>;
+        delete(session_id: &str) -> eyre::Result<()>;
+        read_transcript(session_id: &str) -> eyre::Result<Vec<TranscriptEntry>>;
+        export_session(session_id: &str) -> eyre::Result<SessionExport>;
+        session_stats(session_id: &str) -> eyre::Result<SessionStats>;
+        reset_session(session_id: &str) -> eyre::Result<()>;
+        set_session_model(session_id: &str, model: Option<String>) -> eyre::Result<()>;
+        set_session_label(session_id: &str, label: Option<String>) -> eyre::Result<()>;
+        set_session_owner(session_id: &str, owner: &str, label: Option<String>) -> eyre::Result<()>;
+        get_context_usage(session_id: &str) -> eyre::Result<SessionContextUsage>;
+        get_session_tool_calls(session_id: &str) -> eyre::Result<Vec<ToolCallRecord>>;
+        delete_message(session_id: &str, message_id: &str) -> eyre::Result<()>;
+        search_sessions(query: &str, limit: usize) -> eyre::Result<Vec<SessionSearchResult>>;
+        truncate_from_message(session_id: &str, message_id: &str) -> eyre::Result<()>;
+        delete_person_message(session_id: &str, message_id: &str) -> eyre::Result<DeletedMessage>;
+        set_aside_from(session_id: &str, aside: &SetAside<'_>) -> eyre::Result<SetAsideRows>;
+        scrub_session(session_id: &str, dry_run: bool) -> eyre::Result<RedactionStats>;
+        append_to_archive(session_id: &str, message: &SessionMessage) -> eyre::Result<()>;
+        read_archive_page(session_id: &str, before_id: Option<&str>, limit: usize) -> eyre::Result<ArchivePage>;
+        read_archive_message(session_id: &str, message_id: &str) -> eyre::Result<Option<TranscriptEntry>>;
+        }
+    }
+
+    const BOTH: [&str; 2] = ["record ended", "claim released"];
+
+    /// A session saved in `store`, and the store as the hub has it.
+    fn saved(store: &Arc<Ordered>) -> (Arc<dyn SessionStore>, Session) {
+        let sessions: Arc<dyn SessionStore> = store.clone();
+        let session = Session::new("desk", "ann", "robin");
+        sessions.save(&session).unwrap();
+        (sessions, session)
+    }
+
+    /// DW-1302: a setup given up, dropped or stopping itself, lets its
+    /// claim go only once its record is closed, so another hub's turn
+    /// never takes the session while it still looks taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_given_up_closes_its_record_before_it_lets_its_claim_go() {
+        let ordered = Arc::new(Ordered::default());
+        let (sessions, session) = saved(&ordered);
+        let (stopped, _) = opened(&sessions, &session);
+        stopped.close().await;
+        assert_eq!(*ordered.done.lock(), BOTH);
+
+        ordered.done.lock().clear();
+        let (dropped, _) = opened(&sessions, &session);
+        drop(dropped);
+        assert_eq!(ordered.both_done().await, BOTH);
+    }
+
+    /// DW-1302: one stopping itself, dropped while it closes its record, as
+    /// a turn cut then is, still lets its claim go only after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_dropped_while_it_stops_lets_its_claim_go_after_its_record() {
+        let ordered = Arc::new(Ordered {
+            slow: std::time::Duration::from_millis(300),
+            ..Default::default()
+        });
+        let (sessions, session) = saved(&ordered);
+        let (stopping, _) = opened(&sessions, &session);
+        let closing = tokio::spawn(stopping.close());
+        while !ordered.ending.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        closing.abort();
+        assert_eq!(ordered.both_done().await, BOTH);
+    }
+
+    /// Whether `session`'s turn record `token` is still open, read without
+    /// changing it.
+    fn open(sessions: &Arc<dyn SessionStore>, session: &Session, token: &str) -> bool {
+        sessions
+            .live_turns(std::slice::from_ref(&session.id))
+            .unwrap()
+            .get(&session.id)
+            .is_some_and(|open| open == token)
+    }
+
+    /// DW-1302: a setup dropped before its run's task took its record over,
+    /// as a turn cut while it sets up is, closes the record on the blocking
+    /// pool; one that stops itself has closed it once it returns; one handed
+    /// over leaves both to the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_given_up_before_its_run_closes_its_record_and_one_handed_over_leaves_it() {
+        let sessions: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+        let session = Session::new("desk", "ann", "robin");
+        sessions.save(&session).unwrap();
+
+        let (dropped, token) = opened(&sessions, &session);
+        assert!(open(&sessions, &session, &token));
+        drop(dropped);
+        let closed = async {
+            while open(&sessions, &session, &token) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            .await
+            .expect("closed on the blocking pool");
+
+        let (stopped, token) = opened(&sessions, &session);
+        stopped.close().await;
+        assert!(
+            !open(&sessions, &session, &token),
+            "closed before it returns"
+        );
+
+        let (handed, token) = opened(&sessions, &session);
+        let _claim = handed.handed();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(open(&sessions, &session, &token), "the run's to close");
     }
 }

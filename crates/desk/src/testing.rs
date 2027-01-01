@@ -1,5 +1,6 @@
 //! Stand-ins for the hub's side of the desk routes.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use crate::api::Authorize;
 use crate::boss_notice::{Addressed, BossNotices, Happened, Listening, Noticed};
 use crate::realtime::{KeySource, Provider};
 use crate::speech::{Audio, Speak, SpeakError, Speech};
+use crate::store::DeskStore;
 
 /// Lets in `Bearer hub-token` alone.
 pub(crate) struct Bearer;
@@ -69,6 +71,42 @@ impl Listening for Heard {
         }
         None
     }
+}
+
+/// How long [`at_once`] gives its calls: less than a pool lets a borrower
+/// wait, so calls that wait for one another's connections are caught.
+const PROMPTLY: Duration = Duration::from_secs(10);
+
+/// What each of `calls` comes to, when every one of them has a connection
+/// of `store`'s pool, of `size` in all, before any can have a second. Each
+/// is run until it waits for its first, all being held; they are then given
+/// back at once, and the pool gives them out in the order asked for. So if
+/// each call needs a second connection while it holds its first, none can
+/// ever have it.
+pub(crate) async fn at_once<T, F>(
+    store: &DeskStore,
+    size: usize,
+    calls: impl IntoIterator<Item = F>,
+) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    let mut held = Vec::with_capacity(size);
+    for _ in 0..size {
+        held.push(store.pool().get().await.unwrap());
+    }
+    let mut calls: Vec<_> = calls.into_iter().map(Box::pin).collect();
+    assert!(calls.len() >= size, "enough calls to hold every connection");
+    for call in &mut calls {
+        assert!(
+            futures::poll!(call.as_mut()).is_pending(),
+            "it waits for its first connection"
+        );
+    }
+    drop(held);
+    tokio::time::timeout(PROMPTLY, futures::future::join_all(calls))
+        .await
+        .expect("no call waits for a connection another holds")
 }
 
 /// Holds no voice keys.

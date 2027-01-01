@@ -424,7 +424,8 @@ impl CrewHub {
     }
 
     /// The notes on finished sessions `boss`'s next update says, noted by
-    /// `cutoff`, by kind.
+    /// `cutoff`, by kind: none noted while the person had that session
+    /// muted.
     pub(super) fn closing_notes(
         &self,
         boss: &str,
@@ -436,11 +437,19 @@ impl CrewHub {
             .get(boss)
             .map(|n| {
                 n.iter()
-                    .filter(|(at, _, _)| *at <= cutoff)
+                    .filter(|(at, _, s)| *at <= cutoff && !self.closed_quietly(s, *at))
                     .map(|(_, k, s)| (*k, s.clone()))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether the note on finished session `s` made at `at` came while the
+    /// person had that session muted, or has it muted now.
+    fn closed_quietly(&self, s: &ClosedSession, at: DateTime<Utc>) -> bool {
+        s.session_id
+            .parse()
+            .is_ok_and(|id| self.desk.hushed(id, at))
     }
 
     /// `boss`'s update said what was noted by `cutoff`: let go.
@@ -456,7 +465,7 @@ impl CrewHub {
             .lock()
             .notes
             .get(boss)
-            .is_some_and(|n| !n.is_empty())
+            .is_some_and(|n| n.iter().any(|(at, _, s)| !self.closed_quietly(s, *at)))
     }
 
     /// Looks once at every boss's finished sessions: closes, suggests or
@@ -765,7 +774,11 @@ impl CrewHub {
                     Ok(s) => {
                         // A classic boss's update carries it; one that runs
                         // as one conversation had it posted as it was made.
-                        if self.runs_classic(boss) {
+                        // Of a session they muted it is there to read alone.
+                        let classic = self.runs_classic(boss);
+                        if classic && self.suggestion_muted(&s) {
+                            self.suggest_quietly(boss, &s).await;
+                        } else if classic {
                             self.quiet_made
                                 .lock()
                                 .entry(boss.to_string())
@@ -1296,6 +1309,20 @@ impl CrewHub {
         service: &Arc<AgentService>,
         v: &SessionView,
     ) -> Vec<(u64, Option<Pull>)> {
+        self.pulls_named(service, v)
+            .await
+            .into_iter()
+            .map(|(_, n, p)| (n, p))
+            .collect()
+    }
+
+    /// [`Self::pulls_of`], each with its repository (`owner/name`). Named
+    /// is all they are: one may be another session's work.
+    pub(super) async fn pulls_named(
+        &self,
+        service: &Arc<AgentService>,
+        v: &SessionView,
+    ) -> Vec<(String, u64, Option<Pull>)> {
         let account = match self.desk.session_account(v.id).await {
             Ok(Some(a)) => a,
             _ => return Vec::new(),
@@ -1321,7 +1348,8 @@ impl CrewHub {
         }
         let mut out = Vec::new();
         for (repo, n) in seen.into_iter().take(PULLS_MAX) {
-            out.push((n, self.pull(service, &repo, n).await));
+            let pull = self.pull(service, &repo, n).await;
+            out.push((repo, n, pull));
         }
         out
     }

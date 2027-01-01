@@ -1,7 +1,8 @@
 //! DW-1231 §2 on the hub's own turn loop: main hands what takes longer to
 //! a helper and stays free; each helper answers under its own request,
-//! beside the others, and main hears of it without being woken; a stopped
-//! helper's request is main's again, and one answer never closes another.
+//! beside the others, and its Watch hears of it without being woken; a
+//! stopped helper's request is main's again, and one answer never closes
+//! another.
 
 use serde_json::json;
 
@@ -32,6 +33,17 @@ fn handle_of(c: &Conversation, text: &str) -> String {
 /// What begins the first round of the helper on the ask `handle`.
 fn brief_of(handle: &str) -> String {
     format!("You are at work on ask {handle}")
+}
+
+/// The helper briefed on the ask `handle` holds it as waiting on its work
+/// before its brief's turn ends, so the words it ends on finish nothing.
+async fn works_on(hub: &Hub, handle: &str) {
+    hub.calls(
+        &brief_of(handle),
+        "crew.work",
+        json!({ "action": "update", "id": handle, "state": "waiting", "waits_on": "its own work" }),
+    )
+    .await;
 }
 
 /// The row of main's DM the person's message `text` is, which the answer
@@ -105,7 +117,7 @@ fn replying_to(hub: &Hub, said: &str) -> Option<Uuid> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
+async fn a_helper_answers_under_its_request_and_the_watch_hears_of_it_unwoken() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
@@ -116,7 +128,7 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle, "brief": "Look at its queries." }),
+            json!({ "action": "start", "name": "Their request", "ask": handle, "brief": "Look at its queries." }),
         )
         .await;
         let said = "The export scans every row: an index on its date fixes it.";
@@ -138,6 +150,12 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
             Some(row_of(&c, asked)),
             "under the request it answers"
         );
+        let named = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
+        assert_eq!(
+            (named.name.as_deref(), named.title.as_str()),
+            (Some("Their request"), asked),
+            "named as it started, their words its title"
+        );
         done(store, ask_of(&c, asked)).await;
         let helper = helper_on(&kept, &c, asked).await;
         eventually("archived once answered", async || {
@@ -152,13 +170,18 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
                 .any(|b| b.contains(asked) && b.contains("Look at its queries.")),
             "briefed with the person's words and main's: {brief:?}"
         );
-        let heard = kept.texts(c.id, "channel").await;
+        let watch = hub.watch().await;
+        hub.bosses.bus.kick(c.id).await;
+        eventually("the Watch handed it by main", async || {
+            kept.texts(watch.id, "channel")
+                .await
+                .iter()
+                .any(|t| t.contains("answered the person"))
+                .then_some(())
+        })
+        .await;
         assert!(
-            heard.iter().any(|t| t.contains("answered the person")),
-            "main heard of it: {heard:?}"
-        );
-        assert!(
-            kept.inbox(c.id)
+            kept.inbox(watch.id)
                 .await
                 .iter()
                 .filter(|r| r.kind == "channel")
@@ -166,11 +189,15 @@ async fn a_helper_answers_under_its_request_and_main_hears_of_it_unwoken() {
             "and wasn't woken for it"
         );
         assert!(
+            kept.texts(c.id, "channel").await.is_empty(),
+            "main never hears of it"
+        );
+        assert!(
             !hub.sent()
                 .await
                 .iter()
                 .any(|b| b.contains("answered the person")),
-            "no round of main's ran for it"
+            "no round ran for it"
         );
     })
     .await;
@@ -189,7 +216,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
         hub.calls(
             slow,
             "crew.helper",
-            json!({ "action": "start", "ask": slow_handle, "brief": "Read each one." }),
+            json!({ "action": "start", "name": "Their request", "ask": slow_handle, "brief": "Read each one." }),
         )
         .await;
         hub.stalls(&brief_of(&slow_handle)).await;
@@ -209,7 +236,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
         hub.calls(
             other,
             "crew.helper",
-            json!({ "action": "start", "ask": other_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": other_handle }),
         )
         .await;
         let built = "The nightly build is green.";
@@ -284,7 +311,7 @@ async fn main_answers_at_once_while_a_helper_works_and_another_answers_beside_it
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_answer_said_done_never_closes_two_of_the_persons_requests() {
+async fn a_tell_said_done_naming_neither_of_two_requests_is_refused_and_the_reply_closes_both() {
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::start(dir.path(), pool, &kept, &conversing("")).await;
@@ -316,8 +343,13 @@ async fn one_answer_said_done_never_closes_two_of_the_persons_requests() {
         .await;
         assert_eq!(hub.posted(said), 0, "not told");
         for words in [first, second] {
+            done(store, ask_of(&c, words)).await;
             let ask = store.item(ask_of(&c, words)).await.unwrap().unwrap();
-            assert!(ask.state.is_open(), "{words} still open");
+            assert_eq!(
+                ask.evidence.as_deref(),
+                Some(asks::REPLIED),
+                "{words}: closed by the reply that answered both, never by the refused tell"
+            );
         }
     })
     .await;
@@ -339,8 +371,8 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
         hub.stalls(&brief_of(&work::handle(ask.id))).await;
 
         let (one, two) = tokio::join!(
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC),
-            crate::boss::helpers::start(&replica, sessions, &c, &ask, "", chrono_tz::UTC),
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC),
+            crate::boss::helpers::start(&replica, sessions, &c, &ask, "", None, chrono_tz::UTC),
         );
         let ((one, _), (two, _)) = (one.unwrap(), two.unwrap());
 
@@ -353,7 +385,7 @@ async fn two_replicas_starting_a_helper_on_one_request_make_one_briefed_once() {
 
         let held = kept.store.item(ask.id).await.unwrap().unwrap();
         let (again, briefed) =
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &held, "", None, chrono_tz::UTC)
                 .await
                 .unwrap();
         assert_eq!(again.id, one.id);
@@ -409,7 +441,7 @@ async fn an_answer_posted_before_its_hub_went_is_posted_once_and_closes_its_requ
         sessions.save(&dm).unwrap();
 
         let (started, _) =
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC)
                 .await
                 .unwrap();
         assert_eq!(started.id, helper);
@@ -441,9 +473,10 @@ async fn a_helper_holding_two_requests_names_the_one_its_done_answers() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
+        works_on(&hub, &handle).await;
         says(&hub, &c, asked, true).await;
         let helper = helper_on(&kept, &c, asked).await;
         eventually("its helper briefed", async || {
@@ -581,7 +614,7 @@ async fn helpers_past_their_pool_wait_their_turn_while_main_stays_free() {
         hub.calls(
             first,
             "crew.helper",
-            json!({ "action": "start", "ask": first_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": first_handle }),
         )
         .await;
         hub.stalls(&brief_of(&first_handle)).await;
@@ -597,7 +630,7 @@ async fn helpers_past_their_pool_wait_their_turn_while_main_stays_free() {
         hub.calls(
             second,
             "crew.helper",
-            json!({ "action": "start", "ask": second_handle }),
+            json!({ "action": "start", "name": "Their request", "ask": second_handle }),
         )
         .await;
         says(&hub, &c, second, true).await;
@@ -663,7 +696,7 @@ fn front_door(
     first: Option<(&str, Value)>,
 ) -> String {
     use crate::agent_turn::tests::{mcp_call, MCP_CONFIG};
-    use crate::claude_code::tests::scripted::{answer, print};
+    use crate::claude_code::tests::scripted::{answer, claims, print};
     let first_call = |kept: &str| {
         first
             .as_ref()
@@ -689,7 +722,8 @@ fn front_door(
     for (i, words) in slow.iter().enumerate() {
         let handle = handle_of(c, words);
         script.push_str(&format!(
-            "if grep -qF '{words}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-{i}\" 2>/dev/null; then\n{}{}{}fi\n",
+            "if grep -qF '{words}' \"$dir/$n.stdin\" && {}; then\n{}{}{}fi\n",
+            claims(&format!("acked-{i}")),
             first_call(&format!("front{i}")),
             mcp_call(
                 1,
@@ -700,7 +734,7 @@ fn front_door(
             mcp_call(
                 2,
                 "crew_helper",
-                &json!({ "action": "start", "ask": handle }),
+                &json!({ "action": "start", "name": "Their request", "ask": handle }),
                 &format!("start{i}")
             ),
         ));
@@ -708,7 +742,8 @@ fn front_door(
     // Main's quick answer, in a turn of its own or in a round its live
     // turn was given the words in, as a follow-up without the front's words.
     script.push_str(&format!(
-        "fi\nif grep -qF '{quick}' \"$dir/$n.stdin\" && mkdir \"$dir/acked-quick\" 2>/dev/null; then\n{}fi\n",
+        "fi\nif grep -qF '{quick}' \"$dir/$n.stdin\" && {}; then\n{}fi\n",
+        claims("acked-quick"),
         mcp_call(
             1,
             "crew_tell_person",
@@ -830,7 +865,8 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
         claude.claude.put("release", "1");
 
         for words in slow {
-            on_claude_until(&claude, "each answered under its own request", async || {
+            let answered = format!("“{words}” answered once, under its own request,");
+            on_claude_until(&claude, &answered, async || {
                 hub.posted(&answer_of(words)) == 1
             })
             .await;
@@ -847,12 +883,22 @@ async fn on_claude_code_a_flood_of_requests_is_each_acknowledged_at_once_and_ans
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
+    refused_in_main_made_by_its_helper("investigate").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn on_claude_code_main_is_refused_a_tool_it_has_no_weight_for_and_its_helper_makes_it() {
+    refused_in_main_made_by_its_helper("email.read").await;
+}
+
+/// Main's turn on Claude Code is refused its call of `tool`, hands it to a
+/// helper, and the helper's call of it runs.
+async fn refused_in_main_made_by_its_helper(tool: &'static str) {
     super::chained::logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let claude = crate::agent_turn::tests::hub(crate::agent_turn::tests::claude_first).await;
-        let long =
-            crate::agent_turn::tests::Canned::new("investigate", json!({ "found": true }), false);
+        let long = crate::agent_turn::tests::Canned::new(tool, json!({ "found": true }), false);
         claude
             .service
             .tools
@@ -860,7 +906,8 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
         let hub = Hub::on_claude(dir.path(), pool, &kept, &conversing(""), &claude).await;
         let c = hub.conversation().await;
         let asked = "Why is the export slow?";
-        let call = ("investigate", json!({ "question": asked }));
+        let served = tool.replace('.', "_");
+        let call = (served.as_str(), json!({ "question": asked }));
         claude.claude.script(
             None,
             &front_door(&c, &[asked], "What time is it?", Some(call)),
@@ -887,7 +934,7 @@ async fn on_claude_code_main_is_refused_a_long_call_its_helper_makes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
+async fn a_helper_whose_turn_fails_hands_its_request_back_to_the_watch_which_steers_helpers() {
     on_postgres(|pool, kept| async move {
         use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, ResponseTemplate};
@@ -900,7 +947,7 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         Mock::given(method("POST"))
@@ -911,6 +958,9 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
             ))
             .with_priority(1)
             .mount(&hub.llm)
+            .await;
+        let back = "Its request is yours again";
+        hub.calls(back, "crew.helper", json!({ "action": "list" }))
             .await;
 
         says(&hub, &c, asked, true).await;
@@ -925,11 +975,19 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
             .then_some(())
         })
         .await;
-        eventually("main woken to tell the person", async || {
+        eventually("the Watch woken to tell the person", async || {
             hub.sent()
                 .await
                 .iter()
-                .any(|b| b.contains("Its request is yours again"))
+                .any(|b| b.contains(back))
+                .then_some(())
+        })
+        .await;
+        eventually("the Watch steering main's helpers", async || {
+            hub.sent()
+                .await
+                .iter()
+                .any(|b| b.contains("You have no helpers running."))
                 .then_some(())
         })
         .await;
@@ -974,26 +1032,27 @@ async fn a_helper_whose_turn_fails_hands_its_request_back_and_wakes_main() {
                 .then_some(())
         })
         .await;
-        assert!(
-            store
-                .noticed(c.id, &format!("channel:{}:unheard:main:late", helper.id))
+        let noticed = async |dedupe: &str| {
+            crate::boss::channels::noticed(store, c.id, dedupe)
                 .await
                 .unwrap()
+        };
+        assert!(
+            noticed(&format!("channel:{}:unheard:main:late", helper.id))
+                .await
                 .is_some(),
-            "main's words it never heard are main's again"
+            "main's words it never heard are its family's again"
         );
         assert!(
-            store
-                .noticed(c.id, "watch_end:late")
+            noticed("watch_end:late")
                 .await
-                .unwrap()
                 .is_some_and(|n| n.notice.kind == NoticeKind::WatchEnd),
-            "news that came for it once it ended reaches main as it came"
+            "news that came for it once it ended reaches its family as it came"
         );
         for own in ["carry_on:late", "limit-back:late"] {
             assert!(
-                store.noticed(c.id, own).await.unwrap().is_none(),
-                "{own}, of its own running, is not main's"
+                noticed(own).await.is_none(),
+                "{own}, of its own running, is not its family's"
             );
         }
     })
@@ -1013,7 +1072,7 @@ async fn a_helper_lost_with_its_hub_mid_turn_goes_on_after_the_restart_and_answe
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         hub.stalls(&brief_of(&handle)).await;
@@ -1086,7 +1145,7 @@ async fn an_answer_told_again_by_a_turn_lost_after_it_closed_its_request_is_post
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
         hub.calls(
@@ -1167,7 +1226,7 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
         let ask = store.item(ask_of(&c, asked)).await.unwrap().unwrap();
         let sessions = hub.overseer.sessions.as_ref();
         let start = async || {
-            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", chrono_tz::UTC)
+            crate::boss::helpers::start(&hub.bosses, sessions, &c, &ask, "", None, chrono_tz::UTC)
                 .await
                 .unwrap()
         };
@@ -1225,6 +1284,28 @@ async fn a_helper_stopped_and_started_again_is_briefed_again_and_runs() {
                 .is_some(),
             "the same words in the same turn reach it once it is started again"
         );
+        let watch = hub.watch().await;
+        assert!(crate::boss::helpers::tell(
+            &hub.bosses,
+            &watch,
+            &again,
+            "Check the indexes too.",
+            None
+        )
+        .await
+        .unwrap());
+        let watch_said = Uuid::new_v5(&helper.id, b"Watch: Check the indexes too.");
+        assert!(
+            store
+                .noticed(
+                    helper.id,
+                    &format!("main:{}:{starts}:{watch_said}", watch.latest_turn())
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "Watch's words are said as its own, kept by its own turn"
+        );
         assert_eq!(
             store.item(ask.id).await.unwrap().unwrap().held_by,
             Some(helper.id)
@@ -1264,9 +1345,10 @@ async fn a_helper_an_older_build_paused_or_closed_as_a_channel_goes_on_or_ends()
         hub.calls(
             asked,
             "crew.helper",
-            json!({ "action": "start", "ask": handle }),
+            json!({ "action": "start", "name": "Their request", "ask": handle }),
         )
         .await;
+        works_on(&hub, &handle).await;
         says(&hub, &c, asked, true).await;
         let helper = helper_on(&kept, &c, asked).await;
         let ask = ask_of(&c, asked);

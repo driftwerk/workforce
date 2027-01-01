@@ -18,7 +18,8 @@
 //!   is stuck however busy it looks, said to the person once and to the
 //!   plan's turn once, from what Desk sees alone.
 
-use super::act_fully::repo;
+use super::act_fully::{git, repo};
+use super::conversing::with_stores;
 use super::goal_checks::{checking, fast_ci, goal_running, mantis, CI, STALLED};
 use super::goals::{boss_on, run};
 use super::plans::{hub_on, hub_with, started, ACTS};
@@ -27,12 +28,14 @@ use super::stalls::{
     looks_inside_when_told, woken_by, Shape,
 };
 use super::*;
-use workforce_desk::account::{Account, Done, Ref, RefKind};
+use workforce_desk::account::{self, Account, Ref, RefKind, Written};
+use workforce_desk::account_store::Put;
 use workforce_desk::board::TicketState;
 use workforce_desk::crew::Party;
+use workforce_desk::line::{Delivery, LineKind, LineMessage};
 use workforce_desk::model::{SessionState, SessionView};
 use workforce_desk::open_item::OpenKind;
-use workforce_desk::plan::{Draft, DraftTicket};
+use workforce_desk::plan::{Draft, DraftTicket, Paused};
 use workforce_desk::{AssignTo, Move, NewPlan};
 
 use super::super::github_seen::Pull;
@@ -47,13 +50,20 @@ const REPO: &str = "acme/vellev";
 /// A running plan of `n` tickets in `folder`, approved, its sessions
 /// started by the runner.
 async fn running(d: &Desk, folder: &Path, n: usize) -> (uuid::Uuid, Vec<SessionView>) {
+    running_in(d, &vec![folder; n]).await
+}
+
+/// The same, a ticket in each of `folders`, its sessions in any order.
+async fn running_in(d: &Desk, folders: &[&Path]) -> (uuid::Uuid, Vec<SessionView>) {
+    let n = folders.len();
     let p = d
         .propose_plan(
             NewPlan {
                 draft: Draft {
                     goal: "Ship vellev M8".into(),
-                    tickets: (1..=n)
-                        .map(|i| DraftTicket {
+                    tickets: (1..)
+                        .zip(folders)
+                        .map(|(i, folder)| DraftTicket {
                             title: format!("Milestone {i}"),
                             folder: folder.to_string_lossy().into_owned(),
                             ..Default::default()
@@ -117,18 +127,35 @@ pub(super) async fn turn_ends(d: &Desk, base: &Path, s: &SessionView, said: &str
 
 /// `s`'s account names pull request `n`.
 pub(super) async fn names_pr(d: &Desk, s: uuid::Uuid, n: u64) {
-    let mut a = Account::new(s, "", chrono::Utc::now());
-    a.done.push(Done {
-        text: format!("Opened #{n}"),
-        refs: vec![Ref {
-            kind: RefKind::Pr,
-            id: format!("#{n}"),
-            url: None,
-        }],
-        at: chrono::Utc::now(),
-        restated: false,
-    });
-    d.store().session_account_put(&a).await.unwrap();
+    names_prs(d, s, &[n]).await;
+}
+
+/// `s`'s account names each of `prs` too, merged onto the one kept, as its
+/// next writing would be.
+async fn names_prs(d: &Desk, s: uuid::Uuid, prs: &[u64]) {
+    let written = Written {
+        done: prs
+            .iter()
+            .map(|n| {
+                let pr = Ref {
+                    kind: RefKind::Pr,
+                    id: format!("#{n}"),
+                    url: None,
+                };
+                (format!("Opened #{n}"), vec![pr])
+            })
+            .collect(),
+        ..Default::default()
+    };
+    eventually("its account kept", async || {
+        let now = chrono::Utc::now();
+        let kept = d.store().session_account(s).await.unwrap();
+        let kept = kept.unwrap_or_else(|| Account::new(s, "", now));
+        let a = account::merge(&kept, &written, now);
+        let put = d.store().session_account_put(&a).await.unwrap();
+        matches!(put, Put::Kept(_)).then_some(())
+    })
+    .await;
 }
 
 /// The ticket of plan `id` keyed `key`.
@@ -140,6 +167,32 @@ async fn ticket(d: &Desk, id: uuid::Uuid, key: &str) -> workforce_desk::PlanTick
         .into_iter()
         .find(|t| t.ticket.key.as_deref() == Some(key))
         .unwrap()
+}
+
+/// Waits till a look at the plans begun after this call has finished: the
+/// second to finish, as the first may have begun before it. That holds only
+/// while looks don't overlap, as the hub's own never do: a test that calls
+/// `look_at_plans` or `look_at_items` itself mustn't use it.
+async fn looked(crew: &CrewHub) {
+    let looks = || crew.plan_watch.lock().looks;
+    let before = looks();
+    eventually("a look begun since", async || {
+        (looks() >= before + 2).then_some(())
+    })
+    .await;
+}
+
+/// Makes `change` between two looks at plan `id`, never while one is under
+/// way: a look that read one session before it and the next after sees a
+/// state that never was. The plan is paused for it, till a look begun
+/// since has finished: as [`looked`], not for a test that looks itself.
+async fn between_looks(d: &Desk, crew: &CrewHub, id: uuid::Uuid, change: impl AsyncFnOnce()) {
+    d.pause_plan(id, Paused::Person, &By::you()).await.unwrap();
+    looked(crew).await;
+    change().await;
+    d.resume_plan(id, &[Paused::Person], &By::you())
+        .await
+        .unwrap();
 }
 
 /// How many of the boss's turns were woken with every one of `words`: in
@@ -298,6 +351,7 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
         let open = |checks: &str, failed: u64| Pull {
             open: true,
             head: Some("d05e8a4c0ffee".into()),
+            branch: Some("main".into()),
             checks: Some(checks.into()),
             failed,
             ..Default::default()
@@ -334,6 +388,9 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
         .await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(told("is green").await, 1, "once");
+        // Its boss below Act fully: nothing of merging, but its hold stands.
+        assert_eq!(told("merge it yourself").await, 0);
+        assert_eq!(told(workforce_desk::merging::HOLD_STANDS).await, 1);
 
         // A new head goes red: said too, with how many failed.
         crew.pull_seen(
@@ -348,6 +405,751 @@ async fn a_session_waiting_on_ci_is_told_when_it_lands_once_a_head_and_outcome()
             (told("CI on #191's head e1f2a3b is red (2 failed checks)").await == 1).then_some(())
         })
         .await;
+        assert_eq!(
+            told(workforce_desk::merging::HOLD_STANDS).await,
+            2,
+            "said with the red one too"
+        );
+    })
+    .await;
+}
+
+/// How many of the messages on `s`'s line say `words`.
+pub(super) async fn told_times(d: &Desk, s: uuid::Uuid, words: &str) -> usize {
+    d.line_thread(s, None, Some(30))
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.text.contains(words))
+        .count()
+}
+
+/// `branch`'s open pull request, green at `head`.
+fn green(branch: &str, head: &str) -> Pull {
+    Pull {
+        open: true,
+        head: Some(head.into()),
+        branch: Some(branch.into()),
+        checks: Some("success".into()),
+        ..Default::default()
+    }
+}
+
+/// VEL-88: a session was told of the checks of another's pull request
+/// that it only named. Both name it and both rest: the one whose
+/// folder is on its branch is told, once, and the other isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_sessions_naming_a_pull_request_only_its_owner_is_told_of_its_checks() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-acm-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
+        crew.pull_seen(REPO, 1407, green("acm-7", "4c5d6e78c0ffee"));
+        names_pr(&d, owner.id, 1407).await;
+        turn_ends(&d, &base, owner, "Opened #1407; waiting on CI.").await;
+        eventually("its owner told", async || {
+            (told_times(&d, owner.id, "CI on #1407's head 4c5d6e7 is green").await == 1)
+                .then_some(())
+        })
+        .await;
+
+        // Its owner told, the boss isn't told too of what the reader names;
+        // nor of a new head, both at rest, whichever is looked at first.
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
+        looked(&crew).await;
+        between_looks(&d, &crew, id, async || {
+            crew.pull_seen(REPO, 1407, green("acm-7", "5d6e7f89c0ffee"));
+        })
+        .await;
+        eventually("its owner told of the new head", async || {
+            (told_times(&d, owner.id, "CI on #1407's head 5d6e7f8 is green").await == 1)
+                .then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let names = &["CI on #1407's head", "session names it"];
+        assert_eq!(asked_with(&llm, names).await, 0);
+
+        // The reader is told of its own, so it was looked at all along.
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, reader.id, 1490).await;
+        eventually("it told of its own", async || {
+            (told_times(&d, reader.id, "CI on #1490's head d05e8a4 is green").await == 1)
+                .then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, reader.id, "CI on #1407").await, 0);
+        assert_eq!(told_times(&d, owner.id, "CI on #1407").await, 2);
+    })
+    .await;
+}
+
+/// VEL-88: with its owner's session closed, or on another computer (none
+/// here is on its branch), nothing shows whose a pull request is: a session
+/// that names it is told nothing, till Desk's own record says it is its.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_whose_owner_isnt_known_is_told_to_no_session_and_the_boss_is() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-acm-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let owner = new_session(&d, &theirs, "ACM-7").await;
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        // One closed here, and one no folder here was ever on.
+        for (n, branch, head) in [
+            (1407, "acm-7", "4c5d6e78c0ffee"),
+            (1488, "on-devbox", "5d6e7f89c0ffee"),
+        ] {
+            crew.pull_seen(REPO, n, green(branch, head));
+            names_pr(&d, s.id, n).await;
+            turn_ends(&d, &base, s, "I read it; it isn't mine.").await;
+            let ci = format!("CI on #{n}'s head {} is green", &head[..7]);
+            let none = "no open session here is on its branch";
+            eventually("the boss told", async || {
+                (asked_with(&llm, &[ci.as_str(), none]).await >= 1).then_some(())
+            })
+            .await;
+            assert_eq!(told_times(&d, s.id, &format!("CI on #{n}")).await, 0);
+        }
+
+        // Started to fix it, as Desk recorded: its own, on any branch.
+        d.store()
+            .session_pull_link(
+                s.id,
+                "desk",
+                &workforce_desk::plan::PrRef::new("acme", "vellev", 1488),
+            )
+            .await
+            .unwrap();
+        eventually("told once it is its own", async || {
+            (told_times(&d, s.id, "CI on #1488's head 5d6e7f8 is green").await == 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, s.id, "CI on #1407").await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: with another open session in its folder, whoever runs that one,
+/// the branch shows neither to own the pull request: neither is told, and
+/// the boss is, once a head and outcome. Once the other closes, the one
+/// left is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_sessions_in_one_folder_neither_is_told_of_its_branchs_checks_and_the_boss_is() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        // The person's own, which no boss runs.
+        let beside = new_session(&d, &folder, "ACM-7").await;
+        crew.pull_seen(REPO, 1490, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 1490).await;
+        turn_ends(&d, &base, s, "I read #1490; it is ACM-7's.").await;
+        let whose = "Desk can't tell whose pull request it is: 2 open sessions are on its branch";
+        let said = ["CI on #1490's head d05e8a4 is green", whose];
+        eventually("the boss told", async || {
+            (asked_with(&llm, &said).await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &said).await, 1, "once");
+        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
+
+        // Taken on by the boss, then taken back: it is still there.
+        d.take_on(
+            beside.id,
+            &Party::manager("desk", "Desk"),
+            workforce_desk::charge::How::Taken,
+            &Default::default(),
+            &By::you(),
+        )
+        .await
+        .unwrap();
+        d.release(beside.id, &By::you()).await.unwrap();
+        crew.pull_seen(
+            REPO,
+            1490,
+            Pull {
+                checks: Some("failure".into()),
+                failed: 2,
+                ..green("main", "e1f2a3b4c5d6")
+            },
+        );
+        eventually("the boss told of the red one", async || {
+            let red = "CI on #1490's head e1f2a3b is red (2 failed checks)";
+            (asked_with(&llm, &[red, whose]).await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(told_times(&d, s.id, "CI on #1490").await, 0);
+        assert_eq!(told_times(&d, beside.id, "CI on #1490").await, 0);
+
+        d.end(beside.id, Some(By::you())).await.unwrap();
+        eventually("told once it is alone there", async || {
+            (told_times(&d, s.id, "CI on #1490's head e1f2a3b is red").await == 1).then_some(())
+        })
+        .await;
+    })
+    .await;
+}
+
+/// VEL-88: a merged pull request kept as the work of a session that has
+/// closed is said to the boss as that, not as one Desk knows nothing of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_pull_request_of_a_session_that_closed_is_said_to_be_one() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let owner = new_session(&d, &base, "ACM-7").await;
+        let pr = workforce_desk::plan::PrRef::new("acme", "vellev", 1407);
+        d.store()
+            .session_pull_link(owner.id, "desk", &pr)
+            .await
+            .unwrap();
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(
+            REPO,
+            1407,
+            Pull {
+                merged: true,
+                branch: Some("acm-7".into()),
+                ..Default::default()
+            },
+        );
+        names_pr(&d, s.id, 1407).await;
+        turn_ends(&d, &base, s, "I read #1407; it is ACM-7's.").await;
+        eventually("the boss told whose it was", async || {
+            let closed =
+                "Desk's record has #1407 as another session's work, and that session has closed";
+            (asked_with(&llm, &["DES-1: #1407 merged", closed]).await >= 1).then_some(())
+        })
+        .await;
+        assert_eq!(
+            asked_with(&llm, &["Desk couldn't tell whose pull request"]).await,
+            0
+        );
+    })
+    .await;
+}
+
+/// VEL-88: a pull request kept as the work of an open session that hears
+/// nothing of it (one started to fix it, with no ticket; the stopped one of
+/// a ticket started again) reaches the boss: its finished checks, then its
+/// merge. No session is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_as_a_session_s_that_isnt_told_reaches_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        // The ticket's first session, and the one it is given to after.
+        let before = &sessions[0];
+        let s = new_session(&d, &folder, "DES-1, again").await;
+        let fix = new_session(&d, &base, "Fix #1407").await;
+        for taken in [&s, &fix] {
+            d.take_on(
+                taken.id,
+                &Party::manager("desk", "Desk"),
+                workforce_desk::charge::How::Handed,
+                &Default::default(),
+                &By::you(),
+            )
+            .await
+            .unwrap();
+        }
+        for (kept, n) in [(&fix, 1407), (before, 1488)] {
+            let pr = workforce_desk::plan::PrRef::new("acme", "vellev", n);
+            d.store()
+                .session_pull_link(kept.id, "desk", &pr)
+                .await
+                .unwrap();
+        }
+        let ticket = ticket(&d, id, "DES-1").await.ticket.ticket;
+        assert_eq!(ticket.session(), Some(before.id));
+        d.assign_ticket(ticket.id, Some(AssignTo::Session(s.id)), &By::you())
+            .await
+            .unwrap();
+        d.stop(before.id, Some(By::you())).unwrap();
+
+        for (n, branch, head) in [
+            (1407, "acm-7", "4c5d6e78c0ffee"),
+            (1488, "des-1", "5d6e7f89c0ffee"),
+        ] {
+            let kept = "Desk's record has it as another session's work";
+            crew.pull_seen(REPO, n, green(branch, head));
+            names_pr(&d, s.id, n).await;
+            turn_ends(&d, &base, &s, "I read it; it isn't mine.").await;
+            let ci = format!("CI on #{n}'s head {} is green", &head[..7]);
+            eventually("the boss told of its checks", async || {
+                (asked_with(&llm, &[ci.as_str(), kept]).await >= 1).then_some(())
+            })
+            .await;
+
+            crew.pull_seen(
+                REPO,
+                n,
+                Pull {
+                    merged: true,
+                    branch: Some(branch.into()),
+                    ..Default::default()
+                },
+            );
+            let merged = format!("DES-1: #{n} merged");
+            let kept = format!("Desk's record has #{n} as another session's work");
+            eventually("the boss told of its merge", async || {
+                (asked_with(&llm, &[merged.as_str(), kept.as_str()]).await >= 1).then_some(())
+            })
+            .await;
+            for session in [s.id, fix.id, before.id] {
+                assert_eq!(told_times(&d, session, &format!("#{n}")).await, 0);
+            }
+        }
+    })
+    .await;
+}
+
+/// VEL-88: an owner whose own look stays silent leaves nobody untold: the
+/// boss hears of its checks while its account also names a pull request
+/// GitHub can't return, and of its merge while it names another still open,
+/// from a session that names one of its own still open too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_owner_isnt_told_of_its_own_pull_request_reaches_the_boss() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-acm-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
+        // #1499 can't be read.
+        crew.pull_seen(REPO, 1407, green("acm-7", "4c5d6e78c0ffee"));
+        names_prs(&d, owner.id, &[1407, 1499]).await;
+        turn_ends(&d, &base, owner, "Opened #1407; waiting on CI.").await;
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
+        let whose = "the only open session on its branch";
+        eventually("the boss told of its checks", async || {
+            let ci = "CI on #1407's head 4c5d6e7 is green";
+            (asked_with(&llm, &[ci, whose]).await >= 1).then_some(())
+        })
+        .await;
+
+        // Each goes on with one of its own, still open: neither's own look
+        // says a merge.
+        let pending = |branch: &str| Pull {
+            checks: Some("pending".into()),
+            ..green(branch, "d05e8a4c0ffee")
+        };
+        let merged = Pull {
+            merged: true,
+            branch: Some("acm-7".into()),
+            ..Default::default()
+        };
+        between_looks(&d, &crew, id, async || {
+            crew.pull_seen(REPO, 1499, pending("acm-7-next"));
+            crew.pull_seen(REPO, 1501, pending("main"));
+            names_pr(&d, reader.id, 1501).await;
+            crew.pull_seen(REPO, 1407, merged);
+        })
+        .await;
+        eventually("the boss told of its merge", async || {
+            let said = format!("{}: #1407 merged", reader.name);
+            (asked_with(&llm, &[said.as_str(), whose]).await >= 1).then_some(())
+        })
+        .await;
+        for session in [owner, reader] {
+            assert_eq!(told_times(&d, session.id, "#1407").await, 0);
+        }
+    })
+    .await;
+}
+
+/// VEL-88: a merged pull request shown to be another session's isn't said
+/// of the ticket of one that only names it; its own ticket's is, plainly.
+/// One with no known owner is said to the boss, which is told to check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_pull_request_is_said_of_its_owners_ticket_or_as_one_with_no_known_owner() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let theirs = base.join("vellev-acm-7");
+        repo(&theirs, "git@github.com:acme/vellev.git");
+        git(&theirs, &["checkout", "-q", "-b", "acm-7"]);
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running_in(&d, &[theirs.as_path(), folder.as_path()]).await;
+        let at = |cwd: &Path| {
+            let cwd = cwd.to_string_lossy().into_owned();
+            sessions.iter().find(|s| s.cwd == cwd).unwrap()
+        };
+        let (owner, reader) = (at(&theirs), at(&folder));
+        let merged = |branch: &str| Pull {
+            merged: true,
+            branch: Some(branch.into()),
+            ..Default::default()
+        };
+        crew.pull_seen(REPO, 1407, merged("acm-7"));
+        names_pr(&d, owner.id, 1407).await;
+        turn_ends(&d, &base, owner, "Merged #1407.").await;
+        let of = |s: &SessionView, n: u64| format!("{}: #{n} merged", s.name);
+        eventually("its owner's ticket said", async || {
+            (asked_with(&llm, &[of(owner, 1407).as_str()]).await >= 1).then_some(())
+        })
+        .await;
+        names_pr(&d, reader.id, 1407).await;
+        turn_ends(&d, &base, reader, "I read #1407; it is ACM-7's.").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[of(reader, 1407).as_str()]).await, 0);
+        let unknown = "Desk couldn't tell whose pull request";
+        assert_eq!(asked_with(&llm, &[unknown]).await, 0, "its owner is known");
+
+        crew.pull_seen(REPO, 1491, merged("on-devbox"));
+        names_pr(&d, reader.id, 1491).await;
+        eventually("one with no known owner said, to check", async || {
+            let said = of(reader, 1491);
+            let check = format!("{unknown} #1491 is: check it was this ticket's work");
+            (asked_with(&llm, &[said.as_str(), check.as_str()]).await >= 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, reader.id, "#1491 merged").await, 0);
+
+        // Its own, one after the other: the second is said without the first.
+        for n in [1493, 1494] {
+            crew.pull_seen(REPO, n, merged("main"));
+            names_pr(&d, reader.id, n).await;
+            eventually("its own said", async || {
+                (asked_with(&llm, &[of(reader, n).as_str()]).await >= 1).then_some(())
+            })
+            .await;
+        }
+        assert_eq!(asked_with(&llm, &["#1493 merged", "#1494 merged"]).await, 0);
+
+        // Another turn done, the reader's own are said again, together. Not
+        // #1407: its owner has closed, so only the record that it was said
+        // of that one's ticket keeps it from being said as nobody's.
+        d.end(owner.id, Some(By::you())).await.unwrap();
+        hook(
+            &hook_url(&base, reader.id).await,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "Anything left?"}),
+        )
+        .await;
+        turn_ends(&d, &base, reader, "Nothing left.").await;
+        eventually("its own said again", async || {
+            (asked_with(&llm, &["#1493 merged", "#1494 merged"]).await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[of(reader, 1407).as_str()]).await, 0);
+        assert_eq!(asked_with(&llm, &[unknown, "#1407 is:"]).await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: a plan from before its boss ran as one conversation is left to
+/// it. What became of a pull request with no known owner that the plan's
+/// session names reaches that conversation, once: its checks, then its merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_left_to_a_conversation_still_tells_it_what_became_of_a_pull_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (cli, none) = (installed_cli(&base), not_installed(&base));
+        let d = desk_running(pool, &base, Default::default(), cli, none).await;
+        let stop = CancellationToken::new();
+        let (overseer, crew, d, _llm) =
+            overseeing_conversing_on(&base, d, &watching(), Arc::clone(&store), stop).await;
+        overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        turn_ends(&d, &base, s, "I read #1407; it isn't mine.").await;
+
+        // Its boss runs as one conversation from now on.
+        let level = "level = \"act\"\n";
+        let conversing = format!("{level}runtime = \"conversation\"\n");
+        write_config(&overseer, &watching().replacen(level, &conversing, 1));
+        assert!(!crew.runs_classic("desk"));
+        let key = crate::boss::BossKey::main("desk", PERSON);
+        let c = store.ensure(uuid::Uuid::new_v4(), &key).await.unwrap();
+        store.begin_turn(c.id).await.unwrap();
+        // Held, as main's Stop holds its Watch too, no turn takes its
+        // notices before they are counted.
+        let stopped = crate::boss::store::PauseWhy::Stop;
+        store.pause(c.id, stopped, None).await.unwrap();
+        let plan = d.plan(id).await.unwrap().summary.plan;
+        assert!(!crew.runs_plan(&plan).await, "left to its boss");
+
+        let noticed = async |words: &str| {
+            // They wait in it, or in its Watch once handed there.
+            let mut all = store.pending(c.id, 100).await.unwrap();
+            let watch = crate::boss::channels::watching(store.as_ref(), c.id);
+            if let Some(watch) = watch.await.unwrap() {
+                all.extend(store.pending(watch.id, 100).await.unwrap());
+            }
+            // One handed over between the two reads is in both.
+            let of = all.iter().filter(|n| n.notice.text.contains(words));
+            of.map(|n| &n.notice.dedupe)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        crew.pull_seen(REPO, 1407, green("on-devbox", "4c5d6e78c0ffee"));
+        names_pr(&d, s.id, 1407).await;
+        let ci = "CI on #1407's head 4c5d6e7 is green";
+        eventually("its checks told", async || {
+            (noticed(ci).await >= 1).then_some(())
+        })
+        .await;
+        let merged = Pull {
+            merged: true,
+            branch: Some("on-devbox".into()),
+            ..Default::default()
+        };
+        crew.pull_seen(REPO, 1407, merged);
+        eventually("its merge told", async || {
+            (noticed("#1407 merged").await >= 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(noticed(ci).await, 1, "once");
+        assert_eq!(noticed("#1407 merged").await, 1, "once");
+        assert_eq!(told_times(&d, s.id, "#1407").await, 0);
+        // Desk starts no ticket of it, and neither notice says it does.
+        assert_eq!(noticed("Desk doesn't start this plan's tickets").await, 2);
+        assert_eq!(noticed("what waits on it is yours to hand out").await, 1);
+        assert_eq!(noticed("Desk starts the ready tickets").await, 0);
+        assert_eq!(noticed("what waits on it starts").await, 0);
+    })
+    .await;
+}
+
+/// VEL-88: a line whose turn never ran isn't kept as said. With its hour's
+/// turns spent, the boss isn't told of a pull request's checks; a later
+/// look tells it, and not every look between tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_dropped_turn_didnt_say_is_said_by_a_later_look() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let config = format!("{}max_turns_per_hour = 3\n", watching());
+        let (_overseer, state, d, llm) = hub_with(&base, pool, &config).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        turn_ends(&d, &base, s, "I read #1407; it isn't mine.").await;
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        while crew.spend_boss_turn(&service, &o) {}
+        crew.pull_seen(REPO, 1407, green("on-devbox", "4c5d6e78c0ffee"));
+        names_pr(&d, s.id, 1407).await;
+
+        let dropped = || {
+            let w = crew.plan_watch.lock();
+            w.times_dropped(id, "CI on #1407's head 4c5d6e7")
+        };
+        eventually("its turn dropped", async || (dropped() >= 1).then_some(())).await;
+        let ci = "CI on #1407's head 4c5d6e7 is green";
+        assert_eq!(asked_with(&llm, &[ci]).await, 0);
+        let mut most = 0;
+        eventually("the boss told by a later look", async || {
+            most = most.max(dropped());
+            (asked_with(&llm, &[ci]).await >= 1).then_some(())
+        })
+        .await;
+        // It looks each tenth of a second, for the six its hour lasts.
+        assert!(most <= 20, "woken {most} times for one line");
+        eventually("kept as said", async || (dropped() == 0).then_some(())).await;
+        let told = asked_with(&llm, &[ci]).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(asked_with(&llm, &[ci]).await, told, "said once");
+    })
+    .await;
+}
+
+/// VEL-88: below Act fully a review's changes say nothing of merging.
+#[tokio::test(flavor = "multi_thread")]
+async fn below_act_fully_a_reviews_changes_say_nothing_of_merging() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        let (service, o) = crew.overseer_named("desk").unwrap();
+        let (plan, _, key) = crew.plan_ticket_of(s.id).await.unwrap();
+        crew.changes_asked(
+            &service,
+            &o,
+            uuid::Uuid::new_v4(),
+            plan,
+            &key,
+            s.id,
+            &workforce_desk::plan::PrRef::new("acme", "vellev", 7),
+            "4c5d6e78c0ffee",
+            "The empty state is missing.",
+        )
+        .await;
+        let told = eventually("told of the changes", async || {
+            d.line_thread(s.id, None, Some(30))
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|m| m.text.contains("asked for changes"))
+        })
+        .await;
+        assert!(told.text.contains("Make them and push."), "{}", told.text);
+        assert!(!told.text.contains("merge it yourself"), "{}", told.text);
+    })
+    .await;
+}
+
+/// VEL-88: a head told of before the hub started again isn't told of
+/// after; the next one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_told_of_isnt_told_again_after_the_hub_restarts() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let stop = CancellationToken::new();
+        let crew = CrewHub::start(state, d.clone(), FAST, stop.clone());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        crew.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 191).await;
+        turn_ends(&d, &base, s, "Opened #191; waiting on CI.").await;
+        eventually("it told once", async || {
+            (told_times(&d, s.id, "head d05e8a4 is green").await == 1).then_some(())
+        })
+        .await;
+
+        stop.cancel();
+        drop(crew);
+        let again = CrewHub::start(
+            hub(std::slice::from_ref(&overseer)),
+            d.clone(),
+            FAST,
+            CancellationToken::new(),
+        );
+        again.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        *again.close_settle.lock() = chrono::Duration::zero();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        again.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
+        eventually("the next head told", async || {
+            (told_times(&d, s.id, "head e1f2a3b is green").await == 1).then_some(())
+        })
+        .await;
+        assert_eq!(told_times(&d, s.id, "head d05e8a4 is green").await, 1);
+    })
+    .await;
+}
+
+/// VEL-88: a head the session was told of by the boss that ran it before
+/// isn't told again by the one that runs it now. The next head is told, so
+/// the session was looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_the_sessions_last_boss_told_it_of_isnt_told_again_by_the_next() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let folder = base.join("vellev");
+        repo(&folder, "git@github.com:acme/vellev.git");
+        let (_overseer, state, d, _llm) = hub_with(&base, pool, &watching()).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let (_id, sessions) = running(&d, &folder, 1).await;
+        let s = &sessions[0];
+        // On its line from the boss before. Not made by passing a session
+        // on: that takes it out of auto mode and starts it again, and the
+        // stand-in for its CLI never says it is up.
+        let mut told = LineMessage::new(
+            Party::manager("sarah", "Sarah"),
+            Party::session(s),
+            LineKind::Tell,
+            "Desk checked GitHub: CI on #191's head d05e8a4 is green.".into(),
+            1,
+        );
+        told.delivery = Delivery::Delivered;
+        d.store().put_line(&told).await.unwrap();
+        crew.pull_seen(REPO, 191, green("main", "d05e8a4c0ffee"));
+        names_pr(&d, s.id, 191).await;
+        turn_ends(&d, &base, s, "Opened #191; waiting on CI.").await;
+        looked(&crew).await;
+        crew.pull_seen(REPO, 191, green("main", "e1f2a3b4c5d6"));
+        let next = eventually("the next head told", async || {
+            let line = d.line_thread(s.id, None, Some(30)).await.unwrap();
+            line.into_iter()
+                .find(|m| m.text.contains("head e1f2a3b is green"))
+        })
+        .await;
+        assert_eq!(next.from.id, "desk");
+        assert_eq!(told_times(&d, s.id, "head d05e8a4 is green").await, 1);
     })
     .await;
 }
@@ -831,16 +1633,21 @@ async fn what_closing_a_session_leaves_is_read_for_the_person_as_its_boss_reads_
 /// per job at most 5 minutes and one judged. Its session works on another
 /// branch all night, the boss's checkpoint from those commits is refused as
 /// off the goal, CI stays at 22 minutes, and the boss arms no watch. The
-/// hub reads it alone and wakes the boss at the stall window, at twice and
-/// at four times it, once a spell with both parts; the person's roundup
-/// says one note at four times, and nothing else is said to them.
+/// hub reads it alone and wakes the boss at the stall window, at twice, at
+/// four and at eight times it, once a spell with both parts; the person's
+/// roundup says the goal once, however many spells it was noted in, and
+/// nothing else is said to them.
+///
+/// The night is a hundred seconds, and the window is what moves. The clock
+/// still runs: all four spells have to be seen within about eighty seconds
+/// of the goal being aged, before the next one comes due.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_night_of_22_november() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let gh = mantis(chrono::Utc::now(), 22, "diverged").await;
-        let (overseer, crew, d, llm) = boss_on(&base, pool, &checking(10), &gh).await;
+        let (overseer, crew, d, llm) = boss_on(&base, pool.clone(), &checking(1440), &gh).await;
         let (id, s) = goal_running(&d, &base, fast_ci(true)).await;
         turn_ends(&d, &base, &s, "Pushed the cache work to spike-cache.").await;
 
@@ -877,25 +1684,39 @@ async fn the_night_of_22_november() {
             "{refused}"
         );
 
-        // Woken once at the window, at twice it and at four times it, each
-        // time with both parts; the roundup is given one note at four times.
+        // It has stood still since a hundred seconds ago.
+        let client = pool.get().await.unwrap();
+        for sql in [
+            "UPDATE plan_readings SET at = at - interval '100 seconds' WHERE plan = $1",
+            "UPDATE plans SET agreed_at = agreed_at - interval '100 seconds' WHERE id = $1",
+        ] {
+            assert!(client.execute(sql, &[&id]).await.unwrap() > 0);
+        }
+        drop(client);
+
+        // Woken once at the window, at twice, at four and at eight times
+        // it, each time with both parts.
         let turns = async || asked_with(&llm, &[STALLED]).await;
-        eventually("the third spell's turn", async || {
-            (turns().await >= 3).then_some(())
-        })
-        .await;
-        let noted_by = chrono::Utc::now();
-        assert_eq!(turns().await, 3, "once a spell");
-        assert!(asked_with(&llm, &[STALLED, CI, "22 minutes", "only the services"]).await >= 2);
-        let notes = crew.goal_notes("desk", noted_by);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("No progress on “Mantis CI"), "{notes:?}");
-        // Nothing more within the spell: the next is at eight times.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(turns().await, 3, "nothing more within the spell");
+        let notes = || crew.goal_notes("desk", chrono::Utc::now());
+        for (spell, window) in [(1, 900), (2, 450), (3, 225), (4, 112)] {
+            write_config(&overseer, &checking(window));
+            eventually("the spell's turn", async || {
+                (turns().await >= spell).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(turns().await, spell, "nothing more within the spell");
+            match spell {
+                1 | 2 => assert_eq!(notes(), Vec::<String>::new()),
+                3 => assert_eq!(notes().len(), 1, "{:?}", notes()),
+                _ => assert!(!notes().is_empty()),
+            }
+        }
+        let both = [STALLED, CI, "22 minutes", "only the services"];
+        assert_eq!(asked_with(&llm, &both).await, 4);
 
         // No checkpoint moved the judged part, and the person was told
-        // nothing until their roundup, which says the note once.
+        // nothing until their roundup, which says the goal once.
         let p = d.plan(id).await.unwrap();
         assert!(p.facts.iter().all(|f| !f.checked));
         let said = |words: &str| super::decides_at_once::said(&overseer, &[words]);
@@ -906,12 +1727,21 @@ async fn the_night_of_22_november() {
             crew.roundup_now("desk").await,
             Some(workforce_desk::crew::RoundupNow::Asked)
         );
-        eventually("the roundup says it", async || {
-            (said("No progress on “Mantis CI") > 0).then_some(())
+        let roundup = eventually("the roundup says it", async || {
+            let dm = overseer.sessions.find(DESK_CHANNEL, PERSON).ok()??;
+            dm.messages
+                .into_iter()
+                .map(|m| m.content)
+                .find(|c| c.contains("No progress on “Mantis CI"))
         })
         .await;
-        eventually("the note let go", async || {
-            crew.goal_notes("desk", noted_by).is_empty().then_some(())
+        assert_eq!(
+            roundup.matches("No progress on “Mantis CI").count(),
+            1,
+            "{roundup}"
+        );
+        eventually("the notes let go", async || {
+            notes().is_empty().then_some(())
         })
         .await;
     })
