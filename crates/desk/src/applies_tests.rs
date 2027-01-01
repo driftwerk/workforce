@@ -291,14 +291,22 @@ fn patterns_match_as_githubs_cheat_sheet_says() {
         (r"what\?", &["what?"], &["wha"]),
     ] {
         for name in yes {
-            assert_eq!(matches(pattern, name), Some(true), "{pattern} {name}");
+            assert_eq!(
+                Pattern::of(pattern).matches(name),
+                Some(true),
+                "{pattern} {name}"
+            );
         }
         for name in no {
-            assert_eq!(matches(pattern, name), Some(false), "{pattern} {name}");
+            assert_eq!(
+                Pattern::of(pattern).matches(name),
+                Some(false),
+                "{pattern} {name}"
+            );
         }
     }
     for odd in ["+a", "**?", "a[", "a[^b]", "a]", "a***", "a\\", "a[z-a]"] {
-        assert_eq!(matches(odd, "a"), None, "{odd}");
+        assert_eq!(Pattern::of(odd).matches("a"), None, "{odd}");
     }
 }
 

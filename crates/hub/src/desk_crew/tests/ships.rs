@@ -2517,7 +2517,11 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         assert_eq!(behavior(&unchecked), "deny", "{unchecked}");
         let calls = calls_about(&llm, "no check applies to what acme/web#7 changes").await;
         assert_eq!(calls.len(), 1, "told that none applies");
-        assert!(calls[0].contains("So none passed"), "{}", calls[0]);
+        assert!(
+            calls[0].contains("none passed and none is still to come"),
+            "{}",
+            calls[0]
+        );
     })
     .await;
 }

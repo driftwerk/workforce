@@ -1700,8 +1700,11 @@ impl Desk {
 
     /// Whether the merge of all `targets` runs: refused by the first whose
     /// checks don't allow it, and why. A merge Desk can't read, or checks
-    /// GitHub can't say, are no reason to refuse it; whether any applies,
-    /// where GitHub has none, is read before `until`. `who` is for the log.
+    /// GitHub can't say, are no reason to refuse it, except beside one
+    /// GitHub has no check of: that one goes only by what was read. Their
+    /// checks are read at once, so that none waits on another's; whether any
+    /// applies, where GitHub has none, is read before `until`. `who` is for
+    /// the log.
     async fn gate_targets(
         &self,
         who: &str,
@@ -1710,33 +1713,66 @@ impl Desk {
     ) -> MergeCheck {
         let (desk, who_owned) = (self.clone(), who.to_string());
         tokio::task::spawn_blocking(move || {
-            let (mut none, all) = (Vec::new(), targets.len());
-            for target in targets {
-                match target.and_then(|t| desk.checks_at_head(&t)) {
+            let desk = &desk;
+            let read: Vec<_> = std::thread::scope(|s| {
+                let reading: Vec<_> = targets
+                    .into_iter()
+                    .map(|target| s.spawn(move || target.and_then(|t| desk.checks_at_head(&t))))
+                    .collect();
+                reading
+                    .into_iter()
+                    .map(|r| {
+                        r.join()
+                            .unwrap_or_else(|_| Err("Desk failed as it read them.".into()))
+                    })
+                    .collect()
+            });
+            let (mut unchecked, mut unread, mut passed) = (Vec::new(), None, false);
+            for one in read {
+                match one {
+                    Ok((pr, head, runs, status)) if no_checks(&runs, &status) => {
+                        unchecked.push((pr, head));
+                    }
                     Ok((pr, head, runs, status)) => {
-                        match desk.checks_allow(&pr, &head, &runs, &status, until) {
-                            MergeCheck::Passed => {}
-                            MergeCheck::NoneApply(why) => {
-                                tracing::info!(who = %who_owned, %why, "a merge runs with no check");
-                                none.push(why);
-                            }
-                            refused => return refused,
+                        if let Err(why) = crate::plan::merge_gate(&pr, &head, &runs, &status) {
+                            return MergeCheck::Refused(why);
                         }
+                        passed = true;
                     }
                     Err(why) => {
-                        tracing::warn!(who = %who_owned, %why, "a merge's checks weren't read: it runs");
+                        unread.get_or_insert(why);
                     }
                 }
             }
-            match none.is_empty() {
-                true => MergeCheck::Passed,
-                false => {
-                    if none.len() < all {
-                        none.push("nothing GitHub said of the others stands in its way".into());
-                    }
-                    MergeCheck::NoneApply(none.join("; "))
+            match (unchecked.first(), unread) {
+                (None, None) => return MergeCheck::Passed,
+                (None, Some(why)) => {
+                    tracing::warn!(who = %who_owned, %why, "a merge's checks weren't read: it runs");
+                    return MergeCheck::Passed;
+                }
+                (Some((pr, head)), Some(why)) => {
+                    return MergeCheck::Refused(format!(
+                        "No checks have reported on {pr} at {head}, and Desk couldn't read those \
+                         of another merge in the same command: {} Merge each in a command of its \
+                         own.",
+                        why.trim_end()
+                    ));
+                }
+                (Some(_), None) => {}
+            }
+            let mut none = Vec::new();
+            for (pr, head) in &unchecked {
+                match desk.none_applies(pr, head, until) {
+                    MergeCheck::NoneApply(why) => none.push(why),
+                    other => return other,
                 }
             }
+            if passed {
+                none.push("every check passed on the rest of what it merges".into());
+            }
+            let why = none.join("; ");
+            tracing::info!(who = %who_owned, %why, "a merge runs with no check");
+            MergeCheck::NoneApply(why)
         })
         .await
         .unwrap_or_else(|e| {
@@ -1748,7 +1784,6 @@ impl Desk {
     /// Whether `pr` merges at `head`, by what GitHub has there: `runs` and
     /// `status` ([`crate::plan::merge_gate`]), or, where that is no check,
     /// whether none applies ([`Self::none_applies`], read before `until`).
-    /// That failing in Desk itself is no pass either.
     fn checks_allow(
         &self,
         pr: &crate::plan::PrRef,
@@ -1761,28 +1796,29 @@ impl Desk {
             return crate::plan::merge_gate(pr, head, runs, status)
                 .map_or_else(MergeCheck::Refused, |()| MergeCheck::Passed);
         }
-        let read = || self.none_applies(pr, head, until);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
-            crate::plan::cant_tell(pr, head, "Desk failed as it worked that out")
-        })
+        self.none_applies(pr, head, until)
     }
 
     /// Whether `pr` merges at `head`, where GitHub has no check: only when
     /// none applies to its changes ([`crate::applies`]), read from GitHub
-    /// before `until`. Anything it couldn't read by then is no pass.
+    /// before `until`. Anything it couldn't read by then is no pass, nor is
+    /// Desk itself failing at it.
     fn none_applies(
         &self,
         pr: &crate::plan::PrRef,
         head: &str,
         until: std::time::Instant,
     ) -> MergeCheck {
-        match self.change_of(pr, head, until) {
+        let judged = || match self.change_of(pr, head, until) {
             Ok(c) => {
                 let applies = crate::applies::applies(&c);
                 crate::plan::merge_unchecked(pr, head, &c.base, applies)
             }
             Err(why) => crate::plan::cant_tell(pr, head, &why),
-        }
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(judged)).unwrap_or_else(|_| {
+            crate::plan::cant_tell(pr, head, "Desk failed as it worked that out")
+        })
     }
 
     /// What decides which checks apply to `pr` at `head`: what it changes,

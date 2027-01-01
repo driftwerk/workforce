@@ -2411,6 +2411,29 @@ async fn a_merge_with_no_check_runs_only_when_none_applies_to_its_changes() {
             assert!(said.contains("Desk can't tell whether any applies"), "{said}");
             assert!(said.contains(why), "{now}: {said}");
         }
+        // Beside another merge in the command, it goes only once that one's
+        // checks were read and passed.
+        say(&runbook);
+        let both = format!("{merge} && gh pr merge 56 --squash --match-head-commit {}", "4".repeat(40));
+        let other = |what: &str| format!("repos/acme/infra/commits/{}/{what}", "4".repeat(40));
+        let run = |conclusion: &str| {
+            format!(r#"{{"check_runs":[{{"name":"Test","status":"completed","conclusion":"{conclusion}"}}]}}"#)
+        };
+        let said = d.command_merge_refused(&both, &infra).await.unwrap();
+        assert!(said.contains("couldn't read those of another merge"), "{said}");
+        for (conclusion, runs) in [("failure", false), ("success", true)] {
+            say(&[
+                (other("check-runs?per_page=100"), run(conclusion)),
+                (other("status"), r#"{"statuses":[]}"#.into()),
+            ]);
+            let said = d.command_merge_refused(&both, &infra).await;
+            assert_eq!(said.is_none(), runs, "{conclusion}: {said:?}");
+        }
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(&both)).await,
+            MergeCheck::NoneApply(format!("{none}; every check passed on the rest of what it merges"))
+        );
+
         // A head GitHub has moved on from isn't judged by the new one's.
         say(&runbook);
         let old = "6".repeat(40);

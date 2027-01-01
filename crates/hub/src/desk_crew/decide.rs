@@ -1297,8 +1297,8 @@ impl CrewHub {
                     .await;
                 if let Some(why) = unchecked {
                     prompt.push_str(&format!(
-                        "\n\nDesk read this merge's checks: {why}. So none passed, and none is \
-                         still to come."
+                        "\n\nDesk read this merge's checks: {why}. Where no check applies, none \
+                         passed and none is still to come."
                     ));
                 }
                 if let Some(why) = &checked {

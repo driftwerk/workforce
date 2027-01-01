@@ -359,15 +359,16 @@ impl Filters<'_> {
 
     /// The patterns of its filter by `what`, and whether they name what
     /// doesn't run: none without one.
-    fn patterns(&self, what: &str) -> Option<Result<(Vec<String>, bool), Holds>> {
+    fn patterns(&self, what: &str) -> Option<Result<(Vec<Pattern>, bool), Holds>> {
+        let read = |p: Vec<String>| p.iter().map(|p| Pattern::of(p)).collect::<Vec<_>>();
         let ignore = format!("{what}-ignore");
         match (self.words(what), self.words(&ignore)) {
             (None, None) => None,
             (Some(_), Some(_)) => Some(Err(Holds::Unsure(format!(
                 "it has both {what} and {ignore}"
             )))),
-            (Some(p), None) => Some(p.map(|p| (p, false))),
-            (None, Some(p)) => Some(p.map(|p| (p, true))),
+            (Some(p), None) => Some(p.map(|p| (read(p), false))),
+            (None, Some(p)) => Some(p.map(|p| (read(p), true))),
         }
     }
 
@@ -411,47 +412,67 @@ impl Filters<'_> {
     }
 }
 
+/// One pattern of a filter, read once for all the names it is tried on.
+struct Pattern {
+    /// As it is written.
+    said: String,
+    /// Whether it starts with `!`.
+    out: bool,
+    /// What it matches, less its `!`: none when it isn't one Desk reads.
+    regex: Option<Regex>,
+}
+
+impl Pattern {
+    fn of(said: &str) -> Self {
+        let bare = said.strip_prefix('!');
+        Self {
+            said: said.into(),
+            out: bare.is_some(),
+            regex: regex_of(bare.unwrap_or(said)).and_then(|r| Regex::new(&r).ok()),
+        }
+    }
+
+    /// Whether it matches the whole of `name`: none when Desk can't read it.
+    fn matches(&self, name: &str) -> Option<bool> {
+        Some(self.regex.as_ref()?.is_match(name))
+    }
+
+    fn cant_read(&self) -> Holds {
+        Holds::Unsure(format!("Desk can't read its filter {}", self.said))
+    }
+}
+
 /// Whether `patterns` name `name`: the last that matches it says, one
 /// starting with `!` that it is left out.
-fn listed_by(patterns: &[String], name: &str) -> Holds {
-    if patterns.iter().all(|p| p.starts_with('!')) {
+fn listed_by(patterns: &[Pattern], name: &str) -> Holds {
+    if patterns.iter().all(|p| p.out) {
         return Holds::Unsure("a filter only leaves names out".into());
     }
     patterns.iter().fold(Holds::No, |so_far, p| {
-        let (bare, to) = match p.strip_prefix('!') {
-            Some(bare) => (bare, Holds::No),
-            None => (p.as_str(), Holds::Yes),
+        let to = match p.out {
+            true => Holds::No,
+            false => Holds::Yes,
         };
-        match matches(bare, name) {
+        match p.matches(name) {
             Some(true) => to,
             Some(false) => so_far,
             // One Desk can't read matters only if it would change it.
             None if so_far == to => so_far,
-            None => cant_read(p),
+            None => p.cant_read(),
         }
     })
 }
 
 /// Whether any of an ignoring filter's `patterns` matches `name`.
-fn ignored_by(patterns: &[String], name: &str) -> Holds {
+fn ignored_by(patterns: &[Pattern], name: &str) -> Holds {
     patterns
         .iter()
-        .map(|p| match matches(p, name).filter(|_| !p.starts_with('!')) {
+        .map(|p| match p.matches(name).filter(|_| !p.out) {
             Some(true) => Holds::Yes,
             Some(false) => Holds::No,
-            None => cant_read(p),
+            None => p.cant_read(),
         })
         .fold(Holds::No, Holds::or)
-}
-
-fn cant_read(pattern: &str) -> Holds {
-    Holds::Unsure(format!("Desk can't read its filter {pattern}"))
-}
-
-/// Whether GitHub's filter `pattern` matches the whole of `name`: none when
-/// it isn't one Desk reads.
-fn matches(pattern: &str, name: &str) -> Option<bool> {
-    Some(Regex::new(&regex_of(pattern)?).ok()?.is_match(name))
 }
 
 /// GitHub's filter `pattern` as a regular expression, by its cheat sheet:
