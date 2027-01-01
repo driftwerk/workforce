@@ -5,6 +5,7 @@
 //! voices. The seconds heard are counted as speech is, apart from it. The
 //! sound and the words are never kept or logged.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -65,8 +66,15 @@ impl Hearing {
 
 /// 16 kHz sound of one channel in 16-bit samples, no shorter or longer than
 /// may be heard.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct Sound<'a>(&'a [u8]);
+
+/// Its length alone: what was said is never shown.
+impl fmt::Debug for Sound<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sound({} ms)", self.ms())
+    }
+}
 
 impl<'a> Sound<'a> {
     pub(super) fn in_wav(wav: &'a [u8]) -> Result<Self, Refused> {

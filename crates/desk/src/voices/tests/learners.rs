@@ -157,6 +157,13 @@ fn the_samples_of_a_wav_are_sent_on_and_nothing_else_it_holds() {
 }
 
 #[test]
+fn a_sound_is_shown_by_its_length_alone() {
+    let wav = said(&samples(100));
+    let sound = Sound::in_wav(&wav).unwrap();
+    assert_eq!(format!("{sound:?}"), "Sound(100 ms)");
+}
+
+#[test]
 fn a_longer_sound_is_waited_for_longer() {
     for (ms, seconds) in [(100, 4), (4_900, 4), (5_000, 5), (30_000, 10), (60_000, 15)] {
         let wav = said(&samples(ms));
