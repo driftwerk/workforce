@@ -11,6 +11,8 @@ runs:
   steps:
     - shell: bash
       run: |
+        # A job's container runs as root and has no sudo.
+        if [ "$(id -u)" = 0 ]; then sudo() { "$@"; }; fi
         free -h
         # Only a mitigation: without room on the scratch disk, build as
         # before.
