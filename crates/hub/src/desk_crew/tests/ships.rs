@@ -32,7 +32,7 @@ use super::super::directives::NAME as DIRECTIVES;
 use super::super::github_seen::Pull;
 use super::super::hold::{Hold, Until};
 use super::super::plan_watch::Untold;
-use super::super::review::{tests::github, NO_VERDICT, RECORD, UNPASSED};
+use super::super::review::{tests::github, ReadAt, NO_VERDICT, RECORD, UNPASSED};
 use super::act_fully::{git, repo};
 use super::decides_at_once::calls_about;
 use super::goals::{boss_over, run};
@@ -1542,6 +1542,70 @@ async fn a_clean_review_isnt_read_again_while_act_fullys_budget_is_spent() {
         assert_eq!(told_times(&d, web.id, "is clean").await, 1, "once");
     })
     .await;
+}
+
+/// A look finds a review at rest, and a turn of it begins before it is read:
+/// at `at`. That is no failed read, and nothing is asked of the session; it is
+/// read once the turn ends.
+async fn a_turn_begun_under_a_read(at: ReadAt) {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = Github::at(&head).await;
+        let budgeted = UNBOUND.replace(
+            "anywhere = true\n",
+            "anywhere = true\nbudget_usd_per_day = 200\n",
+        );
+        let (overseer, crew, d, _llm) = shipping_with(&base, pool, &gh.server, &budgeted).await;
+        implementing(&d, &overseer, &base).await;
+        let review = reviewing(&d, &overseer, &base).await;
+        crew.pin_spent_today("desk", 500.0);
+
+        let claude = Claude::started(&base, review.id).await;
+        let asked = eventually("its review asked", async || {
+            d.view(review.id).ok()?.last_prompt
+        })
+        .await;
+        claude.asked(&asked).await;
+        let (reached, go) = crew.hold_read(review.id, at);
+        // Only now: no look reads it while it rests unasked.
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let clean = format!("Good.\n\nREVIEW: clean {head}");
+        claude.replies(&d, review.id, &clean).await;
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .expect("a look reads it")
+            .unwrap();
+        let prompts = d.view(review.id).unwrap().prompts;
+        claude.asked("Look at the picker once more.").await;
+        go.send(()).unwrap();
+        past_its_tries(&crew).await;
+        let pr = PrRef::new("acme", "web", 7);
+        let kept = async || d.store().pr_review_by(review.id, &pr, &head).await.unwrap();
+        assert_eq!(kept().await, None);
+        {
+            let w = crew.plan_watch.lock();
+            assert_eq!(w.tries(review.id), 0, "no try");
+            let nudged = w.keeps(&format!("verdict:{}:{prompts}", review.id)).0;
+            assert!(!nudged, "not asked for a verdict while it works");
+        }
+
+        claude.replies(&d, review.id, &clean).await;
+        eventually("its verdict kept", kept).await;
+        assert_eq!(crew.plan_watch.lock().tries(review.id), 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_that_turns_busy_before_it_is_read_counts_no_try() {
+    a_turn_begun_under_a_read(ReadAt::Start).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_that_turns_busy_while_it_is_read_counts_no_try() {
+    a_turn_begun_under_a_read(ReadAt::Reply).await;
 }
 
 /// VEL-88: a clean review kept while Act fully's budget is spent is read

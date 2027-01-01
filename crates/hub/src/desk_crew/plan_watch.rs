@@ -1482,6 +1482,8 @@ impl CrewHub {
             if self.clean_waits(service, o, &l, head, r.updated_at).await {
                 continue;
             }
+            #[cfg(test)]
+            self.read_held(r.id, super::review::ReadAt::Start).await;
             match self.record_of(service, boss, r.id).await {
                 Ok((done, said)) => {
                     if let (false, Some((id, key)), Some(work)) = (done.clean, &plan, l.for_session)
@@ -1505,6 +1507,11 @@ impl CrewHub {
                             tracing::info!(session = %work, %why, "a session wasn't told its review is clean");
                             // Unrecorded, it is looked at again.
                             if !self.given_up(r.id, &why) {
+                                // Read, and telling it only waits on the
+                                // person: the tries counted before are over.
+                                if matches!(why, Untold::Person(_)) {
+                                    self.plan_watch.lock().unrecorded.remove(&r.id);
+                                }
                                 continue;
                             }
                             let plan = plan.as_ref().map(|(id, _)| *id);
@@ -1522,7 +1529,7 @@ impl CrewHub {
                         self.close_settled(service, o, &r, &l.pr, head).await;
                     }
                 }
-                Err(Unrecorded::Moving) => {}
+                Err(Unrecorded::Moving | Unrecorded::Busy) => {}
                 Err(Unrecorded::NoVerdict) if closed => {
                     self.settle_review(r.id).await;
                     tell(format!(
