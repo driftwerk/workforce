@@ -5,10 +5,12 @@ use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
 
+use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
 use workforce_agent::origins::TurnOrigins;
 use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
 use workforce_common::session::{MessageRole, Session};
-use workforce_core::origin::{App, MessageOrigin, Mode};
+use workforce_core::origin::{App, MessageOrigin, Mode, OriginFilter};
 
 use crate::gateway::GatewayState;
 use crate::hub_core::live_turns::HeardLog;
@@ -203,6 +205,88 @@ pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<M
     named.or_else(last).and_then(|m| m.origin)
 }
 
+/// Which messages an agent asks for: by app, by how they were put in, and
+/// by when they were said. Each leaves fewer of those it may see.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Asked {
+    pub origin: OriginFilter,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+impl Asked {
+    /// Reads what a tool's call says, its days being those of `tz`; what is
+    /// wrong with it when it asks for nothing there is, rather than finding
+    /// everything. One left blank isn't asked for.
+    pub(crate) fn of(
+        app: Option<&str>,
+        mode: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        tz: Tz,
+    ) -> Result<Self, String> {
+        let [app, mode, from, to] =
+            [app, mode, from, to].map(|said| said.map(str::trim).filter(|s| !s.is_empty()));
+        let day = |day: &str| {
+            NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .map_err(|_| format!("'{day}' is not a date: use YYYY-MM-DD"))
+        };
+        let app = app
+            .map(|name| {
+                App::named(name)
+                    .filter(|app| *app != App::Unknown)
+                    .ok_or_else(|| format!("No app '{name}'. Use: {}", apps().join(", ")))
+            })
+            .transpose()?;
+        let mode = mode
+            .map(|name| {
+                Mode::named(name)
+                    .filter(|mode| *mode != Mode::Unknown)
+                    .ok_or_else(|| format!("No mode '{name}'. Use: {}", modes().join(", ")))
+            })
+            .transpose()?;
+        let from = from.map(day).transpose()?.map(|from| starts(from, tz));
+        // To the start of the next day, but for its first instant.
+        let to = to
+            .map(day)
+            .transpose()?
+            .map(|to| starts(to.succ_opt().unwrap_or(to), tz) - TimeDelta::microseconds(1));
+        if from.zip(to).is_some_and(|(from, to)| from > to) {
+            return Err("'from' is after 'to'".into());
+        }
+        Ok(Self {
+            origin: OriginFilter { app, mode },
+            from,
+            to,
+        })
+    }
+
+    /// Whether it asks for any message at all.
+    pub(crate) fn is_any(&self) -> bool {
+        self.origin.is_any() && self.from.is_none() && self.to.is_none()
+    }
+}
+
+/// When `day` starts in `tz`: an hour in, where the clocks skip midnight.
+fn starts(day: NaiveDate, tz: Tz) -> DateTime<Utc> {
+    let midnight = day.and_time(chrono::NaiveTime::MIN);
+    [midnight, midnight + TimeDelta::hours(1)]
+        .into_iter()
+        .find_map(|at| tz.from_local_datetime(&at).earliest())
+        .map_or_else(|| midnight.and_utc(), |at| at.to_utc())
+}
+
+/// The names of the apps and modes that can be asked for.
+pub(crate) fn apps() -> Vec<&'static str> {
+    let known = App::ALL.into_iter().filter(|app| *app != App::Unknown);
+    known.map(App::as_str).collect()
+}
+
+pub(crate) fn modes() -> Vec<&'static str> {
+    let known = Mode::ALL.into_iter().filter(|mode| *mode != Mode::Unknown);
+    known.map(Mode::as_str).collect()
+}
+
 /// Where the person's messages came from that `session` ends on, with no
 /// answer after them.
 pub(crate) fn unanswered(session: &Session) -> Vec<MessageOrigin> {
@@ -351,6 +435,48 @@ mod tests {
         assert_eq!(answered(&session, None), None);
         session.add_user_message("the nightly report is due", None);
         assert_eq!(answered(&session, None), None);
+    }
+
+    #[test]
+    fn what_cannot_be_asked_for_is_refused() {
+        let of = |app, mode, from, to| Asked::of(app, mode, from, to, Tz::UTC);
+        assert!(of(None, None, None, None).unwrap().is_any());
+        assert!(of(Some(""), Some(" "), Some(""), Some(""))
+            .unwrap()
+            .is_any());
+        let day = of(None, Some("voice"), Some("2026-01-05"), Some("2026-01-05")).unwrap();
+        assert!(!day.is_any());
+        assert_eq!(day.from.unwrap().to_rfc3339(), "2026-01-05T00:00:00+00:00");
+        assert!(day.to > day.from);
+        for wrong in [
+            of(Some("fax"), None, None, None),
+            of(Some("unknown"), None, None, None),
+            of(None, Some("spoken"), None, None),
+            of(None, None, Some("yesterday"), None),
+            of(None, None, Some("2026-01-06"), Some("2026-01-05")),
+        ] {
+            assert!(wrong.is_err(), "{wrong:?}");
+        }
+    }
+
+    /// A day is the person's own, as long as it is where they are.
+    #[test]
+    fn a_day_asked_for_is_the_persons() {
+        let bounds = |day: &str, tz| {
+            let asked = Asked::of(None, None, Some(day), Some(day), tz).unwrap();
+            let to = asked.to.unwrap() + TimeDelta::microseconds(1);
+            (asked.from.unwrap().to_rfc3339(), to.to_rfc3339())
+        };
+        let utc = |from: &str, to: &str| (format!("{from}:00+00:00"), format!("{to}:00+00:00"));
+        assert_eq!(
+            bounds("2026-07-01", Tz::Asia__Tokyo),
+            utc("2026-06-30T15:00", "2026-07-01T15:00")
+        );
+        // The day the clocks go forward has 23 hours.
+        assert_eq!(
+            bounds("2026-03-29", Tz::Europe__London),
+            utc("2026-03-29T00:00", "2026-03-29T23:00")
+        );
     }
 
     #[test]

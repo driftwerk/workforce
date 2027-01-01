@@ -2694,6 +2694,7 @@ fn register_memory_tools(
         workspace.clone(),
     )
     .with_sessions(Arc::clone(sessions))
+    .with_timezone(config.user_timezone())
     .with_decay_rate(decay_rate)
     .with_min_certainty(effective_memory.recall_min_certainty);
     if let Some(ac) = agent_config {
@@ -3572,9 +3573,10 @@ fn register_messaging_tools(
     info!("Messaging tools registered");
 
     // Transcript-search fallback (per-user scoped at the tool level).
-    tools.register(Arc::new(crate::sessions_tool::SessionsTool::new(
-        Arc::clone(sessions),
-    )));
+    tools.register(Arc::new(
+        crate::sessions_tool::SessionsTool::new(Arc::clone(sessions))
+            .with_timezone(shared_config.user_timezone()),
+    ));
 
     // tool.retrieve — recover originals of tool outputs that compaction
     // truncated/evicted.

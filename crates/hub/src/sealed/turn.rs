@@ -9,6 +9,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use eyre::Result;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -171,10 +172,21 @@ impl InTurn {
             .ok_or(SEALED_FULL))
     }
 
-    /// The `max` items readable here that best match `query`, the turn
-    /// marked with their scopes.
-    pub(crate) async fn recall(&self, query: &str, max: usize) -> Result<Vec<SealedItem>> {
-        let found = rank(self.readable().await?, query, max);
+    /// The `max` items readable here that best match `query`, of those kept
+    /// since `from` and until `to` where given; the turn marked with their
+    /// scopes.
+    pub(crate) async fn recall(
+        &self,
+        query: &str,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Vec<SealedItem>> {
+        let mut readable = self.readable().await?;
+        readable.retain(|item| {
+            from.is_none_or(|from| item.kept_at >= from) && to.is_none_or(|to| item.kept_at <= to)
+        });
+        let found = rank(readable, query, max);
         workforce_agent::personal::mark_scopes(&scopes_of(&found));
         Ok(found)
     }
@@ -189,7 +201,9 @@ impl InTurn {
         if let Some(why) = nothing_readable() {
             return Ok(Err(why));
         }
-        Ok(Ok(self.recall(query, super::SEALED_MAX).await?))
+        Ok(Ok(self
+            .recall(query, None, None, super::SEALED_MAX)
+            .await?))
     }
 
     /// Forgets the item `id` when it is the person's and readable here.

@@ -16,7 +16,7 @@ use crate::admin::{
 };
 pub use crate::admin::{RecoveryOutcome, SyncMode, SyncReport};
 use crate::shape::{self, decode_memory, layer_to_string, visibility_to_string};
-use crate::store::{apply_pollution_default, post_filtered, MemoryStore};
+use crate::store::{apply_pollution_default, asked_for, post_filtered, MemoryStore};
 use crate::types::{Memory, MemoryFilter, MemoryId, MemorySearchResult, Visibility};
 use workforce_core::types::AgentId;
 
@@ -305,6 +305,13 @@ impl WeaviateStore {
             })
             .collect();
         let results: Vec<MemorySearchResult> = if embedded {
+            // No more are reranked than without the overfetch, and none that
+            // wasn't asked for in the place of one that was.
+            let mut results: Vec<MemorySearchResult> = results;
+            results.retain(|found| asked_for(&filter, &found.memory));
+            if self.reranker.is_some() {
+                results.truncate(limit.max(self.rerank_candidates));
+            }
             crate::embedding::rank_embedded(
                 self.reranker.as_deref(),
                 query.as_str(),
@@ -796,9 +803,11 @@ impl WeaviateStore {
         }
 
         if let Some(ref before) = filter.event_before {
+            // Either: an older turn read late is written after its event, and
+            // a memory with no event time is as old as it is written.
+            let at = before.to_rfc3339();
             conditions.push(format!(
-                r#"{{ path: ["createdAt"], operator: LessThanEqual, valueDate: "{}" }}"#,
-                before.to_rfc3339()
+                r#"{{ operator: Or, operands: [{{ path: ["eventTime"], operator: LessThanEqual, valueDate: "{at}" }}, {{ path: ["createdAt"], operator: LessThanEqual, valueDate: "{at}" }}] }}"#
             ));
         }
 
@@ -836,7 +845,12 @@ impl WeaviateStore {
         // matches on shared TOKENS, so `date:2026-07-05` also admits
         // `date:2026-05-07`. `recall`/`list` re-check each decoded memory
         // with `passes_required_tags` for exact-string semantics.
-        if let Some(tags) = filter.tags.as_ref().filter(|t| !t.is_empty()) {
+        let origins = crate::origin::tags(filter.origins.iter().copied());
+        for tags in [filter.tags.as_ref(), Some(&origins)]
+            .into_iter()
+            .flatten()
+            .filter(|t| !t.is_empty())
+        {
             let operands: Vec<String> = tags
                 .iter()
                 .map(|t| {
@@ -1558,12 +1572,14 @@ fn build_get_by_id_query(id: &MemoryId, collection: &str) -> String {
 /// where-clause admits token cross-matches (see `build_where_filter`), and
 /// those are dropped only AFTER Weaviate applied `limit` — a page crowded
 /// with cross-matched cousins could starve genuine rows. Overfetch 3×
-/// (capped) when tags are requested; callers still get at most `limit`.
+/// (capped) when tags are requested, or event dates, which the `where` only
+/// roughly meets; callers still get at most `limit`.
 fn fetch_limit_for(filter: &MemoryFilter, limit: usize) -> usize {
-    if filter.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        limit.saturating_mul(3).min(500).max(limit)
-    } else {
-        limit
+    let dated = filter.event_after.is_some() || filter.event_before.is_some();
+    let tagged = filter.tags.as_ref().is_some_and(|t| !t.is_empty());
+    match dated || tagged {
+        true => limit.saturating_mul(3).min(500).max(limit),
+        false => limit,
     }
 }
 

@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use chrono_tz::Tz;
 use eyre::Result;
 use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
+use workforce_core::origin::OriginFilter;
 use workforce_core::types::AgentId;
 use workforce_memory::store::MemoryStore;
 use workforce_memory::types::{
@@ -16,6 +18,7 @@ use crate::lessons::{
     APPLIED_TAG_PREFIX, CONFIDENCE_TAG_PREFIX, DATE_TAG_PREFIX, SOURCE_TAG, TRIGGER_TAG_PREFIX,
 };
 use crate::memory::MemoryManager;
+use crate::message_origin::{apps, modes, Asked};
 use crate::sealed::turn::{
     keep_financial, kept, marked, scopes_of, FinancialKeep, InTurn, SEALED_FULL,
 };
@@ -46,6 +49,8 @@ pub struct MemoryTool {
     min_certainty: Option<f32>,
     /// Sealed memory ([`crate::sealed`]); the hub's installed one when unset.
     sealed: Option<Arc<SealedMemory>>,
+    /// Whose days are asked for and shown.
+    timezone: Tz,
 }
 
 impl MemoryTool {
@@ -59,6 +64,7 @@ impl MemoryTool {
             team_id: None,
             min_certainty: None,
             sealed: None,
+            timezone: Tz::UTC,
         }
     }
 
@@ -93,6 +99,12 @@ impl MemoryTool {
         sessions: Arc<dyn workforce_common::session::SessionStore>,
     ) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    /// The days asked for and shown are those of `timezone`, the person's.
+    pub fn with_timezone(mut self, timezone: Tz) -> Self {
+        self.timezone = timezone;
         self
     }
 
@@ -152,6 +164,10 @@ struct MemoryInput {
     /// For `remember`: keep it sealed to the person.
     #[serde(default)]
     sealed: bool,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
     /// For `remember`: the memories this one replaces.
     #[serde(default)]
     merges: Option<Vec<String>>,
@@ -159,6 +175,27 @@ struct MemoryInput {
     #[serde(default)]
     into: Option<String>,
 }
+
+/// Told beside the memories found by app or mode, when more might be.
+const UNRECORDED: &str = "Some other memories don't say which app or how their messages were put in, so they are left out.";
+
+/// Told whenever memories are recalled by app or mode, whatever there is.
+const NOT_SEARCHED: &str = "Notes in files and sealed memory don't say where anything was said, so a recall by app or mode never searches them.";
+
+/// Told whenever they are recalled by date alone.
+const NO_DATES: &str = "Notes in files aren't searched by date.";
+
+/// The most memories looked at for one whose origin nothing says: a store
+/// may leave out another person's only after its limit.
+const MOST_PROBED: usize = 50;
+
+/// The most entries a timeline shows.
+const TIMELINE_ENTRIES: usize = 50;
+
+/// The most memories a timeline by app or mode takes its newest from, as a
+/// store lists them in its own order. A store that meets the dates only
+/// after its own limit (Weaviate) may have had more than it gives here.
+const MOST_SORTED: usize = 500;
 
 /// The most memories one may say it merges.
 const MOST_MERGED: usize = 50;
@@ -222,6 +259,16 @@ impl Tool for MemoryTool {
                     "items": { "type": "string" },
                     "description": "Required when `source=lesson` on `remember`. 1-5 short kebab-case handles describing when this lesson applies (e.g. `bedrock-provider-switch`)."
                 },
+                "app": {
+                    "type": "string",
+                    "enum": apps(),
+                    "description": "For recall and timeline: only memories from messages sent from this app"
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": modes(),
+                    "description": "For recall and timeline: only memories from messages spoken aloud (voice), dictated or typed (text)"
+                },
                 "merges": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -242,11 +289,11 @@ impl Tool for MemoryTool {
                 },
                 "from": {
                     "type": "string",
-                    "description": "Start date for timeline (YYYY-MM-DD, default: 7 days ago)"
+                    "description": "Start date for recall or timeline (YYYY-MM-DD in the person's time zone, timeline default: 7 days before `to`)"
                 },
                 "to": {
                     "type": "string",
-                    "description": "End date for timeline (YYYY-MM-DD, default: today)"
+                    "description": "End date for recall or timeline (YYYY-MM-DD in the person's time zone, timeline default: today)"
                 },
                 "scope": {
                     "type": "string",
@@ -401,9 +448,16 @@ impl MemoryTool {
     /// The sealed items readable here that match `query`; none when the
     /// hub keeps none, no one is in scope, none may be read here, or the
     /// query is blank (listing them is the `sealed` action's).
-    async fn recall_sealed(&self, query: &str, max: usize) -> Result<Vec<SealedItem>> {
+    async fn recall_sealed(
+        &self,
+        query: &str,
+        asked: &Asked,
+        max: usize,
+    ) -> Result<Vec<SealedItem>> {
         match self.sealed_in_turn() {
-            Ok(turn) if !query.trim().is_empty() => turn.recall(query, max).await,
+            Ok(turn) if !query.trim().is_empty() => {
+                turn.recall(query, asked.from, asked.to, max).await
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -602,13 +656,26 @@ impl MemoryTool {
         let Some(identity_id) = crate::user_config::current_identity_id() else {
             return Ok(unscoped_identity_failure("recall", start));
         };
+        let asked = match Asked::of(
+            input.app.as_deref(),
+            input.mode.as_deref(),
+            input.from.as_deref(),
+            input.to.as_deref(),
+            self.timezone,
+        ) {
+            Ok(asked) => asked,
+            Err(why) => {
+                return Ok(ToolResult::failure(why, start.elapsed().as_millis() as u64));
+            }
+        };
 
         let mut all_results: Vec<serde_json::Value> = Vec::new();
 
         // File-based search (daily notes, identity files)
         // Only include when no layer filter is specified, since file
         // results carry no layer metadata and would pollute filtered queries.
-        if input.layer.is_none() {
+        // Nor do they say where or when they were said.
+        if input.layer.is_none() && asked.is_any() {
             let mgr = MemoryManager::new(&self.workspace);
             if let Ok(file_results) = mgr.search(&query) {
                 for r in file_results {
@@ -633,6 +700,9 @@ impl MemoryTool {
             layer,
             source,
             tags: input.tags,
+            origins: asked.origin.asked(),
+            event_after: asked.from,
+            event_before: asked.to,
             include_polluted: input.include_polluted,
             identity_id: Some(identity_id),
             team_id: self.team_id.clone(),
@@ -640,6 +710,7 @@ impl MemoryTool {
             min_certainty: self.min_certainty,
             ..Default::default()
         };
+        let unrecorded = self.unrecorded(&filter, asked.origin).await;
 
         match self.store.recall(&query, filter).await {
             Ok(results) => {
@@ -652,6 +723,7 @@ impl MemoryTool {
                         "source": r.memory.source.as_str(),
                         "importance": r.memory.importance,
                         "tags": workforce_memory::origin::without(r.memory.tags.clone()),
+                        "origins": workforce_memory::origin::of(&r.memory.tags),
                         "score": r.score,
                         "created_at": r.memory.created_at.to_rfc3339(),
                         "age": r.memory.age_label(),
@@ -681,7 +753,19 @@ impl MemoryTool {
             "count": count,
             "query": query,
         });
-        let sealed = match self.recall_sealed(&query, input.max_results).await {
+        if unrecorded {
+            output["unrecorded"] = UNRECORDED.into();
+        }
+        if !asked.origin.is_any() {
+            output["not_searched"] = NOT_SEARCHED.into();
+        } else if !asked.is_any() {
+            output["not_searched"] = NO_DATES.into();
+        }
+        let sealed = match asked.origin.is_any() {
+            true => self.recall_sealed(&query, &asked, input.max_results).await,
+            false => Ok(Vec::new()),
+        };
+        let sealed = match sealed {
             Ok(sealed) => sealed,
             Err(e) => {
                 tracing::warn!(error = %e, "Sealed recall failed");
@@ -700,6 +784,42 @@ impl MemoryTool {
             output,
             start.elapsed().as_millis() as u64,
         ))
+    }
+
+    /// Whether `filter`, which asks for memories by `asked`, leaves out any
+    /// the caller may read whose origin nothing says.
+    async fn unrecorded(&self, filter: &MemoryFilter, asked: OriginFilter) -> bool {
+        if asked.is_any() {
+            return false;
+        }
+        let one = MemoryFilter {
+            origins: Vec::new(),
+            limit: Some(MOST_PROBED),
+            ..filter.clone()
+        };
+        let mut none_kept = one.clone();
+        let every = workforce_memory::origin::every();
+        none_kept
+            .excluded_tags
+            .extend(workforce_memory::origin::tags(every));
+        // One with an origin asked for too is found, not left out.
+        let mut partly = MemoryFilter {
+            origins: asked.may_be(),
+            ..one
+        };
+        partly
+            .excluded_tags
+            .extend(workforce_memory::origin::tags(asked.asked()));
+        for filter in [none_kept, partly] {
+            match self.store.list(filter).await {
+                Ok(found) if !found.is_empty() => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "whether memories of no known origin exist couldn't be read");
+                }
+            }
+        }
+        false
     }
 
     async fn handle_forget(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
@@ -854,27 +974,38 @@ impl MemoryTool {
     }
 
     async fn handle_timeline(&self, input: MemoryInput, start: Instant) -> Result<ToolResult> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let week_ago = (chrono::Utc::now() - chrono::Duration::days(7))
-            .format("%Y-%m-%d")
-            .to_string();
-
-        let from = input.from.unwrap_or(week_ago);
-        let to = input.to.unwrap_or(today);
+        let given = |day: Option<String>| day.filter(|day| !day.trim().is_empty());
+        let today = || chrono::Utc::now().with_timezone(&self.timezone);
+        let to = given(input.to).unwrap_or_else(|| today().format("%Y-%m-%d").to_string());
+        // The week up to then; a `to` that is no date is refused below.
+        let from = given(input.from).unwrap_or_else(|| {
+            chrono::NaiveDate::parse_from_str(to.trim(), "%Y-%m-%d").map_or_else(
+                |_| to.clone(),
+                |to| {
+                    to.checked_sub_days(chrono::Days::new(7))
+                        .unwrap_or(to)
+                        .to_string()
+                },
+            )
+        });
 
         // Filter on `event_time` (when the depicted event happened) rather
         // than `created_at` (when the memory was written). For live turns the
         // two are equal, but a session-scanner backfill can write today a
         // memory whose event_time is last week — using created_at there
         // would lie about when the event happened.
-        let event_after = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|dt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc));
-        let event_before = chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.and_hms_opt(23, 59, 59))
-            .map(|dt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc));
+        let asked = match Asked::of(
+            input.app.as_deref(),
+            input.mode.as_deref(),
+            Some(&from),
+            Some(&to),
+            self.timezone,
+        ) {
+            Ok(asked) => asked,
+            Err(why) => {
+                return Ok(ToolResult::failure(why, start.elapsed().as_millis() as u64));
+            }
+        };
 
         let Some(identity_id) = crate::user_config::current_identity_id() else {
             return Ok(unscoped_identity_failure("timeline", start));
@@ -884,35 +1015,67 @@ impl MemoryTool {
             layer: Some(MemoryLayer::Episodic),
             identity_id: Some(identity_id),
             team_id: self.team_id.clone(),
-            event_after,
-            event_before,
+            origins: asked.origin.asked(),
+            event_after: asked.from,
+            event_before: asked.to,
             include_polluted: input.include_polluted,
-            limit: Some(50),
+            limit: Some(TIMELINE_ENTRIES),
             ..Default::default()
         };
+        let unrecorded = self.unrecorded(&filter, asked.origin).await;
 
-        let query = format!("activity between {} and {}", from, to);
-        let results = self.store.recall(&query, filter).await.unwrap_or_default();
+        let mut incomplete = false;
+        // By app or mode, all there are: no words of theirs to be like.
+        let memories: Vec<Memory> = match asked.origin.is_any() {
+            true => {
+                let query = format!("activity between {} and {}", from, to);
+                let results = self.store.recall(&query, filter).await.unwrap_or_default();
+                results.into_iter().map(|r| r.memory).collect()
+            }
+            false => {
+                let filter = MemoryFilter {
+                    limit: Some(MOST_SORTED),
+                    ..filter
+                };
+                let mut all = self.store.list(filter).await?;
+                all.sort_by_key(|memory| std::cmp::Reverse(memory.event_time));
+                incomplete = all.len() >= MOST_SORTED;
+                all.truncate(TIMELINE_ENTRIES);
+                all
+            }
+        };
 
-        let entries: Vec<serde_json::Value> = results
+        let entries: Vec<serde_json::Value> = memories
             .iter()
-            .map(|r| {
+            .map(|memory| {
                 serde_json::json!({
-                    "date": r.memory.event_time.format("%Y-%m-%d %H:%M").to_string(),
-                    "content": r.memory.content,
-                    "source": r.memory.source.as_str(),
-                    "recurrence_count": r.memory.recurrence_count,
+                    "date": memory
+                        .event_time
+                        .with_timezone(&self.timezone)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string(),
+                    "content": memory.content,
+                    "source": memory.source.as_str(),
+                    "recurrence_count": memory.recurrence_count,
+                    "origins": workforce_memory::origin::of(&memory.tags),
                 })
             })
             .collect();
 
+        let mut output = serde_json::json!({
+            "from": from,
+            "to": to,
+            "entries": entries,
+            "count": entries.len(),
+        });
+        if incomplete {
+            output["incomplete"] = "There are more than were looked at: ask for fewer days.".into();
+        }
+        if unrecorded {
+            output["unrecorded"] = UNRECORDED.into();
+        }
         Ok(ToolResult::success(
-            serde_json::json!({
-                "from": from,
-                "to": to,
-                "entries": entries,
-                "count": entries.len(),
-            }),
+            output,
             start.elapsed().as_millis() as u64,
         ))
     }
@@ -2036,6 +2199,70 @@ mod tests {
                 assert_eq!(done.success, joined.len() > 1, "{:?}", done.error);
                 let kept = store.get(&MemoryId(kept.clone())).await.unwrap();
                 assert_eq!(origin::of(&kept.unwrap().tags), joined);
+            }
+        })
+        .await;
+    }
+
+    /// Memories are recalled by how what they were made from was said; notes
+    /// in files, which don't say, aren't beside them.
+    #[tokio::test]
+    async fn recall_and_timeline_by_mode_leave_out_what_does_not_say() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        use workforce_memory::origin;
+        let store: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+        let agent = AgentId::new("test-agent");
+        let dir = tempfile::tempdir().unwrap();
+        let tool = MemoryTool::new(Arc::clone(&store), agent.clone(), dir.path().to_path_buf());
+        let aloud = origin::tag(MessageOrigin::new(App::Iphone, Mode::Voice));
+        with_test_user(|| async {
+            let me = crate::user_config::current_identity_id().unwrap();
+            // Typed in Slack too, where how isn't known: found by voice, so
+            // not among those left out.
+            let slack = origin::tag(MessageOrigin::new(App::Slack, Mode::Unknown));
+            let both = Memory::new("ferry said twice", MemoryLayer::Episodic, agent.clone())
+                .with_identity_id(me.clone())
+                .with_tags(vec![aloud.clone(), slack]);
+            let both = store.remember(both).await.unwrap();
+            let by_voice = serde_json::json!({
+                "action": "recall", "query": "ferry", "mode": "voice",
+            });
+            let found = tool.execute(by_voice).await.unwrap();
+            assert_eq!(found.output["count"], 1, "{}", found.output);
+            assert!(found.output["unrecorded"].is_null(), "{}", found.output);
+            store.forget(&both).await.unwrap();
+            for (content, who, tags) in [
+                ("ferry said aloud", me.as_str(), vec![aloud.clone()]),
+                ("ferry of old", me.as_str(), Vec::new()),
+                ("ferry of theirs", "other", vec![aloud.clone()]),
+            ] {
+                let memory = Memory::new(content, MemoryLayer::Episodic, agent.clone())
+                    .with_identity_id(who.to_string())
+                    .with_tags(tags);
+                store.remember(memory).await.unwrap();
+            }
+            for (action, list) in [("recall", "results"), ("timeline", "entries")] {
+                let found = tool
+                    .execute(serde_json::json!({
+                        "action": action, "query": "ferry", "mode": "voice",
+                    }))
+                    .await
+                    .unwrap();
+                assert!(found.success, "{:?}", found.error);
+                assert_eq!(found.output["count"], 1, "{}", found.output);
+                assert_eq!(found.output[list][0]["content"], "ferry said aloud");
+                assert_eq!(
+                    found.output[list][0]["origins"],
+                    serde_json::json!([{ "app": "iphone", "mode": "voice" }])
+                );
+                assert_eq!(found.output["unrecorded"], UNRECORDED);
+                let refused = tool
+                    .execute(serde_json::json!({
+                        "action": action, "query": "ferry", "from": "last week",
+                    }))
+                    .await
+                    .unwrap();
+                assert!(!refused.success, "{action}");
             }
         })
         .await;

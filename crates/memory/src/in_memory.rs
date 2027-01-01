@@ -74,13 +74,13 @@ impl MemoryStore for InMemoryStore {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        results.truncate(limit);
-
-        Ok(crate::store::enforce_access_control(
+        let mut results = crate::store::enforce_access_control(
             &filter,
             crate::access_audit::AuditOperation::Recall,
             results,
-        ))
+        );
+        results.truncate(limit);
+        Ok(results)
     }
 
     async fn get(&self, id: &MemoryId) -> Result<Option<Memory>> {
@@ -127,14 +127,15 @@ impl MemoryStore for InMemoryStore {
             .values()
             .filter(|m| !m.deleted)
             .filter(|m| apply_filter(m, &filter))
-            .take(limit)
             .cloned()
             .collect();
-        Ok(crate::store::enforce_access_control(
+        let mut results = crate::store::enforce_access_control(
             &filter,
             crate::access_audit::AuditOperation::List,
             results,
-        ))
+        );
+        results.truncate(limit);
+        Ok(results)
     }
 
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
@@ -300,6 +301,9 @@ fn apply_filter(memory: &Memory, filter: &MemoryFilter) -> bool {
             return false;
         }
     }
+    if !crate::store::passes_origins(memory, &filter.origins) {
+        return false;
+    }
     if let Some(min_imp) = filter.min_importance {
         if memory.importance < min_imp {
             return false;
@@ -326,6 +330,8 @@ fn apply_filter(memory: &Memory, filter: &MemoryFilter) -> bool {
         || filter
             .created_before
             .is_some_and(|at| memory.created_at > at)
+        || filter.event_after.is_some_and(|at| memory.event_time < at)
+        || filter.event_before.is_some_and(|at| memory.event_time > at)
     {
         return false;
     }
@@ -349,6 +355,11 @@ mod tests {
     #[tokio::test]
     async fn the_add_tag_contract_holds() {
         crate::store::add_tag_contract(&InMemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn memories_are_found_by_where_they_came_from() {
+        crate::store::origins_contract(&InMemoryStore::new()).await;
     }
 
     #[tokio::test]

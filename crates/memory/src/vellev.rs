@@ -836,6 +836,10 @@ fn where_filter(filter: &MemoryFilter) -> Filter {
         .as_ref()
         .filter(|tags| !tags.is_empty())
         .map(|tags| Filter::Or(tags.iter().map(|tag| eq("tags", tag.as_str())).collect()));
+    let from = (!filter.origins.is_empty()).then(|| {
+        let tags = filter.origins.iter().map(|o| crate::origin::tag(*o));
+        Filter::Or(tags.map(|tag| eq("tags", tag)).collect())
+    });
     let conditions = [
         Some(eq("deleted", false)),
         filter
@@ -858,6 +862,7 @@ fn where_filter(filter: &MemoryFilter) -> Filter {
         filter.event_after.map(|at| event(gte, &at)),
         filter.event_before.map(|at| event(lte, &at)),
         tagged,
+        from,
     ];
     let excluded = filter.excluded_tags.iter().map(|tag| Filter::Ne {
         property: "tags".to_string(),
@@ -1951,6 +1956,14 @@ pub(crate) mod node_tests {
             return;
         };
         crate::store::add_tag_contract(&node.store("Memories").await).await;
+    }
+
+    #[tokio::test]
+    async fn memories_are_found_by_where_they_came_from() {
+        let Some(node) = Node::fresh().await else {
+            return;
+        };
+        crate::store::origins_contract(&node.store("Memories").await).await;
     }
 
     #[tokio::test]

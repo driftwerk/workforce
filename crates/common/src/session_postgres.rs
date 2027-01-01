@@ -50,6 +50,7 @@ use deadpool_postgres::{Object, Transaction};
 use eyre::{Context, Result};
 use tokio_postgres::types::ToSql;
 use uuid::Uuid;
+use workforce_core::origin::{App, MessageOrigin, Mode};
 
 use crate::postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -59,8 +60,8 @@ use crate::session::{
     delete_live_message, discarded_metadata_keys, format_excerpt_rows, is_searched,
     matches_every_term, message_to_transcript_entry, owning, paginate_entries, rank_search_results,
     reassigned_channel, replies_to, scrub_message, scrub_messages, search_terms, store_owned,
-    tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageRole,
-    Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
+    tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageFind,
+    MessageRole, Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
     SessionContextUsage, SessionExport, SessionKind, SessionMessage, SessionSearchResult,
     SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor,
     ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY,
@@ -2353,15 +2354,16 @@ impl SessionStore for PostgresSessionStore {
             // per-result excerpt (surrounding turns) can be built.
             let rows = scoped
                 .query(
-                    "SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
-                            ts_rank(a.content_tsv, plainto_tsquery('english', $2)) AS rank
+                    &format!("SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
+                            ts_rank(a.content_tsv, plainto_tsquery('english', $2)) AS rank,
+                            {RECORDED_ORIGIN} AS origin
                      FROM session_archive a
                      JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
                      WHERE s.agent_id = $1 AND s.tenant_id = $4
                        AND a.content_tsv @@ plainto_tsquery('english', $2)
                        AND NOT COALESCE((a.desk->>'failed')::boolean, false)
                      ORDER BY rank DESC, a.ts DESC
-                     LIMIT $3",
+                     LIMIT $3"),
                     &[&self.agent_id, &query, &fetch, &self.tenant_id()],
                 )
                 .await?;
@@ -2385,11 +2387,125 @@ impl SessionStore for PostgresSessionStore {
                         role,
                         excerpt,
                         timestamp: row.get(5),
+                        origin: origin_of(row),
                     },
                 ));
             }
             scoped.finish().await?;
             Ok(rank_search_results(scored, limit))
+        })
+    }
+
+    fn find_messages(&self, find: &MessageFind) -> Result<Vec<SessionSearchResult>> {
+        let words = match find.words.as_deref() {
+            Some(_) => "a.content_tsv @@ plainto_tsquery('english', $4)".to_string(),
+            None => format!("$4::text IS NULL AND ({PERSONS} OR ($6 AND {UNLABELLED}))"),
+        };
+        let read_origin = read_origin();
+        let sql = format!(
+            "SELECT a.session_id, a.seq, a.message_id, a.role, a.ts, s.label,
+                    {RECORDED_ORIGIN} AS origin
+             FROM sessions s
+             JOIN session_archive a ON a.session_id = s.id AND a.tenant_id = s.tenant_id
+             WHERE s.agent_id = $1 AND s.tenant_id = $2 AND s.owner = $3
+               AND {words}
+               AND NOT COALESCE((a.desk->>'failed')::boolean, false)
+               AND ((cardinality($5::text[]) = 0 AND NOT $6)
+                    OR {read_origin} = ANY($5)
+                    OR ($6 AND {UNLABELLED}
+                        AND (cardinality($5::text[]) > 0 OR ({PERSONS}) IS NOT TRUE)))
+               AND ($7::timestamptz IS NULL OR a.ts >= $7)
+               AND ($8::timestamptz IS NULL OR a.ts <= $8)
+               AND NOT (a.session_id = ANY($9::uuid[]))
+             ORDER BY a.ts DESC, a.seq DESC
+             LIMIT $10"
+        );
+        let origins: Vec<String> = find.origins.iter().map(ToString::to_string).collect();
+        let left_out: Vec<Uuid> = find
+            .left_out
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        let find = find.clone();
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let rows = scoped
+                .query(
+                    &sql,
+                    &[
+                        &self.agent_id,
+                        &self.tenant_id(),
+                        &find.owner,
+                        &find.words,
+                        &origins,
+                        &find.unrecorded,
+                        &find.from,
+                        &find.to,
+                        &left_out,
+                        &i64::try_from(find.limit).unwrap_or(i64::MAX),
+                    ],
+                )
+                .await?;
+            scoped.finish().await?;
+            let found = rows.iter().map(|row| SessionSearchResult {
+                session_id: row.get::<_, Uuid>(0).to_string(),
+                label: row.get(5),
+                message_id: row.get(2),
+                role: role_from_str(row.get::<_, &str>(3)),
+                excerpt: String::new(),
+                timestamp: row.get(4),
+                origin: origin_of(row),
+            });
+            Ok(found.collect())
+        })
+    }
+
+    fn excerpt(&self, session_id: &str, message_id: &str) -> Result<String> {
+        let Ok(session) = Uuid::parse_str(session_id) else {
+            return Ok(String::new());
+        };
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let hit = scoped
+                .query_opt(
+                    "SELECT a.seq FROM session_archive a
+                     JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
+                     WHERE a.session_id = $1 AND a.message_id = $2
+                       AND s.agent_id = $3 AND s.tenant_id = $4",
+                    &[&session, &message_id, &self.agent_id, &self.tenant_id()],
+                )
+                .await?;
+            let excerpt = match hit {
+                Some(row) => self.build_excerpt(&scoped, session, row.get(0)).await?,
+                None => String::new(),
+            };
+            scoped.finish().await?;
+            Ok(excerpt)
+        })
+    }
+
+    fn session_origins(&self, session_id: &str) -> Result<Vec<MessageOrigin>> {
+        let Ok(session) = Uuid::parse_str(session_id) else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            "SELECT DISTINCT {RECORDED_ORIGIN} AS origin
+             FROM session_archive a
+             JOIN sessions s ON s.id = a.session_id AND s.tenant_id = a.tenant_id
+             WHERE a.session_id = $1 AND s.agent_id = $2 AND s.tenant_id = $3"
+        );
+        self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let rows = scoped
+                .query(&sql, &[&session, &self.agent_id, &self.tenant_id()])
+                .await?;
+            scoped.finish().await?;
+            let origins: std::collections::BTreeSet<_> =
+                rows.iter().filter_map(origin_of).collect();
+            Ok(origins.into_iter().collect())
         })
     }
 
@@ -3474,10 +3590,53 @@ fn archive_row_to_message(r: &tokio_postgres::Row) -> SessionMessage {
         desk: r
             .get::<_, Option<serde_json::Value>>(7)
             .and_then(|mark| serde_json::from_value(mark).ok()),
-        origin: r
-            .get::<_, Option<&str>>("origin")
-            .and_then(|from| from.parse().ok()),
+        origin: origin_of(r),
     }
+}
+
+/// Where the archive row `a` came from, as
+/// [`recorded_origin`](crate::session::recorded_origin) has it.
+const RECORDED_ORIGIN: &str = "COALESCE(a.origin, CASE
+    WHEN a.role <> 'user' THEN NULL
+    WHEN a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:' THEN 'iphone:unknown'
+    WHEN a.external_id ~ '^[0-9]{10}[.][0-9]{6}$' THEN 'slack:unknown'
+    END)";
+
+/// Whether the archive row `a` is a person's message, as
+/// [`persons`](crate::session) has it: with an origin, or the id their app
+/// gave it and no mark that it is a notice or another agent's.
+const PERSONS: &str = "(a.role = 'user' AND (a.origin IS NOT NULL
+    OR a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:'
+    OR a.external_id ~ '^[0-9]{10}[.][0-9]{6}$'
+    OR (a.external_id ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+        AND COALESCE(a.desk->'speaker'->>'kind', 'person') = 'person'
+        AND a.desk->'notice' IS NULL)))";
+
+/// Whether nothing says where the archive row `a` came from and nothing
+/// marks it as no person's.
+const UNLABELLED: &str = "(a.role = 'user' AND a.origin IS NULL
+    AND (a.external_id ~ '^desk-relay:phone:[0-9a-f-]{36}:') IS NOT TRUE
+    AND (a.external_id ~ '^[0-9]{10}[.][0-9]{6}$') IS NOT TRUE
+    AND COALESCE(a.desk->'speaker'->>'kind', 'person') = 'person'
+    AND a.desk->'notice' IS NULL)";
+
+/// [`RECORDED_ORIGIN`] as this build reads it: an app or mode it doesn't
+/// know (a newer hub's) is unknown.
+fn read_origin() -> String {
+    let part = |n: u8, known: Vec<&str>| {
+        let part = format!("split_part({RECORDED_ORIGIN}, ':', {n})");
+        let known = known.join("', '");
+        format!("CASE WHEN {part} IN ('{known}') THEN {part} ELSE 'unknown' END")
+    };
+    let app = part(1, App::ALL.map(App::as_str).to_vec());
+    let mode = part(2, Mode::ALL.map(Mode::as_str).to_vec());
+    format!("CASE WHEN {RECORDED_ORIGIN} IS NOT NULL THEN ({app}) || ':' || ({mode}) END")
+}
+
+/// A row's `origin`.
+fn origin_of(r: &tokio_postgres::Row) -> Option<MessageOrigin> {
+    r.get::<_, Option<&str>>("origin")
+        .and_then(|from| from.parse().ok())
 }
 
 #[cfg(test)]
@@ -3609,6 +3768,14 @@ pub(crate) mod tests {
     async fn a_message_keeps_where_it_came_from() {
         with_store(|store| async move {
             crate::session::assert_origin_contract(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn messages_are_found_by_where_they_came_from() {
+        with_store(|store| async move {
+            crate::session::assert_find_messages_contract(store.as_ref());
         })
         .await;
     }
