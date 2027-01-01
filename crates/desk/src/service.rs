@@ -5393,7 +5393,7 @@ impl Desk {
         let (done, written) = oneshot::channel();
         {
             // Tracked again since it was hidden, it stays so.
-            let st = self.0.state.lock();
+            let mut st = self.0.state.lock();
             let hidden = hide
                 .into_iter()
                 .filter(|h| st.hidden.contains(&(h.engine, h.cli_session_id.clone())))
@@ -5404,6 +5404,9 @@ impl Desk {
                 memory,
                 done: Some(done),
             });
+            // After its removal, which it waits for: a process left is ended
+            // as no session's.
+            self.end_asked_gone(&mut st, id);
         }
         self.log_turns(vec![TurnOp::Forget {
             subjects: vec![SubjectKey::session(id)],
@@ -7732,7 +7735,6 @@ impl Desk {
                 }
                 self.claude_ended(id);
                 self.run_forgotten(id);
-                self.end_asked_done(id, |_| true);
             }
             return;
         };

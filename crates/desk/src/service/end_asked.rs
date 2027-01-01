@@ -242,8 +242,15 @@ impl Desk {
     pub(super) fn end_asked_done(&self, id: Uuid, of: impl FnOnce(&EndAsked) -> bool) {
         let mut st = self.0.state.lock();
         if st.end_asked.get(&id).is_some_and(of) {
-            st.end_asked.remove(&id);
-            drop(self.save_end_asked(&st, id));
+            self.end_asked_gone(&mut st, id);
+        }
+    }
+
+    /// Lets go of what was asked of `id`, if anything was, with Desk's state
+    /// already held.
+    pub(super) fn end_asked_gone(&self, st: &mut State, id: Uuid) {
+        if st.end_asked.remove(&id).is_some() {
+            drop(self.save_end_asked(st, id));
         }
     }
 
