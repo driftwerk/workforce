@@ -1006,7 +1006,8 @@ impl PairingStore for SqlitePairingStore {
     }
 
     fn register_device(&self, device: &ApprovedDevice) -> Result<()> {
-        Self::put_device(&self.lock()?, device)
+        let conn = self.lock()?;
+        Self::put_device(&conn, device)
     }
 
     fn register_device_after(
