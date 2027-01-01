@@ -891,7 +891,7 @@ mod tests {
             let mut link = open().await;
             hears!(link, "hello");
             changes();
-            hears!(link, "floor_changed", "notices_changed");
+            hears!(link, "floor_changed", "notices_changed", "threads_changed");
 
             for role in [IdentityRole::Member, IdentityRole::SystemAdmin] {
                 let holds = role == IdentityRole::SystemAdmin;
@@ -907,20 +907,20 @@ mod tests {
                 if holds {
                     hears!(link, "floor_changed");
                 }
-                hears!(link, "notices_changed");
+                hears!(link, "notices_changed", "threads_changed");
             }
 
             unread.store(usize::MAX, Ordering::SeqCst);
             let mut link = open().await;
             hears!(link, "hello");
             changes();
-            hears!(link, "notices_changed");
+            hears!(link, "notices_changed", "threads_changed");
             unread.store(0, Ordering::SeqCst);
             link.send(ping()).await.unwrap();
             hears!(link, "floor_changed", "usage_changed");
             hears!(link, "appearance_changed", "voices_changed", "pong");
             changes();
-            hears!(link, "floor_changed", "notices_changed");
+            hears!(link, "floor_changed", "notices_changed", "threads_changed");
         })
         .await;
     }
