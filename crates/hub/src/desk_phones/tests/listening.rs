@@ -625,6 +625,56 @@ async fn a_message_a_hub_died_on_is_told_as_the_conversation_has_it() {
     .await;
 }
 
+/// One reply answers messages said one after another. Told of the last of
+/// them first, while a copy of the hub still says the others are on their way,
+/// none of the others is taken for unanswered after.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_one_reply_answers_are_answered_whichever_is_read_first() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub_overseen(pool.clone(), dir.path(), BOSS).await;
+        let phone = hub.paired(false).await;
+        let ids = [(); 3].map(|()| Uuid::new_v4());
+        let [first, second, last] = ids;
+        let store = hub.other.store();
+        let scout = hub.scout();
+        let mut dm = scout.sessions.get(&hub.sid()).unwrap().unwrap();
+        for id in ids {
+            store.phone_message_said(phone, "scout", id).await.unwrap();
+            let begun = store.phone_message_begins("scout", (phone, id));
+            assert!(matches!(begun.await.unwrap(), Begun::Now(_)));
+            let mark = theirs_mark(Some(phone), &id.to_string());
+            dm.push_message(SessionMessage::user("Is it out?", Some(&mark), None, None));
+        }
+        let mut reply = row("a1", "It is.", DeskMark::default());
+        reply.desk = None;
+        dm.push_message(reply);
+        scout.sessions.save(&dm).unwrap();
+        let states = async || {
+            let (_, messages) = hub.asking(phone, &ids).await;
+            [0, 1, 2].map(|i| {
+                let of = &messages[i];
+                (of["state"].clone(), of["replies"].clone())
+            })
+        };
+        // All but the last have just been said to be on their way.
+        let client = pool.get().await.unwrap();
+        let long_ago = "UPDATE desk_phone_messages SET at = now() - interval '5 minutes' \
+             WHERE id = $1";
+        client.execute(long_ago, &[&last]).await.unwrap();
+        let answered = (json!("answered"), json!(["a1"]));
+        assert_eq!(states().await[2], answered);
+        let long_ago = "UPDATE desk_phone_messages SET at = now() - interval '5 minutes' \
+             WHERE id = ANY($1)";
+        client
+            .execute(long_ago, &[&vec![first, second]])
+            .await
+            .unwrap();
+        assert_eq!(states().await, [(); 3].map(|()| answered.clone()));
+    })
+    .await;
+}
+
 /// Where a message to a boss that runs as one conversation stands is as its
 /// inbox has it, and what holds it back is said with whose doing it is.
 #[tokio::test(flavor = "multi_thread")]

@@ -314,6 +314,30 @@ impl DeskStore {
         .await
     }
 
+    /// Keeps that the conversation shows `agent`'s message `reply` answering
+    /// `of`, whose turn nothing said the end of: one that failed until then
+    /// too. With it, in the one write, those of `with` that aren't over.
+    pub async fn phone_messages_answered(
+        &self,
+        agent: &str,
+        of: Named,
+        with: &[Named],
+        reply: &str,
+    ) -> Result<()> {
+        let messages: Vec<Named> = std::iter::once(of).chain(with.iter().copied()).collect();
+        self.phone_messages_set(
+            "state = 'answered', at = now(), kept = TRUE, \
+             replies = CASE WHEN $4 = ANY(m.replies) THEN m.replies \
+               ELSE array_append(m.replies, $4) END",
+            "(m.state IN ('waiting', 'answering') \
+               OR (m.state = 'failed' AND m.phone = $5 AND m.id = $6))",
+            agent,
+            &messages,
+            &[&reply, &of.0, &of.1],
+        )
+        .await
+    }
+
     /// Keeps that `agent`'s message `reply` answers `messages`, those whose
     /// turn failed or ended without one too.
     pub async fn phone_messages_replied(
