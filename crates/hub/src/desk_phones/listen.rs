@@ -211,7 +211,9 @@ impl Standing {
             .into_iter()
             .filter(|m| told.get(&m.id) != Some(m))
             .filter(|m| {
-                let ends = m.over() && m.kept && !told.get(&m.id).is_some_and(Sent::over);
+                // Sent again, it has an end of its own.
+                let before = told.get(&m.id).filter(|t| t.under == m.under);
+                let ends = m.over() && m.kept && !before.is_some_and(Sent::over);
                 if !streams || !ends || named(&ended, m.under) {
                     return true;
                 }
@@ -940,6 +942,27 @@ mod tests {
         // A boss's turn streams nothing that is waited for.
         assert_eq!(told(MessageState::Answering, false, None, None), 1);
         assert_eq!(told(MessageState::Answered, false, Some(&open), None), 1);
+    }
+
+    /// Told over before it was sent again, its answer still waits for the end
+    /// of the turn that gives it.
+    #[test]
+    fn a_message_sent_again_is_told_over_after_its_own_turn() {
+        let (id, under) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut standing = Standing::default();
+        standing.all(&[sent(id, MessageState::Failed, true)]);
+        let again = || {
+            let mut again = sent(under, MessageState::Answered, true);
+            again.id = id;
+            again
+        };
+        let open = [under.to_string()];
+        for _ in 0..3 {
+            let told = standing.changed(vec![again()], true, Some(&open));
+            assert!(told.is_empty(), "{told:?}");
+        }
+        standing.ended = Some(open.to_vec());
+        assert_eq!(standing.changed(vec![again()], true, None).len(), 1);
     }
 
     #[test]
