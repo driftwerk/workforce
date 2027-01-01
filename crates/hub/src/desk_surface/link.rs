@@ -15,7 +15,8 @@
 //! `{"type": "channels_changed", "agent_id", "channel"}` when a boss's
 //! work channel or thread begins a turn the person didn't start there or
 //! ends one, `{"type": "threads_changed", "agent_id", "channel"}` beside each,
-//! a delivery to a DM thread and a read moved on one, and with neither field
+//! a delivery to a DM thread and a read moved on one or on the DM, whose
+//! answers its threads count unread, and with neither field
 //! beside `notices_changed`, since what waits on the person marks threads,
 //! `{"type": "talks_changed"}` when one of their talks between agents
 //! changed, `{"type": "drafts_changed"}` when one of their Slack drafts or
@@ -30,7 +31,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use workforce_common::channels::desk::{DeskDelivered, DeskSignal};
+use workforce_common::channels::desk::{DeskDelivered, DeskSignal, DESK_CHANNEL};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
 use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
@@ -106,7 +107,8 @@ impl<'a> LinkFrame<'a> {
 
     /// The `threads_changed` sent beside it, when what it says moved a DM
     /// thread's replies, mark or unread: of that thread when it names one,
-    /// else of every thread.
+    /// of any of the agent's when it names the DM, whose answers are unread
+    /// in their threads until read there, else of every thread.
     fn threads_moved(&self) -> Option<Self> {
         let of = |agent_id: &'a str, channel: &'a str| Self::ThreadsChanged {
             agent_id: Some(agent_id),
@@ -115,7 +117,9 @@ impl<'a> LinkFrame<'a> {
         let a_thread = |channel: &str| workforce_core::desk::dm_thread_parent(channel).is_some();
         match self {
             Self::ChannelsChanged { agent_id, channel } => Some(of(agent_id, channel)),
-            Self::ReadChanged { agent_id, channel } if a_thread(channel) => {
+            Self::ReadChanged { agent_id, channel }
+                if a_thread(channel) || *channel == DESK_CHANNEL =>
+            {
                 Some(of(agent_id, channel))
             }
             Self::DeskDelivered(d) if a_thread(&d.channel) => Some(of(&d.agent_id, &d.channel)),
@@ -496,6 +500,16 @@ mod tests {
             moved(LinkFrame::ReadChanged {
                 agent_id: "scout",
                 channel: "desk"
+            }),
+            Some(serde_json::json!({
+                "type": "threads_changed", "agent_id": "scout", "channel": "desk",
+            })),
+            "an answer read in the DM is read in its thread"
+        );
+        assert_eq!(
+            moved(LinkFrame::ReadChanged {
+                agent_id: "scout",
+                channel: "desk:boss:general"
             }),
             None
         );

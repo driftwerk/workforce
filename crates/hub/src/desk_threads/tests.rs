@@ -423,6 +423,467 @@ fn an_answer_beneath_a_page_of_working_notes_is_still_listed() {
     assert_eq!((got.threads[0].replies, got.threads[0].last_at), (1, at(0)));
 }
 
+/// A helper's answer to the person, told at `at` in their DM as the reply to
+/// its row `row`, as the hub posts it.
+fn answer(text: &str, row: &str, at: DateTime<Utc>) -> SessionMessage {
+    marked(
+        text,
+        at,
+        DeskMark {
+            told: true,
+            delivery: Some(DeliveryKind::Update),
+            in_reply_to: Some(row.parse().unwrap()),
+            ..DeskMark::default()
+        },
+    )
+}
+
+/// Keeps `messages` in `ME`'s DM, each said at its time.
+fn in_dm(store: &dyn SessionStore, messages: Vec<SessionMessage>) {
+    let mut dm = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+    dm.messages.extend(messages);
+    store.save(&dm).unwrap();
+}
+
+/// A helper answers in the DM, under the message its thread is on: the
+/// thread's row counts that answer once, shows its words and has its time.
+#[test]
+fn a_helpers_answer_in_the_dm_is_on_its_threads_row() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["why is the export slow?".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    thread_on(&store, &parents[0], vec![reply("looking at it now", at(1))]);
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let before = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(before.threads.len(), 1);
+    assert_eq!(
+        (before.threads[0].replies, before.threads[0].last_at),
+        (1, at(1)),
+        "its own reply alone, before the answer"
+    );
+
+    let said = "it scans every row: an index fixes it";
+    in_dm(&store, vec![answer(said, &parents[0], at(2))]);
+
+    let got = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(got.threads.len(), 1);
+    let one = &got.threads[0];
+    let snippet = one.snippet.as_ref().unwrap();
+    assert_eq!(
+        (
+            one.replies,
+            one.last_at,
+            snippet.text.as_str(),
+            snippet.at,
+            &snippet.who
+        ),
+        (2, at(2), said, at(2), &speaker),
+        "the answer counted once, the latest reply"
+    );
+}
+
+/// A thread holding only a helper's working notes is listed once the helper
+/// has answered in the DM, that answer its one reply; one whose helper
+/// hasn't answered still isn't.
+#[test]
+fn a_thread_whose_only_reply_is_a_helpers_answer_in_the_dm_is_listed() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["answered".to_string(), "at work".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    for parent in &parents {
+        let note = DeskMark {
+            note: true,
+            ..DeskMark::default()
+        };
+        thread_on(
+            &store,
+            parent,
+            vec![marked("reading the logs", at(1), note)],
+        );
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    assert!(
+        listed_all(&r, &ThreadsPage::default()).threads.is_empty(),
+        "working notes alone list no thread"
+    );
+
+    in_dm(&store, vec![answer("both are up", &parents[0], at(2))]);
+
+    let got = listed_all(&r, &ThreadsPage::default());
+    let rows: Vec<_> = got
+        .threads
+        .iter()
+        .map(|t| (t.parent.as_str(), t.replies, t.last_at))
+        .collect();
+    assert_eq!(rows, [(parents[0].as_str(), 1, at(2))]);
+}
+
+/// A helper's answer stays in the DM, there once, and its thread is listed
+/// once with that one reply, though the DM rolled over into a successor
+/// that still carries it.
+#[test]
+fn a_helpers_answer_stays_in_the_dm_and_is_counted_once() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["check the export".to_string()]);
+    thread_on(&store, &parents[0], Vec::new());
+    let said = "the export is fixed";
+    let told = answer(said, &parents[0], t0() + Duration::seconds(1));
+    in_dm(&store, vec![told.clone()]);
+    let mut sealed = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+    sealed.seal();
+    store.save(&sealed).unwrap();
+    let mut successor = store.get_or_create(DESK_CHANNEL, ME, "scout").unwrap();
+    assert_ne!(successor.id, sealed.id);
+    successor.set_prev_session_id(&sealed.id);
+    successor.messages.push(told.clone());
+    store.save(&successor).unwrap();
+    let speaker = scout();
+
+    let got = listed_all(&reading(&store, &speaker, None), &ThreadsPage::default());
+
+    let rows: Vec<_> = got
+        .threads
+        .iter()
+        .map(|t| (t.parent.as_str(), t.replies))
+        .collect();
+    assert_eq!(rows, [(parents[0].as_str(), 1)]);
+    let dm = crate::desk_conversations::page(
+        &store,
+        &speaker,
+        ME,
+        DESK_CHANNEL,
+        Cursor::Newest,
+        PAGE_MAX,
+    )
+    .unwrap();
+    let there: Vec<_> = dm
+        .messages
+        .iter()
+        .filter(|m| m.text == said)
+        .map(|m| (m.id.clone(), m.mark.as_ref().and_then(|k| k.in_reply_to)))
+        .collect();
+    assert_eq!(
+        there,
+        [(told.id, Some(parents[0].parse().unwrap()))],
+        "under the message it answers, once"
+    );
+}
+
+/// Only the agent's words to the person are answers: a working note, an
+/// aside, a notice, a failure, a turn's plain reply and a message of the
+/// person's own in the DM, each naming the row too, are no reply of its
+/// thread's and never new in it.
+#[test]
+fn only_what_a_helper_told_the_person_counts_as_its_answer() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["answered".to_string(), "not yet".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    for parent in &parents {
+        thread_on(&store, parent, Vec::new());
+        let on = |told: bool, mark: DeskMark| DeskMark {
+            told,
+            in_reply_to: Some(parent.parse().unwrap()),
+            ..mark
+        };
+        let note = DeskMark {
+            note: true,
+            ..DeskMark::default()
+        };
+        let notice = DeskMark {
+            notice: Some("turn_end".into()),
+            ..DeskMark::default()
+        };
+        let delivered = DeskMark {
+            delivery: Some(DeliveryKind::Notice),
+            ..DeskMark::default()
+        };
+        let failed = DeskMark {
+            failed: true,
+            ..DeskMark::default()
+        };
+        in_dm(
+            &store,
+            vec![
+                marked("a working note", at(11), on(false, note.clone())),
+                marked("an aside", at(12), on(true, note)),
+                marked("a notice", at(13), on(true, notice)),
+                marked("a delivered notice", at(14), on(true, delivered)),
+                marked("a failure", at(15), on(true, failed)),
+                marked("a plain reply", at(16), on(false, DeskMark::default())),
+                SessionMessage {
+                    role: MessageRole::User,
+                    ..marked("their own", at(17), on(true, DeskMark::default()))
+                },
+            ],
+        );
+    }
+    in_dm(&store, vec![answer("it is up", &parents[0], at(2))]);
+    let speaker = scout();
+
+    let got = listed_all(
+        &reading(&store, &speaker, Some(at(0))),
+        &ThreadsPage::default(),
+    );
+
+    let rows: Vec<_> = got
+        .threads
+        .iter()
+        .map(|t| {
+            let unread = t.unread.as_ref().unwrap();
+            (
+                t.parent.as_str(),
+                t.replies,
+                t.last_at,
+                unread.count,
+                t.snippet.as_ref().unwrap().text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(parents[0].as_str(), 1, at(2), 1, "it is up")]);
+}
+
+/// A thread is placed by an answer in the DM newer than anything its own
+/// session changed, and pages of any size hold every thread once, in that
+/// order.
+#[test]
+fn a_helpers_answer_places_its_thread_and_pages_hold_each_once() {
+    let store = InMemorySessionStore::new();
+    let asks: Vec<String> = (0..6).map(|i| format!("ask {i}")).collect();
+    let parents = dm_of(&store, &asks);
+    let at = |s| t0() + Duration::seconds(s);
+    for (i, parent) in parents.iter().enumerate() {
+        let id = thread_on(&store, parent, vec![reply("on it", at(i as i64))]);
+        let mut thread = store.get(&id).unwrap().unwrap();
+        thread.updated_at = at(i as i64);
+        store.save(&thread).unwrap();
+    }
+    in_dm(
+        &store,
+        vec![
+            answer("the third", &parents[2], at(50)),
+            answer("the first", &parents[0], at(100)),
+        ],
+    );
+    let speaker = scout();
+    let r = reading(&store, &speaker, None);
+    let order = [0, 2, 5, 4, 3, 1].map(|i| parents[i].clone());
+    for limit in [1, 2, 4, 50] {
+        let listed: Vec<String> = pages(&r, limit)
+            .iter()
+            .flat_map(|p| p.threads.iter().map(|t| t.parent.clone()))
+            .collect();
+        assert_eq!(listed, order, "{limit} a page");
+    }
+}
+
+/// A DM no helper answers in lists its threads as it did: the agent's plain
+/// replies there, which name what they reply to as well, change nothing.
+#[test]
+fn a_dms_plain_replies_change_no_threads_row() {
+    let store = InMemorySessionStore::new();
+    let parents = dm_of(&store, &["first".to_string(), "second".to_string()]);
+    let at = |s| t0() + Duration::seconds(s);
+    for (parent, s) in parents.iter().zip([1, 2]) {
+        thread_on(&store, parent, vec![reply("in the thread", at(s))]);
+    }
+    let speaker = scout();
+    let r = reading(&store, &speaker, Some(at(0)));
+    let before = listed_all(&r, &ThreadsPage::default());
+    assert_eq!(before.threads.len(), 2);
+    let plain = DeskMark {
+        in_reply_to: Some(parents[0].parse().unwrap()),
+        ..DeskMark::default()
+    };
+    in_dm(&store, vec![marked("in the DM", at(9), plain)]);
+    assert_eq!(listed_all(&r, &ThreadsPage::default()), before);
+}
+
+/// Keeps `messages` in `ME`'s conversation on `channel`, archived as said.
+fn archived(store: &dyn SessionStore, channel: &str, messages: &[SessionMessage]) {
+    let session = store.get_or_create(channel, ME, "scout").unwrap();
+    for m in messages {
+        store.append_to_archive(&session.id, m).unwrap();
+    }
+}
+
+/// A helper's answer is new in its thread, which says it is read through
+/// that answer, until the person reads it in the DM.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_answer_is_new_in_its_thread_until_read_in_the_dm() {
+    use workforce_common::channels::desk::{Mark, ReadPoint};
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let store = store.as_ref();
+            let at = |s| t0() + Duration::seconds(s);
+            let row = Uuid::from_u128(1).to_string();
+            kept_thread(store, "scout", &row, &[]);
+            archived(store, &dm_thread_channel(&row), &[reply("looking", at(1))]);
+            let told = answer("an index fixes it", &row, at(3));
+            archived(store, DESK_CHANNEL, std::slice::from_ref(&told));
+            let speaker = scout();
+            let r = reading(store, &speaker, Some(at(0)));
+            let unread = || {
+                let got = listed_all(&r, &ThreadsPage::default());
+                assert_eq!(got.threads.len(), 1);
+                got.threads[0].unread.clone().unwrap()
+            };
+            let new = unread();
+            assert_eq!((new.count, new.for_you), (2, 2), "the reply and the answer");
+            assert_eq!(new.last.unwrap().message_id, Some(told.id.clone()));
+
+            let point = ReadPoint {
+                at: at(3),
+                message: Some(told.id),
+            };
+            store
+                .put_desk_read(ME, DESK_CHANNEL, &point, Mark::Advance)
+                .unwrap();
+            assert_eq!(unread().count, 1, "its own reply alone");
+        },
+    )
+    .await;
+}
+
+/// Opening a thread reads the helper's answer it shows from the DM, and it
+/// stays read. A Desk reads a thread through its own newest message, here
+/// the note its helper kept before the answer was posted: a thread read to
+/// there is read through the answer, one read short of it isn't, one marked
+/// unread is unread again, and a later answer is new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_read_to_its_own_end_has_its_helpers_answer_read() {
+    use workforce_common::channels::desk::Mark;
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let store = store.as_ref();
+            let at = |s| t0() + Duration::seconds(s);
+            let row = Uuid::from_u128(1).to_string();
+            let channel = dm_thread_channel(&row);
+            kept_thread(store, "scout", &row, &[]);
+            let told = answer("an index fixes it", &row, at(3));
+            archived(store, DESK_CHANNEL, std::slice::from_ref(&told));
+            let note = marked(
+                "an index fixes it",
+                at(2),
+                DeskMark {
+                    note: true,
+                    ..DeskMark::default()
+                },
+            );
+            archived(store, &channel, &[reply("looking", at(1)), note]);
+            let speaker = scout();
+            let r = reading(store, &speaker, Some(at(0)));
+            let unread = || {
+                let got = listed_all(&r, &ThreadsPage::default());
+                assert_eq!(got.threads.len(), 1);
+                got.threads[0].unread.clone().unwrap()
+            };
+            let read = |s: i64, mark: Mark| {
+                let point = ReadPoint {
+                    at: at(s),
+                    message: None,
+                };
+                crate::desk_conversations::moved_read(store, "scout", ME, &channel, point, mark)
+                    .unwrap()
+            };
+            assert_eq!(unread().count, 2);
+
+            read(1, Mark::Advance);
+            let left = unread();
+            assert_eq!(
+                (left.count, left.first),
+                (1, Some(told.id.clone())),
+                "read short of its own newest message"
+            );
+
+            let moved = read(2, Mark::Advance).expect("its point moved");
+            assert_eq!((moved.at, moved.message), (at(3), Some(told.id)));
+            assert_eq!(unread().count, 0, "opened");
+            assert_eq!(unread().count, 0, "and listed again");
+            assert_eq!(
+                store.desk_read(ME, DESK_CHANNEL).unwrap(),
+                None,
+                "the DM's own point is left be"
+            );
+
+            read(1, Mark::Set);
+            assert_eq!(unread().count, 1, "marked unread");
+            read(2, Mark::Advance);
+            assert_eq!(unread().count, 0);
+
+            let later = answer("shipped", &row, at(5));
+            archived(store, DESK_CHANNEL, &[later]);
+            assert_eq!(unread().count, 1, "a later answer is new");
+        },
+    )
+    .await;
+}
+
+/// A retired row stays hidden with an answer in the DM, told after it was
+/// retired: its thread is on no page and found by no search, while a row
+/// not retired is on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_row_with_an_answer_in_the_dm_stays_hidden() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let at = |s| t0() + Duration::seconds(s);
+            let [hidden, shown] = [1, 2].map(|n| Uuid::from_u128(n).to_string());
+            for row in [&hidden, &shown] {
+                kept_thread(store.as_ref(), "scout", row, &[]);
+                archived(
+                    store.as_ref(),
+                    DESK_CHANNEL,
+                    &[answer("the basalt export is fixed", row, at(2))],
+                );
+            }
+            let speaker = scout();
+            let r = Reading {
+                retired: HashMap::from([(hidden.clone(), at(1))]),
+                ..reading(store.as_ref(), &speaker, None)
+            };
+            let listed: Vec<String> = listed_all(&r, &ThreadsPage::default())
+                .threads
+                .into_iter()
+                .map(|t| t.parent)
+                .collect();
+            assert_eq!(listed, std::slice::from_ref(&shown));
+
+            let retired = retired_left(store.as_ref(), ME, &r.retired).unwrap();
+            assert_eq!(retired, [hidden]);
+            let agents = [Searched {
+                speaker: scout(),
+                store: Arc::clone(&store),
+                family: None,
+                retired,
+            }];
+            let found: Vec<String> = searched(ME, &agents, &search("basalt", 10))
+                .unwrap()
+                .threads
+                .into_iter()
+                .map(|t| t.parent)
+                .collect();
+            assert_eq!(found, [shown]);
+        },
+    )
+    .await;
+}
+
 /// A page from a cursor holds only what is past it, and says where the next
 /// starts only while more remain.
 #[test]
@@ -974,6 +1435,174 @@ async fn a_search_of_threads_finds_no_working_note() {
     .await;
 }
 
+/// Words that only a helper's answer in the DM holds find the thread it
+/// answers, whether or not that thread holds another reply, and the answer
+/// is shown as a reply, not as the message the thread is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_threads_finds_a_helpers_answer_in_the_dm_as_a_reply() {
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let store: Arc<dyn SessionStore> = PostgresSessionStore::with_pool(pool, "scout")
+                .await
+                .expect("store");
+            let [replied, unreplied] = [1, 2].map(|n| Uuid::from_u128(n).to_string());
+            kept_thread(
+                store.as_ref(),
+                "scout",
+                &replied,
+                &["the gravel is checked"],
+            );
+            kept_thread(store.as_ref(), "scout", &unreplied, &[]);
+            let dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+            for (id, row) in [("answer-1", &replied), ("answer-2", &unreplied)] {
+                let said = SessionMessage {
+                    id: id.into(),
+                    ..answer("the basalt export needs an index", row, Utc::now())
+                };
+                store.append_to_archive(&dm.id, &said).unwrap();
+            }
+            let agents = [Searched {
+                speaker: scout(),
+                store,
+                family: None,
+                retired: Vec::new(),
+            }];
+            let found = |query: &str| {
+                let mut found: Vec<_> = searched(ME, &agents, &search(query, 10))
+                    .unwrap()
+                    .threads
+                    .into_iter()
+                    .map(|t| {
+                        let matches: Vec<_> =
+                            t.matches.into_iter().map(|m| (m.id, m.kind)).collect();
+                        (t.parent, matches)
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.cmp(&b.0));
+                found
+            };
+            assert_eq!(
+                found("gravel"),
+                [(
+                    replied.clone(),
+                    vec![(format!("{replied}-0"), MatchKind::Reply)]
+                )],
+                "a reply in the thread itself"
+            );
+
+            assert_eq!(
+                found("basalt"),
+                [
+                    (replied, vec![("answer-1".to_string(), MatchKind::Reply)]),
+                    (unreplied, vec![("answer-2".to_string(), MatchKind::Reply)]),
+                ]
+            );
+        },
+    )
+    .await;
+}
+
+/// A search that finds helpers' answers keeps to what it asks for: the
+/// agents searched, who said it, when, and the one thread; and its pages
+/// hold each thread once, in the whole list's order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_for_helpers_answers_keeps_to_its_agent_speaker_dates_and_pages() {
+    use workforce_common::session::SaidBy;
+    use workforce_common::session_postgres::PostgresSessionStore;
+    workforce_postgres::test_support::with_test_pool(
+        PostgresSessionStore::build_pool,
+        |pool| async move {
+            let scouts: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_pool(pool.clone(), "scout")
+                    .await
+                    .expect("store");
+            let finchs: Arc<dyn SessionStore> =
+                PostgresSessionStore::with_shared_pool(pool, "finch");
+            let at = |s| t0() + Duration::seconds(s);
+            let rows = [1, 2, 3].map(|n| Uuid::from_u128(n).to_string());
+            for (store, agent, row, text, s) in [
+                (&scouts, "scout", &rows[0], "the basalt export", 10),
+                (&scouts, "scout", &rows[1], "basalt basalt import", 20),
+                (&finchs, "finch", &rows[2], "some basalt notes", 30),
+            ] {
+                kept_thread(store.as_ref(), agent, row, &["the gravel is checked"]);
+                let dm = store.find(DESK_CHANNEL, ME).unwrap().unwrap();
+                store
+                    .append_to_archive(&dm.id, &answer(text, row, at(s)))
+                    .unwrap();
+            }
+            let agents = [
+                Searched {
+                    speaker: scout(),
+                    store: scouts,
+                    family: None,
+                    retired: Vec::new(),
+                },
+                Searched {
+                    speaker: Speaker::agent("finch", "Finch"),
+                    store: finchs,
+                    family: None,
+                    retired: Vec::new(),
+                },
+            ];
+            let found = |agents: &[Searched], asked: ThreadsSearch| {
+                let mut found: Vec<String> = searched(ME, agents, &asked)
+                    .unwrap()
+                    .threads
+                    .into_iter()
+                    .map(|t| t.parent)
+                    .collect();
+                found.sort();
+                found
+            };
+            let basalt = || search("basalt", 10);
+            assert_eq!(found(&agents, basalt()), rows);
+            assert_eq!(found(&agents[..1], basalt()), rows[..2]);
+            assert_eq!(found(&agents[1..], basalt()), rows[2..]);
+            let by = |by| ThreadsSearch {
+                by: Some(by),
+                ..basalt()
+            };
+            assert_eq!(found(&agents, by(SaidBy::Agent)), rows);
+            assert!(found(&agents, by(SaidBy::Person)).is_empty());
+            let between = |after: Option<i64>, before: Option<i64>| ThreadsSearch {
+                after: after.map(at),
+                before: before.map(at),
+                ..basalt()
+            };
+            assert_eq!(found(&agents, between(Some(15), None)), rows[1..]);
+            assert_eq!(found(&agents, between(None, Some(15))), rows[..1]);
+            assert_eq!(found(&agents, between(Some(15), Some(25))), rows[1..2]);
+            let one = ThreadsSearch {
+                thread: Some(rows[1].clone()),
+                ..basalt()
+            };
+            assert_eq!(found(&agents, one), rows[1..2]);
+
+            let all = searched(ME, &agents, &basalt()).unwrap().threads;
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            for _ in 0..rows.len() {
+                let page = searched(
+                    ME,
+                    &agents,
+                    &ThreadsSearch {
+                        cursor: cursor.take(),
+                        ..search("basalt", 1)
+                    },
+                )
+                .unwrap();
+                paged.extend(page.threads);
+                cursor = page.next;
+            }
+            assert_eq!((paged, cursor), (all, None));
+        },
+    )
+    .await;
+}
+
 /// A search runs across every agent's threads as one list: pages hold each
 /// thread once, named by its work or its parent, each match as the thread
 /// shows it, and finished threads left out when asked.
@@ -1274,6 +1903,43 @@ async fn a_summary_is_written_once_and_kept_across_reads() {
         assert!(due.is_empty(), "written once");
     }
     summarised(&store, &summarist, stale).await;
+    assert_eq!(writer.asked(), 1);
+}
+
+/// A thread whose only reply is a helper's answer in the DM is named by its
+/// parent and due a summary as any is, written once and shown after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_with_only_a_helpers_answer_is_summarised() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let parents = dm_of(
+        store.as_ref(),
+        &["how do the installer docs look?".to_string()],
+    );
+    let session = thread_on(store.as_ref(), &parents[0], Vec::new());
+    in_dm(
+        store.as_ref(),
+        vec![answer("they read well", &parents[0], t0())],
+    );
+    let speaker = scout();
+    let r = reading(store.as_ref(), &speaker, None);
+    let (got, due) = listed_due(&r);
+    assert_eq!(got.threads.len(), 1);
+    assert_eq!(
+        got.threads[0].name.as_deref(),
+        Some("how do the installer docs look?")
+    );
+    assert_eq!(
+        due.iter().map(|d| &d.session).collect::<Vec<_>>(),
+        [&session]
+    );
+    let writer = Writer::new(summary::Written::Text("Installer docs review".into()));
+    summarised(&store, &writer.summarist(), due).await;
+    let (got, due) = listed_due(&r);
+    assert_eq!(
+        got.threads[0].summary.as_deref(),
+        Some("Installer docs review")
+    );
+    assert!(due.is_empty(), "written once");
     assert_eq!(writer.asked(), 1);
 }
 

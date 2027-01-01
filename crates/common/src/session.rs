@@ -3361,12 +3361,12 @@ impl std::str::FromStr for ThreadHitCursor {
 /// The most matches of one thread a search of Desk threads gives.
 pub const THREAD_HITS_MAX: usize = 5;
 
-/// What a search of a person's Desk DM threads, and of the messages they
-/// are on, asks for: messages matching `query` (web search syntax), said by
-/// `by`, in the thread on `thread`, before `before` and after `after`, in
-/// no thread on a parent `left_out` names, asides (notes, notices,
-/// reactions) only with `notes` and a boss's working note never; at most
-/// `threads` threads, from `from`.
+/// What a search of a person's Desk DM threads, of the messages they are on
+/// and of the answers to those in the DM, asks for: messages matching
+/// `query` (web search syntax), said by `by`, in the thread on `thread`,
+/// before `before` and after `after`, in no thread on a parent `left_out`
+/// names, asides (notes, notices, reactions) only with `notes` and a boss's
+/// working note never; at most `threads` threads, from `from`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadSearch {
     pub query: String,
@@ -3381,12 +3381,14 @@ pub struct ThreadSearch {
 }
 
 /// A message a search of Desk threads found: of the thread on `parent`, the
-/// parent itself (`anchor`) or one of the thread's own; `best` is where its
-/// thread's best match places the thread.
+/// parent itself (`anchor`), an answer to it kept in the DM (`answer`) or
+/// one of the thread's own; `best` is where its thread's best match places
+/// the thread.
 #[derive(Debug, Clone)]
 pub struct ThreadHit {
     pub parent: String,
     pub anchor: bool,
+    pub answer: bool,
     pub entry: TranscriptEntry,
     pub best: ThreadHitCursor,
 }
@@ -4359,9 +4361,46 @@ pub trait SessionStore: Send + Sync {
         Ok(ArchivePage { messages, has_more })
     }
 
+    /// The answers in `owner`'s Desk DM with this store's agent, whatever
+    /// session of it holds them, each once, oldest first: the agent's
+    /// messages that answer a message there
+    /// ([`DeskMark::answers`](crate::channels::desk::DeskMark::answers)).
+    /// One read of the DM, for every thread on it at once.
+    ///
+    /// This one reads the DM's whole transcript; a store that can pick them
+    /// out overrides it.
+    fn desk_answers(&self, owner: &str) -> eyre::Result<Vec<TranscriptEntry>> {
+        const MAX_DEPTH: usize = 50;
+        let mut next = self.find(crate::channels::desk::DESK_CHANNEL, owner)?;
+        let mut answers: HashMap<String, TranscriptEntry> = HashMap::new();
+        for _ in 0..MAX_DEPTH {
+            let Some(session) = next.take() else { break };
+            let page = self.read_archive_page(&session.id, None, usize::MAX)?;
+            // A successor's live copy gives way to the row first said.
+            answers.extend(
+                page.messages
+                    .into_iter()
+                    .filter(|e| {
+                        e.role == MessageRole::Assistant
+                            && e.tool_metadata.is_none()
+                            && e.desk.as_ref().is_some_and(|mark| mark.answers().is_some())
+                    })
+                    .map(|e| (e.id.clone(), e)),
+            );
+            next = match session.prev_session_id() {
+                Some(prev) => self.get(prev)?,
+                None => None,
+            };
+        }
+        let mut answers: Vec<TranscriptEntry> = answers.into_values().collect();
+        answers.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
+        Ok(answers)
+    }
+
     /// The matches of `search` in `owner`'s Desk DM threads with this
-    /// store's agent and in the messages of their DM those threads are on,
-    /// grouped by thread: at most [`THREAD_HITS_MAX`] of each of at most
+    /// store's agent, in the messages of their DM those threads are on and
+    /// in the answers to those there ([`Self::desk_answers`]), grouped by
+    /// thread: at most [`THREAD_HITS_MAX`] of each of at most
     /// `search.threads + 1` threads, the thread with the best match first,
     /// each thread's best first. A match is what a person or the agent
     /// said, never a tool row or a turn's failure, in a thread whose parent

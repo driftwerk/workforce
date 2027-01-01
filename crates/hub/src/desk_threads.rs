@@ -4,7 +4,9 @@
 //! boss's main conversation, what each waits on too.
 //!
 //! A thread is its channel (`desk:thread:<parent>`), read through its whole
-//! chain, so a thread rolled over into a successor is listed once. The
+//! chain, so a thread rolled over into a successor is listed once, and the
+//! answers to its parent the DM holds ([`DeskMark::answers`]): a helper
+//! tells the person there, under the message its thread is on. The
 //! threads are searched through the archive's full-text index, every agent
 //! of the person's at once.
 
@@ -13,7 +15,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, SubsecRound, Utc};
 use uuid::Uuid;
-use workforce_common::channels::desk::{dm_thread_channel, DESK_CHANNEL};
+use workforce_common::channels::desk::{dm_thread_channel, DeskMark, ReadPoint, DESK_CHANNEL};
 use workforce_common::session::{
     MessageRole, Session, SessionStore, ThreadHit, ThreadHitCursor, ThreadSearch,
 };
@@ -60,11 +62,89 @@ struct Head {
     summary: Option<Held>,
 }
 
+/// What an agent told the person in their DM in answer to a message there,
+/// by the message each answers, oldest first, as the DM shows them; and how
+/// far the person has read the DM, where that is known.
+#[derive(Default)]
+struct Answers {
+    by_row: HashMap<String, Vec<Said>>,
+    read: Option<ReadPoint>,
+}
+
+impl Answers {
+    /// Those in `owner`'s DM `dm` with the agent `speaker` in `store`, in
+    /// one read of it.
+    fn of(
+        store: &dyn SessionStore,
+        speaker: &Speaker,
+        owner: &str,
+        dm: &Session,
+    ) -> eyre::Result<Self> {
+        let mut by_row: HashMap<String, Vec<Said>> = HashMap::new();
+        for entry in store.desk_answers(owner)? {
+            let Some(row) = entry.desk.as_ref().and_then(DeskMark::answers) else {
+                continue;
+            };
+            let shown = crate::desk_conversations::shown_text(&entry, speaker, dm)
+                .map(|(said, text)| Said { text, ..said })
+                .filter(Said::is_conversation);
+            if let Some(said) = shown {
+                by_row.entry(row.to_string()).or_default().push(said);
+            }
+        }
+        Ok(Self { by_row, read: None })
+    }
+
+    /// The answers to `row`.
+    fn to(&self, row: &str) -> &[Said] {
+        self.by_row.get(row).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
+/// `point`, where the person has read the thread on `channel` through, moved
+/// on to the newest answer the DM holds to its parent, once it has reached
+/// the thread's own newest message. A Desk shows those answers among the
+/// thread's replies, but reads the thread through its own newest message,
+/// which may come before them.
+pub(crate) fn read_through(
+    store: &dyn SessionStore,
+    speaker: &Speaker,
+    owner: &str,
+    channel: &str,
+    point: &ReadPoint,
+) -> eyre::Result<Option<ReadPoint>> {
+    let Some(parent) = workforce_core::desk::dm_thread_parent(channel) else {
+        return Ok(None);
+    };
+    let own = crate::desk_conversations::page(store, speaker, owner, channel, Cursor::Newest, 1)
+        .map_err(|e| eyre::eyre!("{e}"))?;
+    if own
+        .messages
+        .last()
+        .is_some_and(|m| m.at.trunc_subsecs(6) > point.at)
+    {
+        return Ok(None);
+    }
+    let Some(dm) = store.find(DESK_CHANNEL, owner)? else {
+        return Ok(None);
+    };
+    let answers = Answers::of(store, speaker, owner, &dm)?;
+    Ok(answers
+        .to(parent)
+        .last()
+        .filter(|m| m.at > point.at)
+        .map(|m| ReadPoint {
+            at: m.at,
+            message: Some(m.id.clone()),
+        }))
+}
+
 /// The page `page` of the threads on messages of the person's DM that hold
 /// a conversation between the person and the agent (DW-1302 §6.2), those
 /// [`left_retired`](crate::desk_conversations::left_retired) on no page and
 /// in no count: a thread of working notes or notices alone, or of nothing
-/// yet, is none, whatever stands on its parent. Each says whether the agent
+/// yet, is none, whatever stands on its parent, but for one whose parent
+/// the DM holds an answer to. Each says whether the agent
 /// answers in it now (`running`, by its session). With them, the summaries
 /// due for those of the page, newest first.
 pub(crate) fn listed(
@@ -76,7 +156,7 @@ pub(crate) fn listed(
     let Some(dm) = r.store.find(DESK_CHANNEL, r.owner).map_err(internal)? else {
         return Ok((Threads::default(), Vec::new()));
     };
-    let heads = heads(r.store, r.owner)
+    let mut heads = heads(r.store, r.owner)
         .map_err(internal)?
         .into_iter()
         .map(|head| {
@@ -91,20 +171,45 @@ pub(crate) fn listed(
         })
         .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
+    let mut answers = match heads.is_empty() {
+        true => Answers::default(),
+        false => Answers::of(r.store, r.speaker, r.owner, &dm).map_err(internal)?,
+    };
+    if r.floor.is_some() && !answers.by_row.is_empty() {
+        answers.read = r.store.desk_read(r.owner, DESK_CHANNEL).unwrap_or_else(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "reading a DM's read point for its threads failed");
+            None
+        });
+    }
+    // An answer in the DM changes its thread, not the thread's session.
+    for head in &mut heads {
+        let answered = workforce_core::desk::dm_thread_parent(&head.channel)
+            .and_then(|parent| answers.to(parent).last());
+        if let Some(last) = answered {
+            head.updated_at = head.updated_at.max(last.at);
+        }
+    }
+    heads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let mut kept: HashMap<String, (String, Option<Held>)> = HashMap::new();
     let mut listed = walk(heads, page, |head| {
         let parent = workforce_core::desk::dm_thread_parent(&head.channel).unwrap_or_default();
         match crate::desk_conversations::parent_in_dm(r.store, &dm.id, r.owner, parent)
             .map_err(internal)?
         {
-            true => Ok(
-                thread(r, &head, parent, running(&head.session))?.inspect(|_| {
-                    kept.insert(
-                        parent.to_string(),
-                        (head.session.clone(), head.summary.clone()),
-                    );
-                }),
-            ),
+            true => Ok(thread(
+                r,
+                &head,
+                parent,
+                answers.to(parent),
+                answers.read.as_ref(),
+                running(&head.session),
+            )?
+            .inspect(|_| {
+                kept.insert(
+                    parent.to_string(),
+                    (head.session.clone(), head.summary.clone()),
+                );
+            })),
             false => Ok(None),
         }
     })?;
@@ -227,11 +332,14 @@ fn edge(found: &[Thread], limit: usize) -> Option<DateTime<Utc>> {
 /// The thread on `parent` whose channel is `head`'s, if it is listed: once
 /// it holds a message of the conversation ([`Said::is_conversation`]), read
 /// back a page at a time past those that hold none, so working notes after
-/// an answer never hide it.
+/// an answer never hide it; or once the DM holds one of `answers` to its
+/// parent, which are among its replies, read as far as the DM is (`in_dm`).
 fn thread(
     r: &Reading<'_>,
     head: &Head,
     parent: &str,
+    answers: &[Said],
+    in_dm: Option<&ReadPoint>,
     working: bool,
 ) -> Result<Option<Thread>, ConversationError> {
     let read = |cursor: Cursor<'_>| {
@@ -263,6 +371,7 @@ fn thread(
         let earlier = read(Cursor::Before(&oldest))?;
         (replies, before) = (conversation(&earlier), older(&earlier));
     }
+    let replies = crate::desk_reads::with_answers(replies, answers);
     let Some(last) = replies.last() else {
         return Ok(None);
     };
@@ -277,7 +386,9 @@ fn thread(
             .desk_read(r.owner, &head.channel)
             .inspect_err(|e| tracing::warn!(channel = %head.channel, error = %format!("{e:#}"), "reading a thread's read point failed"))
             .ok()
-            .map(|point| crate::desk_reads::unread_of(&page, point.as_ref(), floor))
+            .map(|point| {
+                crate::desk_reads::thread_unread(&page, answers, point.as_ref(), in_dm, floor)
+            })
     });
     Ok(Some(Thread {
         parent: parent.to_string(),
@@ -680,7 +791,7 @@ fn shown_thread(
     let mut shown = Vec::with_capacity(hits.len());
     for hit in &hits {
         let fetched;
-        let head = match (hit.anchor, dm, thread.as_ref()) {
+        let head = match (hit.anchor || hit.answer, dm, thread.as_ref()) {
             (true, Some(head), _) | (false, _, Some(head)) => Some(head),
             _ => {
                 fetched = store.get(&hit.entry.session_id)?;

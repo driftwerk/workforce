@@ -133,6 +133,8 @@ common/src/session_migrate.rs (a message's speaker)
 common/src/session_postgres.rs (a message's speaker)
   append_to_archive: &role_to_str(&message.role),
   build_excerpt: SELECT o.seq, o.role, o.content
+  desk_answers: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts,
+  desk_answers: AND s.channel = $4 AND a.role = 'assistant'
   read_archive_message: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, a.desk,
   search_archive: "SELECT a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens,
   search_archive: AND a.role IN ('user', 'assistant') AND a.tool_data IS NULL
@@ -140,6 +142,7 @@ common/src/session_postgres.rs (a message's speaker)
   search_sessions: "SELECT a.session_id, a.seq, a.message_id, a.role, a.content, a.ts, s.label,
   set_aside_from: &role_to_str(&replacement.role),
   thread_search_sql: AND (a.role <> 'user' OR a.external_id IS DISTINCT FROM t.parent)
+  thread_search_sql: AND a.role = 'assistant'
   thread_search_sql: SELECT r.seq, r.message_id, r.role, r.content, r.tool_data, r.ts,
   thread_search_sql: const HIT_COLUMNS: &str = "a.seq, a.message_id, a.role, a.content, a.tool_data, a.ts, a.tokens, \
 
