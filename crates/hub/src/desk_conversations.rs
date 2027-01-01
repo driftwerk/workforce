@@ -844,8 +844,9 @@ const CLOCKS_APART: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
 /// Whether the thread on `channel`, its newest session `session` last
 /// changed `updated_at`, is on one of the `retired` rows and the person
 /// hasn't written in it since ([`persons`](crate::desk_surface::persons)):
-/// kept, but no thread to list. Its chain is read back a page at a time
-/// until a row comes before the retirement.
+/// kept, but no thread to list. The store is asked for its chain's user rows
+/// since the retirement alone
+/// ([`user_rows_since`](SessionStore::user_rows_since)).
 pub(crate) fn left_retired(
     store: &dyn SessionStore,
     retired: &HashMap<String, DateTime<Utc>>,
@@ -862,30 +863,10 @@ pub(crate) fn left_retired(
     if updated_at <= since {
         return Ok(true);
     }
-    let mut before: Option<(String, String)> = None;
-    loop {
-        let page = store
-            .read_thread_page(
-                session,
-                before.as_ref().map(|(older, _)| older.as_str()),
-                before.as_ref().map(|(_, id)| id.as_str()),
-                workforce_desk::conversations::PAGE_MAX,
-            )
-            .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
-        if page
-            .messages
-            .iter()
-            .any(|e| e.timestamp > since && crate::desk_surface::persons(e))
-        {
-            return Ok(false);
-        }
-        match page.messages.first() {
-            Some(oldest) if page.has_more && oldest.timestamp > since => {
-                before = Some((oldest.session_id.clone(), oldest.id.clone()));
-            }
-            _ => return Ok(true),
-        }
-    }
+    let rows = store
+        .user_rows_since(session, since)
+        .map_err(|e| ConversationError::Internal(format!("{e:#}")))?;
+    Ok(!rows.iter().any(crate::desk_surface::persons))
 }
 
 /// Appends the person's reply in a thread to their DM, in its transcript and
@@ -1876,6 +1857,81 @@ mod tests {
             &row,
             said + CLOCKS_APART + chrono::TimeDelta::seconds(1)
         ));
+    }
+
+    /// A second listing with nothing changed reads no archive page for the
+    /// retired threads, and the next still shows one the person has since
+    /// written in, which nothing else written there does.
+    #[test]
+    fn a_retired_thread_is_not_read_again_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path()).unwrap();
+        let rows = threaded(&store, ME, 2);
+        // Retired long enough ago that every thread has changed since.
+        let since = Utc::now() - chrono::TimeDelta::seconds(10);
+        let retired: HashMap<String, DateTime<Utc>> =
+            rows.iter().map(|row| (row.clone(), since)).collect();
+        let listed = || threads_of(&store, &scout(), ME, &retired, |_| false).unwrap();
+        let left = || {
+            let mut left = crate::desk_threads::retired_left(&store, ME, &retired).unwrap();
+            left.sort();
+            left
+        };
+        let mut all = rows.clone();
+        all.sort();
+
+        assert!(listed().threads.is_empty());
+        assert_eq!(left(), all);
+        let read = store.archive_pages_read();
+        assert!(read > 0, "the first listing reads them");
+        assert!(listed().threads.is_empty());
+        assert_eq!(left(), all);
+        assert_eq!(store.archive_pages_read(), read, "nothing changed");
+
+        written(&store, ME, &rows[0], "done", false);
+        assert!(listed().threads.is_empty(), "not the person's");
+        written(&store, ME, &rows[0], "is it out?", true);
+        assert_eq!(parents(&listed()), HashSet::from([rows[0].clone()]));
+        assert_eq!(left(), [rows[1].clone()]);
+    }
+
+    /// Two people's threads on a row of the same name, with each of two
+    /// agents: what is kept of one never answers for another.
+    #[test]
+    fn like_named_retired_threads_never_answer_for_each_other() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let stores = dirs
+            .each_ref()
+            .map(|dir| JsonlSessionStore::new(dir.path()).unwrap());
+        let row = uuid::Uuid::new_v4().to_string();
+        let channel = workforce_core::desk::dm_thread_channel(&row);
+        let people = [ME, "identity-2"];
+        // Retired long enough ago that every thread has changed since.
+        let since = Utc::now() - chrono::TimeDelta::seconds(10);
+        let retired = HashMap::from([(row.clone(), since)]);
+        for store in &stores {
+            for owner in people {
+                let mut thread = store.get_or_create(&channel, owner, "scout").unwrap();
+                thread.add_assistant_message("on it", 1);
+                store.save(&thread).unwrap();
+                store
+                    .append_to_archive(&thread.id, &thread.messages[0])
+                    .unwrap();
+            }
+        }
+        let left = || {
+            stores.each_ref().map(|store| {
+                people.map(|owner| {
+                    !crate::desk_threads::retired_left(store, owner, &retired)
+                        .unwrap()
+                        .is_empty()
+                })
+            })
+        };
+        assert_eq!(left(), [[true, true], [true, true]]);
+        written(&stores[1], "identity-2", &row, "is it out?", true);
+        assert_eq!(left(), [[true, true], [true, false]]);
+        assert_eq!(left(), [[true, true], [true, false]], "and as kept");
     }
 
     /// Every page Desk reads of a boss's threads, `limit` at a time from the

@@ -60,12 +60,12 @@ use crate::session::{
     delete_live_message, discarded_metadata_keys, format_excerpt_rows, is_searched,
     matches_every_term, message_to_transcript_entry, owning, paginate_entries, rank_search_results,
     reassigned_channel, replies_to, scrub_message, scrub_messages, search_terms, store_owned,
-    tool_calls_for, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry, MessageFind,
-    MessageRole, Reassigned, RedactionStats, Session, SessionAttachment, SessionContextType,
-    SessionContextUsage, SessionExport, SessionKind, SessionMessage, SessionSearchResult,
-    SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale, ThreadHit, ThreadHitCursor,
-    ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal, UnknownCursor, CARRYING_KEY,
-    THREAD_HITS_MAX,
+    tool_calls_for, user_rows_after, ArchivePage, DeletedMessage, InterruptedTurn, JournalEntry,
+    MessageFind, MessageRole, Reassigned, RedactionStats, Session, SessionAttachment,
+    SessionContextType, SessionContextUsage, SessionExport, SessionKind, SessionMessage,
+    SessionSearchResult, SessionStats, SessionStore, SetAside, SetAsideRows, SetAsideStale,
+    ThreadHit, ThreadHitCursor, ThreadSearch, ToolCallRecord, TranscriptEntry, TurnPrincipal,
+    UnknownCursor, CARRYING_KEY, THREAD_HITS_MAX,
 };
 
 mod embedded {
@@ -2957,6 +2957,54 @@ impl SessionStore for PostgresSessionStore {
         })
     }
 
+    /// The chain's user rows after `since` alone: nothing else of it is
+    /// read or decoded.
+    fn user_rows_since(
+        &self,
+        start_session_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<TranscriptEntry>> {
+        let head = parse_uuid(start_session_id)?;
+        let (mut rows, unarchived) = self.block_on(async move {
+            let mut conn = self.pool.get().await?;
+            let scoped = self.scope(&mut conn).await?;
+            let chain = scoped
+                .query(CHAIN, &[&head, &self.agent_id, &self.tenant_id()])
+                .await?;
+            let (mut archived, mut unarchived) = (Vec::new(), Vec::new());
+            for row in &chain {
+                let id: Uuid = row.get(0);
+                match row.get::<_, bool>(1) {
+                    true => archived.push(id),
+                    false => unarchived.push(id.to_string()),
+                }
+            }
+            let found = scoped
+                .query(
+                    "SELECT seq, message_id, role, content, tool_data, ts, tokens, desk,
+                            external_id, session_id, origin
+                     FROM session_archive
+                     WHERE session_id = ANY($1) AND tenant_id = $2 AND ts > $3
+                       AND role NOT IN ('assistant', 'system', 'tool')",
+                    &[&archived, &self.tenant_id(), &since],
+                )
+                .await?;
+            scoped.finish().await?;
+            let rows: Vec<TranscriptEntry> = found
+                .iter()
+                .map(|r| archive_row_to_entry(&r.get::<_, Uuid>(9).to_string(), r))
+                .collect();
+            Ok((user_rows_after(rows, since), unarchived))
+        })?;
+        // One with no archive yet reads its live messages, as a page of it
+        // does.
+        for id in unarchived {
+            let page = self.read_archive_page(&id, None, usize::MAX)?;
+            rows.extend(user_rows_after(page.messages, since));
+        }
+        Ok(rows)
+    }
+
     /// From the live blob, as the archive holds no attachments. Selected
     /// field by field in the database: what a message holds inline stays
     /// there.
@@ -3477,6 +3525,24 @@ fn archive_values(
         .transpose()?;
     Ok((content, tool_data, desk))
 }
+
+/// The sessions of the thread whose newest is `$1`, agent `$2`, tenant
+/// `$3`: back through each predecessor until one is gone, as the metadata
+/// names it, and whether each has an archive. `UNION` ends a chain that
+/// comes back on itself.
+const CHAIN: &str = "WITH RECURSIVE chain(id, prev) AS (
+        SELECT id, metadata->>'prev_session_id' FROM sessions
+        WHERE id = $1 AND agent_id = $2 AND tenant_id = $3
+      UNION
+        SELECT s.id, s.metadata->>'prev_session_id' FROM chain c
+        JOIN sessions s ON s.id = CASE
+            WHEN c.prev ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+            THEN c.prev::uuid END
+        WHERE s.agent_id = $2 AND s.tenant_id = $3
+    )
+    SELECT c.id, EXISTS (
+        SELECT 1 FROM session_archive a WHERE a.session_id = c.id AND a.tenant_id = $3
+    ) FROM chain c";
 
 /// The query [`PostgresSessionStore::search_desk_threads`] runs: `$1` the
 /// agent, `$2` the owner, `$3` the tenant, `$4` the words, `$5` the role
@@ -5314,6 +5380,54 @@ pub(crate) mod tests {
                     "the turn's own, which it lacks"
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_rows_after_a_time_are_read_across_a_chain() {
+        with_store(|store| async move {
+            let s: Arc<dyn SessionStore> = store;
+            let since = Utc::now() - chrono::Duration::seconds(1);
+            let mut older = s.get_or_create("cli", "u", "agent-a").unwrap();
+            let mut head = Session::new(&older.channel, &older.owner, &older.agent_id);
+            head.set_seq(older.seq().saturating_add(1));
+            head.set_prev_session_id(&older.id);
+            older.seal();
+            s.seal_and_insert_successor(&older, &head).unwrap();
+
+            let early = SessionMessage {
+                timestamp: since - chrono::Duration::seconds(1),
+                ..user_msg("early")
+            };
+            s.append_to_archive(&older.id, &early).unwrap();
+            s.append_to_archive(&older.id, &user_msg("in the older one"))
+                .unwrap();
+            s.append_to_archive(&head.id, &user_msg("in the head"))
+                .unwrap();
+            s.append_to_archive(&head.id, &assistant_msg("reply"))
+                .unwrap();
+            // Another chain's rows are none of this one's.
+            let other = s.get_or_create("cli", "v", "agent-a").unwrap();
+            s.append_to_archive(&other.id, &user_msg("someone else's"))
+                .unwrap();
+
+            let mut texts: Vec<String> = s
+                .user_rows_since(&head.id, since)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.content)
+                .collect();
+            texts.sort();
+            assert_eq!(texts, ["in the head", "in the older one"]);
+
+            // No archive yet: its live messages are read.
+            let mut live = s.get_or_create("cli", "w", "agent-a").unwrap();
+            live.add_user_message("only live", None);
+            s.save(&live).unwrap();
+            let rows = s.user_rows_since(&live.id, since).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].content, "only live");
         })
         .await;
     }

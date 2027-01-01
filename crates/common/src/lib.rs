@@ -69,6 +69,7 @@ pub mod session;
 pub mod session_migrate;
 #[cfg(feature = "postgres")]
 pub mod session_postgres;
+mod session_user_rows;
 pub mod settings;
 pub mod shadow;
 #[cfg(feature = "postgres")]
