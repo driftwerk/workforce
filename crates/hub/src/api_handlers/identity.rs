@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
-use workforce_identity::store::IdentityFilter;
+use workforce_identity::store::{IdentityFilter, IdentityStore};
 use workforce_identity::team::{Team, TeamStore};
 use workforce_identity::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -159,6 +159,74 @@ fn guard_system_admin_grant(
         return Err(err(
             StatusCode::FORBIDDEN,
             "Only a System Admin may grant the System Admin role",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `caller`, who manages accounts, may change how `who` signs in,
+/// their devices, role or status: a System Admin's are a System Admin's to
+/// change.
+fn may_change_account(caller: &crate::authz::Principal, who: &Identity) -> bool {
+    who.role != IdentityRole::SystemAdmin
+        || crate::authz::is_effective_admin(caller.role, caller.status)
+}
+
+const SYSTEM_ADMINS_ACCOUNT: &str = "Only a System Admin may change a System Admin's account";
+
+/// Whether two accounts' links, each a key and an id, give both a name in
+/// common: a linked id is a name by itself and as `key:id`. An id nobody is
+/// found by, a Jira team's say, may be several accounts'.
+fn share_a_name((key, id): (&str, &str), (held_key, held): (&str, &str)) -> bool {
+    let finds = crate::device_link::finds_a_person;
+    if id.eq_ignore_ascii_case(held) {
+        return finds(key) || finds(held_key);
+    }
+    let (named, held_named) = (format!("{key}:{id}"), format!("{held_key}:{held}"));
+    id.eq_ignore_ascii_case(&held_named)
+        || named.eq_ignore_ascii_case(held)
+        || named.eq_ignore_ascii_case(&held_named)
+}
+
+/// What an account goes by is its own: refuse a link that `after` has and
+/// `before` didn't if it gives them another account's id, or a sign-in, a
+/// Slack account or a device linked there, whatever kind it is linked as.
+fn ensure_links_are_free(
+    store: &dyn IdentityStore,
+    before: &Identity,
+    after: &Identity,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let given: Vec<(&str, &str)> = after
+        .linked_ids
+        .iter()
+        .filter(|(key, id)| !id.trim().is_empty() && before.linked_ids.get(*key) != Some(*id))
+        .map(|(key, id)| (key.as_str(), id.as_str()))
+        .collect();
+    if given.is_empty() {
+        return Ok(());
+    }
+    // A filter with no limit answers one page.
+    let everyone = IdentityFilter {
+        limit: Some(i64::MAX as usize),
+        ..IdentityFilter::default()
+    };
+    let people = store
+        .list(&everyone)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let is_taken = people.iter().filter(|who| who.id != after.id).any(|who| {
+        let account = who.id.to_string();
+        given.iter().any(|&link| {
+            link.1.eq_ignore_ascii_case(&account)
+                || who
+                    .linked_ids
+                    .iter()
+                    .any(|(key, id)| share_a_name(link, (key, id)))
+        })
+    });
+    if is_taken {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That link belongs to another account. Remove it there first, or ask a System Admin to.",
         ));
     }
     Ok(())
@@ -528,6 +596,7 @@ pub async fn update_identity(
         .get_by_id(uuid)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "Identity not found"))?;
+    let before = identity.clone();
 
     if let Some(name) = req.display_name {
         identity.display_name = name;
@@ -550,6 +619,15 @@ pub async fn update_identity(
         crate::verified_email::keep_stored_verified(&identity.linked_ids, &mut linked_ids);
         identity.linked_ids = linked_ids;
     }
+    if !may_change_account(&caller, &before)
+        && (identity.email != before.email
+            || identity.effective_role_key() != before.effective_role_key()
+            || identity.status != before.status
+            || identity.linked_ids != before.linked_ids)
+    {
+        return Err(err(StatusCode::FORBIDDEN, SYSTEM_ADMINS_ACCOUNT));
+    }
+    ensure_links_are_free(store.as_ref(), &before, &identity)?;
     // Suspended here as through the lifecycle: the verified email goes.
     if identity.status == IdentityStatus::Suspended {
         crate::verified_email::forget_verified_email(&mut identity);
