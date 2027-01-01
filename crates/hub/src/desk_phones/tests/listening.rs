@@ -1312,9 +1312,21 @@ async fn nothing_a_phone_sends_while_it_listens_has_any_effect() {
         assert!(!turn._turn.is_cancelled());
         assert!(hub.dm().is_empty());
         let _ = ws.send(Ws::Text("x".repeat(64 * 1024).into())).await;
-        let next = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
-        let closed = !matches!(next.unwrap(), Some(Ok(Ws::Text(_))));
-        assert!(closed, "more than a phone sends");
+        // The snapshot asked for as it connected may come as late as this.
+        let closes = async {
+            while let Some(Ok(frame)) = ws.next().await {
+                match frame {
+                    Ws::Close(_) => return,
+                    Ws::Text(text) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(frame["type"], "turn_snapshot", "more than a phone sends");
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(10), closes).await;
+        closed.expect("more than a phone sends closes it");
     })
     .await;
 }
