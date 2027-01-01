@@ -201,6 +201,7 @@ fn read_on(
     let mut cut = grown.is_none() && from > 0;
     let mut read_to = from;
     let mut parsed = 0;
+    let side_lines = is_sub_agents(path);
     file.seek(SeekFrom::Start(from))?;
     {
         let mut lines = BufReader::new((&mut file).take(len - from));
@@ -217,7 +218,7 @@ fn read_on(
                 continue;
             }
             parsed += 1;
-            follow_line(&mut open, engine, &line, &mut codex);
+            follow_line(&mut open, engine, &line, side_lines, &mut codex);
         }
     }
     // A tail with no line's end in it is all one line, too long to be read.
@@ -237,8 +238,23 @@ fn read_on(
     Ok((followed, parsed))
 }
 
-/// What one record line does to the calls open before it.
-fn follow_line(open: &mut Vec<Held>, engine: Engine, line: &[u8], codex: &mut CodexParts) {
+/// Whether `path` is a Claude Code sub-agent's own record
+/// (`<transcript>/subagents/agent-*.jsonl`).
+fn is_sub_agents(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|d| d == "subagents")
+}
+
+/// What one record line does to the calls open before it; a side line does
+/// something only when `side_lines`.
+fn follow_line(
+    open: &mut Vec<Held>,
+    engine: Engine,
+    line: &[u8],
+    side_lines: bool,
+    codex: &mut CodexParts,
+) {
     let text = String::from_utf8_lossy(line);
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return;
@@ -247,7 +263,7 @@ fn follow_line(open: &mut Vec<Held>, engine: Engine, line: &[u8], codex: &mut Co
         return;
     };
     let parts = match engine {
-        Engine::Claude => harvest::claude_part(&v),
+        Engine::Claude => harvest::claude_part_with(&v, side_lines),
         Engine::Codex => harvest::codex_part(&v, codex),
         Engine::Gemini
         | Engine::Copilot

@@ -1947,6 +1947,53 @@ mod tests {
     }
 
     #[test]
+    fn the_main_calls_and_a_sub_agents_each_have_their_own_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let record = |path: &str, side: bool, id: &str, since: u64| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let line = serde_json::json!({"type": "assistant", "isSidechain": side,
+                "timestamp": to_utc(at(since)).to_rfc3339(), "message": {
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": id, "name": "Bash",
+                    "input": {"command": "make test"}}]}});
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            path
+        };
+        let records = [
+            record("cli-1.jsonl", false, "toolu_main", 1000),
+            record("cli-1/subagents/agent-1.jsonl", true, "toolu_sub", 1010),
+        ];
+        let output = |name: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "").unwrap();
+            p
+        };
+        let (main, sub) = (output("m1.output"), output("s1.output"));
+        let folder = TaskFolder {
+            path: dir.path().to_path_buf(),
+            first: at(0),
+            changed: at(0),
+            names: HashSet::new(),
+            born: vec![(main.clone(), at(1001)), (sub.clone(), at(1011))],
+        };
+        let looked = open_calls::look(&records, Engine::Claude, SHELL_TOOL, &[], None);
+        let file_of = |id: &str| {
+            let (id, since) = looked.claims.iter().find(|(held, _)| held == id)?;
+            let call = OpenCall {
+                id: id.clone(),
+                tool: SHELL_TOOL.into(),
+                input: String::new(),
+                since: *since,
+            };
+            call_file(&call, &looked.claims, &folder, &[]).map(|t| t.path)
+        };
+        assert_eq!(file_of("toolu_main"), Some(main));
+        assert_eq!(file_of("toolu_sub"), Some(sub));
+    }
+
+    #[test]
     fn a_call_that_waited_reads_its_own_file_not_one_a_closed_sub_agent_call_left() {
         let dir = tempfile::tempdir().unwrap();
         let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);

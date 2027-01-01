@@ -6,6 +6,7 @@ mod claude;
 mod codex;
 
 pub use claude::claude_part;
+pub(crate) use claude::claude_part_with;
 pub(crate) use claude::claude_said;
 pub use codex::{codex_part, CodexParts};
 
