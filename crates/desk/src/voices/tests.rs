@@ -10,23 +10,29 @@ use workforce_postgres::test_support::with_test_pool;
 
 use super::*;
 use crate::phone_store::testing::paired;
+use crate::speech::Hear;
 use crate::store::build_pool;
 use crate::testing::{allow_all, desk_on, Bearer, Captured};
+
+mod learners;
 
 const PERSON: &str = "person-1";
 const HUB: &str = "https://hub.example.com";
 const FISH: &str = "802e3bc2b27e49c2995d23ef70e6ac89";
 const MINE: &str = "0123456789abcdef0123456789abcdef";
 
-/// Speaks each text as its bytes, unless it fails; with `holds`, only once
-/// let go on.
+/// Speaks each text as its bytes and hears [`learners::WORDS`] in any sound,
+/// unless it fails; with `holds`, only once let go on.
 #[derive(Default)]
 struct Provider {
     heard: Mutex<Vec<Speak>>,
     looked: Mutex<Vec<String>>,
+    listened: Mutex<Vec<Hear>>,
+    /// Whether there is an OpenAI key beside Fish Audio's.
+    openai: bool,
     fails: Mutex<Option<SpeakError>>,
     holds: Option<Notify>,
-    /// How many are being spoken now.
+    /// How many are being spoken or heard now.
     speaking: Arc<AtomicUsize>,
 }
 
@@ -64,7 +70,19 @@ impl Speech for Provider {
     }
 
     fn has_key(&self, provider: SpeechProvider) -> bool {
-        provider == SpeechProvider::FishAudio
+        provider == SpeechProvider::FishAudio || (self.openai && provider == SpeechProvider::OpenAi)
+    }
+
+    async fn hear(&self, sound: Hear) -> Result<String, SpeakError> {
+        let _speaking = Speaking::one_of(&self.speaking);
+        self.listened.lock().push(sound);
+        if let Some(holds) = &self.holds {
+            holds.notified().await;
+        }
+        match self.fails.lock().clone() {
+            Some(why) => Err(why),
+            None => Ok(learners::WORDS.into()),
+        }
     }
 
     async fn look_up(&self, _: SpeechProvider, id: &str) -> Lookup {
@@ -184,7 +202,7 @@ fn an_address_is_kept_under_the_place_the_shared_cases_say() {
                 place,
                 agent: "nova/2".into(),
             };
-            assert_eq!(AgentAt::of_key(&at.key()), Some(at));
+            assert_eq!(AgentAt::of_key(AGENTS, &at.key()), Some(at));
         }
     }
 }
@@ -217,7 +235,7 @@ fn the_voice_that_speaks_is_the_one_the_shared_cases_say() {
 
 #[test]
 fn an_agents_key_says_where_it_is() {
-    let of = |key: &str| AgentAt::of_key(key).map(|at| (at.place, at.agent));
+    let of = |key: &str| AgentAt::of_key(AGENTS, key).map(|at| (at.place, at.agent));
     assert_eq!(
         of("voice.agent.computer/nova"),
         Some(("computer".into(), "nova".into()))
@@ -261,7 +279,7 @@ fn an_agent_is_one_only_if_its_key_reads_back_as_it() {
 #[tokio::test(start_paused = true)]
 async fn a_provider_that_never_answers_is_given_up_after_20_seconds() {
     let asked = tokio::time::Instant::now();
-    let answered = in_time(std::future::pending::<()>()).await;
+    let answered = in_time(PROVIDER_WITHIN, std::future::pending::<()>()).await;
     assert_eq!(answered.unwrap_err().told().1, "unavailable");
     assert_eq!(asked.elapsed().as_secs(), 20);
 }
@@ -851,6 +869,7 @@ async fn only_a_phone_is_served_and_desk_itself_looks_voices_up() {
             ("POST", "/api/desk/voices/custom/remove"),
             ("POST", "/api/desk/voices/sample"),
             ("POST", "/api/desk/voices/say"),
+            ("POST", "/api/desk/voices/hear?place=computer&agent=nova"),
         ] {
             let refused = ask(&desks, method, path, by_id.clone()).await;
             assert_eq!(code(&refused), (403, "phones_only"), "{method} {path}");

@@ -6,7 +6,8 @@
 //! hub picks the voice and asks its provider, with a key that never leaves
 //! it. What a phone may have spoken is limited, as each sentence may cost the
 //! person money: so many bytes a day, counted in Postgres for every copy of
-//! the hub, and so many requests at once.
+//! the hub, and so many requests at once. What a learner says to an agent from
+//! a phone is heard so too (`hearing`).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -33,13 +34,21 @@ use crate::speech::{Audio, Lookup, Speak, SpeakError, Speech, SpeechProvider, Un
 use crate::state::Listed;
 use crate::store::DeskStore;
 
+mod hearing;
+
+use hearing::Hearing;
+
 /// The state all of this is kept as.
 pub const PREFIX: &str = "voice.";
 const AGENTS: &str = "voice.agent.";
+const HEARING: &str = "voice.hearing.";
 const CUSTOM: &str = "voice.custom.";
 const DEFAULT: &str = "voice.default";
 /// Kept once Desk handed over the choices it had before the hub kept them.
 const MOVED: &str = "voice.moved";
+
+/// What a hub declares whose phones may have a learner heard.
+pub const HEARING_FEATURE: &str = "desk.phone_hearing";
 
 /// The place of the agents on this hub's own computer. Any other is a
 /// workspace, by its origin.
@@ -193,19 +202,24 @@ impl AgentAt {
         place
             && (1..=AGENT_CHARS).contains(&self.agent.chars().count())
             && !self.agent.chars().any(char::is_control)
-            && Self::in_key(&self.key()).as_ref() == Some(self)
+            && Self::in_name(&self.name()).as_ref() == Some(self)
+    }
+
+    /// What its keys end in.
+    fn name(&self) -> String {
+        format!("{}/{}", self.place, self.agent)
     }
 
     fn key(&self) -> String {
-        format!("{AGENTS}{}/{}", self.place, self.agent)
+        format!("{AGENTS}{}", self.name())
     }
 
-    fn of_key(key: &str) -> Option<Self> {
-        Self::in_key(key).filter(Self::is_one)
+    /// The agent `key` keeps something of, under `prefix`.
+    fn of_key(prefix: &str, key: &str) -> Option<Self> {
+        Self::in_name(key.strip_prefix(prefix)?).filter(Self::is_one)
     }
 
-    fn in_key(key: &str) -> Option<Self> {
-        let named = key.strip_prefix(AGENTS)?;
+    fn in_name(named: &str) -> Option<Self> {
         let host = named.find("://").map_or(0, |at| at + "://".len());
         let ends = host + named[host..].find('/')?;
         Some(Self {
@@ -225,6 +239,7 @@ struct Voices {
     moved: bool,
     default: Option<Voice>,
     agents: BTreeMap<AgentAt, Choice>,
+    hearing: BTreeMap<AgentAt, Hearing>,
     custom: Vec<Custom>,
 }
 
@@ -240,8 +255,10 @@ impl Voices {
             self.moved = value == json!(true);
         } else if key == DEFAULT {
             self.default = read(value);
-        } else if let Some(at) = AgentAt::of_key(key) {
+        } else if let Some(at) = AgentAt::of_key(AGENTS, key) {
             self.agents.extend(read(value).map(|choice| (at, choice)));
+        } else if let Some(at) = AgentAt::of_key(HEARING, key) {
+            self.hearing.extend(Hearing::kept(value).map(|h| (at, h)));
         } else if let Some((provider, id)) =
             key.strip_prefix(CUSTOM).and_then(|k| k.split_once('.'))
         {
@@ -322,6 +339,9 @@ enum Refused {
     NoKey,
     Provider(Unspoken),
     DailyLimit,
+    NotLearning,
+    BadSound,
+    TooLong,
     NothingToSay,
     UnknownVoice,
     TooMany,
@@ -375,6 +395,17 @@ impl Refused {
                 "daily_limit",
                 "This phone has had as much spoken today as it may.",
             ),
+            Self::NotLearning => (
+                PERSONS,
+                "not_learning",
+                "No language is being learnt with this agent. Choose one in Desk on your computer.",
+            ),
+            Self::BadSound => (BAD, "bad_sound", "This isn't sound that can be heard."),
+            Self::TooLong => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_long",
+                "At most a minute is heard at once.",
+            ),
             Self::NothingToSay => (BAD, "nothing_to_say", "There is nothing in it to say."),
             Self::UnknownVoice => (
                 BAD,
@@ -391,10 +422,13 @@ impl Refused {
     }
 }
 
+fn refusal((status, code, error): (StatusCode, &str, &str)) -> Response {
+    (status, Json(json!({ "error": error, "code": code }))).into_response()
+}
+
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
-        let (status, code, error) = self.told();
-        (status, Json(json!({ "error": error, "code": code }))).into_response()
+        refusal(self.told())
     }
 }
 
@@ -432,30 +466,49 @@ impl From<SpeakError> for Refused {
     }
 }
 
+/// What is counted of each phone a day (UTC): its table, its column there, and
+/// the most of it.
+struct Daily {
+    table: &'static str,
+    column: &'static str,
+    most: i64,
+}
+
+const SPOKEN: Daily = Daily {
+    table: "phone_speech",
+    column: "bytes",
+    most: DAY_BYTES,
+};
+
 impl DeskStore {
     /// Counts `bytes` against what phone `id` may have spoken today, in
     /// every copy of the hub; whether they are within it.
     async fn phone_speaks(&self, id: Uuid, bytes: usize) -> Result<bool> {
+        self.phone_has(id, &SPOKEN, bytes).await
+    }
+
+    async fn phone_has(&self, id: Uuid, daily: &Daily, more: usize) -> Result<bool> {
+        let Daily { table, column, .. } = daily;
+        let counts = format!(
+            "INSERT INTO {table} AS had (phone, day, {column}) \
+             VALUES ($1, (now() AT TIME ZONE 'utc')::date, $2) \
+             ON CONFLICT (phone) DO UPDATE SET \
+               day = GREATEST(had.day, excluded.day), \
+               {column} = excluded.{column} \
+                 + CASE WHEN excluded.day > had.day THEN 0 ELSE had.{column} END \
+             WHERE excluded.day > had.day OR had.{column} + excluded.{column} <= $3"
+        );
         let client = self.pool().get().await?;
         let counted = client
-            .execute(
-                "INSERT INTO phone_speech AS spoken (phone, day, bytes) \
-                 VALUES ($1, (now() AT TIME ZONE 'utc')::date, $2) \
-                 ON CONFLICT (phone) DO UPDATE SET \
-                   day = GREATEST(spoken.day, excluded.day), \
-                   bytes = excluded.bytes \
-                     + CASE WHEN excluded.day > spoken.day THEN 0 ELSE spoken.bytes END \
-                 WHERE excluded.day > spoken.day OR spoken.bytes + excluded.bytes <= $3",
-                &[&id, &i64::try_from(bytes)?, &DAY_BYTES],
-            )
+            .execute(counts.as_str(), &[&id, &i64::try_from(more)?, &daily.most])
             .await
-            .context("counting what a phone has spoken")?;
+            .context("counting what a phone asked of a provider")?;
         Ok(counted > 0)
     }
 }
 
-async fn in_time<T>(asked: impl Future<Output = T>) -> Result<T, Refused> {
-    tokio::time::timeout(PROVIDER_WITHIN, asked)
+async fn in_time<T>(within: Duration, asked: impl Future<Output = T>) -> Result<T, Refused> {
+    tokio::time::timeout(within, asked)
         .await
         .map_err(|_| Refused::Provider(Unspoken::Unavailable))
 }
@@ -503,21 +556,23 @@ impl VoicesApi {
         Ok(())
     }
 
-    /// What a provider answers to `asked`, if `phone` may ask for `bytes`
-    /// more today and has room to. Dropped with the phone's request.
+    /// What a provider answers to `asked` `within` that long, if `phone` has
+    /// room to ask and `counted`, which is then counted, is within its day.
+    /// Dropped with the phone's request.
     async fn asked<T>(
         &self,
         phone: &Phone,
-        bytes: usize,
+        counted: impl Future<Output = Result<bool>>,
+        within: Duration,
         asked: impl Future<Output = T>,
     ) -> Result<T, Refused> {
         let _open = phone.voiced().ok_or(Refused::Provider(Unspoken::Busy))?;
-        if !self.desk.store().phone_speaks(phone.id(), bytes).await? {
+        if !counted.await? {
             return Err(Refused::DailyLimit);
         }
         tokio::select! {
             () = phone.gone() => Err(Refused::Phone(PhoneRefused::Removed)),
-            answered = in_time(asked) => answered,
+            answered = in_time(within, asked) => answered,
         }
     }
 
@@ -551,7 +606,8 @@ impl VoicesApi {
             speed: (speed != OWN_PACE).then_some(speed as f32),
             live: true,
         };
-        self.asked(phone, text.len(), self.speech.speak(&request))
+        let counted = self.desk.store().phone_speaks(phone.id(), text.len());
+        self.asked(phone, counted, PROVIDER_WITHIN, self.speech.speak(&request))
             .await
             .and_then(|spoken| spoken.map_err(Refused::from))
             .inspect_err(|why| {
@@ -587,7 +643,10 @@ impl VoicesApi {
         }
         let asked = self.speech.look_up(provider, id);
         let said = match phone {
-            Some(phone) => self.asked(phone, LOOKUP_BYTES, asked).await?,
+            Some(phone) => {
+                let counted = self.desk.store().phone_speaks(phone.id(), LOOKUP_BYTES);
+                self.asked(phone, counted, PROVIDER_WITHIN, asked).await?
+            }
             None => asked.await,
         };
         Ok((provider, said))
@@ -603,11 +662,22 @@ struct Provided {
 }
 
 #[derive(Serialize)]
+struct Hears {
+    #[serde(flatten)]
+    at: AgentAt,
+    #[serde(flatten)]
+    hearing: Hearing,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Shown {
     moved_over: bool,
     default: Option<Voice>,
     agents: Vec<Chosen>,
+    hearing: Vec<Hears>,
+    /// Whether there is a key to hear a learner with.
+    hears: bool,
     custom: Vec<Custom>,
     providers: Vec<Provided>,
 }
@@ -629,6 +699,12 @@ async fn shown(State(s): S, headers: HeaderMap) -> Result<Json<Shown>, Refused> 
                 },
             })
             .collect(),
+        hearing: voices
+            .hearing
+            .into_iter()
+            .map(|(at, hearing)| Hears { at, hearing })
+            .collect(),
+        hears: s.speech.has_key(hearing::HEARS),
         custom: voices.custom,
         providers: CATALOGUE
             .iter()
@@ -803,6 +879,10 @@ pub(crate) fn router(desk: Desk, auth: Arc<dyn Authorize>, speech: Arc<dyn Speec
         .route("/api/desk/voices/custom/remove", post(remove))
         .route("/api/desk/voices/sample", post(sample))
         .route("/api/desk/voices/say", post(say))
+        .route(
+            "/api/desk/voices/hear",
+            post(hearing::hear).layer(DefaultBodyLimit::max(hearing::BODY_LIMIT)),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(Arc::new(VoicesApi { desk, auth, speech }))
 }
