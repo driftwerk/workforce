@@ -3261,6 +3261,7 @@ impl Desk {
     /// `id`, run on in `group`'s grant now that it holds it, is charged in
     /// that group: its boss and wheel stay as they are.
     pub(super) async fn charge_regroup(&self, id: Uuid, group: &str) -> Result<(), DeskError> {
+        let _writing = self.0.charge_write.lock().await;
         let Some(c) = self
             .charge_of(id)
             .filter(|c| c.live() && c.group.as_deref() != Some(group))
@@ -3351,6 +3352,7 @@ impl Desk {
                 view.label()
             )));
         }
+        let writing = self.0.charge_write.lock().await;
         let existing = self.charge_of(id).filter(Charge::live);
         if let Some(c) = existing.as_ref().filter(|c| c.boss == boss.id) {
             let wheel = self.wheel_of(id).unwrap_or(Wheel::Boss);
@@ -3373,6 +3375,7 @@ impl Desk {
             c.wheel_since = Some(c.since);
         }
         let shown = self.put_charge(c, wheel).await?;
+        drop(writing);
         let name = view.label().to_string();
         let text = match by.party.kind {
             PartyKind::You => format!("handed {name} to {}", boss.name),
@@ -3388,8 +3391,10 @@ impl Desk {
         Ok(shown)
     }
 
-    /// `id`, a session about to start, is `boss`'s from the start, in
-    /// `group`: the boss started it.
+    /// Writes down that `id`, a session about to start, is `boss`'s from
+    /// the start, in `group`: the boss started it. It is written as
+    /// [`Self::reserve_charge`] made it and as it stands now: it shows
+    /// already, so the person may have taken its wheel since.
     pub(super) async fn charge_started(
         &self,
         id: Uuid,
@@ -3402,8 +3407,12 @@ impl Desk {
             .charges
             .names
             .insert(boss.id.clone(), boss.name.clone());
-        let c = Charge::new(id, &boss.id, How::Started, group.map(str::to_string));
-        self.put_charge(c, Wheel::Boss).await.map(drop)
+        let _writing = self.0.charge_write.lock().await;
+        let c = self
+            .charge_of(id)
+            .unwrap_or_else(|| Charge::new(id, &boss.id, How::Started, group.map(str::to_string)));
+        let wheel = self.wheel_of(id).unwrap_or(c.wheel);
+        self.put_charge(c, wheel).await.map(drop)
     }
 
     /// Makes `id`, a session about to start, `boss`'s in `st`, under the
@@ -3498,6 +3507,7 @@ impl Desk {
         why: charge::ReleasedBy,
     ) -> Result<ChargeView, DeskError> {
         let view = self.view(id)?;
+        let writing = self.0.charge_write.lock().await;
         let Some(mut c) = self.charge_of(id).filter(Charge::live) else {
             return Err(DeskError::Conflict("No boss runs that session.".into()));
         };
@@ -3517,6 +3527,7 @@ impl Desk {
         let served = crate::grant::is_served(&c.boss);
         let wheel = c.wheel;
         let shown = self.put_charge(c, wheel).await?;
+        drop(writing);
         self.charge_withdraw(id).await;
         // A boss served from a grant let go of it: the turn it set going
         // ends here, so nothing of its work goes on under the person's own
@@ -3595,6 +3606,7 @@ impl Desk {
     /// The person takes the wheel of `id` until they hand it back.
     pub async fn drive(&self, id: Uuid) -> Result<ChargeView, DeskError> {
         let view = self.view(id)?;
+        let _writing = self.0.charge_write.lock().await;
         let Some(mut c) = self.charge_of(id).filter(Charge::live) else {
             return Err(DeskError::Conflict("No boss runs that session.".into()));
         };
@@ -3615,6 +3627,7 @@ impl Desk {
     /// while they drove goes in now.
     pub async fn hand_back(&self, id: Uuid) -> Result<ChargeView, DeskError> {
         let view = self.view(id)?;
+        let _writing = self.0.charge_write.lock().await;
         let Some(c) = self.charge_of(id).filter(Charge::live) else {
             return Err(DeskError::Conflict("No boss runs that session.".into()));
         };
@@ -3667,29 +3680,37 @@ impl Desk {
     /// Writes down each change of hands since last looked: the person took
     /// a wheel by their input, or it came back once their hold was up.
     async fn charge_settle(&self) {
-        type Changed = (Charge, Wheel, Option<DateTime<Utc>>, chrono::Duration);
-        let changed: Vec<Changed> = {
+        let changed: Vec<Uuid> = {
             let st = self.0.state.lock();
             st.charges
                 .rows
                 .values()
                 .filter(|c| c.live())
-                .filter_map(|c| {
-                    let now = Self::wheel_now(&st, c);
-                    let was = c.wheel;
-                    (now != was && was != Wheel::PersonPinned).then(|| {
-                        (
-                            c.clone(),
-                            now,
-                            Self::last_input(&st, c.session),
-                            Self::hold_of(&st, &c.boss),
-                        )
-                    })
-                })
+                .filter(|c| c.wheel != Wheel::PersonPinned && Self::wheel_now(&st, c) != c.wheel)
+                .map(|c| c.session)
                 .collect()
         };
-        for (mut c, now, input, hold) in changed {
-            let Ok(view) = self.view(c.session) else {
+        for id in changed {
+            let Ok(view) = self.view(id) else {
+                continue;
+            };
+            // Read again, as the writes' own: since it was listed the person
+            // may have taken the wheel, or it may have been let go.
+            let _writing = self.0.charge_write.lock().await;
+            let read = {
+                let st = self.0.state.lock();
+                st.charges.rows.get(&id).filter(|c| c.live()).map(|c| {
+                    (
+                        c.clone(),
+                        Self::wheel_now(&st, c),
+                        Self::last_input(&st, id),
+                        Self::hold_of(&st, &c.boss),
+                    )
+                })
+            };
+            let Some((mut c, now, input, hold)) =
+                read.filter(|(c, now, ..)| c.wheel != Wheel::PersonPinned && *now != c.wheel)
+            else {
                 continue;
             };
             let result = match now {
