@@ -2430,36 +2430,64 @@ async fn a_phone_sends_a_minute_of_sound_to_be_heard_and_nothing_else_as_large()
     .await;
 }
 
-/// Over all of its links, and before any of a third is read.
+/// Over all of its links, for as long as each is sent, and before any of a
+/// third is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sounds_of_a_phones_are_held_at_once_and_no_more() {
+    async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, what).await.expect("in time")
+    }
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(pool, dir.path()).await;
         let id = hub.paired(false).await;
-        let phone = hub.phones.connect(id).await.unwrap();
         let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
-        let hears = async |body: Body| {
+        let other = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let sends = |app: &Router, body: Body| {
             let request = Request::post("/api/desk/voices/hear?place=computer&agent=scout")
                 .body(body)
                 .unwrap();
-            let answer = app.clone().oneshot(request).await.unwrap();
+            app.clone().oneshot(request)
+        };
+        let hears = async |body: Body| {
+            let answer = soon(sends(&app, body)).await.unwrap();
             let status = answer.status().as_u16();
-            let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let bytes = soon(to_bytes(answer.into_body(), usize::MAX))
+                .await
+                .unwrap();
             let said: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             (status, said["code"].as_str().unwrap_or("").to_string())
         };
-        let (first, second) = (phone.sound().unwrap(), phone.sound().unwrap());
+        // Says once that it is read, and never ends.
+        let (reads, mut read) = tokio::sync::mpsc::unbounded_channel();
+        let endless = || {
+            let reads = reads.clone();
+            let begun = futures::stream::once(async move {
+                let _ = reads.send(());
+                Ok::<_, std::io::Error>(Bytes::from_static(b"a sound"))
+            });
+            Body::from_stream(begun.chain(futures::stream::pending()))
+        };
+
+        let first = tokio::spawn(sends(&app, endless()));
+        let second = tokio::spawn(sends(&other, endless()));
+        for _ in 0..2 {
+            soon(read.recv()).await.unwrap();
+        }
         let unread = Body::from_stream(futures::stream::poll_fn(
             |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> { panic!("the sound was read") },
         ));
         assert_eq!(hears(unread).await, (429, "busy".to_string()));
-        drop(first);
+
+        first.abort();
+        assert!(soon(first).await.unwrap_err().is_cancelled());
         for _ in 0..2 {
             let refused = hears(Body::from("a sound")).await;
             assert_eq!(refused, (409, "not_learning".to_string()), "room again");
         }
-        drop(second);
+        assert!(!second.is_finished(), "still being sent");
+        second.abort();
     })
     .await;
 }
