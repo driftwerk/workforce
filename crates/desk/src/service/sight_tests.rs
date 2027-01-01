@@ -417,6 +417,45 @@ async fn an_idle_sessions_processes_are_read_without_a_pass() {
 }
 
 #[tokio::test]
+async fn an_open_call_is_followed_across_passes_and_dropped_with_its_session() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = working_cli(dir.path(), "testing");
+        let opts = options_with(dir.path(), cli, sight_in(dir.path()));
+        let d = desk_with(pool, opts, redacting()).await;
+        let s = new_session(&d, dir.path()).await;
+        working_on_a_bash_call(&d, dir.path(), s.id).await;
+        let first = sampled_until(&d, s.id, |s| has_shell(s) && s.open_call.is_some()).await;
+        let transcript = dir
+            .path()
+            .join("projects")
+            .join("-p")
+            .join(format!("{}.jsonl", s.id));
+        let result = json!({"type": "user", "timestamp": chrono::Utc::now().to_rfc3339(),
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+            "content": "ok"}]}});
+        append(&transcript, &format!("{result}\n"));
+        tokio::join!(d.sight_pass(), d.sight_pass());
+        assert_eq!(d.sample(s.id).unwrap().open_call, None);
+
+        // Its shell still runs: a Stop that reports no background tasks would
+        // leave Desk counting it, and the session still sampled.
+        post(
+            &d,
+            s.id,
+            json!({"hook_event_name": "Stop", "background_tasks": []}),
+        )
+        .await;
+        let v = d.view(s.id).unwrap();
+        assert_eq!((v.state, v.background), (SessionState::Done, None));
+        d.sight_pass().await;
+        assert!(d.sample(s.id).is_none(), "nothing of it is kept");
+        kill_work(&first);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_session_kept_out_of_desk_is_read_but_shows_none_of_its_lines() {
     with_test_pool(build_pool, |pool| async move {
         let dir = tempfile::tempdir().unwrap();
