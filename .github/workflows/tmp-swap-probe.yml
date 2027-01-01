@@ -1,0 +1,50 @@
+name: Temporary swap probe
+
+# Removed before the pull request: tries the swap and the hold in the Linux
+# jobs' container, without building anything.
+
+on:
+  push:
+    branches: [vel-linux-bins-memory]
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64:2026.10.25-1@sha256:e2808351a165aa85913d79f1f8457b4f6d74047b47fba07b5b9a5e6c0055a017
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64:2026.10.25-1@sha256:743e05864cdd8dc63dbf568898abd7ff616d121440770fda36263294c6f711c6
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged --cgroupns=host
+      volumes:
+        - /mnt:/mnt
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          path: workforce-public-desk
+          persist-credentials: false
+      - run: df -h . /mnt; cat /proc/swaps
+      - name: Give the build room to swap
+        uses: ./workforce-public-desk/.github/actions/swap
+      - name: Hold, then need 2 GB more than the limit
+        run: |
+          hub=workforce-public-desk/.github/scripts
+          "$hub/hold-container.sh"
+          cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+          cat "$cg/memory.max" "$cg/memory.swap.max"
+          mb=$(($(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1024 - 1024))
+          "$hub/log-memory.sh" /opt/python/cp312-cp312/bin/python -I -c "import time; b = b'x' * ($mb << 20); time.sleep(40); print(len(b))"
+          cat /proc/swaps; cat "$cg/memory.events"; df -h . /mnt
