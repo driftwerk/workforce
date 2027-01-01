@@ -928,6 +928,19 @@ impl App {
         )
     }
 
+    /// The words for approving a connection again once it was removed.
+    fn removed(&self) -> String {
+        let what = match self.kind {
+            Kind::Google => "account",
+            Kind::FreeAgent => "business",
+            Kind::Slack => "workspace",
+        };
+        format!(
+            "That {} connection isn't there any more. Add the {what} again.",
+            self.service().name
+        )
+    }
+
     /// The words for approving connection `name` again as another account.
     /// Slack's page shows its own name for the workspace, `team`.
     fn not_this(&self, account: &str, name: &str, team: Option<&str>) -> String {
@@ -1640,7 +1653,8 @@ impl Connections {
     /// its instance at its level's tier. An account connected already is
     /// signed in again where it is kept, under its name; approving a
     /// connection again takes only the account it is. Nothing is kept once
-    /// it was cancelled.
+    /// it was cancelled, or, approving a connection again, once that one was
+    /// removed.
     pub async fn complete(&self, p: Pending, code: &str) -> Result<String, String> {
         let Some((c, app)) = catalog::find(&p.connector).zip(of(&p.connector)) else {
             return self
@@ -1670,7 +1684,8 @@ impl Connections {
             true => Some(self.migrating.lock().await),
             false => None,
         };
-        let unsynced = match app.per_connection() {
+        // Approving again, one another hub removed is seen to be gone.
+        let unsynced = match app.per_connection() || f.again {
             true => self.sync_vaults().await,
             false => Vec::new(),
         };
@@ -1711,12 +1726,8 @@ impl Connections {
                     let vault = self.vault_at(tier, &f.level).ok()?;
                     vault.get(&key_at(tier, &f.person, &c.at(&key, "team")))
                 });
-                if app.per_connection() && held.is_none() {
-                    let said = format!(
-                        "That {} connection isn't there any more. Add the workspace again.",
-                        c.name
-                    );
-                    return self.sign_in_failed(&p.flow, said).await;
+                if held.is_none() {
+                    return self.sign_in_failed(&p.flow, app.removed()).await;
                 }
                 let is = held.and_then(|tier| {
                     self.is_account(c, app, &f.level, &key, tier, &f.person, &account)

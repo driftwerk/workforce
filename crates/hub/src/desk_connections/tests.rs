@@ -5652,7 +5652,10 @@ mod setups {
         let view = sets_up(&s, &allan, "Acme", Which::ByName).await.unwrap();
         h.c.disconnect(SARAH, "slack", "all~~acme").await.unwrap();
         let said = approves(&h, &view, "acme").await.unwrap_err();
-        assert!(said.contains("isn't there any more"), "{said}");
+        assert_eq!(
+            said,
+            "That Slack connection isn't there any more. Add the workspace again. Nothing was saved."
+        );
         assert!(kept(&h).is_empty(), "{:?}", kept(&h));
     }
 
@@ -7460,6 +7463,87 @@ mod apps {
             Some("rt-harbor")
         );
         assert_eq!(h.global.get(&path("company")).as_deref(), Some("Harbor"));
+    }
+
+    /// Approving a connection again after it was removed keeps nothing: it
+    /// doesn't come back.
+    #[tokio::test]
+    async fn approving_again_a_removed_connection_keeps_nothing() {
+        let h = hub().await;
+        h.c.keep_app(SARAH, "google", &GOOGLE_ID, &GOOGLE_SECRET)
+            .await
+            .unwrap();
+        h.c.keep_app(SARAH, "freeagent", FA_ID, FA_SECRET)
+            .await
+            .unwrap();
+        for (service, code, words) in [
+            (
+                "google",
+                "work",
+                "That Google connection isn't there any more. Add the account again.",
+            ),
+            (
+                "freeagent",
+                "harbor",
+                "That FreeAgent connection isn't there any more. Add the business again.",
+            ),
+        ] {
+            let started = h.c.start(SARAH, service, None, "all", None).await.unwrap();
+            signs_in(&h, &started, code).await.unwrap();
+            let again =
+                h.c.approve_again(SARAH, service, "all~~default")
+                    .await
+                    .unwrap();
+            h.c.disconnect(SARAH, service, "all~~default")
+                .await
+                .unwrap();
+            let before = keys(&h.global);
+            let said = signs_in(&h, &again, code).await.unwrap_err();
+            assert_eq!(said, format!("{words} Nothing was saved."));
+            assert_eq!(keys(&h.global), before, "{service}");
+            assert_eq!(
+                h.c.flow(SARAH, &again.flow),
+                Some(FlowState::Failed {
+                    error: words.into()
+                })
+            );
+            assert!(connector(&h.c.list(SARAH).await, service)
+                .connections
+                .is_empty());
+        }
+    }
+
+    /// Nor does one that another hub on the same vault removed, which this
+    /// one's vault hasn't seen yet.
+    #[tokio::test]
+    async fn approving_again_a_connection_another_hub_removed_keeps_nothing() {
+        let h = hub().await;
+        h.c.keep_app(SARAH, "google", &GOOGLE_ID, &GOOGLE_SECRET)
+            .await
+            .unwrap();
+        let started = h.c.start(SARAH, "google", None, "all", None).await.unwrap();
+        signs_in(&h, &started, "work").await.unwrap();
+        let again =
+            h.c.approve_again(SARAH, "google", "all~~default")
+                .await
+                .unwrap();
+        let there = Vault::open(&h._dir.path().join("global"), "test-key").unwrap();
+        let its: Vec<String> = keys(&there)
+            .into_iter()
+            .filter(|k| k.contains("/workspaces/default/"))
+            .collect();
+        let ops: Vec<VaultOp<'_>> = its.iter().map(|path| VaultOp::Delete { path }).collect();
+        there.apply(&ops, VaultActor::User(SARAH)).unwrap();
+        let token = mine("skills/google/workspaces/default/refresh_token");
+        assert!(h.global.get(&token).is_some(), "not seen here yet");
+        let said = signs_in(&h, &again, "work").await.unwrap_err();
+        assert!(said.contains("isn't there any more"), "{said}");
+        there.sync().unwrap();
+        assert!(
+            !keys(&there).iter().any(|k| k.contains("/workspaces/")),
+            "{:?}",
+            keys(&there)
+        );
     }
 
     /// A lapsed Google connection set up again is signed in again where it
