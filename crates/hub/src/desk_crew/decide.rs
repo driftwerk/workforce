@@ -1050,22 +1050,31 @@ impl CrewHub {
 
     /// What `view`'s own merge of a pull request in request `p` is at Act
     /// fully under `boss`: refused while a check failed or still runs at
-    /// its head, or none ran ([`workforce_desk::Desk::merge_refused`]); else
-    /// allowed at once, or, while the person has standing directives, none:
-    /// the boss decides it by them.
+    /// its head, or none ran though one applies to its changes
+    /// ([`workforce_desk::Desk::merge_check`]); else allowed at once, or,
+    /// while the person has standing directives, the boss's to decide by
+    /// them: an error, with what it is told of the merge's checks when none
+    /// applies.
     async fn own_merge(
         &self,
         view: &SessionView,
         p: &PendingApproval,
         boss: &str,
-    ) -> Option<Verdict> {
-        match self.desk.merge_refused(view.id, p).await {
-            Some(why) => Some(Verdict::Deny {
-                why,
-                instead: workforce_desk::plan::MERGE_INSTEAD.into(),
-            }),
-            None => (!self.desk.directed(boss).await)
-                .then(|| Verdict::Allow(workforce_desk::plan::MERGE_CHECKED.into())),
+    ) -> Result<Verdict, Option<String>> {
+        use workforce_desk::plan::{MergeCheck, MERGE_CHECKED, MERGE_INSTEAD};
+        let none = match self.desk.merge_check(view.id, p).await {
+            MergeCheck::Refused(why) => {
+                return Ok(Verdict::Deny {
+                    why,
+                    instead: MERGE_INSTEAD.into(),
+                });
+            }
+            MergeCheck::NoneApply(why) => Some(why),
+            MergeCheck::Passed => None,
+        };
+        match self.desk.directed(boss).await {
+            true => Err(none),
+            false => Ok(Verdict::Allow(none.unwrap_or_else(|| MERGE_CHECKED.into()))),
         }
     }
 
@@ -1238,9 +1247,17 @@ impl CrewHub {
             ))
         };
         let reads = only_reads && risky.is_none();
+        // What the boss is told of a merge's checks, when none applies.
+        let mut unchecked = None;
         let mut decided = match (reads, class) {
             (true, _) => Some(Verdict::Allow(ONLY_READS.into())),
-            (false, Class::GhPrMerge) => self.own_merge(view, p, boss).await,
+            (false, Class::GhPrMerge) => match self.own_merge(view, p, boss).await {
+                Ok(v) => Some(v),
+                Err(none) => {
+                    unchecked = none;
+                    None
+                }
+            },
             (false, _) if past => self.own_push(boss).await,
             (false, _) => match self.own_allow(view, boss, risky.as_deref(), covered).await {
                 Some(v) => Some(v),
@@ -1278,6 +1295,12 @@ impl CrewHub {
                 let mut prompt = self
                     .decision_prompt(boss, view, p, class, &decider.oversight)
                     .await;
+                if let Some(why) = unchecked {
+                    prompt.push_str(&format!(
+                        "\n\nDesk read this merge's checks: {why}. Where no check applies, none \
+                         passed and none is still to come."
+                    ));
+                }
                 if let Some(why) = &checked {
                     prompt.push_str(&format!(
                         "\n\nDesk checked it already and would allow it ({why}). It is asked of you \

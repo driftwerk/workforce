@@ -10,6 +10,7 @@ pub mod account;
 pub mod account_store;
 mod adopt;
 pub mod api;
+pub mod applies;
 pub mod asking;
 pub mod assignment;
 mod assignment_api;

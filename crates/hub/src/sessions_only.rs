@@ -34,7 +34,7 @@
 //! Whatever the style, an agent that oversees the crew merges a pull
 //! request as a session does: GitHub's merge tool or API, or `gh pr merge`
 //! in a command, is refused only while a check failed or still runs at its
-//! head, or none ran.
+//! head, or none ran though one applies to its changes, or may.
 //!
 //! What only reads still runs, and so do writes elsewhere in the agent's own
 //! workspace (its notes, memory and scratch files). Workflow coding steps and
@@ -402,7 +402,8 @@ impl SessionsOnly {
 
     /// Why the call with `input`, a merge of a pull request, may not run
     /// now: the same rule as a session's merge, none while a check failed
-    /// or still runs at its head, or none ran. A merge on green runs.
+    /// or still runs at its head, or none ran though one applies to its
+    /// changes, or may. A merge on green runs.
     #[cfg(feature = "postgres")]
     async fn merge_refusal(&self, input: &serde_json::Value) -> Option<String> {
         let effect = self.inner.effect(input);

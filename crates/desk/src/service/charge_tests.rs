@@ -2207,6 +2207,303 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
     .await;
 }
 
+/// What GitHub says of `acme/infra#55` at [`UNCHECKED`], where it has no
+/// check: a pull request from `restore-guide` into `main` changing `file`
+/// alone, in a repository shaped as the one DW-1222 was seen in, `main`
+/// requiring what `rules` say.
+fn unchecked_pull(file: &str, rules: &str) -> Vec<(String, String)> {
+    use crate::applies::tests::{DEPLOY, IMAGE};
+    let at = |tail: &str| format!("repos/acme/infra/{tail}");
+    let (head, merge) = (UNCHECKED, "7".repeat(40));
+    let blob = |name: &str, text: &str| json!({ "name": name, "type": "blob", "object": { "text": text, "isTruncated": false } });
+    let folder = json!({ "entries": [blob("deploy.yml", DEPLOY), blob("image.yml", IMAGE)] });
+    let listed = |path: &str, state: &str| json!({ "path": path, "state": state });
+    [
+        (
+            at(&format!("commits/{head}/check-runs?per_page=100")),
+            json!({ "total_count": 0, "check_runs": [] }),
+        ),
+        (at(&format!("commits/{head}/status")), json!({ "state": "pending", "statuses": [] })),
+        (
+            at("pulls/55"),
+            json!({
+                "mergeable": true, "merge_commit_sha": merge, "changed_files": 1,
+                "head": { "sha": head, "ref": "restore-guide", "repo": { "full_name": "acme/infra" } },
+                "base": { "ref": "main", "repo": { "full_name": "acme/infra" } },
+            }),
+        ),
+        (
+            at("pulls/55/files?per_page=100&page=1"),
+            json!([{ "filename": file, "status": "modified" }]),
+        ),
+        (
+            at("actions/workflows?per_page=100"),
+            json!({ "total_count": 3, "workflows": [
+                listed(".github/workflows/deploy.yml", "active"),
+                listed(".github/workflows/image.yml", "active"),
+                listed("dynamic/github-code-scanning/code-security-risk-assessment", "active"),
+            ] }),
+        ),
+        (
+            at("rules/branches/main?per_page=100"),
+            serde_json::from_str(rules).unwrap(),
+        ),
+        (
+            at("branches/main"),
+            json!({ "protected": false, "protection": { "enabled": false,
+                "required_status_checks": { "contexts": [], "checks": [] } } }),
+        ),
+        (
+            "graphql".to_string(),
+            json!({ "data": { "repository": {
+                "merge": { "parents": { "nodes": [{ "oid": "8".repeat(40) }, { "oid": head }] } },
+                "head": { "oid": head },
+                "defaultBranchRef": { "target": { "oid": "8".repeat(40) } },
+                "atMerge": folder, "atHead": folder, "atDefault": folder,
+            } } }),
+        ),
+    ]
+    .into_iter()
+    .map(|(path, said)| (path, said.to_string()))
+    .collect()
+}
+
+/// The head of [`unchecked_pull`].
+const UNCHECKED: &str = "5555555555555555555555555555555555555555";
+
+/// DW-1222: a merge whose head has no check goes ahead when none applies to
+/// what it changes, said why; waits while one that applies hasn't reported;
+/// and is refused, said why, when Desk can't tell which: any one thing
+/// GitHub doesn't say, or says of another head.
+#[tokio::test]
+async fn a_merge_with_no_check_runs_only_when_none_applies_to_its_changes() {
+    use crate::plan::MergeCheck;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let infra = pushing_repo(&base, "infra", "git@github.com:acme/infra.git", Some("main"));
+        let runbook = unchecked_pull("runbooks/restore.md", "[]");
+        let say = |answers: &[(String, String)]| {
+            let all: Vec<_> = answers.iter().map(|(e, a)| (e.as_str(), a.as_str())).collect();
+            gh_answering(&base, &all)
+        };
+        let tools = say(&runbook);
+        let mut o = options(&base);
+        o.env
+            .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+        let d = desk_on(pool, o).await;
+        let merge = "gh pr merge 55 --squash";
+        let none = "no check applies to what acme/infra#55 changes: none of the repository's \
+                    workflows runs for it, and main requires none";
+
+        // Only a runbook: it goes, for a boss and for a session, told why.
+        assert_eq!(d.command_merge_refused(merge, &infra).await, None);
+        assert_eq!(d.pull_merge_refused("acme", "infra", 55).await, None);
+        let s = d.create(start_in(&infra, None), None).await.unwrap();
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.set_full(HashMap::from([(
+            sarah().id,
+            charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        let call = json!({"hook_event_name": "PreToolUse", "permission_mode": "bypassPermissions",
+            "tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": merge}});
+        let answer = hook(&d, s.id, call.clone()).await;
+        let out = &answer["hookSpecificOutput"];
+        assert!(out["permissionDecision"].is_null(), "nothing decided: {answer}");
+        assert_eq!(
+            out["additionalContext"],
+            format!("Desk lets this merge run: {none}."),
+            "{answer}"
+        );
+        d.store()
+            .item_open(&crate::open_item::NewItem::ask(
+                &sarah().id,
+                crate::open_item::OpenKind::Order,
+                None,
+                "Hold every release until I say so.",
+            ))
+            .await
+            .unwrap();
+        let asked = hook(&d, s.id, call.clone()).await;
+        let out = &asked["hookSpecificOutput"];
+        assert_eq!(out["permissionDecision"], "ask", "{asked}");
+        let why = out["permissionDecisionReason"].as_str().unwrap();
+        assert!(why.starts_with("No check applies to what acme/infra#55"), "{why}");
+
+        // One that applies and hasn't reported: it waits, naming it.
+        let refused = async || d.command_merge_refused(merge, &infra).await;
+        say(&unchecked_pull("components/dns.ts", "[]"));
+        let late = refused().await.unwrap();
+        assert_eq!(
+            late,
+            format!(
+                "No checks have reported on acme/infra#55 at {UNCHECKED} yet, and these apply \
+                 to its changes: .github/workflows/deploy.yml."
+            )
+        );
+        let denied = hook(&d, s.id, call).await;
+        assert_eq!(
+            denied["hookSpecificOutput"]["permissionDecisionReason"],
+            crate::plan::merge_refused(&late),
+            "{denied}"
+        );
+        // So does one its base requires, whatever the workflows say.
+        let required = r#"[{"type":"deletion"},{"type":"required_status_checks","parameters":
+            {"required_status_checks":[{"context":"CI OK"}]}}]"#;
+        say(&unchecked_pull("runbooks/restore.md", required));
+        assert!(refused().await.unwrap().ends_with("changes: CI OK (required)."));
+        // And any other rule of its base that waits on a check; one Desk
+        // doesn't know may.
+        for (rule, why) in [
+            ("code_coverage", "changes: code coverage (required)."),
+            ("license_compliance_scanning", "changes: licence scanning (required)."),
+            ("required_deployments", "changes: a deployment (required)."),
+            ("a_rule_to_come", "read what main requires"),
+        ] {
+            say(&unchecked_pull("runbooks/restore.md", &format!(r#"[{{"type":"{rule}"}}]"#)));
+            let said = refused().await.unwrap();
+            assert!(said.contains(why), "{rule}: {said}");
+        }
+
+        // What GitHub doesn't say is no pass, whichever it is.
+        for (path, why) in [
+            ("repos/acme/infra/pulls/55", "read the pull request"),
+            ("repos/acme/infra/pulls/55/files?per_page=100&page=1", "read the files it changes"),
+            ("repos/acme/infra/actions/workflows?per_page=100", "workflows are on"),
+            ("repos/acme/infra/rules/branches/main?per_page=100", "read what main requires"),
+            ("repos/acme/infra/branches/main", "read what main requires"),
+            ("graphql", "read its repository's workflows"),
+        ] {
+            say(&runbook);
+            std::fs::remove_file(base.join("github").join(path.replace('/', "_"))).unwrap();
+            // Its head is GitHub's to say when the merge pins none.
+            let pinned = format!("{merge} --match-head-commit {UNCHECKED}");
+            let said = d.command_merge_refused(&pinned, &infra).await.unwrap();
+            assert!(said.contains("Desk can't tell whether any applies"), "{said}");
+            assert!(said.contains(why), "{path}: {said}");
+        }
+        for (path, was, now, why) in [
+            ("repos/acme/infra/pulls/55", "\"mergeable\":true", "\"mergeable\":null", "merges cleanly"),
+            ("repos/acme/infra/pulls/55", "\"changed_files\":1", "\"changed_files\":301", "301 files"),
+            ("repos/acme/infra/pulls/55", "\"changed_files\":1", "\"changed_files\":2", "the files it changes"),
+            ("graphql", "\"isTruncated\":false", "\"isTruncated\":true", "whole text"),
+            ("graphql", UNCHECKED, "9", "repository's workflows"),
+        ] {
+            let changed: Vec<_> = runbook
+                .iter()
+                .map(|(p, said)| match p == path {
+                    true => {
+                        assert!(said.contains(was), "{said}");
+                        (p.clone(), said.replace(was, now))
+                    }
+                    false => (p.clone(), said.clone()),
+                })
+                .collect();
+            say(&changed);
+            let said = refused().await.unwrap();
+            assert!(said.contains("Desk can't tell whether any applies"), "{said}");
+            assert!(said.contains(why), "{now}: {said}");
+        }
+        // Beside another merge in the command, it goes only once that one's
+        // checks were read and passed.
+        say(&runbook);
+        let both = format!("{merge} && gh pr merge 56 --squash --match-head-commit {}", "4".repeat(40));
+        let other = |what: &str| format!("repos/acme/infra/commits/{}/{what}", "4".repeat(40));
+        let run = |conclusion: &str| {
+            format!(r#"{{"check_runs":[{{"name":"Test","status":"completed","conclusion":"{conclusion}"}}]}}"#)
+        };
+        let said = d.command_merge_refused(&both, &infra).await.unwrap();
+        assert!(said.contains("couldn't read those of another merge"), "{said}");
+        for (conclusion, runs) in [("failure", false), ("success", true)] {
+            say(&[
+                (other("check-runs?per_page=100"), run(conclusion)),
+                (other("status"), r#"{"statuses":[]}"#.into()),
+            ]);
+            let said = d.command_merge_refused(&both, &infra).await;
+            assert_eq!(said.is_none(), runs, "{conclusion}: {said:?}");
+        }
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(&both)).await,
+            MergeCheck::NoneApply(format!("{none}; every check passed on the rest of what it merges"))
+        );
+
+        // A head GitHub has moved on from isn't judged by the new one's.
+        say(&runbook);
+        let old = "6".repeat(40);
+        say(&[
+            (format!("repos/acme/infra/commits/{old}/check-runs?per_page=100"), r#"{"check_runs":[]}"#.into()),
+            (format!("repos/acme/infra/commits/{old}/status"), r#"{"statuses":[]}"#.into()),
+        ]);
+        let stale = d
+            .command_merge_refused(&format!("{merge} --match-head-commit {old}"), &infra)
+            .await
+            .unwrap();
+        assert!(stale.contains("isn't its head on GitHub now"), "{stale}");
+
+        // A failed or running check refuses it still, whatever applies.
+        for (state, conclusion, why) in [
+            ("completed", r#""failure""#, "Checks failed on acme/infra#55"),
+            ("in_progress", "null", "still running"),
+        ] {
+            say(&[(
+                format!("repos/acme/infra/commits/{UNCHECKED}/check-runs?per_page=100"),
+                format!(r#"{{"check_runs":[{{"name":"Test","status":"{state}","conclusion":{conclusion}}}]}}"#),
+            )]);
+            let said = refused().await.unwrap();
+            assert!(said.contains(why), "{said}");
+        }
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(merge)).await,
+            MergeCheck::Refused(format!("Checks on acme/infra#55 at {UNCHECKED} are still running."))
+        );
+        say(&runbook);
+        assert_eq!(
+            d.merge_check(s.id, &pending_merge(merge)).await,
+            MergeCheck::NoneApply(none.into())
+        );
+        // Out of time, it is refused, whatever GitHub would have said.
+        let late = tokio::task::spawn_blocking(move || {
+            let pr = crate::plan::PrRef::new("acme", "infra", 55);
+            d.none_applies(&pr, UNCHECKED, std::time::Instant::now())
+        });
+        let MergeCheck::Refused(late) = late.await.unwrap() else {
+            panic!("it wasn't refused");
+        };
+        assert!(late.contains("GitHub took too long to answer"), "{late}");
+    })
+    .await;
+}
+
+/// A session's request to run `command`.
+fn pending_merge(command: &str) -> crate::model::PendingApproval {
+    crate::model::PendingApproval {
+        id: Uuid::new_v4(),
+        tool: "Bash".into(),
+        detail: command.into(),
+        since: Utc::now(),
+        answerable: false,
+        choices: Vec::new(),
+        why: None,
+        options: None,
+        request: Some(crate::model::Request {
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+            cwd: None,
+            read_only: false,
+        }),
+        call: None,
+        agent: None,
+        cli_session: None,
+    }
+}
+
 /// `base/name` on `feat/x` off `main`, its `origin` at `url`; `origin`
 /// has `main` already, as its `origin/HEAD`, when `published`.
 fn pushing_repo(

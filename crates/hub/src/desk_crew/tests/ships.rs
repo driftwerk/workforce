@@ -115,6 +115,53 @@ pub(super) fn checks_say(base: &Path, head: &str, status: &str, conclusion: &str
     std::fs::write(at("status"), r#"{"statuses":[]}"#).unwrap();
 }
 
+/// GitHub, as [`checks_say`] says it, has no check at `head` of
+/// `acme/web#7`, which changes a runbook in a repository with no workflow
+/// and nothing required: none applies.
+pub(super) fn no_check_applies(base: &Path, head: &str) {
+    let of = |tail: &str| format!("repos_acme_web_{tail}");
+    let merge = "7".repeat(40);
+    for (path, said) in [
+        (
+            of(&format!("commits_{head}_check-runs?per_page=100")),
+            json!({ "total_count": 0, "check_runs": [] }),
+        ),
+        (
+            of(&format!("commits_{head}_status")),
+            json!({ "statuses": [] }),
+        ),
+        (
+            of("pulls_7"),
+            json!({
+                "mergeable": true, "merge_commit_sha": merge, "changed_files": 1,
+                "head": { "sha": head, "ref": "dw-761", "repo": { "full_name": "acme/web" } },
+                "base": { "ref": "main", "repo": { "full_name": "acme/web" } },
+            }),
+        ),
+        (
+            of("pulls_7_files?per_page=100&page=1"),
+            json!([{ "filename": "runbooks/restore.md" }]),
+        ),
+        (
+            of("actions_workflows?per_page=100"),
+            json!({ "total_count": 0, "workflows": [] }),
+        ),
+        (of("rules_branches_main?per_page=100"), json!([])),
+        (of("branches_main"), json!({ "protected": false })),
+        (
+            "graphql".to_string(),
+            json!({ "data": { "repository": {
+                "merge": { "parents": { "nodes": [{ "oid": head }] } },
+                "head": { "oid": head },
+                "defaultBranchRef": { "target": { "oid": "8".repeat(40) } },
+                "atMerge": null, "atHead": null, "atDefault": null,
+            } } }),
+        ),
+    ] {
+        std::fs::write(base.join("github").join(path), said.to_string()).unwrap();
+    }
+}
+
 /// `acme/web` checked out at `base/web` on `dw-761`, a commit ahead of
 /// `main` and pushed, and a detached worktree of it at that commit in
 /// `base/web-review`: its head.
@@ -2336,7 +2383,11 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
         .unwrap();
         let none = decided("gh pr merge 7 --squash".into()).await;
         assert_eq!(behavior(&none), "deny", "no check ran: {none}");
-        assert!(message(&none).contains("No checks have reported"), "{none}");
+        assert!(
+            message(&none).contains("No checks have reported")
+                && message(&none).contains("Desk can't tell whether any applies"),
+            "GitHub says neither what it changes nor its workflows: {none}"
+        );
         checks_say(&base, &head, "in_progress", "null");
         for form in [
             "gh pr merge 7 --rebase --admin",
@@ -2458,6 +2509,53 @@ async fn a_sessions_own_merge_is_decided_at_once_by_the_checks_at_its_pinned_hea
                 && facts.contains("You answered: Wait"),
             "{facts}"
         );
+
+        // DW-1222: with no check that applies, it is told so, never left to
+        // think they passed.
+        no_check_applies(&base, &head);
+        let unchecked = decided(pinned(&head)).await;
+        assert_eq!(behavior(&unchecked), "deny", "{unchecked}");
+        let calls = calls_about(&llm, "no check applies to what acme/web#7 changes").await;
+        assert_eq!(calls.len(), 1, "told that none applies");
+        assert!(
+            calls[0].contains("none passed and none is still to come"),
+            "{}",
+            calls[0]
+        );
+    })
+    .await;
+}
+
+/// DW-1222: a session's own merge that no check applies to is allowed at
+/// once, with no model asked, and that is the reason kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_own_merge_no_check_applies_to_is_allowed_saying_so() {
+    use super::decides_at_once::{asked, behavior, calls_about};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        no_check_applies(&base, &head);
+        let since = chrono::Utc::now();
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let answer = tokio::time::timeout(Duration::from_secs(10), asked(&url, &merge))
+            .await
+            .expect("decided within seconds")
+            .unwrap();
+        assert_eq!(behavior(&answer), "allow", "{answer}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+        let kept = eventually("its decision in the audit", async || {
+            let rows = d.store().decisions_since("desk", since, 50).await.unwrap();
+            rows.into_iter().find(|r| r.session == Some(web.id))
+        })
+        .await;
+        let none = "no check applies to what acme/web#7 changes";
+        assert!(kept.why.starts_with(none), "{kept:?}");
     })
     .await;
 }
