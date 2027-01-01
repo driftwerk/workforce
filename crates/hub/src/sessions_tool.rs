@@ -15,13 +15,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::message_origin::{apps, modes, Asked};
 use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 use workforce_agent::tools::{Tool, ToolResult};
 use workforce_common::seal::{Scopes, SEALED_SCOPES_KEY};
 use workforce_common::session::{
-    SessionSearchResult, SessionStore, TranscriptEntry, PERSONAL_READ_KEY,
+    recorded_origin, MessageFind, SessionSearchResult, SessionStore, TranscriptEntry,
+    PERSONAL_READ_KEY,
 };
 
 /// Hard cap on result count regardless of caller-supplied `limit`. Keeps a
@@ -58,7 +60,33 @@ struct SessionsInput {
     session_id: Option<String>,
     #[serde(default)]
     message_id: Option<String>,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
 }
+
+/// What a search by app, mode or date found.
+#[derive(Default)]
+struct Found {
+    hits: Vec<SessionSearchResult>,
+    /// The scopes each session they are of read.
+    scopes: std::collections::HashMap<String, Scopes>,
+}
+
+/// How many times a search by app, mode or date leaves out the sessions it
+/// found that the caller may not read, and looks again.
+const LOOKS: usize = 20;
+
+/// The most messages one of those looks reads.
+const MOST_LOOKED_AT: usize = 200;
+
+/// Told beside what was found by app or mode, when more might be.
+const UNRECORDED: &str = "Some other messages match but nothing records which app they came from or how they were put in, so they are left out.";
 
 /// Whether the caller may read a session.
 enum Scope {
@@ -105,7 +133,9 @@ impl Tool for SessionsTool {
                 "query": {
                     "type": "string",
                     "description": "For `search`: substring to search for across your past \
-                        transcripts (e.g. a hotel name, ticket id, or person). Case-insensitive."
+                        transcripts (e.g. a hotel name, ticket id, or person). Case-insensitive. \
+                        With `app`, `mode` or a date it may be left out, for the person's \
+                        messages, newest first."
                 },
                 "session_id": {
                     "type": "string",
@@ -114,6 +144,25 @@ impl Tool for SessionsTool {
                 "message_id": {
                     "type": "string",
                     "description": "For `read`: the `message_id` of a search hit."
+                },
+                "app": {
+                    "type": "string",
+                    "enum": apps(),
+                    "description": "For `search`: only messages sent from this app."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": modes(),
+                    "description": "For `search`: only messages put in this way: `voice` spoken \
+                        and answered aloud, `dictated` spoken, `text` typed."
+                },
+                "from": {
+                    "type": "string",
+                    "description": "For `search`: first day, YYYY-MM-DD (UTC)."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "For `search`: last day, YYYY-MM-DD (UTC)."
                 },
                 "limit": {
                     "type": "integer",
@@ -155,6 +204,21 @@ impl SessionsTool {
             Ok(id) => id,
             Err(refusal) => return Ok(refusal),
         };
+
+        let asked = match Asked::of(
+            input.app.as_deref(),
+            input.mode.as_deref(),
+            input.from.as_deref(),
+            input.to.as_deref(),
+        ) {
+            Ok(asked) => asked,
+            Err(why) => {
+                return Ok(ToolResult::failure(why, start.elapsed().as_millis() as u64));
+            }
+        };
+        if !asked.is_any() {
+            return Ok(self.search_asked(&identity_id, &input, asked, start));
+        }
 
         let query = match input.query {
             Some(q) if !q.trim().is_empty() => q.trim().to_string(),
@@ -222,19 +286,7 @@ impl SessionsTool {
             .flatten()
             .cloned()
             .collect();
-        let results_json: Vec<serde_json::Value> = visible
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "session_id": r.session_id,
-                    "label": r.label,
-                    "message_id": r.message_id,
-                    "role": r.role,
-                    "excerpt": r.excerpt,
-                    "timestamp": r.timestamp.to_rfc3339(),
-                })
-            })
-            .collect();
+        let results_json = self.shown(&visible);
 
         Ok(ToolResult::success(
             serde_json::json!({
@@ -249,6 +301,132 @@ impl SessionsTool {
             }),
             start.elapsed().as_millis() as u64,
         ))
+    }
+
+    /// [`Self::handle_search`] by app, mode or date: of the caller's own
+    /// sessions alone, all that is asked met before the limit is.
+    fn search_asked(
+        &self,
+        identity_id: &str,
+        input: &SessionsInput,
+        asked: Asked,
+        start: Instant,
+    ) -> ToolResult {
+        let words = input
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let find = MessageFind {
+            owner: identity_id.to_string(),
+            words: words.map(str::to_string),
+            origins: asked.origin.asked(),
+            from: asked.from,
+            to: asked.to,
+            limit: input.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+            ..MessageFind::default()
+        };
+        let unrecorded = (!asked.origin.is_any()).then(|| MessageFind {
+            origins: asked.origin.may_be(),
+            unrecorded: true,
+            limit: 1,
+            ..find.clone()
+        });
+        let found = self.find(identity_id, find).and_then(|found| {
+            let more = unrecorded.map(|find| self.find(identity_id, find));
+            Ok((found, more.transpose()?))
+        });
+        let elapsed = start.elapsed().as_millis() as u64;
+        let (found, more) = match found {
+            Ok(found) => found,
+            Err(e) => return ToolResult::failure(format!("session search failed: {e}"), elapsed),
+        };
+        let scopes: Scopes = found.scopes.values().flatten().cloned().collect();
+        let results = self.shown(&found.hits);
+        let mut output = serde_json::json!({
+            "action": "search",
+            "query": words,
+            "count": results.len(),
+            "results": results,
+            PERSONAL_READ_KEY: !scopes.is_empty(),
+            SEALED_SCOPES_KEY: scopes,
+        });
+        if more.is_some_and(|more| !more.hits.is_empty()) {
+            output["unrecorded"] = UNRECORDED.into();
+        }
+        ToolResult::success(output, elapsed)
+    }
+
+    /// What `find` finds that the caller may read ([`Self::scope`]), looking
+    /// again past the sessions they may not, so those never crowd it out.
+    fn find(&self, identity_id: &str, mut find: MessageFind) -> Result<Found> {
+        let wanted = find.limit;
+        // A turn a rollover carried is in both sessions' archives.
+        find.limit = wanted * 2;
+        let mut found = Found::default();
+        for _ in 0..LOOKS {
+            found = Found::default();
+            let left_out = find.left_out.len();
+            let mut seen = std::collections::HashSet::new();
+            let hits = self.sessions.find_messages(&find)?;
+            for hit in hits {
+                if find.left_out.contains(&hit.session_id) {
+                    continue;
+                }
+                if !found.scopes.contains_key(&hit.session_id) {
+                    match self.scope(&hit.session_id, identity_id) {
+                        Scope::Visible { scopes } => {
+                            found.scopes.insert(hit.session_id.clone(), scopes);
+                        }
+                        Scope::Hidden | Scope::OtherUser | Scope::Missing => {
+                            find.left_out.push(hit.session_id);
+                            continue;
+                        }
+                    }
+                }
+                if seen.insert(hit.message_id.clone()) {
+                    found.hits.push(hit);
+                }
+            }
+            if found.hits.len() >= wanted || find.left_out.len() == left_out {
+                break;
+            }
+            find.limit = (find.limit * 2).min(MOST_LOOKED_AT);
+        }
+        found.hits.truncate(wanted);
+        let hits = &found.hits;
+        found
+            .scopes
+            .retain(|id, _| hits.iter().any(|hit| &hit.session_id == id));
+        Ok(found)
+    }
+
+    /// `hits` as the agent reads them, each with where it came from and
+    /// where the messages of its session did.
+    fn shown(&self, hits: &[SessionSearchResult]) -> Vec<serde_json::Value> {
+        let mut sessions = std::collections::HashMap::new();
+        hits.iter()
+            .map(|r| {
+                let of_session = sessions.entry(r.session_id.as_str()).or_insert_with(|| {
+                    self.sessions
+                        .session_origins(&r.session_id)
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(session = %r.session_id, error = %format!("{e:#}"), "where a session's messages came from couldn't be read");
+                            Vec::new()
+                        })
+                });
+                serde_json::json!({
+                    "session_id": r.session_id,
+                    "label": r.label,
+                    "message_id": r.message_id,
+                    "role": r.role,
+                    "excerpt": r.excerpt,
+                    "timestamp": r.timestamp.to_rfc3339(),
+                    "origin": r.origin,
+                    "session_origins": of_session,
+                })
+            })
+            .collect()
     }
 
     fn handle_read(&self, input: SessionsInput, start: Instant) -> ToolResult {
@@ -334,7 +512,7 @@ fn read_result(entry: &TranscriptEntry, scopes: &Scopes) -> serde_json::Value {
         "role": entry.role,
         "content": entry.content,
         "timestamp": entry.timestamp.to_rfc3339(),
-        "origin": entry.origin,
+        "origin": recorded_origin(entry),
         PERSONAL_READ_KEY: !scopes.is_empty(),
         SEALED_SCOPES_KEY: scopes,
     })
@@ -666,5 +844,49 @@ mod tests {
         )
         .await;
         assert!(!missing.success);
+    }
+
+    /// Spoken messages are found by that alone, past any number the caller
+    /// may not read, and what isn't known is said to be left out.
+    #[tokio::test]
+    async fn a_search_by_mode_finds_all_the_caller_may_read_and_says_what_it_leaves_out() {
+        use workforce_core::origin::{App, MessageOrigin, Mode};
+        let store = InMemorySessionStore::new();
+        let aloud = Some(MessageOrigin::new(App::Iphone, Mode::Voice));
+        let keep = |channel: &str, owner: &str, text: &str, origin| {
+            let mut session = store.get_or_create(channel, owner, "agent").unwrap();
+            session.add_user_message(text, None);
+            session.came_from(origin);
+            store.save(&session).unwrap();
+        };
+        keep("desk", "sam", "book the ferry", aloud);
+        keep("slack:D1", "sam", "typed before any of this was kept", None);
+        keep("desk", "alex", "book their ferry", aloud);
+        for i in 0..40 {
+            let mut left = store
+                .get_or_create(&format!("desk:left-{i}"), "sam", "agent")
+                .unwrap();
+            left.add_user_message("said where it can't be read", None);
+            left.came_from(aloud);
+            left.mark_read_personal();
+            store.save(&left).unwrap();
+        }
+        let tool = SessionsTool::new(Arc::new(store));
+        let search = |input: serde_json::Value| run_as(&tool, "sam", input);
+        let found = search(serde_json::json!({
+            "action": "search", "mode": "voice", "limit": 1,
+        }))
+        .await;
+        assert!(found.success, "{:?}", found.error);
+        assert_eq!(found.output["count"], 1, "{}", found.output);
+        let hit = &found.output["results"][0];
+        assert!(hit["excerpt"].as_str().unwrap().contains("book the ferry"));
+        let origin = serde_json::json!({ "app": "iphone", "mode": "voice" });
+        assert_eq!(hit["origin"], origin);
+        assert_eq!(hit["session_origins"], serde_json::json!([origin]));
+        assert_eq!(found.output["unrecorded"], UNRECORDED);
+
+        let refused = search(serde_json::json!({ "action": "search", "app": "fax" })).await;
+        assert!(!refused.success);
     }
 }

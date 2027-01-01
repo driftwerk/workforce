@@ -28,7 +28,8 @@ pub fn tags(origins: impl IntoIterator<Item = MessageOrigin>) -> Vec<String> {
     origins.into_iter().map(tag).collect()
 }
 
-fn every() -> impl Iterator<Item = MessageOrigin> {
+/// Every origin there is.
+pub fn every() -> impl Iterator<Item = MessageOrigin> {
     App::ALL
         .into_iter()
         .flat_map(|app| Mode::ALL.map(|mode| MessageOrigin::new(app, mode)))

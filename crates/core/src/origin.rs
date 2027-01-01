@@ -104,6 +104,80 @@ impl MessageOrigin {
     }
 }
 
+/// What the id a message's client gave it starts with when a phone sent it
+/// through the computer's Desk, before the phone's own id and a colon.
+const RELAYED_BY_PHONE: &str = "desk-relay:phone:";
+
+impl MessageOrigin {
+    /// Where a person's message kept with no origin came from, as far as the
+    /// id its client gave it proves: one a phone relayed, or Slack's own
+    /// (`1700000000.000100`). Neither says how it was put in.
+    pub fn of_record(external_id: &str) -> Option<Self> {
+        let app = if let Some(rest) = external_id.strip_prefix(RELAYED_BY_PHONE) {
+            let phone = rest.split_once(':')?.0;
+            (phone.len() == 36
+                && phone
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-')))
+            .then_some(App::Iphone)?
+        } else {
+            let (secs, micros) = external_id.split_once('.')?;
+            let digits = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+            (digits(secs, 10) && digits(micros, 6)).then_some(App::Slack)?
+        };
+        Some(Self::new(app, Mode::Unknown))
+    }
+}
+
+/// Which messages are asked for, by the app they came from, how they were
+/// put in, or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OriginFilter {
+    pub app: Option<App>,
+    pub mode: Option<Mode>,
+}
+
+impl OriginFilter {
+    /// Whether it asks for any message, wherever it came from.
+    pub fn is_any(self) -> bool {
+        self == Self::default()
+    }
+
+    /// The origins asked for; none for any.
+    pub fn asked(self) -> Vec<MessageOrigin> {
+        self.every(|origin| self.admits(origin))
+    }
+
+    /// The origins that may be asked for, as what would say isn't known.
+    pub fn may_be(self) -> Vec<MessageOrigin> {
+        self.every(|origin| {
+            !self.admits(origin)
+                && self
+                    .app
+                    .is_none_or(|app| [app, App::Unknown].contains(&origin.app))
+                && self
+                    .mode
+                    .is_none_or(|mode| [mode, Mode::Unknown].contains(&origin.mode))
+        })
+    }
+
+    fn admits(self, origin: MessageOrigin) -> bool {
+        self.app.is_none_or(|app| app == origin.app)
+            && self.mode.is_none_or(|mode| mode == origin.mode)
+    }
+
+    fn every(self, of: impl Fn(MessageOrigin) -> bool) -> Vec<MessageOrigin> {
+        if self.is_any() {
+            return Vec::new();
+        }
+        App::ALL
+            .into_iter()
+            .flat_map(|app| Mode::ALL.map(|mode| MessageOrigin::new(app, mode)))
+            .filter(|origin| of(*origin))
+            .collect()
+    }
+}
+
 /// `app:mode`, as a store keeps it.
 impl fmt::Display for MessageOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -140,6 +214,58 @@ impl FromStr for MessageOrigin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_message_came_from_only_where_its_id_proves() {
+        let of = MessageOrigin::of_record;
+        let phone = "desk-relay:phone:0b7c1c52-6f0a-4c39-9d0e-1f2a3b4c5d6e";
+        assert_eq!(
+            of(&format!("{phone}:m-1")),
+            Some(MessageOrigin::new(App::Iphone, Mode::Unknown))
+        );
+        assert_eq!(
+            of("1700000000.000100"),
+            Some(MessageOrigin::new(App::Slack, Mode::Unknown))
+        );
+        for unproven in [
+            phone,
+            "desk-relay:phone:someone:m-1",
+            "1700000000.0001",
+            "0b7c1c52-6f0a-4c39-9d0e-1f2a3b4c5d6e",
+            "",
+        ] {
+            assert_eq!(of(unproven), None, "{unproven}");
+        }
+    }
+
+    #[test]
+    fn what_is_asked_for_and_what_may_be_never_overlap() {
+        let voice = OriginFilter {
+            mode: Some(Mode::Voice),
+            ..OriginFilter::default()
+        };
+        assert_eq!(voice.asked().len(), App::ALL.len());
+        assert!(voice.asked().iter().all(|o| o.mode == Mode::Voice));
+        assert!(voice.may_be().iter().all(|o| o.mode == Mode::Unknown));
+        let spoken_on_iphone = OriginFilter {
+            app: Some(App::Iphone),
+            ..voice
+        };
+        assert_eq!(
+            spoken_on_iphone.asked(),
+            [MessageOrigin::new(App::Iphone, Mode::Voice)]
+        );
+        assert_eq!(
+            spoken_on_iphone.may_be(),
+            [
+                MessageOrigin::new(App::Iphone, Mode::Unknown),
+                MessageOrigin::new(App::Unknown, Mode::Voice),
+                MessageOrigin::new(App::Unknown, Mode::Unknown),
+            ]
+        );
+        assert!(OriginFilter::default().asked().is_empty());
+        assert!(OriginFilter::default().may_be().is_empty());
+    }
 
     #[test]
     fn an_origin_reads_back_as_it_was_kept() {

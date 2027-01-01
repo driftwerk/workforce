@@ -424,6 +424,30 @@ impl SqliteMemoryStore {
             }
         }
 
+        // Each tag as it stands in the JSON kept: letters alone, so nothing
+        // in one is a wildcard.
+        if !filter.origins.is_empty() {
+            let any: Vec<String> = filter
+                .origins
+                .iter()
+                .map(|origin| {
+                    params.push(Box::new(format!("%\"{}\"%", crate::origin::tag(*origin))));
+                    format!("tags LIKE ?{}", param_offset + params.len())
+                })
+                .collect();
+            conditions.push(format!("({})", any.join(" OR ")));
+        }
+
+        // Before any limit, as those asked for are.
+        for tag in filter
+            .excluded_tags
+            .iter()
+            .filter(|tag| crate::origin::is_tag(tag))
+        {
+            params.push(Box::new(format!("%\"{tag}\"%")));
+            conditions.push(format!("tags NOT LIKE ?{}", param_offset + params.len()));
+        }
+
         if let Some(min_imp) = filter.min_importance {
             conditions.push(format!(
                 "importance >= ?{}",
@@ -1568,6 +1592,11 @@ mod tests {
     #[tokio::test]
     async fn the_add_tag_contract_holds() {
         crate::store::add_tag_contract(&make_store()).await;
+    }
+
+    #[tokio::test]
+    async fn memories_are_found_by_where_they_came_from() {
+        crate::store::origins_contract(&make_store()).await;
     }
 
     #[tokio::test]

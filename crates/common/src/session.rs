@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+use workforce_core::origin::MessageOrigin;
 
 use crate::subscription::Payer;
 
@@ -3296,6 +3297,59 @@ pub struct SessionSearchResult {
     pub excerpt: String,
     /// When the message was recorded.
     pub timestamp: DateTime<Utc>,
+    /// Where it came from, when that is known ([`recorded_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
+}
+
+/// What [`SessionStore::find_messages`] finds of one owner's messages, each
+/// of these leaving fewer.
+#[derive(Debug, Clone, Default)]
+pub struct MessageFind {
+    pub owner: String,
+    /// Those with every one of these words; the person's own when none.
+    pub words: Option<String>,
+    /// Those from any of these; empty for any.
+    pub origins: Vec<MessageOrigin>,
+    /// With `origins`, the person's messages too that nothing says the
+    /// origin of.
+    pub unrecorded: bool,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    /// Sessions to find nothing in.
+    pub left_out: Vec<String>,
+    pub limit: usize,
+}
+
+impl MessageFind {
+    fn finds(&self, entry: &TranscriptEntry, terms: &[String]) -> bool {
+        let asked = entry.role == MessageRole::User;
+        let origin = recorded_origin(entry);
+        let from_there = match origin {
+            _ if self.origins.is_empty() && !self.unrecorded => true,
+            Some(origin) => self.origins.contains(&origin),
+            None => self.unrecorded && asked,
+        };
+        let text = entry.content.to_lowercase();
+        !entry.is_failure()
+            && from_there
+            && self.from.is_none_or(|from| entry.timestamp >= from)
+            && self.to.is_none_or(|to| entry.timestamp <= to)
+            && match self.words {
+                Some(_) => terms.iter().all(|term| text.contains(term)),
+                None => asked,
+            }
+    }
+}
+
+/// Where `entry` came from: what was kept with it, else as far as the id
+/// the client gave a person's message proves ([`MessageOrigin::of_record`]).
+pub fn recorded_origin(entry: &TranscriptEntry) -> Option<MessageOrigin> {
+    entry.origin.or_else(|| {
+        (entry.role == MessageRole::User)
+            .then(|| MessageOrigin::of_record(entry.external_id.as_deref()?))
+            .flatten()
+    })
 }
 
 /// Who said a message a search of Desk threads asks for: the person, or the
@@ -3789,6 +3843,9 @@ fn count_owners<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> BTreeMap
         })
 }
 
+/// More messages than a session holds, and sessions than a person has.
+const WHOLE: usize = 1_000_000;
+
 pub trait SessionStore: Send + Sync {
     /// Snapshot the in-memory cache for memory observability. The default
     /// implementation returns all-zeros — implementations without an
@@ -4188,6 +4245,53 @@ pub trait SessionStore: Send + Sync {
 
     /// Full-text search across all session transcripts.
     fn search_sessions(&self, query: &str, limit: usize) -> eyre::Result<Vec<SessionSearchResult>>;
+
+    /// The messages `find` describes, newest first, read from the sessions'
+    /// archives. Everything it asks is met before its limit is.
+    fn find_messages(&self, find: &MessageFind) -> eyre::Result<Vec<SessionSearchResult>> {
+        let terms = find.words.as_deref().map(search_terms).unwrap_or_default();
+        if find.words.is_some() && terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found = Vec::new();
+        for session in self.list_for_owner(&find.owner, WHOLE)? {
+            if find.left_out.contains(&session.id) {
+                continue;
+            }
+            let entries = self.read_archive_page(&session.id, None, WHOLE)?.messages;
+            for (hit, entry) in entries.iter().enumerate() {
+                if !find.finds(entry, &terms) {
+                    continue;
+                }
+                let around = hit.saturating_sub(2)..(hit + 3).min(entries.len());
+                let rows = around.map(|i| {
+                    let role = format!("{:?}", entries[i].role).to_lowercase();
+                    (i == hit, role, entries[i].content.clone())
+                });
+                found.push(SessionSearchResult {
+                    session_id: session.id.clone(),
+                    label: session.label.clone(),
+                    message_id: entry.id.clone(),
+                    role: entry.role.clone(),
+                    excerpt: format_excerpt_rows(rows),
+                    timestamp: entry.timestamp,
+                    origin: recorded_origin(entry),
+                });
+            }
+        }
+        found.sort_by_key(|hit| std::cmp::Reverse(hit.timestamp));
+        found.truncate(find.limit);
+        Ok(found)
+    }
+
+    /// Where the messages of the session `session_id` came from, each origin
+    /// once, as its archive says.
+    fn session_origins(&self, session_id: &str) -> eyre::Result<Vec<MessageOrigin>> {
+        let entries = self.read_archive_page(session_id, None, WHOLE)?.messages;
+        let origins: std::collections::BTreeSet<_> =
+            entries.iter().filter_map(recorded_origin).collect();
+        Ok(origins.into_iter().collect())
+    }
 
     /// Truncate a session from `message_id` (inclusive) — deletes that message and every
     /// message that follows it. Used by the retry endpoint to rewind history before
@@ -5128,6 +5232,7 @@ impl SessionStore for InMemorySessionStore {
                             role: msg.role.clone(),
                             excerpt: format_search_excerpt(&session.messages, i),
                             timestamp: msg.timestamp,
+                            origin: recorded_origin(&message_to_transcript_entry("", msg)),
                         },
                     ));
                 }
@@ -6671,6 +6776,7 @@ impl SessionStore for JsonlSessionStore {
                             role: msg.role.clone(),
                             excerpt: format_search_excerpt(&messages, i),
                             timestamp: msg.timestamp,
+                            origin: recorded_origin(&message_to_transcript_entry("", msg)),
                         },
                     ));
                 }
@@ -7900,6 +8006,127 @@ pub(crate) fn assert_origin_contract(store: &dyn SessionStore) {
     assert_eq!(origins(&session.id), [Some(aloud), edited.origin]);
 }
 
+/// Messages are found by where they came from, how they were put in and
+/// when, of their owner's alone, whatever else there is more of than the
+/// limit.
+#[cfg(test)]
+pub(crate) fn assert_find_messages_contract(store: &dyn SessionStore) {
+    use workforce_core::origin::{App, Mode, OriginFilter};
+    let now = Utc::now();
+    let keep = |session: &mut Session, text: &str, origin, id: Option<&str>, hours_ago| {
+        let message = SessionMessage {
+            origin,
+            timestamp: now - chrono::Duration::hours(hours_ago),
+            ..SessionMessage::user(text, id, None, None)
+        };
+        store.append_to_archive(&session.id, &message).unwrap();
+        session.messages.push(message);
+    };
+    let of = |app, mode| Some(MessageOrigin::new(app, mode));
+    let mut mine = store.get_or_create("desk", "finder", "agent-a").unwrap();
+    keep(
+        &mut mine,
+        "old plan",
+        of(App::Desk, Mode::Voice),
+        None,
+        24 * 30,
+    );
+    keep(&mut mine, "mac plan", of(App::Desk, Mode::Voice), None, 30);
+    keep(
+        &mut mine,
+        "phone plan",
+        of(App::Iphone, Mode::Voice),
+        None,
+        29,
+    );
+    let relayed = format!("desk-relay:phone:{}:m-1", Uuid::new_v4());
+    keep(&mut mine, "relayed plan", None, Some(&relayed), 28);
+    keep(&mut mine, "unlabelled plan", None, None, 27);
+    for i in 0..8 {
+        let typed = of(App::Desk, Mode::Text);
+        keep(&mut mine, &format!("typed plan {i}"), typed, None, 20 - i);
+    }
+    store.save(&mine).unwrap();
+    let mut theirs = store.get_or_create("desk", "another", "agent-a").unwrap();
+    keep(
+        &mut theirs,
+        "their plan",
+        of(App::Iphone, Mode::Voice),
+        None,
+        1,
+    );
+    store.save(&theirs).unwrap();
+
+    let voice = OriginFilter {
+        mode: Some(Mode::Voice),
+        ..OriginFilter::default()
+    };
+    let week = MessageFind {
+        owner: "finder".into(),
+        origins: voice.asked(),
+        from: Some(now - chrono::Duration::days(7)),
+        limit: 3,
+        ..MessageFind::default()
+    };
+    let found = |find: &MessageFind| -> Vec<String> {
+        let hits = store.find_messages(find).unwrap();
+        hits.iter()
+            .map(|hit| {
+                let entry = store
+                    .read_archive_message(&hit.session_id, &hit.message_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.origin, recorded_origin(&entry));
+                assert!(hit.excerpt.contains(&format!("» [user] {}", entry.content)));
+                entry.content
+            })
+            .collect()
+    };
+    assert_eq!(found(&week), ["phone plan", "mac plan"]);
+    let words = |words: &str| MessageFind {
+        words: Some(words.into()),
+        ..week.clone()
+    };
+    assert_eq!(found(&words("mac plan")), ["mac plan"]);
+    assert!(found(&words("typed")).is_empty());
+    let unproven = MessageFind {
+        origins: voice.may_be(),
+        unrecorded: true,
+        ..week.clone()
+    };
+    assert_eq!(found(&unproven), ["unlabelled plan", "relayed plan"]);
+    let on_iphone = MessageFind {
+        origins: OriginFilter {
+            app: Some(App::Iphone),
+            mode: None,
+        }
+        .asked(),
+        ..week.clone()
+    };
+    assert_eq!(found(&on_iphone), ["relayed plan", "phone plan"]);
+    let by_date = MessageFind {
+        origins: Vec::new(),
+        from: None,
+        to: Some(now - chrono::Duration::days(7)),
+        ..week.clone()
+    };
+    assert_eq!(found(&by_date), ["old plan"]);
+    let elsewhere = MessageFind {
+        left_out: vec![mine.id.clone()],
+        ..week
+    };
+    assert!(found(&elsewhere).is_empty());
+    assert_eq!(
+        store.session_origins(&mine.id).unwrap(),
+        [
+            MessageOrigin::new(App::Desk, Mode::Voice),
+            MessageOrigin::new(App::Desk, Mode::Text),
+            MessageOrigin::new(App::Iphone, Mode::Voice),
+            MessageOrigin::new(App::Iphone, Mode::Unknown),
+        ]
+    );
+}
+
 #[cfg(test)]
 pub(crate) fn assert_turn_journal_contract(store: &dyn SessionStore, session_id: &str) {
     let finished = |call: &str| JournalEntry {
@@ -8697,6 +8924,13 @@ mod tests {
         assert_origin_contract(&InMemorySessionStore::new());
         let dir = tempfile::tempdir().unwrap();
         assert_origin_contract(&JsonlSessionStore::new(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn messages_are_found_by_where_they_came_from() {
+        assert_find_messages_contract(&InMemorySessionStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        assert_find_messages_contract(&JsonlSessionStore::new(dir.path()).unwrap());
     }
 
     /// A message kept before origins were, or by a newer hub with an app

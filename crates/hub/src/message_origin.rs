@@ -5,10 +5,11 @@ use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
 
+use chrono::{DateTime, NaiveDate, Utc};
 use workforce_agent::origins::TurnOrigins;
 use workforce_common::channels::desk::{DeskPlace, DeskReply, DeskSpeaker, DeskTurn};
 use workforce_common::session::{MessageRole, Session, SessionAttachment};
-use workforce_core::origin::{App, MessageOrigin, Mode};
+use workforce_core::origin::{App, MessageOrigin, Mode, OriginFilter};
 
 use crate::gateway::GatewayState;
 use crate::hub_core::live_turns::HeardLog;
@@ -208,6 +209,78 @@ pub(crate) fn answered(session: &Session, asked: Option<uuid::Uuid>) -> Option<M
     named.or_else(last).and_then(|m| m.origin)
 }
 
+/// Which messages an agent asks for: by app, by how they were put in, and
+/// by when they were said. Each leaves fewer of those it may see.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Asked {
+    pub origin: OriginFilter,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+}
+
+impl Asked {
+    /// Reads what a tool's call says; what is wrong with it when it asks for
+    /// nothing there is, rather than finding everything.
+    pub(crate) fn of(
+        app: Option<&str>,
+        mode: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Self, String> {
+        let day = |day: &str, (h, m, s)| {
+            NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .ok()
+                .and_then(|day| day.and_hms_opt(h, m, s))
+                .map(|at| at.and_utc())
+                .ok_or_else(|| format!("'{day}' is not a date: use YYYY-MM-DD"))
+        };
+        let app = app
+            .map(|name| {
+                App::named(name)
+                    .filter(|app| *app != App::Unknown)
+                    .ok_or_else(|| format!("No app '{name}'. Use: {}", apps().join(", ")))
+            })
+            .transpose()?;
+        let mode = mode
+            .map(|name| {
+                Mode::named(name)
+                    .filter(|mode| *mode != Mode::Unknown)
+                    .ok_or_else(|| format!("No mode '{name}'. Use: {}", modes().join(", ")))
+            })
+            .transpose()?;
+        let from = from.map(|from| day(from, (0, 0, 0))).transpose()?;
+        // To the start of the next day, but for its first instant.
+        let to = to
+            .map(|to| day(to, (23, 59, 59)))
+            .transpose()?
+            .map(|to| to + chrono::TimeDelta::microseconds(999_999));
+        if from.zip(to).is_some_and(|(from, to)| from > to) {
+            return Err("'from' is after 'to'".into());
+        }
+        Ok(Self {
+            origin: OriginFilter { app, mode },
+            from,
+            to,
+        })
+    }
+
+    /// Whether it asks for any message at all.
+    pub(crate) fn is_any(&self) -> bool {
+        self.origin.is_any() && self.from.is_none() && self.to.is_none()
+    }
+}
+
+/// The names of the apps and modes that can be asked for.
+pub(crate) fn apps() -> Vec<&'static str> {
+    let known = App::ALL.into_iter().filter(|app| *app != App::Unknown);
+    known.map(App::as_str).collect()
+}
+
+pub(crate) fn modes() -> Vec<&'static str> {
+    let known = Mode::ALL.into_iter().filter(|mode| *mode != Mode::Unknown);
+    known.map(Mode::as_str).collect()
+}
+
 /// What compaction and the runner open the notes with that they leave in a
 /// conversation.
 const ORIENTATION: &str = "[System note:";
@@ -349,6 +422,25 @@ mod tests {
         assert_eq!(answered(&session, Some(asked)), Some(of_phone(true)));
         session.add_user_message("the nightly report is due", None);
         assert_eq!(answered(&session, None), None);
+    }
+
+    #[test]
+    fn what_cannot_be_asked_for_is_refused() {
+        let of = |app, mode, from, to| Asked::of(app, mode, from, to);
+        assert!(of(None, None, None, None).unwrap().is_any());
+        let day = of(None, Some("voice"), Some("2026-01-05"), Some("2026-01-05")).unwrap();
+        assert!(!day.is_any());
+        assert_eq!(day.from.unwrap().to_rfc3339(), "2026-01-05T00:00:00+00:00");
+        assert!(day.to > day.from);
+        for wrong in [
+            of(Some("fax"), None, None, None),
+            of(Some("unknown"), None, None, None),
+            of(None, Some("spoken"), None, None),
+            of(None, None, Some("yesterday"), None),
+            of(None, None, Some("2026-01-06"), Some("2026-01-05")),
+        ] {
+            assert!(wrong.is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
