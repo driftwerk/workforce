@@ -14,7 +14,8 @@
 //! holder answers through the code a local call runs, so every owner,
 //! agent-reach and acting-agent check is made where the state is. With
 //! nobody subscribed the ask fails at once; a holder that has since let go
-//! answers that it holds nothing. Only ids the hub mints (UUIDs) become
+//! answers that it holds nothing, staying subscribed a little while to do
+//! it. Only ids the hub mints (UUIDs) become
 //! subjects. Without NATS everything stays on the replica, as before.
 //!
 //! Each replica admits at most its own count of a person's running turns
@@ -32,6 +33,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use workforce_agent::tools::ToolResult;
@@ -45,6 +47,11 @@ use super::session_context::session_context;
 const HOLD_WAIT: Duration = Duration::from_secs(2);
 /// How long a holder is given to answer, past what the ask itself waits.
 const ANSWER_MARGIN: Duration = Duration::from_secs(10);
+/// How long a replica stays subscribed to what it has let go of, to answer
+/// that it holds nothing.
+const LINGER: Duration = Duration::from_secs(5);
+/// The longest a subscription outlasts its holding, whatever the bus does.
+const RETIRE_WAIT: Duration = Duration::from_secs(10);
 /// Asks carried to this replica and not yet taken up.
 const INBOX: usize = 64;
 
@@ -262,11 +269,9 @@ impl NatsBus {
         let (inbox, asked) = mpsc::channel(INBOX);
         (Self { nats, inbox }, asked)
     }
-}
 
-#[async_trait]
-impl Bus for NatsBus {
-    async fn hold(&self, subject: String) -> Option<Holding> {
+    /// [`Bus::hold`], with the task that answers for the subject.
+    async fn hold_pumped(&self, subject: String) -> Option<(Holding, JoinHandle<()>)> {
         let subscribed = tokio::time::timeout(
             HOLD_WAIT,
             workforce_nats::client::subscribed(&self.nats, subject.clone()),
@@ -274,9 +279,12 @@ impl Bus for NatsBus {
         .await;
         match subscribed {
             Ok(Ok(sub)) => {
-                let pump = tokio::spawn(pump(self.nats.clone(), sub, self.inbox.clone()));
-                let pump = pump.abort_handle();
-                Some(Holding::new(move || pump.abort()))
+                let (release, released) = oneshot::channel();
+                let pump = pump(self.nats.clone(), sub, self.inbox.clone(), released);
+                let holding = Holding::new(move || {
+                    let _ = release.send(());
+                });
+                Some((holding, tokio::spawn(pump)))
             }
             Ok(Err(e)) => {
                 tracing::warn!(subject = %subject, error = %e, "remote MCP: other hub instances can't reach this one's turn or call");
@@ -287,6 +295,14 @@ impl Bus for NatsBus {
                 None
             }
         }
+    }
+}
+
+#[async_trait]
+impl Bus for NatsBus {
+    async fn hold(&self, subject: String) -> Option<Holding> {
+        let (holding, _pump) = self.hold_pumped(subject).await?;
+        Some(holding)
     }
 
     async fn ask(&self, subject: String, asking: &Asking, within: Duration) -> Option<ToolResult> {
@@ -314,29 +330,91 @@ impl Bus for NatsBus {
     }
 }
 
-/// Carry each ask on a held subject to the inbox, and its answer back.
-/// Each answer is sent from its own task, so it outlives this pump when the
-/// holding drops mid-ask.
+/// Carry each ask on a held subject to the inbox, and its answer back,
+/// until `released`; then [`retire`] the subscription. Each answer is sent
+/// from its own task, so it outlives this pump when the holding drops
+/// mid-ask.
 async fn pump(
     nats: async_nats::Client,
     mut sub: async_nats::Subscriber,
     inbox: mpsc::Sender<Asked>,
+    mut released: oneshot::Receiver<()>,
 ) {
-    while let Some(msg) = sub.next().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = &mut released => break,
+            msg = sub.next() => msg,
+        };
+        let Some(msg) = msg else {
+            return;
+        };
         let (Some(to), Ok(asking)) = (msg.reply, serde_json::from_slice::<Asking>(&msg.payload))
         else {
             continue;
         };
+        let room = tokio::select! {
+            biased;
+            _ = &mut released => None,
+            room = inbox.reserve() => match room {
+                Ok(room) => Some(room),
+                Err(_) => return,
+            },
+        };
+        let Some(room) = room else {
+            // Let go while this one waited for room: nothing is held for it.
+            answer_to(&nats, to, &None).await;
+            break;
+        };
         let (reply, answered) = oneshot::channel();
-        if inbox.send(Asked { asking, reply }).await.is_err() {
-            return;
-        }
+        room.send(Asked { asking, reply });
         let nats = nats.clone();
         tokio::spawn(async move {
             if let Ok(answer) = answered.await {
                 answer_to(&nats, to, &answer).await;
             }
         });
+    }
+    if tokio::time::timeout(RETIRE_WAIT, retire(&nats, &mut sub))
+        .await
+        .is_err()
+    {
+        tracing::warn!("remote MCP: letting go of a subject timed out");
+    }
+}
+
+/// Answer what still arrives on a subject let go of: nothing is held for it.
+///
+/// Dropping the subscription at once would leave an ask NATS had already
+/// taken for it unanswered, and its asker waiting out its whole limit: NATS
+/// saw a listener, so it says nothing of no responders. Draining alone
+/// doesn't close that: the client forgets a draining subscription without
+/// waiting to hear that the server has, so the subscription first lingers
+/// for the asks that follow close on the release.
+async fn retire(nats: &async_nats::Client, sub: &mut async_nats::Subscriber) {
+    let lingered = tokio::time::sleep(LINGER);
+    tokio::pin!(lingered);
+    loop {
+        tokio::select! {
+            _ = &mut lingered => break,
+            msg = sub.next() => match msg {
+                Some(msg) => say_nothing_held(nats, msg).await,
+                None => return,
+            },
+        }
+    }
+    if let Err(e) = sub.drain().await {
+        tracing::warn!(error = %e, "remote MCP: letting go of a subject failed");
+        return;
+    }
+    while let Some(msg) = sub.next().await {
+        say_nothing_held(nats, msg).await;
+    }
+}
+
+async fn say_nothing_held(nats: &async_nats::Client, msg: async_nats::Message) {
+    if let Some(to) = msg.reply {
+        answer_to(nats, to, &None).await;
     }
 }
 
@@ -519,8 +597,7 @@ mod tests {
         assert_eq!(answered.output["for"], "alice");
 
         held.release(&Key::Turn(turn_id.clone()));
-        // NATS drops the subscription a moment after the holding goes.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // No wait: over NATS the subscription is still there for a while.
         let started = std::time::Instant::now();
         assert!(asker.ask("alice", poll(), &config).await.is_none());
         assert!(started.elapsed() < ANSWER_MARGIN, "a miss fails at once");
@@ -537,6 +614,151 @@ mod tests {
         if let Some(replicas) = over_nats().await {
             a_held_subject_is_answered_by_its_holder(replicas).await;
         }
+    }
+
+    /// A holder over a real NATS whose inbox has room for one ask, and
+    /// another replica's client to ask it from.
+    async fn narrow_holder(url: &str) -> (NatsBus, Inbox, async_nats::Client) {
+        let connect = || async { async_nats::connect(url).await.expect("connect") };
+        let (inbox, asked) = mpsc::channel(1);
+        let holder = NatsBus {
+            nats: connect().await,
+            inbox,
+        };
+        (holder, asked, connect().await)
+    }
+
+    /// A round trip to the server: it has taken in what `nats` sent before
+    /// this, and what it had for `nats` has arrived.
+    async fn round_trip(nats: &async_nats::Client) {
+        let refused = nats
+            .request(nats.new_inbox(), Default::default())
+            .await
+            .expect_err("nobody listens");
+        assert_eq!(refused.kind(), async_nats::RequestErrorKind::NoResponders);
+    }
+
+    async fn next_reply(replies: &mut async_nats::Subscriber) -> Option<ToolResult> {
+        let reply = tokio::time::timeout(Duration::from_secs(5), replies.next())
+            .await
+            .expect("answered promptly")
+            .expect("subscribed");
+        serde_json::from_slice(&reply.payload).expect("decodes")
+    }
+
+    /// Asks NATS has already delivered when the holding drops, one waiting
+    /// for the inbox and one not yet read, are answered that nothing is held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_nats_asks_delivered_before_a_release_are_answered() {
+        let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+            return;
+        };
+        let (holder, mut inbox, asker) = narrow_holder(&url).await;
+        let request_id = Uuid::new_v4().to_string();
+        let subject = Key::Request(request_id.clone()).subject().unwrap();
+        let (holding, _pump) = holder.hold_pumped(subject.clone()).await.expect("held");
+
+        let replies_to = asker.new_inbox();
+        let mut replies = asker.subscribe(replies_to.clone()).await.unwrap();
+        let asking = serde_json::to_vec(&Asking {
+            caller: "alice".into(),
+            ask: Ask::Status(StatusArgs {
+                request_id,
+                turn_id: None,
+            }),
+        })
+        .unwrap();
+        for _ in 0..3 {
+            asker
+                .publish_with_reply(subject.clone(), replies_to.clone(), asking.clone().into())
+                .await
+                .unwrap();
+        }
+        round_trip(&asker).await;
+        round_trip(&holder.nats).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inbox.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first is taken up");
+
+        drop(holding);
+        // The first is in the inbox; the pump answers the others itself.
+        for _ in 0..2 {
+            assert!(next_reply(&mut replies).await.is_none());
+        }
+        let first = inbox.recv().await.expect("the first ask");
+        first.reply.send(None).expect("still awaited");
+        assert!(next_reply(&mut replies).await.is_none());
+    }
+
+    async fn ended(pump: JoinHandle<()>) {
+        tokio::time::timeout(RETIRE_WAIT + Duration::from_secs(5), pump)
+            .await
+            .expect("the pump ends")
+            .expect("without a panic");
+    }
+
+    /// With no ask waiting, a release still ends the pump and its
+    /// subscription. An ask that follows close on it is answered meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_nats_a_release_ends_the_pump_and_its_subscription() {
+        let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+            return;
+        };
+        let (holder, mut inbox, asker) = narrow_holder(&url).await;
+        let subject = Key::Request(Uuid::new_v4().to_string()).subject().unwrap();
+        let (holding, pump) = holder.hold_pumped(subject.clone()).await.expect("held");
+
+        drop(holding);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            asker.request(subject.clone(), "{}".into()),
+        )
+        .await
+        .expect("answered promptly")
+        .expect("still subscribed");
+        assert_eq!(&reply.payload[..], b"null");
+        assert!(inbox.try_recv().is_err(), "not carried to the replica");
+
+        ended(pump).await;
+        round_trip(&holder.nats).await;
+        let refused = asker
+            .request(subject, "{}".into())
+            .await
+            .expect_err("unsubscribed");
+        assert_eq!(refused.kind(), async_nats::RequestErrorKind::NoResponders);
+    }
+
+    /// With the server gone, a release still ends the pump.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_nats_a_release_ends_the_pump_with_the_server_gone() {
+        let Ok(url) = std::env::var("WORKFORCE_TEST_NATS_URL") else {
+            return;
+        };
+        let upstream = url.trim_start_matches("nats://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let through = format!("nats://{}", listener.local_addr().unwrap());
+        let (cut, mut was_cut) = oneshot::channel::<()>();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                _ = &mut was_cut => {}
+            }
+        });
+        let (holder, _inbox) = NatsBus::new(async_nats::connect(&through).await.expect("connect"));
+        let subject = Key::Request(Uuid::new_v4().to_string()).subject().unwrap();
+        let (holding, pump) = holder.hold_pumped(subject).await.expect("held");
+
+        cut.send(()).unwrap();
+        proxy.await.unwrap();
+        drop(holding);
+        ended(pump).await;
     }
 
     #[tokio::test]
