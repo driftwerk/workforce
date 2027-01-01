@@ -68,15 +68,10 @@ pub fn joined(tags: &[String], more: &[String]) -> Option<Vec<String>> {
 /// Gives the memory `id` the origins `from` say beside its own, as one made
 /// from the messages of both.
 pub async fn join(store: &dyn MemoryStore, id: &MemoryId, from: &[String]) -> Result<()> {
-    if !from.iter().any(|tag| is_tag(tag)) {
-        return Ok(());
-    }
-    let Some(memory) = store.get(id).await? else {
-        return Ok(());
-    };
-    match joined(&memory.tags, from) {
-        Some(tags) => store.update_tags(id, tags).await,
-        None => Ok(()),
+    let origins: Vec<String> = from.iter().filter(|tag| is_tag(tag)).cloned().collect();
+    match origins.is_empty() {
+        true => Ok(()),
+        false => store.join_tags(id, origins).await,
     }
 }
 

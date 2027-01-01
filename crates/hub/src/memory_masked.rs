@@ -99,6 +99,10 @@ impl MemoryStore for Masked {
         self.inner.update_tags(id, masked_tags(tags)).await
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        self.inner.join_tags(id, masked_tags(tags)).await
+    }
+
     async fn add_tag(
         &self,
         owner: &AgentId,

@@ -955,6 +955,31 @@ impl MemoryStore for SqliteMemoryStore {
         Ok(())
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| eyre::eyre!("Failed to lock database: {}", e))?;
+        let tx = conn.transaction()?;
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT tags FROM memories WHERE id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(held) = held else { return Ok(()) };
+        let held: Vec<String> = serde_json::from_str(&held)?;
+        if let Some(tags) = crate::store::with_new(&held, &tags) {
+            tx.execute(
+                "UPDATE memories SET tags = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&tags)?, id.0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     async fn add_tag(
         &self,
         owner: &AgentId,
@@ -1594,6 +1619,11 @@ mod tests {
     #[tokio::test]
     async fn memories_are_found_by_where_they_came_from() {
         crate::store::origins_contract(&make_store()).await;
+    }
+
+    #[tokio::test]
+    async fn the_join_tags_contract_holds() {
+        crate::store::join_tags_contract(&make_store()).await;
     }
 
     #[tokio::test]

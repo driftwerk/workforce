@@ -276,6 +276,17 @@ pub(crate) fn modes() -> Vec<&'static str> {
     known.map(Mode::as_str).collect()
 }
 
+/// Where the person's messages came from that `session` ends on, with no
+/// answer after them.
+pub(crate) fn unanswered(session: &Session) -> Vec<MessageOrigin> {
+    let after = session.messages.iter().rev();
+    after
+        .take_while(|m| m.role != MessageRole::Assistant)
+        .filter(|m| m.role == MessageRole::User)
+        .filter_map(|m| m.origin)
+        .collect()
+}
+
 /// What compaction and the runner open the notes with that they leave in a
 /// conversation.
 const ORIENTATION: &str = "[System note:";

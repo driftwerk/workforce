@@ -109,6 +109,9 @@ pub struct WeaviateStore {
     previous: std::sync::OnceLock<std::sync::Arc<dyn MemoryStore>>,
     /// Maps the hub's certainty onto the scale thresholds are tuned on.
     score_map: Vec<(f32, f32)>,
+    /// Held while a memory's tags are read and written back, and while the
+    /// scope's are written.
+    tagging: tokio::sync::Mutex<()>,
 }
 
 /// Where a recall's query vector comes from.
@@ -358,6 +361,7 @@ impl WeaviateStore {
             rerank_candidates: 30,
             previous: std::sync::OnceLock::new(),
             score_map: Vec::new(),
+            tagging: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1901,6 +1905,36 @@ impl MemoryStore for WeaviateStore {
         Ok(())
     }
 
+    /// Weaviate adds to no list in one step: the tags are read and written
+    /// with no [`Self::add_tag`] of this hub's between. Another replica's may
+    /// still come between, as with any of its writes.
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let _tagging = self.tagging.lock().await;
+        let rows = self
+            .get_rows(format!(
+                r#"{{ Get {{ {collection}(where: {{ path: ["memoryId"], operator: Equal, valueText: "{id}" }}, limit: 1) {{ tags _additional {{ id }} }} }} }}"#,
+                collection = self.collection,
+                id = graphql_escape(&id.0),
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let held: Vec<String> = row["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
+        if let (Some(object), Some(tags)) = (
+            row["_additional"]["id"].as_str(),
+            crate::store::with_new(&held, &tags),
+        ) {
+            self.patch_tags(object, tags).await?;
+        }
+        Ok(())
+    }
+
     async fn identity_memories(&self, owner: &AgentId, identity: &str) -> Result<Vec<MemoryId>> {
         Ok(self
             .identity_objects(owner, identity)
@@ -1986,6 +2020,7 @@ impl MemoryStore for WeaviateStore {
                         item["_additional"]["id"].as_str(),
                         item["memoryId"].as_str(),
                     ) {
+                        let _tagging = self.tagging.lock().await;
                         if self.patch_tags(object, vec![tag.to_string()]).await? {
                             tagged.insert(memory.to_string());
                         }
@@ -2003,6 +2038,7 @@ impl MemoryStore for WeaviateStore {
                 };
                 let mut tags = tags;
                 tags.push(tag.to_string());
+                let _tagging = self.tagging.lock().await;
                 if self.patch_tags(object, tags).await? {
                     tagged.insert(memory.to_string());
                 }

@@ -344,6 +344,22 @@ pub trait MemoryStore: Send + Sync {
     /// Update the tags on a memory.
     async fn update_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()>;
 
+    /// Add to memory `id` those of `tags` it hasn't, its others left as they
+    /// stand: in one step, so a tag given it meanwhile, as the scope it is
+    /// fenced in, is never lost. Nothing when there is no such memory.
+    ///
+    /// The default reads and writes in two steps: a store others write to
+    /// overrides it.
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let Some(memory) = self.get(id).await? else {
+            return Ok(());
+        };
+        match with_new(&memory.tags, &tags) {
+            Some(tags) => self.update_tags(id, tags).await,
+            None => Ok(()),
+        }
+    }
+
     /// Add `tag` to every memory `owner` holds, forgotten ones included,
     /// that carries no tag starting with `unless_prefix`: what a boss's
     /// memories from before it was fenced in are given once, so they stay
@@ -573,6 +589,59 @@ pub(crate) async fn identity_operations_contract(store: &dyn MemoryStore) {
         "an identity that only starts the same is untouched"
     );
     assert_eq!(store.identities(&owner).await.unwrap(), ["bobby"]);
+}
+
+/// `held` with those of `tags` it hasn't, each once; none when it has them
+/// all.
+pub(crate) fn with_new(held: &[String], tags: &[String]) -> Option<Vec<String>> {
+    let mut all = held.to_vec();
+    for tag in tags {
+        if !all.contains(tag) {
+            all.push(tag.clone());
+        }
+    }
+    (all.len() > held.len()).then_some(all)
+}
+
+/// What every backend's [`MemoryStore::join_tags`] must do alike: each tag
+/// once, those held kept, whoever else tags the memory meanwhile; and
+/// nothing for a memory there is none of.
+#[cfg(test)]
+pub(crate) async fn join_tags_contract(store: &dyn MemoryStore) {
+    use crate::types::MemoryLayer;
+    let owner = AgentId::new("sarah");
+    let mut memory = Memory::new("tea at four", MemoryLayer::Episodic, owner.clone());
+    memory.tags = vec!["topic:tea".into()];
+    let id = store.remember(memory).await.unwrap();
+    let plain = Memory::new("milk in first", MemoryLayer::Episodic, owner.clone());
+    let plain = store.remember(plain).await.unwrap();
+
+    let join = |tags: &[&str]| {
+        let tags = tags.iter().map(|t| t.to_string()).collect();
+        store.join_tags(&id, tags)
+    };
+    let (one, two, fenced) = tokio::join!(
+        join(&["one", "topic:tea"]),
+        join(&["two"]),
+        store.add_tag(&owner, "desk-group:acme", "desk-group:"),
+    );
+    one.unwrap();
+    two.unwrap();
+    fenced.unwrap();
+    join(&["one"]).await.unwrap();
+    store.join_tags(&plain, vec!["one".into()]).await.unwrap();
+
+    let mut tags = store.get(&id).await.unwrap().unwrap().tags;
+    assert_eq!(tags[0], "topic:tea", "its own are kept");
+    tags.sort();
+    assert!(tags.contains(&"desk-group:acme".to_string()), "{tags:?}");
+    for tag in ["one", "topic:tea"] {
+        assert_eq!(tags.iter().filter(|t| *t == tag).count(), 1, "{tags:?}");
+    }
+    let tags = store.get(&plain).await.unwrap().unwrap().tags;
+    assert_eq!(tags, ["desk-group:acme", "one"]);
+    let gone = MemoryId("nope".into());
+    store.join_tags(&gone, vec!["one".into()]).await.unwrap();
 }
 
 /// What every backend's [`MemoryStore::add_tag`] must do alike: only the

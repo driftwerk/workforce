@@ -289,6 +289,12 @@ impl Untaken {
             .retain(|heard| !heard.as_ref().is_some_and(is));
     }
 
+    /// Whether the message `id` waits on the turn now.
+    pub fn waits(&self, id: &str) -> bool {
+        let is = |heard: &Heard| heard.external_id.as_deref() == Some(id);
+        self.0.lock().iter().flatten().any(is)
+    }
+
     /// The person's words waiting on the turn now, oldest first.
     pub fn waiting(&self) -> Vec<Heard> {
         self.0.lock().iter().flatten().cloned().collect()

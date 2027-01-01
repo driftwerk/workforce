@@ -1319,6 +1319,24 @@ impl MemoryStore for VellevStore {
         Ok(())
     }
 
+    async fn join_tags(&self, id: &MemoryId, tags: Vec<String>) -> Result<()> {
+        let objects = self.objects_of(id).await?;
+        if objects.is_empty() || tags.is_empty() {
+            return Ok(());
+        }
+        let append = |object| Change::Append {
+            collection: self.collection.clone(),
+            id: object,
+            property: "tags".to_string(),
+            values: tags.clone(),
+            unique: true,
+        };
+        let changes = objects.into_iter().map(append).collect();
+        self.answered(self.tenants.writes.apply(changes).await)
+            .await?;
+        Ok(())
+    }
+
     /// A compare-and-set: the importance read is replaced by the clamped
     /// sum only if it is still what was read, tried again after a jittered
     /// wait while other writers change it first, so that concurrent
@@ -1943,6 +1961,14 @@ pub(crate) mod node_tests {
             return;
         };
         crate::store::origins_contract(&node.store("Memories").await).await;
+    }
+
+    #[tokio::test]
+    async fn the_join_tags_contract_holds() {
+        let Some(node) = Node::fresh().await else {
+            return;
+        };
+        crate::store::join_tags_contract(&node.store("Memories").await).await;
     }
 
     #[tokio::test]

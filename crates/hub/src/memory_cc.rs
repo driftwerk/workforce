@@ -14,6 +14,7 @@
 //! Per Anthropic TOS a Max OAuth token may only flow through the CLI, never
 //! the Messages API — this path stays on the CLI.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -214,13 +215,15 @@ async fn apply_plan(
 ) -> Applied {
     let mut applied = Applied::default();
     // All read first: a memory forgotten may not be read again.
-    let mut origins = Vec::with_capacity(ops.len());
+    let mut held = origins_held(store, &ops, known_ids).await;
     for op in &ops {
-        origins.push(origins_replaced(store, op, known_ids).await);
-    }
-    for (op, replaced) in ops.into_iter().zip(origins) {
+        let replaced: Vec<String> = replaced_by(op)
+            .filter_map(|id| held.get(id))
+            .flatten()
+            .cloned()
+            .collect();
         match op.get("op").and_then(Value::as_str) {
-            Some("remember") => match remember_from(&op, agent_id, identity) {
+            Some("remember") => match remember_from(op, agent_id, identity) {
                 Some(mut memory) => {
                     if let Some(tags) = origin::joined(&memory.tags, &replaced) {
                         memory.tags = tags;
@@ -242,6 +245,9 @@ async fn apply_plan(
                     let forgotten = async {
                         if let Some(into) = into.filter(|into| known_ids.contains(*into)) {
                             origin::join(store, &MemoryId(into.to_string()), &replaced).await?;
+                            held.entry(into.to_string()).or_default().extend(replaced);
+                        } else if into.is_some() {
+                            warn!(memory_id = id, "Consolidation forget names a memory to keep that isn't a prefetched id");
                         }
                         store.forget(&MemoryId(id.to_string())).await
                     };
@@ -286,29 +292,40 @@ async fn apply_plan(
     applied
 }
 
-/// The tags saying where the memories `op` replaces came from, those a
-/// `remember` says it `merges` or the one a `forget` drops `into` another,
-/// of those the plan was made on.
-async fn origins_replaced(
-    store: &dyn MemoryStore,
-    op: &Value,
-    known_ids: &std::collections::HashSet<String>,
-) -> Vec<String> {
+/// The ids of the memories `op` replaces: those a `remember` says it
+/// `merges`, or the one a `forget` drops `into` another.
+fn replaced_by(op: &Value) -> impl Iterator<Item = &str> {
     let merges = op.get("merges").and_then(Value::as_array);
     let dropped = op.get("into").and(op.get("memory_id"));
     let ids = merges.into_iter().flatten().chain(dropped);
-    let ids = ids.filter_map(Value::as_str);
-    let mut origins = Vec::new();
-    for id in ids.filter(|id| known_ids.contains(*id)) {
+    ids.filter_map(Value::as_str)
+}
+
+/// The tags saying where each memory `ops` replace came from, of those the
+/// plan was made on.
+async fn origins_held(
+    store: &dyn MemoryStore,
+    ops: &[Value],
+    known_ids: &std::collections::HashSet<String>,
+) -> HashMap<String, Vec<String>> {
+    let mut held = HashMap::new();
+    let ids: Vec<&str> = ops.iter().flat_map(replaced_by).collect();
+    for id in ids {
+        if !known_ids.contains(id) || held.contains_key(id) {
+            continue;
+        }
         match store.get(&MemoryId(id.to_string())).await {
-            Ok(memory) => origins.extend(memory.into_iter().flat_map(|m| m.tags)),
+            Ok(memory) => {
+                let mut tags = memory.map(|m| m.tags).unwrap_or_default();
+                tags.retain(|tag| origin::is_tag(tag));
+                held.insert(id.to_string(), tags);
+            }
             Err(e) => {
                 warn!(error = %e, memory_id = id, "Where a merged memory came from couldn't be read")
             }
         }
     }
-    origins.retain(|tag| origin::is_tag(tag));
-    origins
+    held
 }
 
 /// Build a `Memory` from a `remember` op, mirroring the `memory` tool's
@@ -591,6 +608,7 @@ mod tests {
             ("m2", typed),
             ("m3", typed),
             ("m4", dictated),
+            ("m5", aloud),
         ] {
             let fragment = memory(id, "tea").with_tags(vec![origin::tag(from)]);
             store.remember(fragment).await.unwrap();
@@ -601,10 +619,11 @@ mod tests {
             serde_json::json!({
                 "op": "remember", "content": "drinks tea", "merges": ["m1", "m2"],
             }),
+            serde_json::json!({ "op": "forget", "memory_id": "m5", "into": "m3" }),
             serde_json::json!({ "op": "forget", "memory_id": "m3", "into": "m4" }),
         ];
         // The plan wasn't made on the second.
-        let known = std::collections::HashSet::from(["m1", "m3", "m4"].map(str::to_string));
+        let known = std::collections::HashSet::from(["m1", "m3", "m4", "m5"].map(str::to_string));
         let agent = AgentId::new("test-agent");
         apply_plan(&store, &agent, dir.path(), ops, &known, "user-1", false).await;
         let kept = store
@@ -618,6 +637,12 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(origin::of(&kept[0].tags), [aloud]);
         let survivor = store.get(&MemoryId("m4".into())).await.unwrap().unwrap();
-        assert_eq!(origin::of(&survivor.tags), [dictated, typed]);
+        let all = [dictated, typed, aloud]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            origin::of(&survivor.tags),
+            all.into_iter().collect::<Vec<_>>()
+        );
     }
 }
