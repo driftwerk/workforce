@@ -242,12 +242,15 @@ async fn apply_plan(
                 let id = op.get("memory_id").and_then(Value::as_str).unwrap_or("");
                 if known_ids.contains(id) {
                     let into = op.get("into").and_then(Value::as_str);
+                    let into = into.filter(|into| !into.trim().is_empty());
                     let forgotten = async {
-                        if let Some(into) = into.filter(|into| known_ids.contains(*into)) {
+                        if let Some(into) = into {
+                            eyre::ensure!(
+                                known_ids.contains(into),
+                                "the memory to keep instead isn't a prefetched id"
+                            );
                             origin::join(store, &MemoryId(into.to_string()), &replaced).await?;
                             held.entry(into.to_string()).or_default().extend(replaced);
-                        } else if into.is_some() {
-                            warn!(memory_id = id, "Consolidation forget names a memory to keep that isn't a prefetched id");
                         }
                         store.forget(&MemoryId(id.to_string())).await
                     };

@@ -2005,6 +2005,8 @@ impl MemoryStore for WeaviateStore {
         let mut tagged = std::collections::BTreeSet::new();
         let mut after = String::new();
         loop {
+            // A page is patched with the tags it was read with.
+            let _tagging = self.tagging.lock().await;
             let page = self
                 .get_rows(format!(
                     r#"{{ Get {{ {collection}(limit: {SCAN_PAGE}{after}) {{ owner memoryId tags _additional {{ id }} }} }} }}"#,
@@ -2026,7 +2028,6 @@ impl MemoryStore for WeaviateStore {
                         item["_additional"]["id"].as_str(),
                         item["memoryId"].as_str(),
                     ) {
-                        let _tagging = self.tagging.lock().await;
                         if self.patch_tags(object, vec![tag.to_string()]).await? {
                             tagged.insert(memory.to_string());
                         }
@@ -2044,7 +2045,6 @@ impl MemoryStore for WeaviateStore {
                 };
                 let mut tags = tags;
                 tags.push(tag.to_string());
-                let _tagging = self.tagging.lock().await;
                 if self.patch_tags(object, tags).await? {
                     tagged.insert(memory.to_string());
                 }

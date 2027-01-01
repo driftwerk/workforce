@@ -632,6 +632,7 @@ pub(crate) async fn join_tags_contract(store: &dyn MemoryStore) {
     one.unwrap();
     two.unwrap();
     fenced.unwrap();
+    // One joined again is there once.
     join(&["one"]).await.unwrap();
     store.join_tags(&plain, vec!["one".into()]).await.unwrap();
 
@@ -639,7 +640,7 @@ pub(crate) async fn join_tags_contract(store: &dyn MemoryStore) {
     assert_eq!(tags[0], "topic:tea", "its own are kept");
     tags.sort();
     assert!(tags.contains(&"desk-group:acme".to_string()), "{tags:?}");
-    for tag in ["one", "topic:tea"] {
+    for tag in ["one", "two", "topic:tea"] {
         assert_eq!(tags.iter().filter(|t| *t == tag).count(), 1, "{tags:?}");
     }
     let tags = store.get(&plain).await.unwrap().unwrap().tags;
