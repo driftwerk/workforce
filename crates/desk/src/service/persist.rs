@@ -36,7 +36,8 @@ pub(super) enum Persist {
     /// told how it went. Not written once nobody waits.
     Now(Box<SessionRecord>, oneshot::Sender<Result<()>>),
     /// A session is about to be written down: nothing sent before this
-    /// deletes it. Its caller hears once that is so.
+    /// deletes it. Its caller hears once that is so, and never does while a
+    /// delete of it is still refused.
     Begins(Uuid, oneshot::Sender<()>),
     /// The record of a session that never ran goes, its caller told once
     /// that is written.
@@ -188,7 +189,7 @@ impl Desk {
 
     /// Waits until no delete left by an earlier start of session `id` that
     /// failed can still come: what this one writes beside the queue (its
-    /// charge) is spared.
+    /// charge) is spared. An error while that delete is still refused.
     pub(super) async fn begins(&self, id: Uuid) -> Result<(), DeskError> {
         let (done, ready) = oneshot::channel();
         self.persist(Persist::Begins(id, done));
@@ -278,6 +279,11 @@ impl Writer {
     async fn take(&mut self, mut op: Persist) {
         if matches!(&op, Persist::Now(_, done) if done.is_closed()) {
             return;
+        }
+        if let Persist::Begins(id, _) = &op {
+            if !self.deleted(*id).await {
+                return;
+            }
         }
         self.overrule(&op);
         match &op {
@@ -389,19 +395,12 @@ impl Writer {
     fn overrule(&mut self, op: &Persist) {
         match op {
             // Its session is there again: a delete meant the one before.
-            Persist::Put(..) | Persist::Now(..) | Persist::Begins(..) => {
-                let begun = match op {
-                    Persist::Begins(id, _) => Some(*id),
-                    _ => op.session(),
-                };
-                self.refused
-                    .retain(|old| !matches!(old, Persist::Delete(id, _) if Some(*id) == begun));
-                // What it writes beside the queue would go with a removal
-                // of the one before, too.
-                if let Persist::Begins(id, _) = op {
-                    self.spare(*id);
-                }
-            }
+            Persist::Put(r, _) | Persist::Now(r, _) => self
+                .refused
+                .retain(|old| !matches!(old, Persist::Delete(id, _) if *id == r.id)),
+            // What it writes beside the queue would go with a removal of
+            // the one before.
+            Persist::Begins(id, _) => self.spare(*id),
             // Tracked again: forgotten still, but not hidden.
             Persist::Unhide(engine, cli) => {
                 for old in &mut self.refused {
@@ -437,6 +436,33 @@ impl Writer {
         self.refused
             .iter()
             .any(|old| matches!(old, Persist::Put(r, _) if r.id == *id))
+    }
+
+    /// Whether no delete of session `id` is left refused, one that was tried
+    /// once more. Not let go for a start that may yet write nothing: the
+    /// record an earlier one left would stay.
+    async fn deleted(&mut self, id: Uuid) -> bool {
+        let owed = |old: &Persist| matches!(old, Persist::Delete(of, _) if *of == id);
+        let Some(at) = self.refused.iter().position(owed) else {
+            return true;
+        };
+        let op = self.refused.remove(at);
+        match self.apply(&op).await {
+            Ok(()) => {
+                self.landed(&op);
+                op.written();
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    session = %id,
+                    error = format!("{e:#}"),
+                    "what a failed start left is still refused its delete: no session starts under its id yet"
+                );
+                self.refused.insert(at, op);
+                false
+            }
+        }
     }
 
     /// Tries what was refused again, oldest first: all of it, or what is

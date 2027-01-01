@@ -922,6 +922,25 @@ async fn a_kept_notice_waits_for_a_boss_that_cant_be_looked_up_now() {
                 .get(0);
             assert_eq!(said, 1, "{code}: told once");
         }
+
+        // A session lost with the hub is told of once, as the hub starts:
+        // a boss that can't be looked up then keeps no other from hearing.
+        sql(
+            &pool,
+            &format!("DELETE FROM inbox; INSERT INTO unreadable VALUES ('{PASSING}')"),
+        )
+        .await;
+        d.0.state.lock().lost_at_start = [id].into();
+        d.tell_bosses_lost().await;
+        let said: i64 = pool
+            .get()
+            .await
+            .unwrap()
+            .query_one("SELECT count(*) FROM inbox", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(said, 1, "the others hear");
     })
     .await;
 }
@@ -1088,6 +1107,37 @@ async fn a_named_start_that_fails_once_written_down_leaves_no_record() {
         sql(&pool, "ALTER TABLE prompts_gone RENAME TO session_prompts").await;
         assert!(d.flush(Duration::from_secs(5)).await);
         assert_eq!(kept_name(&d, id).await, None);
+    })
+    .await;
+}
+
+/// What a failed start left is still to be deleted: a next one under its
+/// id, which may fail before it writes anything, doesn't call that off.
+#[tokio::test]
+async fn a_delete_still_refused_after_a_failed_start_outlives_the_next_start() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = watched(&pool, dir.path()).await;
+        let id = Uuid::new_v4();
+        refuse_deletes(&pool).await;
+        // Written down, it fails as its prompt can't be kept.
+        sql(&pool, "ALTER TABLE session_prompts RENAME TO prompts_gone").await;
+        let new = asking(dir.path(), "unstarted", "Fix the login");
+        assert!(d.create_handed(new, id).await.is_err());
+        sql(&pool, "ALTER TABLE prompts_gone RENAME TO session_prompts").await;
+        assert_eq!(kept_name(&d, id).await.as_deref(), Some("unstarted"));
+
+        // Its group is gone, which is found before it is written down.
+        let again = || {
+            let mut new = asking(dir.path(), "again", "Fix the login");
+            new.group = Some("g-gone".into());
+            d.start_session(new, Some(id), None, None, false, false)
+        };
+        assert!(matches!(again().await, Err(DeskError::Internal(_))));
+        allow(&pool).await;
+        assert!(d.flush(Duration::from_secs(5)).await);
+        assert_eq!(kept_name(&d, id).await, None, "what the first one left");
+        assert!(matches!(again().await, Err(DeskError::Invalid(_))));
     })
     .await;
 }

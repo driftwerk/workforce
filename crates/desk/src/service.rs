@@ -3972,7 +3972,16 @@ impl Desk {
                 .collect()
         };
         for change in lost {
-            if let Err(e) = self.0.store.notice(&change).await {
+            // Told once, now: a boss that can't be read misses it alone.
+            let Some(notices) = self
+                .0
+                .store
+                .addressed(Some(crate::boss_notice::Noticed::Session(&change)))
+                .await
+            else {
+                continue;
+            };
+            if let Err(e) = self.0.store.with_notices(&*notices, async |_| Ok(())).await {
                 tracing::warn!(session = %change.session.id, error = %format!("{e:#}"), "the bosses weren't told of a session lost with the hub");
             }
         }
