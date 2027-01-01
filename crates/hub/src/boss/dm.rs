@@ -14,9 +14,10 @@ use workforce_common::channels::desk::{
 use workforce_common::session::{
     estimate_tokens, MessageRole, Session, SessionMessage, SessionStore,
 };
+use workforce_core::origin::MessageOrigin;
 
 use super::person::{row_id, Via};
-use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState};
+use super::store::{BossStore, Conversation, Notice, NoticeKind, NoticeState, WorkItem};
 use super::work::asks::GIVEN_WITHIN;
 
 /// The most characters a reaction's emoji takes: one emoji, however many
@@ -221,6 +222,73 @@ pub(crate) fn last_of(words: &[Notice], place: Option<&str>) -> Option<Notice> {
         })
         .max_by_key(|n| n.seq)
         .cloned()
+}
+
+/// Where the person's words came from that `c`'s boss answers, telling them
+/// something: those of the asks `named`; naming none, those given to its
+/// running turn where `place` names, or anywhere, of the asks `held` when it
+/// answers any, else those of `held`. None when they came from several
+/// places, or where one did isn't known.
+pub(crate) async fn answered_origin(
+    store: &dyn BossStore,
+    sessions: &dyn SessionStore,
+    c: &Conversation,
+    (named, held): (&[WorkItem], &[WorkItem]),
+    place: Option<&str>,
+) -> Option<MessageOrigin> {
+    use super::work::asks::{given_this_turn, words_key};
+    let given = match named {
+        [] => words_given(store, c.id)
+            .await
+            .inspect_err(|e| unread_origin(c, e))
+            .ok()?,
+        _ => Vec::new(),
+    };
+    let mut keys: Vec<&str> = given
+        .iter()
+        .filter(|n| given_this_turn(c, n))
+        .map(|n| n.notice.dedupe.as_str())
+        .filter(|key| {
+            place.is_none_or(|place| Via::of_dedupe(key).is_some_and(|(via, _)| via.said_in(place)))
+        })
+        .filter(|key| held.is_empty() || held.iter().any(|ask| words_key(ask) == Some(*key)))
+        .collect();
+    if keys.is_empty() {
+        let asks = if named.is_empty() { held } else { named };
+        keys = asks
+            .iter()
+            .map(|ask| words_key(ask).unwrap_or_default())
+            .collect();
+    }
+    let mut origins = keys.into_iter().map(|key| said_from(sessions, c, key));
+    let first = origins.next()??;
+    origins.all(|o| o == Some(first)).then_some(first)
+}
+
+/// Where the person's words keyed `key` ([`Via::of_dedupe`]) came from, as
+/// the row they are kept in says, in the DM of `c`'s family or the thread
+/// of it they were said in.
+fn said_from(sessions: &dyn SessionStore, c: &Conversation, key: &str) -> Option<MessageOrigin> {
+    let (via, id) = Via::of_dedupe(key)?;
+    let head = match via.thread() {
+        Some(parent) => sessions
+            .find(&dm_thread_channel(parent), &c.key.person)
+            .map(|head| head.map(|head| head.id)),
+        None => Ok(Some(c.root().to_string())),
+    };
+    let row = row_id(c.root(), id);
+    head.and_then(|head| match head {
+        Some(head) => crate::desk_surface::message_in_chain(sessions, &head, &row),
+        None => Ok(None),
+    })
+    .inspect_err(|e| unread_origin(c, e))
+    .ok()
+    .flatten()
+    .and_then(|(_, entry)| entry.origin)
+}
+
+fn unread_origin(c: &Conversation, e: &eyre::Report) {
+    tracing::warn!(conversation = %c.id, error = %format!("{e:#}"), "where the words a boss answers came from couldn't be read");
 }
 
 /// What the person's doing on Desk's buttons is kept by: their answer, drop

@@ -1243,6 +1243,14 @@ impl CrewHub {
             },
             event: c.latest_turn(),
         };
+        let origin = match asked(store, &words_of).await {
+            Ok(named) if answers => {
+                let sessions = b.service.sessions.as_ref();
+                let asks: (&[WorkItem], &[WorkItem]) = (&named, &[]);
+                crate::boss::dm::answered_origin(store, sessions, c, asks, Some(&answered)).await
+            }
+            _ => None,
+        };
         let phones = match named.as_slice() {
             _ if thread.is_some() || c.child.is_some() => Vec::new(),
             [] => from_phones_given(store, c).await,
@@ -1261,6 +1269,7 @@ impl CrewHub {
                 deliver::deliver(store, c, cadence, tz, &word, |stamp| async {
                     let delivery = crate::desk_surface::Delivery::told(sent, Some(c.latest_turn()))
                         .stamped(stamp)
+                        .replying_to(None, origin)
                         .once(answer);
                     let post = crate::desk_surface::deliver_as(
                         &b.service,
@@ -1413,6 +1422,13 @@ impl CrewHub {
             }
             None => {
                 let id = crate::desk_surface::post_id(once.map(|o| o.id));
+                let sessions = b.service.sessions.as_ref();
+                let asks: (&[WorkItem], &[WorkItem]) = match named.is_empty() {
+                    true => (&[], &answers),
+                    false => (&answers, &[]),
+                };
+                let origin =
+                    crate::boss::dm::answered_origin(store, sessions, &c, asks, None).await;
                 let word = Word {
                     text: text.to_string(),
                     thread: None,
@@ -1433,7 +1449,7 @@ impl CrewHub {
                         let delivery =
                             crate::desk_surface::Delivery::told(text, Some(c.latest_turn()))
                                 .stamped(stamp)
-                                .replying_to(row)
+                                .replying_to(row, origin)
                                 .once(once);
                         let post = crate::desk_surface::deliver_as(
                             &b.service,
