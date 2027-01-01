@@ -3032,6 +3032,265 @@ async fn a_machine_start_never_answered_is_found_there_and_never_made_twice() {
     .await;
 }
 
+/// devbox as its sessions `there` say it, until the task ends: each start
+/// sent to it is kept by its id in `sent`, and answered (or not) by
+/// `start`, given how many were sent and the session it would make.
+fn devbox_starting(
+    crew: &Arc<CrewHub>,
+    there: &Arc<parking_lot::Mutex<Vec<Value>>>,
+    sent: &Arc<parking_lot::Mutex<Vec<String>>>,
+    start: impl Fn(usize, Value, &mut Vec<Value>) -> Option<super::super::relay::RelayAnswer>
+        + Send
+        + 'static,
+) -> tokio::task::JoinHandle<()> {
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+    let (crew, there, sent) = (Arc::clone(crew), Arc::clone(there), Arc::clone(sent));
+    tokio::spawn(async move {
+        loop {
+            for c in crew.relay_take(Duration::from_millis(100)).await {
+                let answer = match c.tool.as_str() {
+                    "desk.sessions" => Some(RelayAnswer {
+                        status: ServedStatus::Ok,
+                        body: Value::Array(there.lock().clone()),
+                    }),
+                    "desk.session_start" => {
+                        let nth = {
+                            let mut sent = sent.lock();
+                            sent.push(c.input["id"].as_str().unwrap().to_string());
+                            sent.len()
+                        };
+                        let session = json!({
+                            "id": c.input["id"], "name": c.input["name"],
+                            "cwd": c.input["cwd"], "state": "starting", "lastReply": null,
+                            "bossHas": "desk",
+                            "createdAt": chrono::Utc::now().to_rfc3339(),
+                        });
+                        start(nth, session, &mut there.lock())
+                    }
+                    // The work loop's and the pump's takes, which this
+                    // machine doesn't answer.
+                    super::super::relayed_work::WORK_TAKE | super::super::relayed_decide::TAKE => {
+                        None
+                    }
+                    other => panic!("{other} relayed"),
+                };
+                if let Some(answer) = answer {
+                    crew.relay_answer(c.id, answer);
+                }
+            }
+        }
+    })
+}
+
+/// A plan of one ticket for devbox, proposed by the boss and approved.
+async fn one_ticket_on_devbox(overseer: &AgentService, d: &Desk, title: &str) -> uuid::Uuid {
+    let r = overseer
+        .tools
+        .get("crew.plan")
+        .unwrap()
+        .execute(json!({
+            "result": judged(),
+            "goal": title,
+            "machine": "devbox",
+            "tickets": [{"title": title, "folder": "/home/dev/vellev"}],
+        }))
+        .await
+        .unwrap();
+    assert!(r.success, "{r:?}");
+    let id = r.output["proposed"]["plan_id"].as_str().unwrap();
+    let id: uuid::Uuid = id.parse().unwrap();
+    d.approve_plan(id, 1, &By::you()).await.unwrap();
+    id
+}
+
+/// A start on a machine whose answer was lost, its session still starting
+/// there when Desk looks: it isn't taken as started, but sent again under
+/// its id. The first having failed since, and the second too, the ticket
+/// still waits on that one id, until it starts there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_start_that_fails_once_its_retry_saw_it_is_sent_again_under_its_id() {
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.relay_wait.lock() = Duration::from_millis(400);
+        eventually("the plan tools", async || {
+            overseer.tools.has("crew.plan").then_some(())
+        })
+        .await;
+        let (there, sent): (Arc<parking_lot::Mutex<Vec<Value>>>, _) = Default::default();
+        let poller = devbox_starting(&crew, &there, &sent, |nth, mut session, there| match nth {
+            1 => {
+                there.push(session);
+                None
+            }
+            // The first failed there, and was undone; this one fails too.
+            2 => {
+                there.clear();
+                Some(RelayAnswer {
+                    status: ServedStatus::Refused,
+                    body: json!({ "error": "the disk is full" }),
+                })
+            }
+            _ => {
+                session["state"] = json!("working");
+                there.push(session.clone());
+                Some(RelayAnswer {
+                    status: ServedStatus::Ok,
+                    body: session,
+                })
+            }
+        });
+        let id = one_ticket_on_devbox(&overseer, &d, "Profile recall").await;
+        let given = eventually("the ticket given its session", async || {
+            let p = d.plan(id).await.ok()?;
+            let t = &p.tickets[0].ticket.ticket;
+            t.assignee.as_ref().map(|a| a.id.clone())
+        })
+        .await;
+        let sent = sent.lock().clone();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.iter().all(|s| *s == sent[0]), "one id: {sent:?}");
+        assert_eq!(given, format!("devbox/{}", sent[0]));
+        assert_eq!(there.lock().len(), 1, "one session there");
+        poller.abort();
+    })
+    .await;
+}
+
+/// An older Desk on a machine doesn't wait for the start under way: sent
+/// one again, it says that id has started already, whether Desk saw the
+/// session there or not. That says nothing of how it ends, so the ticket
+/// waits on it, no session is started under another id, and it is the
+/// ticket's once it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_says_a_start_has_started_already_is_never_sent_another() {
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+    for seen in [true, false] {
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+            let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+            *crew.relay_wait.lock() = Duration::from_millis(400);
+            eventually("the plan tools", async || {
+                overseer.tools.has("crew.plan").then_some(())
+            })
+            .await;
+            let (there, sent): (Arc<parking_lot::Mutex<Vec<Value>>>, _) = Default::default();
+            let made: Arc<parking_lot::Mutex<Value>> = Arc::default();
+            let poller = {
+                let made = Arc::clone(&made);
+                devbox_starting(&crew, &there, &sent, move |nth, session, there| {
+                    if nth == 1 {
+                        *made.lock() = session.clone();
+                        if seen {
+                            there.push(session);
+                        }
+                        return None;
+                    }
+                    let id = session["id"].as_str().unwrap();
+                    Some(RelayAnswer {
+                        status: ServedStatus::Refused,
+                        body: json!({ "error": format!("the session {id} has started already") }),
+                    })
+                })
+            };
+            let id = one_ticket_on_devbox(&overseer, &d, "Profile recall").await;
+            eventually("it sent again, and again", async || {
+                (sent.lock().len() >= 4).then_some(())
+            })
+            .await;
+            let t = d.plan(id).await.unwrap().tickets[0].ticket.ticket.clone();
+            assert_eq!(t.state, TicketState::Doing, "still under way");
+            assert!(t.assignee.is_none());
+            assert_eq!(
+                d.store().starting().await.unwrap().len(),
+                1,
+                "its link kept"
+            );
+
+            {
+                let mut now = made.lock().clone();
+                now["state"] = json!("working");
+                *there.lock() = vec![now];
+            }
+            let given = eventually("its session, taken up", async || {
+                let p = d.plan(id).await.ok()?;
+                let t = &p.tickets[0].ticket.ticket;
+                t.assignee.as_ref().map(|a| a.id.clone())
+            })
+            .await;
+            let sent = sent.lock().clone();
+            assert!(sent.iter().all(|s| *s == sent[0]), "one id: {sent:?}");
+            assert_eq!(given, format!("devbox/{}", sent[0]));
+            poller.abort();
+        })
+        .await;
+    }
+}
+
+/// One start whose outcome on a machine stays unknown doesn't keep Desk
+/// from looking for the others: each is looked for in turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_start_never_settled_holds_up_no_other() {
+    use super::super::relay::RelayAnswer;
+    use super::super::served::ServedStatus;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, state, d, _llm) = hub_with(dir.path(), pool, ACTS).await;
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        *crew.relay_wait.lock() = Duration::from_millis(400);
+        eventually("the plan tools", async || {
+            overseer.tools.has("crew.plan").then_some(())
+        })
+        .await;
+        let there: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
+        let sent: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
+        let poller = {
+            let all = Arc::clone(&sent);
+            devbox_starting(&crew, &there, &sent, move |_, mut session, there| {
+                let id = session["id"].as_str().unwrap().to_string();
+                // The first ticket's is never settled; the other's answer is
+                // lost.
+                if all.lock()[0] == id {
+                    return Some(RelayAnswer {
+                        status: ServedStatus::Refused,
+                        body: json!({ "error": format!("the session {id} has started already") }),
+                    });
+                }
+                session["state"] = json!("working");
+                there.push(session);
+                None
+            })
+        };
+        let stuck = one_ticket_on_devbox(&overseer, &d, "Profile recall").await;
+        eventually("the first sent", async || {
+            (!sent.lock().is_empty()).then_some(())
+        })
+        .await;
+        let other = one_ticket_on_devbox(&overseer, &d, "Cache recall").await;
+        let given = eventually("the other's session taken up", async || {
+            let p = d.plan(other).await.ok()?;
+            let t = &p.tickets[0].ticket.ticket;
+            t.assignee.as_ref().map(|a| a.id.clone())
+        })
+        .await;
+        let made = there.lock()[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(given, format!("devbox/{made}"));
+        let t = d.plan(stuck).await.unwrap().tickets[0]
+            .ticket
+            .ticket
+            .clone();
+        assert!(t.state == TicketState::Doing && t.assignee.is_none());
+        poller.abort();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_machine_start_whose_retry_cant_read_there_keeps_its_link() {
     use super::super::relay::RelayAnswer;

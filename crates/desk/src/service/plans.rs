@@ -220,6 +220,15 @@ pub struct Changed {
     pub summary: String,
 }
 
+/// What a machine has of a start sent to it.
+enum There {
+    /// Its session.
+    Is(Started),
+    /// Its session, under the id the start gave it, not running yet.
+    Starting,
+    No,
+}
+
 /// Why a plan's ticket didn't start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartRefused {
@@ -3881,7 +3890,9 @@ impl Desk {
             crew::MachineRefused::WorktreeTaken(why, holder) => {
                 sure(DeskError::WorktreeTaken { why, holder })
             }
-            e @ crew::MachineRefused::Unknown(_) => failed(DeskError::Invalid(e.to_string()), true),
+            e @ (crew::MachineRefused::Unknown(_) | crew::MachineRefused::StartedAlready(_)) => {
+                failed(DeskError::Invalid(e.to_string()), true)
+            }
             e => sure(DeskError::Invalid(e.to_string())),
         };
         // Started in its plan's grant there, run by its boss from launch, for
@@ -3947,20 +3958,28 @@ impl Desk {
                     })
                     .max_by_key(|s| s.created_at)
             };
-            listed
-                .iter()
-                .find(|s| held.is_some() && s.id == session)
-                .or_else(by_name)
-                .map(|s| Started {
+            let own = listed.iter().find(|s| held.is_some() && s.id == session);
+            if own.is_some_and(|s| s.state == "starting") {
+                return There::Starting;
+            }
+            own.or_else(by_name).map_or(There::No, |s| {
+                There::Is(Started {
                     id: s.id,
                     machine: Some(machine.to_string()),
                     name: s.label().to_string(),
                     note: None,
                 })
+            })
         };
-        if let Some(started) = there(&read().await?) {
-            return Ok(started);
-        }
+        // Its own session still starting there may yet fail: the start is
+        // sent again under its id, and that machine, which waits for the one
+        // under way, says what came of it. Any refusal then is no word that
+        // none started: an older Desk there doesn't wait.
+        let starting = match there(&read().await?) {
+            There::Is(started) => return Ok(started),
+            There::Starting => true,
+            There::No => false,
+        };
         let prompt = format!(
             "{}{}\n\n{}",
             board::handed_text(&key, t, &needs),
@@ -4022,13 +4041,18 @@ impl Desk {
             // A retry's worktree may be held by the session its first try
             // made there: taken up when it is.
             Err(crew::MachineRefused::WorktreeTaken(why, holder)) if retry => {
-                return read()
-                    .await
-                    .ok()
-                    .and_then(|listed| there(&listed))
-                    .ok_or_else(|| sure(DeskError::WorktreeTaken { why, holder }));
+                let now = read().await.map_or(There::No, |listed| there(&listed));
+                let taken = DeskError::WorktreeTaken { why, holder };
+                return match now {
+                    There::Is(started) => Ok(started),
+                    There::Starting => Err(failed(taken, true)),
+                    There::No => Err(failed(taken, starting)),
+                };
             }
-            made => made.map_err(refused)?,
+            made => made.map_err(|e| {
+                let (e, unsure) = refused(e);
+                (e, unsure || starting)
+            })?,
         };
         let made: crew::MachineSession = serde_json::from_value(made).map_err(|_| {
             // Started there, its answer unread: found there next time.

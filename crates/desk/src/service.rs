@@ -328,6 +328,16 @@ pub enum DeskError {
     Internal(#[from] eyre::Report),
 }
 
+/// What a refusal of a start under an id Desk has, or had, says. A home
+/// reads it from a machine's ([`crew::MachineRefused::StartedAlready`]), and
+/// every Desk that takes a start's id says it so: never reworded.
+pub const STARTED_ALREADY: &str = "has started already";
+
+/// The refusal of a start under `id`, which Desk has, or had.
+fn started_already(id: Uuid) -> DeskError {
+    DeskError::Conflict(format!("the session {id} {STARTED_ALREADY}"))
+}
+
 type Answer = oneshot::Sender<Value>;
 
 pub(crate) struct Live {
@@ -4173,9 +4183,7 @@ impl Desk {
     /// for that id. An id Desk has, or had, is refused.
     pub async fn create_handed(&self, new: NewSession, id: Uuid) -> Result<SessionView, DeskError> {
         if id.is_nil() || self.0.store.get(id).await?.is_some() {
-            return Err(DeskError::Conflict(format!(
-                "the session {id} has started already"
-            )));
+            return Err(started_already(id));
         }
         let by = By::you().in_desks_words();
         self.start_session(new, Some(id), None, Some(by), true, false)
@@ -4343,9 +4351,7 @@ impl Desk {
         let named = id.is_some();
         let id = match id {
             Some(id) if self.had(id) => {
-                return Err(DeskError::Conflict(format!(
-                    "the session {id} has started already"
-                )))
+                return Err(started_already(id));
             }
             Some(id) => id,
             None => Uuid::new_v4(),
@@ -4358,9 +4364,7 @@ impl Desk {
             // other state that isn't here is what a failed start left.
             let kept = self.0.store.get(id).await?;
             if kept.is_some_and(|r| r.state == SessionState::Closed) || self.had(id) {
-                return Err(DeskError::Conflict(format!(
-                    "the session {id} has started already"
-                )));
+                return Err(started_already(id));
             }
         }
         let group = new
