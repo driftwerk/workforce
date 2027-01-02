@@ -88,7 +88,9 @@ on every text field and converts as needed:
   optional language hints, `[links](url)`, bullet and ordered lists (including
   nested), blockquotes, hard and soft breaks, and tables. A table inside a
   list item or a quote is written as one line of text per row, cells separated
-  by ` | `, because ADF allows no table there. Images render as hyperlinked
+  by ` | `, because ADF allows no table there. Inside a list item or a quote a
+  heading is written as a bold paragraph, a divider as a line reading `---`,
+  and an inner quote's words without the quoting. Images render as hyperlinked
   alt-text; raw HTML, math, footnotes and task list markers stay as plain text.
   Use a raw ADF object if you need anything outside this subset.
 - **Raw ADF object**: passed through unchanged.

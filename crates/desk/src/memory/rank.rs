@@ -60,6 +60,18 @@ pub const WEIGHTS: Weights = Weights {
     flagged: 0.8,
 };
 
+/// The least relevance a hit near only in meaning has to have for the
+/// person's search to show it, on the scale of the recall floors.
+///
+/// Measured on 2 January 2027 (DW-1389) on a node with the model Desk ships
+/// (bge-base-en-v1.5) and its score map: 24 searches over 25 made-up
+/// exchanges. For each of the 14 searches something answered, the best
+/// answer had 0.655 or more; for the 10 nothing answered, nothing had over
+/// 0.619, where half of everything had over 0.547. It is lower than any
+/// answer and higher than all of the rest, so words nothing is about find
+/// nothing.
+pub const NEAR_ENOUGH: f32 = 0.62;
+
 impl HitKind {
     fn weight(self) -> f32 {
         let w = &WEIGHTS;

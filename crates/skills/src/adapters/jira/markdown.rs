@@ -112,6 +112,8 @@ enum BlockKind {
         level: u32,
     },
     BlockQuote,
+    /// A quote where ADF allows none: its blocks go to the block around it.
+    NestedQuote,
     CodeBlock {
         language: Option<String>,
     },
@@ -203,7 +205,13 @@ impl<'s> Visitor<'s> {
             Event::HardBreak => self.emit_inline(json!({ "type": "hardBreak" })),
             Event::Rule => {
                 self.close_implicit_paragraph();
-                self.attach_to_current(json!({ "type": "rule" }));
+                if self.in_list_item_or_quote() {
+                    self.push_block(BlockKind::Paragraph);
+                    self.emit_text("---");
+                    self.pop_block();
+                } else {
+                    self.attach_to_current(json!({ "type": "rule" }));
+                }
             }
             Event::Html(html) => self.html.push_str(&html),
             Event::InlineHtml(html) => self.emit_lines(&html),
@@ -216,12 +224,16 @@ impl<'s> Visitor<'s> {
         }
     }
 
-    /// ADF allows no table inside a list item or a quote.
-    fn start_table(&mut self) {
-        let as_text = self
-            .blocks
+    /// Whether what is being read is inside a list item or a quote, where ADF
+    /// allows no table, heading, divider or further quote.
+    fn in_list_item_or_quote(&self) -> bool {
+        self.blocks
             .iter()
-            .any(|b| matches!(b.kind, BlockKind::ListItem | BlockKind::BlockQuote));
+            .any(|b| matches!(b.kind, BlockKind::ListItem | BlockKind::BlockQuote))
+    }
+
+    fn start_table(&mut self) {
+        let as_text = self.in_list_item_or_quote();
         if !as_text {
             self.push_block(BlockKind::Table);
         }
@@ -336,12 +348,21 @@ impl<'s> Visitor<'s> {
 
         match tag {
             Tag::Paragraph => self.push_block(BlockKind::Paragraph),
+            // Where ADF allows no heading, its words are a bold paragraph.
+            Tag::Heading { .. } if self.in_list_item_or_quote() => {
+                self.push_block(BlockKind::Paragraph);
+                self.marks.push(json!({ "type": "strong" }));
+            }
             Tag::Heading { level, .. } => {
                 self.push_block(BlockKind::Heading {
                     level: level as u32,
                 });
             }
-            Tag::BlockQuote(_) => self.push_block(BlockKind::BlockQuote),
+            Tag::BlockQuote(_) => self.push_block(if self.in_list_item_or_quote() {
+                BlockKind::NestedQuote
+            } else {
+                BlockKind::BlockQuote
+            }),
             Tag::CodeBlock(kind) => {
                 let language = match kind {
                     CodeBlockKind::Fenced(lang) if !lang.is_empty() => Some(lang.to_string()),
@@ -409,8 +430,13 @@ impl<'s> Visitor<'s> {
         }
 
         match end {
+            TagEnd::Heading(_) => {
+                if self.in_list_item_or_quote() {
+                    self.pop_mark("strong");
+                }
+                self.pop_block();
+            }
             TagEnd::Paragraph
-            | TagEnd::Heading(_)
             | TagEnd::BlockQuote(_)
             | TagEnd::CodeBlock
             | TagEnd::List(_)
@@ -526,6 +552,12 @@ impl<'s> Visitor<'s> {
             return;
         }
         let block = self.blocks.pop().expect("length > 1 checked above");
+        if block.kind == BlockKind::NestedQuote {
+            for node in block.content {
+                self.attach_to_current(node);
+            }
+            return;
+        }
         let node = block_to_value(block);
         self.attach_to_current(node);
     }
@@ -558,6 +590,15 @@ impl<'s> Visitor<'s> {
     }
 }
 
+/// ADF wants at least one block in a list item or a quote.
+fn or_empty_paragraph(content: Vec<Value>) -> Vec<Value> {
+    if content.is_empty() {
+        vec![json!({ "type": "paragraph", "content": [] })]
+    } else {
+        content
+    }
+}
+
 fn block_to_value(block: Block) -> Value {
     match block.kind {
         BlockKind::Doc => json!({
@@ -575,6 +616,11 @@ fn block_to_value(block: Block) -> Value {
             "content": block.content,
         }),
         BlockKind::BlockQuote => json!({
+            "type": "blockquote",
+            "content": or_empty_paragraph(block.content),
+        }),
+        // Unwrapped by `pop_block`, so never reached.
+        BlockKind::NestedQuote => json!({
             "type": "blockquote",
             "content": block.content,
         }),
@@ -605,7 +651,7 @@ fn block_to_value(block: Block) -> Value {
         }),
         BlockKind::ListItem => json!({
             "type": "listItem",
-            "content": block.content,
+            "content": or_empty_paragraph(block.content),
         }),
         BlockKind::Table => json!({
             "type": "table",
@@ -900,7 +946,17 @@ mod tests {
                 assert!(!children.is_empty(), "a cell needs a paragraph");
                 assert!(children.iter().all(|c| c["type"] == "paragraph"));
             }
-            "listItem" | "blockquote" => assert!(!children.is_empty()),
+            "listItem" | "blockquote" => {
+                assert!(!children.is_empty());
+                // What both may hold, of the blocks this converter writes.
+                for child in &children {
+                    let kind = child["type"].as_str().unwrap();
+                    assert!(
+                        ["paragraph", "bulletList", "orderedList", "codeBlock"].contains(&kind),
+                        "ADF allows no {kind} in a {ty}"
+                    );
+                }
+            }
             _ => {}
         }
         for child in &children {
@@ -965,6 +1021,83 @@ mod tests {
             assert!(text.contains("a | b"), "md: {md}, got: {text}");
             assert!(text.contains("one | two"), "md: {md}, got: {text}");
             assert!(v.to_string().contains("strong"), "md: {md}");
+        }
+    }
+
+    /// The text nodes of a document, in order.
+    fn text_nodes(node: &Value) -> Vec<&Value> {
+        if node["type"] == "text" {
+            return vec![node];
+        }
+        node["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(text_nodes)
+            .collect()
+    }
+
+    #[test]
+    fn heading_in_a_list_item_or_quote_becomes_a_bold_paragraph() {
+        for md in [
+            "- # Title **here** `code` [link](https://x)\n\n  after",
+            "> # Title **here** `code` [link](https://x)\n>\n> after",
+            "> - # Title **here** `code` [link](https://x)\n>\n>   after",
+        ] {
+            let v = markdown_to_adf(md);
+            assert_valid(&v, "");
+            assert_eq!(visible(&v), "Title here code link after", "md: {md}");
+            for node in text_nodes(&v) {
+                let marks = mark_types(node);
+                match node["text"].as_str().unwrap() {
+                    "after" => assert!(marks.is_empty(), "md: {md}"),
+                    // ADF lets code combine with a link only.
+                    "code" => assert_eq!(marks, vec!["code"], "md: {md}"),
+                    "link" => assert_eq!(marks, vec!["strong", "link"], "md: {md}"),
+                    _ => assert_eq!(marks, vec!["strong"], "md: {md}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn divider_in_a_list_item_or_quote_becomes_a_line_of_text() {
+        for md in [
+            "- before\n\n  ---\n\n  after",
+            "> before\n>\n> ---\n>\n> after",
+        ] {
+            let v = markdown_to_adf(md);
+            assert_valid(&v, "");
+            assert_eq!(visible(&v), "before --- after", "md: {md}");
+        }
+    }
+
+    #[test]
+    fn quote_in_a_list_item_or_quote_gives_its_blocks_to_it() {
+        for md in [
+            "- before\n\n  > quoted **words**\n\n  after",
+            "> before\n>\n> > quoted **words**\n>\n> after",
+        ] {
+            let v = markdown_to_adf(md);
+            assert_valid(&v, "");
+            assert_eq!(visible(&v), "before quoted words after", "md: {md}");
+            assert!(v.to_string().contains("strong"), "md: {md}");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_item_or_quote_holds_an_empty_paragraph() {
+        for md in ["-", ">", "- >"] {
+            assert_valid(&markdown_to_adf(md), "");
+        }
+    }
+
+    #[test]
+    fn code_block_in_a_list_item_or_quote_stays_a_code_block() {
+        for md in ["- item\n\n  ```\n  let x;\n  ```", "> ```\n> let x;\n> ```"] {
+            let v = markdown_to_adf(md);
+            assert_valid(&v, "");
+            assert!(v.to_string().contains("codeBlock"), "md: {md}");
         }
     }
 

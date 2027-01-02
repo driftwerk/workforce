@@ -394,7 +394,9 @@ impl MemoryIndex for VellevDeskIndex {
             .map(|(of, relevance)| IndexHit { of, relevance })
             .collect();
         hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
-        hits.truncate(q.limit);
+        if !q.all_found {
+            hits.truncate(q.limit);
+        }
         Ok(Some(hits))
     }
 }
@@ -575,6 +577,19 @@ mod tests {
             ids.len(),
             ids.iter().collect::<HashSet<_>>().len(),
             "one hit per exchange"
+        );
+        let one = IndexQuery {
+            limit: 1,
+            ..q("storing auth tokens in the browser")
+        };
+        let all = IndexQuery {
+            all_found: true,
+            ..one.clone()
+        };
+        assert_eq!(index.search(&acme, &one).await.unwrap().unwrap().len(), 1);
+        assert!(
+            index.search(&acme, &all).await.unwrap().unwrap().len() > 1,
+            "all it found for one, not only the nearest"
         );
         let only_api = IndexQuery {
             projects: Some(vec!["/dev/acme-api".into()]),

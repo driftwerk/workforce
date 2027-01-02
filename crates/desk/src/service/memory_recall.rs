@@ -4,7 +4,7 @@
 //! the read kept. Without an index ready, Postgres's keyword search stands
 //! in under the same bound, and the answer says so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -12,8 +12,9 @@ use uuid::Uuid;
 use super::{Desk, DeskError};
 use crate::memory::index::IndexQuery;
 use crate::memory::passage::PassageKind;
-use crate::memory::rank::{rank, Candidate, HitKind};
+use crate::memory::rank::{rank, Candidate, HitKind, NEAR_ENOUGH};
 use crate::memory::reach::{bound, may_see, one_group, Bound, Reach, Reader, Row};
+use crate::memory::words::Typed;
 use crate::memory_index_store::RecallRow;
 
 /// What is asked of session memory.
@@ -42,6 +43,9 @@ pub struct Recalled {
     pub notice: Option<&'static str>,
     /// The most a session's recall covers, as this one read it.
     pub session_reach: Reach,
+    /// Those of `hits` that hold every word searched for: they come first.
+    /// A session's recall doesn't tell them apart.
+    pub words: HashSet<Uuid>,
 }
 
 /// The setting key of the person's narrower session reach.
@@ -73,44 +77,55 @@ impl Desk {
                 keyword_only: self.memory_index_up().is_none(),
                 notice: None,
                 session_reach,
+                words: HashSet::new(),
             });
         }
+        // The person looks for what they typed, and so does the overseer for
+        // them: what holds every word of it is found whatever the index made
+        // of it, and goes first. A session recalls by the index's own weights.
+        let typed = (!matches!(reader, Reader::Session { .. })).then(|| Typed::of(&r.q));
+        let (q, starts) = typed
+            .as_ref()
+            .map_or((r.q.as_str(), None), |t| t.keyword(&r.q));
+        let starts = starts.as_deref();
         let wanted = limit * 3;
         let kinds = r.kinds.as_deref();
-        let (found, keyword_only, notice) = match self.indexed(&b, &r.q, kinds, wanted).await {
-            Some(mut found) => {
-                // What the index doesn't hold yet is found by its words.
-                let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
-                let unindexed = self
-                    .0
-                    .store
-                    .memory_keyword(&r.q, &b, kinds, true, wanted as i64)
-                    .await?;
-                for (id, words) in unindexed {
-                    let e = found.entry(id).or_default();
-                    *e = e.max(words * WORDS_ONLY);
+        let (found, keyword_only, notice) =
+            match self.indexed(&b, &r.q, kinds, wanted, typed.is_some()).await {
+                Some(mut found) => {
+                    // What the index doesn't hold yet is found by its words; for
+                    // what was typed, so is what it does.
+                    let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
+                    let held = self
+                        .0
+                        .store
+                        .memory_keyword(q, starts, &b, kinds, typed.is_none(), wanted as i64)
+                        .await?;
+                    for (id, rank) in held {
+                        let e = found.entry(id).or_default();
+                        *e = e.max(rank * WORDS_ONLY);
+                    }
+                    (
+                        found,
+                        false,
+                        catching_up.then_some(crate::memory::CATCHING_UP),
+                    )
                 }
-                (
-                    found,
-                    false,
-                    catching_up.then_some(crate::memory::CATCHING_UP),
-                )
-            }
-            None => {
-                let found = self
-                    .0
-                    .store
-                    .memory_keyword(&r.q, &b, kinds, false, wanted as i64)
-                    .await?
-                    .into_iter()
-                    .collect();
-                (found, true, Some(crate::memory::KEYWORD_ONLY))
-            }
-        };
+                None => {
+                    let found = self
+                        .0
+                        .store
+                        .memory_keyword(q, starts, &b, kinds, false, wanted as i64)
+                        .await?
+                        .into_iter()
+                        .collect();
+                    (found, true, Some(crate::memory::KEYWORD_ONLY))
+                }
+            };
         let ids: Vec<Uuid> = found.keys().copied().collect();
         // Read back from Postgres: a row gone (a purge not yet run) is
         // dropped, and each is checked against its stored group.
-        let candidates: Vec<(RecallRow, Candidate)> = self
+        let mut candidates: Vec<(RecallRow, Candidate)> = self
             .0
             .store
             .recall_rows(&ids)
@@ -142,13 +157,24 @@ impl Desk {
                 (row, c)
             })
             .collect();
+        let words = match &typed {
+            Some(t) => self.holding(t, &candidates).await?,
+            None => HashSet::new(),
+        };
+        // Of the rest, only what is near enough in meaning: the index finds
+        // by any one of the words, and something is always nearest.
+        if typed.is_some() && !keyword_only {
+            candidates.retain(|(_, c)| words.contains(&c.of) || c.relevance >= NEAR_ENOUGH);
+        }
         let mut rows: HashMap<Uuid, RecallRow> =
             candidates.iter().map(|(r, _)| (r.id, r.clone())).collect();
-        let ranked = rank(
+        let mut ranked = rank(
             candidates.into_iter().map(|(_, c)| c).collect(),
             Utc::now(),
             reader,
         );
+        // Stable: each keeps its rank among its own.
+        ranked.sort_by_key(|(c, _)| !words.contains(&c.of));
         let hits: Vec<(RecallRow, f32)> = ranked
             .into_iter()
             .take(limit)
@@ -179,7 +205,35 @@ impl Desk {
             keyword_only,
             notice,
             session_reach,
+            words,
         })
+    }
+
+    /// Those of `found` that hold every word of `typed`, in what was said
+    /// or in the steps between.
+    async fn holding(
+        &self,
+        typed: &Typed,
+        found: &[(RecallRow, Candidate)],
+    ) -> Result<HashSet<Uuid>, DeskError> {
+        let stepped: Vec<Uuid> = found
+            .iter()
+            .filter(|(r, _)| r.stepped)
+            .map(|(r, _)| r.id)
+            .collect();
+        let inputs = match stepped.is_empty() {
+            true => HashMap::new(),
+            false => self.0.store.step_inputs(&stepped).await?,
+        };
+        let words = found
+            .iter()
+            .filter(|(r, _)| {
+                let steps = inputs.get(&r.id).map_or("", String::as_str);
+                typed.in_text(&format!("{}\n{}\n{steps}", r.ask, r.answer))
+            })
+            .map(|(r, _)| r.id)
+            .collect();
+        Ok(words)
     }
 
     /// Each exchange the index finds in `b`'s collections, with its
@@ -190,6 +244,7 @@ impl Desk {
         q: &str,
         kinds: Option<&[PassageKind]>,
         wanted: usize,
+        all_found: bool,
     ) -> Option<HashMap<Uuid, f32>> {
         let index = self.memory_index_up()?;
         let query = IndexQuery {
@@ -198,6 +253,7 @@ impl Desk {
             projects: b.projects.clone(),
             kinds: kinds.map(<[PassageKind]>::to_vec),
             limit: wanted,
+            all_found,
         };
         let mut found = HashMap::new();
         for (collection, group) in b.collections.iter().zip(&b.groups) {

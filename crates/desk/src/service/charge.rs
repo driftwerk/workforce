@@ -987,6 +987,21 @@ impl Desk {
         })
     }
 
+    /// Whether session `id`'s `question` is still held for its boss to
+    /// answer: shown, or Codex's waiting behind its approval. A Claude
+    /// question behind another ask has lost its hold, and its dialog's is it.
+    pub fn question_held(&self, id: Uuid, question: Uuid) -> bool {
+        let st = self.0.state.lock();
+        st.live.get(&id).is_some_and(|l| {
+            l.pending
+                .as_ref()
+                .is_some_and(|p| p.id == question && p.answerable)
+                || l.codex_question
+                    .as_ref()
+                    .is_some_and(|(_, q)| q.id == question && q.answerable)
+        })
+    }
+
     /// Whether the person has the wheel of `id`, which a boss runs: its
     /// boss's messages to it wait.
     pub(crate) fn person_driving(&self, id: Uuid) -> bool {

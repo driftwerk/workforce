@@ -2670,6 +2670,7 @@ mod standing;
 mod answers_questions;
 mod assignment_closes;
 mod assignments;
+mod codex_hidden;
 
 mod terminal_asks;
 
