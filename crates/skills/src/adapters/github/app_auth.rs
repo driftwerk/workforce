@@ -163,7 +163,7 @@ pub(crate) mod test_keys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{decode, DecodingKey, Validation};
+    use jsonwebtoken::{decode, errors::ErrorKind, DecodingKey, Validation};
     use serde::Deserialize;
     use serde_json::json;
 
@@ -203,6 +203,33 @@ mod tests {
             claims.exp - claims.iat <= 10 * 60,
             "GitHub caps the JWT at ten minutes"
         );
+    }
+
+    #[test]
+    fn an_altered_or_expired_jwt_is_refused() {
+        let now = Utc::now();
+        let jwt = app_jwt(&creds(), now).unwrap();
+        let other = AppCredentials {
+            app_id: "67890".into(),
+            ..creds()
+        };
+        let other = app_jwt(&other, now).unwrap();
+        let (_, signature) = jwt.rsplit_once('.').unwrap();
+        let (body, _) = other.rsplit_once('.').unwrap();
+        let old = app_jwt(&creds(), now - Duration::hours(1)).unwrap();
+
+        let key = DecodingKey::from_rsa_pem(test_keys::PUBLIC_PEM.as_bytes()).unwrap();
+        let check = |jwt: &str| {
+            decode::<Decoded>(jwt, &key, &Validation::new(Algorithm::RS256))
+                .map(|_| ())
+                .map_err(|e| e.into_kind())
+        };
+        assert_eq!(check(&jwt), Ok(()));
+        assert_eq!(
+            check(&format!("{body}.{signature}")),
+            Err(ErrorKind::InvalidSignature)
+        );
+        assert_eq!(check(&old), Err(ErrorKind::ExpiredSignature));
     }
 
     #[test]

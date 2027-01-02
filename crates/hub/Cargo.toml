@@ -98,7 +98,7 @@ zeroize = "1"
 # Ed25519 for Desk boss links' engine keys; already in the tree through rustls.
 ring = "0.17"
 # Pure-Rust signing: no C toolchain, and the workspace already avoids aws-lc.
-jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 dashmap = "6"
 notify = { version = "7.0", default-features = false, features = ["macos_fsevent"] }
 glob = "0.3"
@@ -186,7 +186,7 @@ aws-sdk-cloudwatch = { version = "1", default-features = false, features = [
 
 # OIDC / SSO login (behind the `oidc` feature). Handles PKCE, JWKS,
 # id_token validation, and discovery for any compliant OpenID Connect IdP.
-openidconnect = { version = "4", optional = true }
+openidconnect = { version = "4.1.1", optional = true }
 url = { workspace = true }
 
 [features]
