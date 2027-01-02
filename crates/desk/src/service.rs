@@ -147,6 +147,7 @@ mod moves;
 mod mutes;
 #[cfg(test)]
 mod mutes_tests;
+mod open_calls;
 mod session_account;
 #[cfg(test)]
 mod session_account_tests;
@@ -1377,6 +1378,10 @@ struct Inner {
     mute_write: tokio::sync::Mutex<()>,
     /// What redacting for agents last came to ([`knows_sync::Seen`]).
     knows_seen: knows_sync::Seen,
+    /// One change of a charge at a time, held from reading it to writing
+    /// it: none is written over with what was read before another (the
+    /// person taking the wheel above all).
+    charge_write: tokio::sync::Mutex<()>,
     /// The colours Desk draws its terminals in, which their colour queries
     /// are answered from ([`crate::vt::Palette`]).
     palette: crate::vt::Palette,
@@ -2274,6 +2279,7 @@ impl Desk {
             memory_choose: Default::default(),
             mute_write: Default::default(),
             knows_seen: Default::default(),
+            charge_write: Default::default(),
             palette,
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),

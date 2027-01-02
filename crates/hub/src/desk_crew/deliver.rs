@@ -78,6 +78,17 @@ pub(super) fn failed(e: &eyre::Report) -> bool {
     e.chain().any(|c| c.is::<TurnFailed>())
 }
 
+/// Why the turn `live` ended before its run began: the person stopped it,
+/// though it wasn't under way yet, else `why`. One on a `message` someone
+/// sent is `why` all the same: its words may be kept nowhere, so whoever
+/// sent them is told they didn't arrive.
+fn ended_early(live: &LiveTurn, message: bool, why: eyre::Report) -> eyre::Report {
+    match live.is_cancelled() && !message {
+        true => eyre::Report::new(TurnStopped),
+        false => why,
+    }
+}
+
 /// What a crew turn the plan guard held fails with: why, as it says.
 #[derive(Debug)]
 struct HeldByPlan(String);
@@ -456,7 +467,11 @@ impl CrewHub {
                 model: model.as_deref(),
             };
             if let Some(why) = Box::pin(self.held_by_plan(service, owner, work, on)).await {
-                return Err(eyre::Report::new(HeldByPlan(why)));
+                return Err(ended_early(
+                    &live,
+                    author.is_some(),
+                    eyre::Report::new(HeldByPlan(why)),
+                ));
             }
         }
         // A message looked at again before it is kept shows nothing until it
@@ -520,12 +535,14 @@ impl CrewHub {
                         resaid(service, &sid, |session| saying.take_back(session, before));
                     }
                     self.answer_heard(service, owner, live, &sid, heard).await;
-                } else if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
+                    return Err(e);
+                }
+                if let Some(desk) = desk.filter(|_| !crate::session_turn_claim::held(&e)) {
                     // Held on another copy of the hub, the DM shows that turn.
                     let end = crate::desk_surface::turn_end(service, &sid, &desk, None);
                     shown.say(&sid, ChatProgress::TurnEnd(end)).await;
                 }
-                return Err(e);
+                return Err(ended_early(&live, author.is_some(), e));
             }
         };
         if shows_once_kept {

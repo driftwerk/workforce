@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::asking::Denied;
 
-const TAIL_BYTES: u64 = 512 * 1024;
+pub(crate) const TAIL_BYTES: u64 = 512 * 1024;
 /// The most of a reply a session card keeps.
 pub const REPLY_MAX: usize = 600;
 

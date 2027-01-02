@@ -20,6 +20,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use super::memory::Why;
+use super::open_calls::{self, Followed, Looked, RecordSeen};
 use super::Desk;
 use crate::given::Givers;
 use crate::memory::Redactor;
@@ -159,9 +160,6 @@ impl Readers {
     }
 }
 
-/// A record as last sampled: its path, length and last write.
-type RecordSeen = (PathBuf, u64, SystemTime);
-
 /// What Desk last saw of one session.
 #[derive(Debug, Clone)]
 pub struct Sample {
@@ -180,6 +178,8 @@ pub struct Sample {
     /// When what runs under its root last used the CPU.
     pub active_at: DateTime<Utc>,
     records: Vec<RecordSeen>,
+    /// How far each of them has been read for its open calls.
+    followed: Vec<Followed>,
     /// When one of its records last grew.
     pub grew_at: DateTime<Utc>,
     /// How many records it has.
@@ -337,6 +337,7 @@ type Claim = (String, DateTime<Utc>);
 /// What one session's files said this pass.
 struct Files {
     records: Vec<RecordSeen>,
+    followed: Vec<Followed>,
     open_call: Option<OpenCall>,
     claims: Vec<Claim>,
     folder: Option<Arc<TaskFolder>>,
@@ -351,6 +352,7 @@ impl Files {
     fn kept(prev: Option<&Sample>) -> Self {
         Self {
             records: prev.map(|p| p.records.clone()).unwrap_or_default(),
+            followed: prev.map(|p| p.followed.clone()).unwrap_or_default(),
             open_call: prev.and_then(|p| p.open_call.clone()),
             claims: prev.map(|p| p.claims.clone()).unwrap_or_default(),
             folder: prev.and_then(|p| p.folder.clone()),
@@ -513,28 +515,6 @@ fn plain_name(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-/// The open call at the end of `path`, an `engine` record.
-fn open_call_in(path: &Path, engine: Engine) -> Option<OpenCall> {
-    let text = crate::transcript::tail_lines(path).ok()?;
-    let mut codex = crate::memory::harvest::CodexParts::default();
-    let lines = text.lines().filter_map(|line| {
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
-        let at = crate::memory::harvest::time(&v, "/timestamp")?;
-        let parts = match engine {
-            Engine::Claude => crate::memory::harvest::claude_part(&v),
-            Engine::Codex => crate::memory::harvest::codex_part(&v, &mut codex),
-            Engine::Gemini
-            | Engine::Copilot
-            | Engine::OpenCode
-            | Engine::Cursor
-            | Engine::Devin
-            | Engine::Custom => Vec::new(),
-        };
-        Some((at, parts))
-    });
-    sight::open_call(lines)
-}
-
 /// `path` in `folder` as first read: from its start when it was made since
 /// the folder was first listed, from its end when it was there before.
 fn first_read(folder: &TaskFolder, path: &Path) -> Option<Tracked> {
@@ -644,7 +624,7 @@ fn call_file(
 }
 
 /// What a session's files say since `prev`: each record's length and last
-/// write, its open call (read again only when a record grew), and what its
+/// write, its open call ([`open_calls`], read on from `prev`), and what its
 /// open call and background shells (`shells`, by id) printed since.
 fn read_files(
     records: &[PathBuf],
@@ -654,42 +634,23 @@ fn read_files(
     prev: Option<&Sample>,
     redactor: Option<&dyn Redactor>,
 ) -> Files {
-    let seen: Vec<RecordSeen> = records
-        .iter()
-        .filter_map(|p| {
-            let meta = std::fs::metadata(p).ok()?;
-            Some((p.clone(), meta.len(), meta.modified().ok()?))
-        })
-        .collect();
-    let (open_call, claims) = match prev.filter(|s| s.records == seen) {
-        Some(p) => (p.open_call.clone(), p.claims.clone()),
-        None => {
-            let open: Vec<OpenCall> = seen
-                .iter()
-                .filter_map(|(p, ..)| open_call_in(p, engine))
-                .collect();
-            let claims = open
-                .iter()
-                .filter(|c| c.tool == SHELL_TOOL)
-                .map(|c| (c.id.clone(), c.since))
-                .collect();
-            let newest = open.into_iter().max_by_key(|c| c.since).map(|c| OpenCall {
-                input: redactor
-                    .map(|r| {
-                        crate::crew::clip(
-                            &r.stored(&c.input).text,
-                            crate::memory::record::INPUT_MAX,
-                        )
-                    })
-                    .unwrap_or_default(),
-                ..c
-            });
-            (newest, claims)
-        }
-    };
+    let Looked {
+        records: seen,
+        followed,
+        open_call,
+        claims,
+        ..
+    } = open_calls::look(
+        records,
+        engine,
+        SHELL_TOOL,
+        prev.map_or(&[][..], |p| &p.followed[..]),
+        redactor,
+    );
     let Some(folder) = tasks.and_then(|t| listed(&t, prev.and_then(|p| p.folder.as_ref()))) else {
         return Files {
             records: seen,
+            followed,
             open_call,
             claims,
             ..Files::kept(None)
@@ -738,6 +699,7 @@ fn read_files(
     let (shells, shells_new): (Vec<Output>, Vec<_>) = shells.into_iter().map(read).unzip();
     Files {
         records: seen,
+        followed,
         open_call,
         claims,
         folder: Some(folder),
@@ -1152,6 +1114,7 @@ impl Desk {
             active_at,
             record_count: files.records.len(),
             records: files.records,
+            followed: files.followed,
             grew_at,
             open_call,
             claims: files.claims,
@@ -2190,6 +2153,7 @@ mod tests {
             cpu_growing: HashSet::from([3]),
             active_at: now,
             records: vec![],
+            followed: vec![],
             grew_at: now,
             record_count: 0,
             open_call: None,

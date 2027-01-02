@@ -3615,3 +3615,23 @@ async fn a_listing_asks_the_hub_once_for_its_overseer_and_once_for_each_bosss_na
     })
     .await;
 }
+
+/// VEL-304: a boss's session shows before its charge is written down. The
+/// person takes its wheel in between: writing it keeps the wheel theirs.
+#[tokio::test]
+async fn a_wheel_taken_as_a_session_starts_stays_the_persons() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        // A start's own order: reserved, driven, then written down.
+        let placing = d.reserve_charge(&mut d.0.state.lock(), s.id, &sarah(), None);
+        d.drive(s.id).await.unwrap();
+        d.charge_started(s.id, &sarah(), None).await.unwrap();
+        drop(placing);
+        assert_eq!(d.wheel_of(s.id), Some(Wheel::PersonPinned));
+        let kept = d.store().charge(s.id).await.unwrap().unwrap();
+        assert_eq!(kept.wheel, Wheel::PersonPinned);
+    })
+    .await;
+}

@@ -34,6 +34,7 @@
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 use workforce_common::oversight::{Oversight, Runtime};
+use workforce_desk::account::{Account, Done};
 use workforce_desk::decision::DecisionKind;
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::{ClosedBy, NewItem, OpenItem, OpenKind, OpenState};
@@ -118,6 +119,22 @@ fn words_of(c: Option<&Changed>) -> String {
         .map(str::to_string)
         .or_else(|| c.waiting_on.clone())
         .unwrap_or_default()
+}
+
+/// Whether the session of account `a` waits on something, or last said it
+/// is stuck: in its newest line, or in its newest that is no refresh's
+/// saying again ([`Done::restated`]), so neither hides what the other says.
+fn says_stuck(a: &Account) -> bool {
+    let stuck = |d: &Done| {
+        write::says_stall(&d.text) || write::says_missing(&d.text) || write::asks_for_word(&d.text)
+    };
+    let newest = a.done.iter().max_by_key(|d| d.at);
+    let newest_new = a.done.iter().filter(|d| !d.restated).max_by_key(|d| d.at);
+    a.waiting_on
+        .as_deref()
+        .is_some_and(|w| !w.trim().is_empty())
+        || newest.is_some_and(stuck)
+        || newest_new.is_some_and(stuck)
 }
 
 /// The exact question item `i` puts to the person, in full: never its
@@ -618,6 +635,16 @@ impl CrewHub {
         Handed::Now
     }
 
+    /// Whether session `s` ended, or did something since `since` and isn't
+    /// stuck there: its stall is over. What a refresh only said again
+    /// ([`Done::restated`]) is nothing done.
+    pub(super) async fn stall_over(&self, s: Uuid, since: DateTime<Utc>) -> bool {
+        let moved =
+            |a: &Account| a.done.iter().any(|d| d.at > since && !d.restated) && !says_stuck(a);
+        self.session_ended(s)
+            || matches!(self.desk.session_accounts_of(&[s]).await, Ok(a) if a.iter().any(moved))
+    }
+
     /// Wakes `boss`'s full turn with `line` about session `s`.
     pub(super) fn wake_on(
         &self,
@@ -734,16 +761,7 @@ impl CrewHub {
             let still = match self.desk.session_accounts_of(&[s]).await {
                 // After the person's answer: while it still waits or says
                 // it is stuck.
-                Ok(a) if settled => a.iter().any(|a| {
-                    a.waiting_on
-                        .as_deref()
-                        .is_some_and(|w| !w.trim().is_empty())
-                        || a.done.iter().max_by_key(|d| d.at).is_some_and(|d| {
-                            write::says_stall(&d.text)
-                                || write::says_missing(&d.text)
-                                || write::asks_for_word(&d.text)
-                        })
-                }),
+                Ok(a) if settled => a.iter().any(says_stuck),
                 Ok(a) => a.iter().any(|a| {
                     a.waiting_on.as_deref().map(str::trim).is_some_and(|w| {
                         !w.is_empty() && workforce_desk::crew::one_line(w, 200) == on

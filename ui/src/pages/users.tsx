@@ -8,6 +8,7 @@ import {
 } from "@/hooks/use-identities";
 import { useDebounced } from "@/hooks/use-debounced";
 import type { Identity } from "@/lib/api/identities";
+import { apiErrorMessage } from "@/lib/api-error";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
@@ -157,11 +158,13 @@ function UserRow({ user }: { user: Identity }) {
 
   const toggleSuspend = () => {
     const newStatus = user.status === "suspended" ? "active" : "suspended";
+    elevate.reset();
     update.mutate({ id: user.id, status: newStatus });
   };
 
   const handleElevate = () => {
     if (!elevateEmail.trim()) return;
+    update.reset();
     elevate.mutate(
       { id: user.id, email: elevateEmail },
       { onSuccess: () => setShowElevate(false) },
@@ -169,85 +172,100 @@ function UserRow({ user }: { user: Identity }) {
   };
 
   const linkedPlatforms = Object.keys(user.linked_ids);
+  const refused = update.error ?? elevate.error;
 
   return (
-    <tr className="border-b hover:bg-muted/50">
-      <td className="px-4 py-3 text-sm font-medium">
-        <Link to={`/users/${user.id}`} className="hover:underline text-primary">{user.display_name}</Link>
-      </td>
-      <td className="px-4 py-3 text-sm text-muted-foreground">
-        {user.email ?? "—"}
-      </td>
-      <td className="px-4 py-3">
-        <RoleBadge role={user.role} />
-      </td>
-      <td className="px-4 py-3">
-        <StatusBadge status={user.status} />
-      </td>
-      <td className="px-4 py-3 text-sm text-muted-foreground">
-        {linkedPlatforms.length > 0 ? linkedPlatforms.join(", ") : "—"}
-      </td>
-      <td className="px-4 py-3">
-        <div className="flex gap-1">
-          {user.status === "auto_provisioned" &&
-            (showElevate ? (
-              <div className="flex gap-1">
-                <Input
-                  size={1}
-                  placeholder="Email"
-                  aria-label="Elevation email"
-                  className="h-7 w-40 text-xs"
-                  value={elevateEmail}
-                  onChange={(e) => setElevateEmail(e.target.value)}
-                />
+    <>
+      <tr className={refused ? "hover:bg-muted/50" : "border-b hover:bg-muted/50"}>
+        <td className="px-4 py-3 text-sm font-medium">
+          <Link to={`/users/${user.id}`} className="hover:underline text-primary">{user.display_name}</Link>
+        </td>
+        <td className="px-4 py-3 text-sm text-muted-foreground">
+          {user.email ?? "—"}
+        </td>
+        <td className="px-4 py-3">
+          <RoleBadge role={user.role} />
+        </td>
+        <td className="px-4 py-3">
+          <StatusBadge status={user.status} />
+        </td>
+        <td className="px-4 py-3 text-sm text-muted-foreground">
+          {linkedPlatforms.length > 0 ? linkedPlatforms.join(", ") : "—"}
+        </td>
+        <td className="px-4 py-3">
+          <div className="flex gap-1">
+            {user.status === "auto_provisioned" &&
+              (showElevate ? (
+                <div className="flex gap-1">
+                  <Input
+                    size={1}
+                    placeholder="Email"
+                    aria-label="Elevation email"
+                    className="h-7 w-40 text-xs"
+                    value={elevateEmail}
+                    onChange={(e) => setElevateEmail(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={handleElevate}
+                  >
+                    Go
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 text-xs"
+                    onClick={() => {
+                      elevate.reset();
+                      setShowElevate(false);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
                 <Button
                   size="sm"
                   variant="outline"
                   className="h-7 text-xs"
-                  onClick={handleElevate}
+                  onClick={() => setShowElevate(true)}
                 >
-                  Go
+                  <ArrowUpCircle className="mr-1 h-3 w-3" />
+                  Elevate
                 </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-7 text-xs"
-                  onClick={() => setShowElevate(false)}
-                >
-                  Cancel
-                </Button>
-              </div>
-            ) : (
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                onClick={() => setShowElevate(true)}
-              >
-                <ArrowUpCircle className="mr-1 h-3 w-3" />
-                Elevate
-              </Button>
-            ))}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 text-xs"
-            onClick={toggleSuspend}
-          >
-            {user.status === "suspended" ? "Reinstate" : "Suspend"}
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 text-xs text-destructive"
-            onClick={() => navigate(`/users/${user.id}?tab=lifecycle`)}
-            aria-label={`Merge or delete ${user.display_name}`}
-          >
-            <Trash2 className="h-3 w-3" />
-          </Button>
-        </div>
-      </td>
-    </tr>
+              ))}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 text-xs"
+              onClick={toggleSuspend}
+            >
+              {user.status === "suspended" ? "Reinstate" : "Suspend"}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 text-xs text-destructive"
+              onClick={() => navigate(`/users/${user.id}?tab=lifecycle`)}
+              aria-label={`Merge or delete ${user.display_name}`}
+            >
+              <Trash2 className="h-3 w-3" />
+            </Button>
+          </div>
+        </td>
+      </tr>
+      {refused && (
+        <tr className="border-b">
+          <td colSpan={6} className="px-4 pb-3">
+            <p className="text-sm text-destructive dark:text-red-400" role="alert">
+              {apiErrorMessage(refused)}
+            </p>
+          </td>
+        </tr>
+      )}
+    </>
   );
 }
 

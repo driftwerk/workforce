@@ -2138,17 +2138,64 @@ impl CrewHub {
     /// can't be read.
     pub(super) async fn unasked_past(&self, i: &OpenItem) -> Option<(ClosedBy, String)> {
         let session = i.session.filter(|_| i.dedupe_key.starts_with(UNASKED))?;
-        let held = self.hold_on(session).await.ok()?;
-        let items = self.desk.store().items_not_closed(None).await.ok()?;
-        let still = held.is_some_and(|h| {
-            h.until == Until::PersonAnswers
-                && unasked_key(&h) == i.dedupe_key
-                && !items.iter().any(|q| q.id == h.question)
-        }) && !asked_of(&items, session);
+        let still = self.still_unasked(session, &i.dedupe_key).await?;
         (!still).then(|| {
             let why = "Its hold ended, or you are asked about it again.";
             (ClosedBy::Superseded, why.into())
         })
+    }
+
+    /// Whether `session` is still on the hold known by `key`
+    /// ([`unasked_key`]), and nothing asks the person about it. `None` while
+    /// that can't be read.
+    async fn still_unasked(&self, session: Uuid, key: &str) -> Option<bool> {
+        let held = self.hold_on(session).await.ok()?;
+        let items = self.desk.store().items_not_closed(None).await.ok()?;
+        let still = held.is_some_and(|h| {
+            h.until == Until::PersonAnswers
+                && unasked_key(&h) == key
+                && !items.iter().any(|q| q.id == h.question)
+        });
+        Some(still && !asked_of(&items, session))
+    }
+
+    /// Whether what a boss is woken to see to, known by `about`, still waits
+    /// for it: a hold nothing asks the person about, or an open session that
+    /// wasn't told its hold is over, or its review clean. `None` for anything
+    /// else, and while that can't be read.
+    pub(super) async fn still_to_see_to(&self, about: &str) -> Option<bool> {
+        let (of, rest) = about.split_once(':')?;
+        let store = self.desk.store();
+        let (session, said) = match of {
+            "unasked" => {
+                let session = rest.split_once(':')?.0.parse().ok()?;
+                let still = self.is_open(session) && self.still_unasked(session, about).await?;
+                if !still {
+                    // So again later, a look says it again.
+                    self.plan_watch.lock().done.remove(about);
+                }
+                return Some(still);
+            }
+            "unheld" => {
+                let (session, directive) = rest.split_once(':')?;
+                let session = session.parse().ok()?;
+                // Held again since: that hold is what it goes by.
+                if self.hold_on(session).await.ok()?.is_some() {
+                    return Some(false);
+                }
+                (session, merging::hold_said(directive.parse().ok()?))
+            }
+            "clean" => {
+                let l = store.pr_review_of(rest.parse().ok()?).await.ok()??;
+                (l.for_session?, review::clean_said(&l.pr, &l.head_sha?))
+            }
+            _ => return None,
+        };
+        if !self.is_open(session) {
+            return Some(false);
+        }
+        let told = store.line_told(None, Some(session), &said).await.ok()?;
+        Some(!told)
     }
 
     /// Tells `h`'s session, as the boss that runs it now, that `h` is over,

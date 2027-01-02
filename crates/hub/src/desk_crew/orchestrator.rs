@@ -33,7 +33,9 @@ use workforce_desk::CheckIn;
 
 use workforce_desk::crew::MentionedApproval;
 
-use super::watcher::{check_in_channel, reported, Budget, Trigger, SWEEP};
+use super::watcher::{
+    check_in_channel, marked, reported, unmarked, Budget, Trigger, Unanswered, SWEEP,
+};
 use super::{name_of, CrewHub, CHECK_IN};
 use crate::serve::AgentService;
 
@@ -47,7 +49,7 @@ pub(crate) const NOTICES_KIND: &str = "notices";
 
 /// How many runs in a row may find a boss not overseeing (a config
 /// reloading) before its notices are let go, a crew minute apart.
-const MAX_MISSES: u32 = 5;
+pub(super) const MAX_MISSES: u32 = 5;
 
 /// How long after a failed turn its notices are tried again, in the crew's
 /// minutes: once soon, then after a while.
@@ -66,7 +68,7 @@ const DM_FIRST_LOOK_HOURS: i64 = 12;
 pub(super) const SWEEP_AFTER_QUIET_MINUTES: u32 = 10;
 
 /// What a notices turn starts with, after [`CHECK_IN`].
-const HEAD: &str = "Notices for you, at Act fully, since your last turn (oldest first):";
+pub(super) const HEAD: &str = "Notices for you, at Act fully, since your last turn (oldest first):";
 
 /// What the boss is told to do with them, after its standing instructions.
 pub(super) const LOOP: &str = concat!("This is your own running conversation as the person's boss: \
@@ -98,8 +100,9 @@ pub(super) struct Notice {
     pub text: String,
     /// The watch whose end it tells: noted as told once a turn has it.
     pub watch: Option<Uuid>,
-    /// Told once already in a turn that didn't run.
-    pub again: bool,
+    /// Why the last turn it was in gave no answer: it is told again. Once
+    /// one of them began and failed, that one.
+    pub again: Option<Unanswered>,
     /// How many hand-offs it came by: the turn it is in is one more, so a
     /// chain between the boss and an agent ends at `MAX_HOPS`.
     pub hop: i16,
@@ -108,6 +111,13 @@ pub(super) struct Notice {
     /// Desk's own look (a reminder, the sweep, a check-in tried again), not
     /// something that happened: it never lifts a turn the person stopped.
     pub routine: bool,
+    /// What it is about, and that one's group, as its trigger said
+    /// ([`Trigger`]): news is told only while it is the newest and holds.
+    pub about: Option<String>,
+    pub group: Option<String>,
+    /// The session it is about, as its trigger said: muted by the person,
+    /// nothing said of it pops up, when the wake loop tells it after all.
+    pub session: Option<Uuid>,
 }
 
 impl Notice {
@@ -116,10 +126,13 @@ impl Notice {
             at: Utc::now(),
             text: text.into(),
             watch: None,
-            again: false,
+            again: None,
             hop: 0,
             approvals: Vec::new(),
             routine: false,
+            about: None,
+            group: None,
+            session: None,
         }
     }
 
@@ -129,7 +142,29 @@ impl Notice {
             routine: t.routine || t.line == SWEEP,
             hop: t.hop,
             approvals: t.approvals,
+            about: t.about,
+            group: t.group,
+            session: t.session,
             ..Self::new(t.line)
+        }
+    }
+
+    /// The turn it was in gave no answer (`why`).
+    fn unanswered(&mut self, why: Unanswered) {
+        if self.again != Some(Unanswered::Failed) {
+            self.again = Some(why);
+        }
+    }
+
+    /// What it says in a turn: told again, whether an earlier one began and
+    /// may have acted, in the wake loop's words ([`marked`]).
+    fn said(&self) -> String {
+        match self.again {
+            Some(Unanswered::Failed) => marked(&self.text, Unanswered::Failed),
+            Some(_) if !unmarked(&self.text).1 => {
+                format!("(again, as the last turn didn't run) {}", self.text)
+            }
+            _ => self.text.clone(),
         }
     }
 
@@ -139,7 +174,13 @@ impl Notice {
             hop: self.hop,
             approvals: self.approvals,
             routine: self.routine,
-            ..Trigger::line(self.text)
+            about: self.about,
+            group: self.group,
+            session: self.session,
+            ..Trigger::line(match self.again {
+                Some(Unanswered::Failed) => marked(&self.text, Unanswered::Failed),
+                _ => self.text,
+            })
         }
     }
 }
@@ -237,6 +278,16 @@ impl CrewHub {
         })
     }
 
+    /// What `boss`'s notices that still wait, held or not, are about.
+    pub(super) fn notices_queued(&self, boss: &str) -> HashSet<String> {
+        let all = self.notices.0.lock();
+        all.iter()
+            .filter(|((b, _), _)| b == boss)
+            .flat_map(|(_, q)| q.pending.iter())
+            .filter_map(|n| n.about.clone())
+            .collect()
+    }
+
     /// Tells `boss`'s oversight conversation with `person` of `notice`; its
     /// turn starts now unless one runs, or it is held.
     pub(super) fn notify(self: &Arc<Self>, boss: &str, person: &str, notice: Notice) {
@@ -310,6 +361,20 @@ impl CrewHub {
         }
     }
 
+    /// `batch` for `boss` without the news that newer news replaced, or that
+    /// no longer holds, since it was queued ([`Self::drop_stale`]).
+    async fn still_news(&self, boss: &str, batch: Vec<Notice>) -> Vec<Notice> {
+        let mut kept = Vec::new();
+        for n in batch {
+            let mut news = vec![n.clone().into_trigger()];
+            self.drop_stale(boss, &mut news).await;
+            if !news.is_empty() {
+                kept.push(n);
+            }
+        }
+        kept
+    }
+
     /// The runner of `key`'s conversation: a turn on what waits, again while
     /// more came meanwhile.
     async fn run_notices(self: Arc<Self>, key: (String, String)) {
@@ -324,8 +389,11 @@ impl CrewHub {
                     q.running = false;
                     return;
                 }
+                let batch: Vec<Notice> = q.pending.drain(..).collect();
+                // Before they are out of the queue for anyone else.
+                self.news_taken(boss, batch.iter().filter_map(|n| n.about.as_deref()));
                 (
-                    q.pending.drain(..).collect::<Vec<_>>(),
+                    batch,
                     std::mem::take(&mut q.folded),
                     q.last_turn.map(|(_, at)| at),
                 )
@@ -404,14 +472,7 @@ impl CrewHub {
                     return;
                 }
             }
-            let began = Utc::now();
-            let prompt = self
-                .notices_prompt(&service, &o, person, &batch, folded, since)
-                .await;
-            let hop = batch.iter().map(|n| n.hop).max().unwrap_or(0);
-            let approvals: Vec<MentionedApproval> =
-                batch.iter().flat_map(|n| n.approvals.clone()).collect();
-            let turn = self.notices_turn(&service, person, &prompt, hop, approvals);
+            let turn = self.notices_turn(&service, &o, person, batch.clone(), folded, since);
             tokio::pin!(turn);
             // Past its time it is stopped as the person's Stop stops it and
             // waited for to its end, never left running beside the next.
@@ -437,12 +498,18 @@ impl CrewHub {
                 Err(Ran::Stopped) if stopped => {
                     let why = "it ran past its time and was stopped".to_string();
                     self.turn_went(boss, Some(&why));
-                    Err(Ran::Failed(why))
+                    Err(Ran::Failed(why, Unanswered::Failed))
                 }
                 ran => ran,
             };
             match ran {
-                Ok(()) => {
+                // Nothing of it was news any more: no turn ran.
+                Ok(None) => {
+                    self.delivered(&batch).await;
+                    let mut all = self.notices.0.lock();
+                    all.entry(key.clone()).or_default().folded += folded;
+                }
+                Ok(Some(began)) => {
                     self.delivered(&batch).await;
                     let mut all = self.notices.0.lock();
                     let q = all.entry(key.clone()).or_default();
@@ -473,18 +540,18 @@ impl CrewHub {
                     self.hold_back(&key, batch, Some(Hold::Stopped));
                     return;
                 }
-                Err(Ran::Failed(e)) => {
+                Err(Ran::Failed(e, why)) => {
                     let failures = {
                         let mut all = self.notices.0.lock();
                         let q = all.entry(key.clone()).or_default();
                         q.failures += 1;
                         q.failures
                     };
-                    tracing::warn!(%boss, error = %e, failures, "the boss's notices turn didn't run; tried again");
+                    tracing::warn!(%boss, error = %e, failures, "the boss's notices turn gave no answer; tried again");
                     let again = batch
                         .into_iter()
                         .map(|mut n| {
-                            n.again = true;
+                            n.unanswered(why);
                             n
                         })
                         .collect();
@@ -503,32 +570,46 @@ impl CrewHub {
         }
     }
 
-    /// Runs `prompt` in `service`'s oversight conversation with `person`,
-    /// at `hop` hand-offs with `approvals` beside it, kept as a check-in of
-    /// its own kind (the ceiling counts it), under its mind.
+    /// Tells `service`'s oversight conversation with `person` of `batch`,
+    /// kept as a check-in of its own kind (the ceiling counts it), under its
+    /// mind: when that turn began. None when nothing of `batch` was news any
+    /// more, and no turn ran. Asked, and its prompt written, once it holds
+    /// the mind: what it waited for may have settled what it was to tell.
     async fn notices_turn(
         &self,
         service: &Arc<AgentService>,
+        o: &workforce_common::oversight::Oversight,
         person: &str,
-        prompt: &str,
-        hop: i16,
-        approvals: Vec<MentionedApproval>,
-    ) -> Result<(), Ran> {
+        batch: Vec<Notice>,
+        folded: usize,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Option<DateTime<Utc>>, Ran> {
         let id = service.agent_id.as_str().to_string();
-        let mut record = CheckIn {
-            id: crew::new_id(),
-            at: crew::now(),
-            agent_id: id.clone(),
-            kind: NOTICES_KIND.into(),
-            prompt: prompt.to_string(),
-            reply: None,
-        };
-        if let Err(e) = self.desk.store().put_check_in(&record).await {
-            tracing::warn!(error = %e, "recording the boss's notices turn failed");
-        }
         self.yield_to_person(&id).await;
-        let ran = self
+        let told = self
             .with_mind(&id, "its notices", async {
+                let batch = self.still_news(&id, batch).await;
+                if batch.is_empty() {
+                    return None;
+                }
+                let began = Utc::now();
+                let prompt = self
+                    .notices_prompt(service, o, person, &batch, folded, since)
+                    .await;
+                let hop = batch.iter().map(|n| n.hop).max().unwrap_or(0);
+                let approvals: Vec<MentionedApproval> =
+                    batch.into_iter().flat_map(|n| n.approvals).collect();
+                let record = CheckIn {
+                    id: crew::new_id(),
+                    at: crew::now(),
+                    agent_id: id.clone(),
+                    kind: NOTICES_KIND.into(),
+                    prompt: prompt.clone(),
+                    reply: None,
+                };
+                if let Err(e) = self.desk.store().put_check_in(&record).await {
+                    tracing::warn!(error = %e, "recording the boss's notices turn failed");
+                }
                 // Its crew calls are one hand-off on from what woke it.
                 self.wake_hop.lock().insert(id.clone(), hop);
                 // Its notices are plan turns: judged at no less than the floor.
@@ -538,7 +619,7 @@ impl CrewHub {
                         service,
                         person,
                         &check_in_channel(&id),
-                        prompt,
+                        &prompt,
                         hop,
                         Some(approvals),
                         None,
@@ -546,9 +627,12 @@ impl CrewHub {
                 )
                 .await;
                 self.wake_hop.lock().remove(&id);
-                ran
+                Some((began, record, ran))
             })
             .await;
+        let Some((began, mut record, ran)) = told else {
+            return Ok(None);
+        };
         self.turn_ran(&id, &ran);
         match ran {
             Ok((_, reply)) => {
@@ -556,10 +640,16 @@ impl CrewHub {
                 if let Err(e) = self.desk.store().put_check_in(&record).await {
                     tracing::warn!(error = %e, "recording the boss's notices turn's answer failed");
                 }
-                Ok(())
+                Ok(Some(began))
             }
             Err(e) if super::deliver::stopped(&e) => Err(Ran::Stopped),
-            Err(e) => Err(Ran::Failed(format!("{e:#}"))),
+            Err(e) => {
+                let why = match super::deliver::failed(&e) {
+                    true => Unanswered::Failed,
+                    false => Unanswered::NotRun,
+                };
+                Err(Ran::Failed(format!("{e:#}"), why))
+            }
         }
     }
 
@@ -584,14 +674,9 @@ impl CrewHub {
         }
         for n in batch {
             lines.push(format!(
-                "- {}{} {}",
+                "- {} {}",
                 n.at.with_timezone(&tz).format("%H:%M"),
-                if n.again {
-                    " (again, as the last turn didn't run)"
-                } else {
-                    ""
-                },
-                n.text
+                n.said()
             ));
         }
         let mut out = format!("{CHECK_IN} {HEAD}\n{}", lines.join("\n"));
@@ -693,7 +778,8 @@ fn claim(q: &mut Queue) -> bool {
 enum Ran {
     /// The person stopped it.
     Stopped,
-    Failed(String),
+    /// It gave no answer: why, and whether it began.
+    Failed(String, Unanswered),
 }
 
 /// One conversation of `service`'s DM with a person, the DM itself or a
@@ -967,6 +1053,9 @@ mod tests {
     fn a_trigger_keeps_its_hops_and_requests_as_a_notice_and_back() {
         let mut t = Trigger::line("an agent answered".into());
         t.hop = 3;
+        t.about = Some("owed:1".into());
+        t.group = Some("acme".into());
+        t.session = Some(Uuid::nil());
         t.approvals = vec![MentionedApproval {
             session_id: "s".into(),
             approval_id: "a".into(),
@@ -978,10 +1067,37 @@ mod tests {
         assert!(!n.routine);
         let back = n.into_trigger();
         assert_eq!((back.hop, back.approvals.len()), (3, 1));
+        assert_eq!(back.about.as_deref(), Some("owed:1"));
+        assert_eq!(back.group.as_deref(), Some("acme"));
+        assert_eq!(back.session, Some(Uuid::nil()));
         assert!(Notice::of(Trigger::line(SWEEP.into())).routine);
         let mut reminder = Trigger::line("web has waited on you".into());
         reminder.routine = true;
         assert!(Notice::of(reminder).into_trigger().routine);
+    }
+
+    #[test]
+    fn a_notice_told_again_says_whether_an_earlier_turn_began() {
+        const RAN_NOT: &str = "(again, as the last turn didn't run) web is done";
+        let mut n = Notice::new("web is done");
+        assert_eq!(n.said(), "web is done");
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), RAN_NOT);
+        assert_eq!(n.clone().into_trigger().line, "web is done");
+
+        let began = marked("web is done", Unanswered::Failed);
+        n.unanswered(Unanswered::Failed);
+        assert_eq!(n.said(), began);
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), began, "it stays said");
+        assert_eq!(n.into_trigger().line, began, "handed back too");
+
+        // One that came marked bears one mark.
+        let mut n = Notice::of(Trigger::line(began.clone()));
+        n.unanswered(Unanswered::NotRun);
+        assert_eq!(n.said(), began);
+        n.unanswered(Unanswered::Failed);
+        assert_eq!(n.said(), began);
     }
 
     #[test]

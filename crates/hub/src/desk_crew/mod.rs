@@ -88,6 +88,7 @@ mod needs_roundup;
 mod needs_sources;
 mod needs_talks;
 mod needs_you;
+mod news;
 mod notifications;
 mod observe;
 mod orchestrator;
@@ -376,6 +377,8 @@ pub struct CrewHub {
     /// When each boss's full turn was last handed a stall of a session's
     /// that nobody moved ([`stalls`]): not handed again within the hour.
     stalls_handed: Mutex<HashMap<(String, uuid::Uuid), DateTime<Utc>>>,
+    /// Each boss's news of Desk's own ([`news`]).
+    news: Mutex<HashMap<String, news::News>>,
     /// The bosses whose update is being looked at now.
     updating: Mutex<std::collections::HashSet<String>>,
     /// The bosses whose update waits for a check-in of its own.
@@ -1196,6 +1199,7 @@ impl CrewHub {
             update_waits: Default::default(),
             roundup_asked: Mutex::default(),
             stalls_handed: Mutex::default(),
+            news: Mutex::default(),
             updating: Mutex::default(),
             handing: Mutex::default(),
             updated: tokio::sync::Notify::new(),

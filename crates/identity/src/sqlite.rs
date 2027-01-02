@@ -282,9 +282,14 @@ impl IdentityStore for SqliteIdentityStore {
         let conn = self.lock()?;
         let pattern = format!("%\"{}\":\"{}\"%", platform, platform_id);
         let mut stmt = conn.prepare("SELECT * FROM identities WHERE linked_ids LIKE ?1")?;
-        Ok(stmt
-            .query_row(params![pattern], Self::parse_row)
-            .optional()?)
+        // LIKE takes any letter case, and `_` and `%` for any letters.
+        for identity in stmt.query_map(params![pattern], Self::parse_row)? {
+            let identity = identity?;
+            if identity.linked_ids.get(platform).map(String::as_str) == Some(platform_id) {
+                return Ok(Some(identity));
+            }
+        }
+        Ok(None)
     }
 
     fn update(&self, identity: &Identity) -> Result<()> {
@@ -872,6 +877,25 @@ mod tests {
         store.lock().unwrap().execute(unreadable, []).unwrap();
         assert!(store.get_by_linked_id("slack", "U1").is_err());
         assert!(store.get_by_linked_id("slack", "U2").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_link_is_found_only_as_it_is_written() {
+        let store = make_store();
+        for (key, id) in [("iosXdevice:mac", "mac"), ("oidc", "aXb"), ("slack", "u1")] {
+            let other = Identity::new("Alex", IdentityRole::Member).with_linked_id(key, id);
+            store.create(&other).unwrap();
+        }
+        let links = [("ios_device:mac", "mac"), ("oidc", "a_b"), ("slack", "U1")];
+        for (key, id) in links {
+            assert!(store.get_by_linked_id(key, id).unwrap().is_none(), "{key}");
+        }
+        for (key, id) in links {
+            let who = Identity::new("Sam", IdentityRole::Member).with_linked_id(key, id);
+            store.create(&who).unwrap();
+            let found = store.get_by_linked_id(key, id).unwrap().unwrap();
+            assert_eq!(found.id, who.id, "{key}");
+        }
     }
 
     #[test]

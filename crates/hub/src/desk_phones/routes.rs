@@ -10,6 +10,10 @@ use axum::http::Method;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum May {
     Always,
+    /// Always, for words read aloud and nothing else: a phone that can't be
+    /// read in time goes by its last reading
+    /// ([`workforce_desk::voices::lets_hear`]).
+    Hears,
     /// Only while it may run things (`may_run`).
     MayRun,
     Never,
@@ -37,6 +41,14 @@ const fn always(method: &'static str, pattern: &'static str) -> Route {
         method,
         pattern,
         may: May::Always,
+    }
+}
+
+const fn hears(method: &'static str, pattern: &'static str) -> Route {
+    Route {
+        method,
+        pattern,
+        may: May::Hears,
     }
 }
 
@@ -108,7 +120,7 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/voices/hear"),
     always("POST", "/api/desk/voices/lookup"),
     always("POST", "/api/desk/voices/sample"),
-    always("POST", "/api/desk/voices/say"),
+    hears("POST", "/api/desk/voices/say"),
     always("GET", "/ws/desk"),
     // Start, resume and close sessions.
     may_run("GET", "/api/desk/engines"),
@@ -1064,5 +1076,17 @@ mod tests {
                 assert_eq!(r.may, May::Never, "{} {}", r.method, r.pattern);
             }
         }
+    }
+
+    /// A phone is let in there as it was last read, which nothing that runs,
+    /// changes or shows something may go by.
+    #[test]
+    fn nothing_but_a_sentence_goes_by_the_last_reading() {
+        let hears: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| r.may == May::Hears)
+            .map(|r| (r.method, r.pattern))
+            .collect();
+        assert_eq!(hears, [("POST", "/api/desk/voices/say")]);
     }
 }
