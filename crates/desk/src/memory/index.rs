@@ -19,6 +19,9 @@ pub struct IndexQuery {
     /// Only these kinds, when set.
     pub kinds: Option<Vec<PassageKind>>,
     pub limit: usize,
+    /// Give all that was found for `limit`, not only the nearest in meaning:
+    /// one found by its words may be far down, and is for the asker to judge.
+    pub all_found: bool,
 }
 
 /// A passage a search found.
@@ -130,6 +133,9 @@ pub mod fake {
         /// Every write fails while set, listings answering: an embedder
         /// that is down.
         pub writes_down: AtomicBool,
+        /// How near in meaning these are to any search: each is found at
+        /// this relevance, whatever words it holds.
+        pub near: Mutex<HashMap<Uuid, f32>>,
     }
 
     impl FakeIndex {
@@ -289,8 +295,8 @@ pub mod fake {
             })
         }
 
-        /// By words alone: a passage matches by how many of the query's
-        /// words it holds.
+        /// By words alone, but for what is `near`: a passage matches by how
+        /// many of the query's words it holds.
         async fn search(
             &self,
             collection: &str,
@@ -298,6 +304,7 @@ pub mod fake {
         ) -> eyre::Result<Option<Vec<IndexHit>>> {
             self.up()?;
             let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
+            let near = self.near.lock();
             let held = self.held.lock();
             let Some(c) = held.get(collection) else {
                 return Ok(None);
@@ -312,10 +319,11 @@ pub mod fake {
                 }
                 let text = p.text.to_lowercase();
                 let found = words.iter().filter(|w| text.contains(w.as_str())).count();
-                if found == 0 {
-                    continue;
-                }
-                let score = found as f32 / words.len().max(1) as f32;
+                let score = match near.get(&p.of) {
+                    Some(near) => *near,
+                    None if found == 0 => continue,
+                    None => found as f32 / words.len().max(1) as f32,
+                };
                 let e = best.entry(p.of).or_default();
                 *e = e.max(score);
             }
@@ -324,7 +332,9 @@ pub mod fake {
                 .map(|(of, relevance)| IndexHit { of, relevance })
                 .collect();
             hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
-            hits.truncate(q.limit);
+            if !q.all_found {
+                hits.truncate(q.limit);
+            }
             Ok(Some(hits))
         }
     }

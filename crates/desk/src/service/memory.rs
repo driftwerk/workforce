@@ -64,6 +64,9 @@ pub struct MemoryHitView {
     pub engine: Option<Engine>,
     /// Its group's name, as the sidebar calls it.
     pub group_name: Option<String>,
+    /// It holds every word searched for; not so, it is only near in meaning,
+    /// or holds some of them.
+    pub words: bool,
 }
 
 /// What Desk remembers of one session.
@@ -477,6 +480,11 @@ impl Desk {
                 },
             )
             .await?;
+        let words: Vec<bool> = found
+            .hits
+            .iter()
+            .map(|(r, _)| found.words.contains(&r.id))
+            .collect();
         let hits: Vec<MemoryHit> = found
             .hits
             .into_iter()
@@ -533,7 +541,8 @@ impl Desk {
         Ok(MemorySearch {
             hits: hits
                 .into_iter()
-                .map(|hit| {
+                .zip(words)
+                .map(|(hit, words)| {
                     let (name, engine) = named.get(&hit.session).cloned().unzip();
                     let group_name = hit.group.as_deref().and_then(|g| self.group_name(g));
                     MemoryHitView {
@@ -545,6 +554,7 @@ impl Desk {
                         name,
                         engine,
                         group_name,
+                        words,
                     }
                 })
                 .collect(),
