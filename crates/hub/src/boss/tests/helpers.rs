@@ -68,6 +68,42 @@ async fn done(store: &dyn BossStore, id: Uuid) {
     .await;
 }
 
+/// A `channel` notice as an inbox keeps it: its dedupe, text, state and how
+/// many turns were given it.
+type Noted = (String, String, String, i32);
+
+/// Every `channel` notice `conversation` has, oldest first.
+async fn noted(kept: &Kept, conversation: Uuid) -> Vec<Noted> {
+    kept.rows
+        .get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT dedupe, text, state, gives FROM inbox \
+             WHERE conversation = $1 AND kind = 'channel' ORDER BY seq",
+            &[&conversation],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+/// Asserts `main` was given none of what its `watch` is to hear. It may keep
+/// a second telling, one recorded after the first was handed to its Watch,
+/// which the next hand-over marks done where it is.
+async fn given_none(kept: &Kept, main: Uuid, watch: Uuid) {
+    let mains = noted(kept, main).await;
+    for (dedupe, _, state, gives) in &mains {
+        let watchs = kept.store.noticed(watch, dedupe).await.unwrap().is_some();
+        assert!(
+            watchs && state == "done" && *gives == 0,
+            "main never hears of it, but has: {mains:?}"
+        );
+    }
+}
+
 /// The person says `text` in main's DM, waking it when `wake`.
 async fn says(hub: &Hub, c: &Conversation, text: &str, wake: bool) {
     hub.bosses
@@ -205,16 +241,72 @@ async fn a_helper_answers_under_its_request_and_the_watch_hears_of_it_unwoken() 
                 .all(|r| r.state == "pending" && r.gives == 0),
             "and wasn't woken for it"
         );
-        assert!(
-            kept.texts(c.id, "channel").await.is_empty(),
-            "main never hears of it"
-        );
+        // The answer is told twice: as it is given and as the helper's turn
+        // ends. A second telling may still wait to be handed over.
+        eventually("main's notices handed over", async || {
+            let mains = noted(&kept, c.id).await;
+            mains
+                .iter()
+                .all(|(_, _, state, _)| state != "pending")
+                .then_some(())
+        })
+        .await;
+        given_none(&kept, c.id, watch.id).await;
         assert!(
             !hub.sent()
                 .await
                 .iter()
                 .any(|b| b.contains("answered the person")),
             "no round ran for it"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_told_again_after_the_watch_has_it_is_never_given_to_main() {
+    use crate::boss::channels::{tell_main, Event};
+    use crate::boss::inbox::{Heard, ROUND_NOTICES};
+
+    on_postgres(|pool, kept| async move {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing hands over but the test.
+        let hub = Hub::stopped(dir.path(), pool, &kept, &conversing("")).await;
+        let store = kept.store.as_ref();
+        let c = hub.conversation().await;
+        let watch = hub.watch().await;
+        let helper = store
+            .ensure_helper(Uuid::new_v4(), &c, Uuid::new_v4(), "row-told-twice")
+            .await
+            .unwrap();
+        let tell = async |said: &str| {
+            tell_main(&hub.bosses, &helper, Event::Answered, "ask", said)
+                .await
+                .unwrap();
+        };
+
+        // Whatever main has for its Watch already goes first.
+        store.hand_to_watch(c.id, watch.id).await.unwrap();
+        tell("It scans every row.").await;
+        assert_eq!(store.hand_to_watch(c.id, watch.id).await.unwrap(), 1);
+        tell("It is done.").await;
+        let front = store
+            .pending_heard(c.id, Heard::Front, ROUND_NOTICES)
+            .await
+            .unwrap();
+        assert!(front.is_empty(), "no round of main's takes it: {front:?}");
+        assert_eq!(store.hand_to_watch(c.id, watch.id).await.unwrap(), 0);
+
+        given_none(&kept, c.id, watch.id).await;
+        let mains = noted(&kept, c.id).await;
+        assert_eq!(mains.len(), 1, "the second telling: {mains:?}");
+        let watchs = noted(&kept, watch.id).await;
+        assert!(
+            matches!(
+                watchs.as_slice(),
+                [(_, text, state, 0)] if text.contains("It scans every row.") && state == "pending"
+            ),
+            "the Watch has one copy, the first: {watchs:?}"
         );
     })
     .await;
