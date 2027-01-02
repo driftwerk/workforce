@@ -490,26 +490,34 @@ impl Sent<'_> {
                 store.phone_message_stands(self.agent(), of).await?;
             }
             None => store.phone_message_failed(self.agent(), of).await?,
-            Some(answer) => {
-                // One a later message's turn gave is that message's.
-                let theirs = match &answer {
-                    Some(reply) => {
-                        let laters = store.phone_reply_is_a_laters(self.agent(), of, reply);
-                        !laters.await?
+            Some(Some(reply)) if !self.is_a_laters(of, &reply.id).await? => {
+                // Those it answers with this one are kept so in the same
+                // write: else this one, kept alone, would have them taken
+                // for unanswered.
+                let mut with = Vec::new();
+                for earlier in reply.with {
+                    if !self.is_a_laters(earlier, &reply.id).await? {
+                        with.push(earlier);
                     }
-                    None => false,
-                };
-                let answer = answer.filter(|_| theirs);
-                let state = match answer {
-                    Some(_) => MessageState::Answered,
-                    None => MessageState::Failed,
-                };
+                }
                 store
-                    .phone_messages_ended(self.agent(), &[of], state, answer.as_deref())
+                    .phone_messages_answered(self.agent(), of, &with, &reply.id)
+                    .await?;
+            }
+            Some(_) => {
+                store
+                    .phone_messages_ended(self.agent(), &[of], MessageState::Failed, None)
                     .await?;
             }
         }
         self.now(message).await
+    }
+
+    /// Whether `reply` is a later message's than `of`: one its turn gave is
+    /// that message's.
+    async fn is_a_laters(&self, of: Named, reply: &str) -> Result<bool> {
+        let store = self.crew.desk().store();
+        store.phone_reply_is_a_laters(self.agent(), of, reply).await
     }
 
     /// Whether a boss's conversation still has message `id` open, or that

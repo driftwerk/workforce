@@ -154,15 +154,25 @@ fn dm_holds(service: &AgentService, owner: &str, mark: &str) -> Result<bool> {
     holds(sessions, &dm.id, mark)
 }
 
+/// A reply the DM shows to a phone's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reply {
+    /// The row that answers it.
+    pub(crate) id: String,
+    /// The messages from that phone said before it that the same row is the
+    /// first to answer.
+    pub(crate) with: Vec<Named>,
+}
+
 /// What answers the message kept under `mark` in the DM of `owner` with the
-/// agent of `service`: none when the DM doesn't hold it, and no row when
+/// agent of `service`: none when the DM doesn't hold it, and no reply when
 /// nothing does. What comes after words the person said elsewhere may answer
 /// those, and isn't taken for this one's.
 pub(crate) fn answer_kept(
     service: &AgentService,
     owner: &str,
     mark: &str,
-) -> Result<Option<Option<String>>> {
+) -> Result<Option<Option<Reply>>> {
     if !dm_holds(service, owner, mark)? {
         return Ok(None);
     }
@@ -172,11 +182,9 @@ pub(crate) fn answer_kept(
         let theirs = m.role == MessageRole::User && !continues(&m.content);
         theirs && m.external_id.as_deref().and_then(phone_of) != phone_of(mark)
     };
-    let after = dm.iter().flat_map(|dm| {
-        let said = |m: &SessionMessage| m.external_id.as_deref() == Some(mark);
-        let since = dm.messages.iter().skip_while(move |m| !said(m));
-        since.take_while(|m| !elsewhere(m))
-    });
+    let rows = dm.as_ref().map_or(&[][..], |dm| dm.messages.as_slice());
+    let said = |m: &SessionMessage| m.external_id.as_deref() == Some(mark);
+    let (before, since) = rows.split_at(rows.iter().position(said).unwrap_or(rows.len()));
     let answers = |m: &SessionMessage| {
         let beside = |kind| kind != DeliveryKind::Resumed;
         let aside = m
@@ -185,9 +193,22 @@ pub(crate) fn answer_kept(
             .is_some_and(|d| d.delivery.is_some_and(beside));
         m.answers() && !aside && !m.content.trim().is_empty()
     };
-    Ok(Some(
-        after.into_iter().find(|m| answers(m)).map(|m| m.id.clone()),
-    ))
+    let mut after = since.iter().take_while(|m| !elsewhere(m));
+    let Some(reply) = after.find(|m| answers(m)) else {
+        return Ok(Some(None));
+    };
+    let with = before
+        .iter()
+        .rev()
+        .take_while(|m| !answers(m) && !elsewhere(m))
+        // A row only shown asks nothing.
+        .filter_map(|m| m.external_id.as_deref().filter(|id| m.asks(id)))
+        .filter_map(sent_from)
+        .collect();
+    Ok(Some(Some(Reply {
+        id: reply.id.clone(),
+        with,
+    })))
 }
 
 /// The messages from a phone, and that phone, that the turn of `session`
