@@ -60,12 +60,17 @@ async fn next_sent(ws: &mut Server, what: impl Fn(&Value) -> bool) -> Value {
 async fn codex_session(d: &Desk, dir: &Path) -> (uuid::Uuid, Server) {
     let told = dir.join("listen");
     let server = tokio::spawn(async move {
-        let socket = eventually("Codex told where to listen", async || {
-            std::fs::read_to_string(&told)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .await;
+        // A plain loop: `eventually`'s closure, held across an await in a
+        // spawned task, isn't `Send` as the compiler sees it.
+        let mut tries = 0;
+        let socket = loop {
+            match std::fs::read_to_string(&told) {
+                Ok(s) if !s.trim().is_empty() => break s,
+                _ => tries += 1,
+            }
+            assert!(tries < 400, "Codex told where to listen never happened");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let listener = tokio::net::UnixListener::bind(socket.trim()).unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         tokio_tungstenite::accept_async(stream).await.unwrap()
