@@ -1376,6 +1376,10 @@ struct Inner {
     memory_choose: tokio::sync::Mutex<()>,
     /// One change of what the person muted at a time.
     mute_write: tokio::sync::Mutex<()>,
+    /// One change of a charge at a time, held from reading it to writing
+    /// it: none is written over with what was read before another (the
+    /// person taking the wheel above all).
+    charge_write: tokio::sync::Mutex<()>,
     /// The colours Desk draws its terminals in, which their colour queries
     /// are answered from ([`crate::vt::Palette`]).
     palette: crate::vt::Palette,
@@ -2272,6 +2276,7 @@ impl Desk {
             memory_choices: Default::default(),
             memory_choose: Default::default(),
             mute_write: Default::default(),
+            charge_write: Default::default(),
             palette,
             palette_save: Default::default(),
             shell: terminals::login_shell(&env, terminals::account_shell, |p| p.is_file()),
