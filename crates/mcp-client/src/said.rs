@@ -14,18 +14,18 @@ use crate::types::InitializeResult;
 const SAID_MAX: usize = 2000;
 const REDACTED: &str = "[REDACTED CREDENTIAL]";
 
-// Cleaning never yields, so no timeout can stop it: how much of an answer it
-// takes on is limited. What is past a limit is left out, never passed through
-// uncleaned, and no string is cut first: half a secret isn't known for one.
+// How much of an answer is cleaned is limited. What is past a limit is left
+// out, never passed through uncleaned, and no string is cut first: half a
+// secret isn't known for one.
 
 /// The most bytes cleaned: of one text, and of an error's `data` altogether.
 /// Well over what [`SAID_MAX`] characters can keep, as cleaning shortens.
-const CLEAN_BYTES_MAX: usize = 64 * 1024;
+pub(crate) const CLEAN_BYTES_MAX: usize = 64 * 1024;
 /// The most values of an error's `data` cleaned. Each takes at least a
-/// character of its JSON text, so no more could be kept.
+/// character of its JSON text, so about as many as could be kept.
 const DATA_VALUES_MAX: usize = SAID_MAX;
 /// What stands where a text was too long to clean.
-const LEFT_OUT: &str = "[LEFT OUT: TOO LONG]";
+pub(crate) const LEFT_OUT: &str = "[LEFT OUT: TOO LONG]";
 
 #[cfg(test)]
 thread_local! {
@@ -268,6 +268,14 @@ mod tests {
         let (cleaned, texts, _) = counted(|| said("Bearer made-up~opaque~0001").clean_json(data));
         assert!(texts <= DATA_VALUES_MAX / 100, "{texts}");
         assert_eq!(cleaned.as_str().unwrap().chars().count(), SAID_MAX);
+    }
+
+    #[test]
+    fn many_small_fields_are_cleaned_only_up_to_a_limit() {
+        let fields = (0..20_000).map(|i| (format!("{i:05}"), json!(0)));
+        let data = Value::Object(fields.collect());
+        let (_, texts, _) = counted(|| said("Bearer made-up~opaque~0001").clean_json(data));
+        assert!(texts <= DATA_VALUES_MAX, "{texts}");
     }
 
     #[test]

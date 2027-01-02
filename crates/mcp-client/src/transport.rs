@@ -25,7 +25,7 @@ use workforce_common::redact::redact_url;
 use crate::auth::AuthProvider;
 use crate::error::McpError;
 use crate::jsonrpc::Response;
-use crate::said::Said;
+use crate::said::{Said, CLEAN_BYTES_MAX, LEFT_OUT};
 use crate::sse::SseParser;
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
@@ -34,6 +34,8 @@ const ACCEPT_VALUE: &str = "application/json, text/event-stream";
 const POST: &str = "POST";
 /// The most of a 403's body read for its reason.
 const FORBIDDEN_BODY_MAX: usize = 4096;
+/// The most malformed frames of one stream that are logged.
+const SKIPPED_FRAMES_LOGGED: usize = 3;
 
 pub(crate) struct Transport {
     endpoint: Url,
@@ -118,29 +120,18 @@ impl Transport {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse().ok());
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<no body>".to_string());
+            let body = error_body(resp, &said).await;
             return Err(McpError::RateLimited {
-                message: format!(
-                    "HTTP 429 from {}: {}",
-                    self.redacted_endpoint,
-                    said.clean(&body)
-                ),
+                message: format!("HTTP 429 from {}: {body}", self.redacted_endpoint),
                 retry_after_secs,
             });
         }
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<no body>".to_string());
+            let body = error_body(resp, &said).await;
             return Err(McpError::Transport(format!(
-                "HTTP {} from {}: {}",
+                "HTTP {} from {}: {body}",
                 status.as_u16(),
-                self.redacted_endpoint,
-                said.clean(&body)
+                self.redacted_endpoint
             )));
         }
 
@@ -241,6 +232,7 @@ impl Transport {
     ) -> Result<Response, McpError> {
         let mut parser = SseParser::new();
         let mut total = 0usize;
+        let mut skipped = 0usize;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| McpError::Transport(describe(e)))?;
@@ -254,10 +246,9 @@ impl Transport {
                 let response: Response = match serde_json::from_str(&payload) {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(
-                            error = %said.clean(&e.to_string()),
-                            "skipping malformed SSE frame"
-                        );
+                        if let Some(error) = skipped_frame(said, &mut skipped, &e) {
+                            warn!(%error, "skipping malformed SSE frame");
+                        }
                         continue;
                     }
                 };
@@ -291,6 +282,22 @@ pub(crate) enum PostOutcome {
 
 fn matches_id(value: &serde_json::Value, expected: u64) -> bool {
     value.as_u64() == Some(expected)
+}
+
+/// The cleaned words of an error response's body. No more is read than is
+/// cleaned.
+async fn error_body(resp: reqwest::Response, said: &Said) -> String {
+    match read_capped(resp, CLEAN_BYTES_MAX).await {
+        Ok(bytes) => said.clean(&String::from_utf8_lossy(&bytes)),
+        Err(McpError::BodyTooLarge { .. }) => LEFT_OUT.to_string(),
+        Err(_) => "<no body>".to_string(),
+    }
+}
+
+/// What to log of a malformed frame: nothing after the first few of a stream.
+fn skipped_frame(said: &Said, skipped: &mut usize, error: &serde_json::Error) -> Option<String> {
+    *skipped = skipped.saturating_add(1);
+    (*skipped <= SKIPPED_FRAMES_LOGGED).then(|| said.clean(&error.to_string()))
 }
 
 async fn read_capped(resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, McpError> {
@@ -498,5 +505,16 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn only_the_first_malformed_frames_of_a_stream_are_cleaned() {
+        let said = Said::to(&HeaderMap::new());
+        let error = serde_json::from_str::<Response>("x").unwrap_err();
+        let mut skipped = 0;
+        let logged = (0..10_000)
+            .filter_map(|_| skipped_frame(&said, &mut skipped, &error))
+            .count();
+        assert_eq!(logged, SKIPPED_FRAMES_LOGGED);
     }
 }
