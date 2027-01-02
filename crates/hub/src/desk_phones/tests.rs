@@ -1,7 +1,7 @@
 //! A phone's routes as its link serves them: in memory, never on a port.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
 use workforce_common::config_files::{self, WORKSPACE_CONFIG};
+use workforce_common::persistence::SqliteStore;
 use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_common::settings::{
     AccessMode, AgentAccessConfig, AgentWorkspaceConfig, OwnerType, ScopeFilterConfig,
@@ -85,6 +86,8 @@ pub(super) struct Hub {
     pub(super) other: Desk,
     /// How many of its next looks at who a person is fail.
     unknown: Arc<AtomicUsize>,
+    /// While set, its people can't be counted.
+    uncounted: Arc<AtomicBool>,
     /// Scout's model.
     _llm: wiremock::MockServer,
 }
@@ -196,9 +199,10 @@ async fn hub_with_store(
         .ok()
         .expect("the hub's only handle");
     let unknown = Arc::new(AtomicUsize::new(0));
+    let uncounted = Arc::new(AtomicBool::new(false));
     let people = crate::boss_links::tests::Flaky {
         inner: state.identity_store.clone().unwrap(),
-        fail: Arc::default(),
+        fail: Arc::clone(&uncounted),
         fails_by_id: Arc::clone(&unknown),
     };
     let vault = crate::vault::Vault::open(&dir.join("vault"), "test-key").unwrap();
@@ -206,6 +210,7 @@ async fn hub_with_store(
         identity_store: Some(Arc::new(people)),
         vault: Some(Arc::new(vault)),
         nats: nats.or(state.nats.clone()),
+        telemetry_store: Some(Arc::new(SqliteStore::open(&dir.join("audit.db")).unwrap())),
         ..state
     });
     state
@@ -232,6 +237,7 @@ async fn hub_with_store(
         person: person.id.to_string(),
         other,
         unknown,
+        uncounted,
         _llm,
     }
 }
@@ -2489,6 +2495,138 @@ async fn only_a_sentence_is_spoken_while_what_a_phone_may_do_is_read_too_slowly(
             );
         }
         held.rollback().await.unwrap();
+    })
+    .await;
+}
+
+const VOICE_KEY: &str = "/api/desk/voices/key";
+
+/// The key a phone is given to speak with is the one kept for voices, once
+/// for each that is new to it, and each time in the hub's audit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_given_the_voice_key_when_it_is_new_to_it() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool, dir.path()).await;
+        let id = hub.paired(false).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let vault = hub.phones.state.vault.clone().unwrap();
+        let asks = async |has: Value| ask(&app, "POST", VOICE_KEY, json!({ "has": has })).await;
+        let hash = |key: &str| {
+            use sha2::{Digest, Sha256};
+            json!(hex::encode(Sha256::digest(key)))
+        };
+        let given = |key: &str| json!({ "state": "key", "provider": "fish_audio", "key": key });
+        let told = |state: &str| (StatusCode::OK, json!({ "state": state }));
+
+        // What agents think with isn't it, nor is another provider's.
+        let account = json!({ "provider": "fish_audio", "api_key": "thinks" }).to_string();
+        vault.set("llm/accounts/fish_audio", &account).unwrap();
+        vault.set("speech/openai/api_key", "another").unwrap();
+        assert_eq!(asks(Value::Null).await, told("none"));
+
+        let path = "speech/fish_audio/api_key";
+        vault.set(path, " first ").unwrap();
+        assert_eq!(asks(Value::Null).await, (StatusCode::OK, given("first")));
+        assert_eq!(asks(hash("first")).await, told("same"));
+        vault.set(path, "second").unwrap();
+        assert_eq!(asks(hash("first")).await, (StatusCode::OK, given("second")));
+        vault.delete(path).unwrap();
+        assert_eq!(asks(hash("second")).await, told("none"));
+
+        let telemetry = hub.phones.state.telemetry_store.clone().unwrap();
+        let rows = telemetry.search_audit("desk.phone_voice_key", 10).unwrap();
+        assert_eq!(rows.len(), 2, "one for each handed over");
+        for row in rows {
+            let row = serde_json::to_string(&row).unwrap();
+            assert!(row.contains(&id.to_string()));
+            assert!(!row.contains("first") && !row.contains("second"));
+        }
+    })
+    .await;
+}
+
+/// The voice key goes to a phone that is let in at that moment, of the one
+/// person who runs the hub, and to nobody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_voice_key_is_given_to_nobody_but_the_phone_of_the_one_who_runs_the_hub() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(pool.clone(), dir.path()).await;
+        let id = hub.paired(true).await;
+        let app = hub.phones.router(&hub.phones.connect(id).await.unwrap());
+        let vault = hub.phones.state.vault.clone().unwrap();
+        vault.set("speech/fish_audio/api_key", "the-key").unwrap();
+        let refused = async |app: &Router, status: StatusCode, code: &str| {
+            let (answered, said) = ask(app, "POST", VOICE_KEY, json!({})).await;
+            assert_eq!((answered, said["code"].as_str()), (status, Some(code)));
+            assert!(!said.to_string().contains("the-key"));
+        };
+
+        // Desk's own page has no such route.
+        let desks = hub.phones.desk_routes(Arc::new(Person(hub.person.clone())));
+        let (status, _) = ask(&desks, "POST", VOICE_KEY, json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // No earlier reading of the phone counts for this.
+        let mut client = pool.get().await.unwrap();
+        let held = client.transaction().await.unwrap();
+        held.batch_execute("LOCK TABLE desk_phone_switches IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let unread = StatusCode::SERVICE_UNAVAILABLE;
+        refused(&app, unread, "phone_unavailable").await;
+        held.rollback().await.unwrap();
+
+        let another = Identity::new("Alex", IdentityRole::SystemAdmin);
+        let people = hub.phones.state.identity_store.clone().unwrap();
+        people.create(&another).unwrap();
+        refused(&app, StatusCode::FORBIDDEN, "key_not_yours").await;
+        people.delete(another.id).unwrap();
+        let (status, said) = ask(&app, "POST", VOICE_KEY, json!({})).await;
+        assert_eq!((status, &said["key"]), (StatusCode::OK, &json!("the-key")));
+
+        // Who runs the hub can't be read: that isn't said to be another.
+        hub.uncounted.store(true, Ordering::SeqCst);
+        refused(&app, unread, "key_unread").await;
+        hub.uncounted.store(false, Ordering::SeqCst);
+
+        // One that can't be read isn't said to be gone: the phone would
+        // forget its own.
+        let file = dir.path().join("vault");
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"no vault").unwrap();
+        refused(&app, unread, "key_unread").await;
+        std::fs::write(&file, whole).unwrap();
+        let (status, _) = ask(&app, "POST", VOICE_KEY, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Nor is it handed over where that can't be put in the audit.
+        let audit = rusqlite::Connection::open(dir.path().join("audit.db")).unwrap();
+        audit
+            .execute_batch("ALTER TABLE audit_log RENAME TO away")
+            .unwrap();
+        refused(&app, unread, "key_unread").await;
+        audit
+            .execute_batch("ALTER TABLE away RENAME TO audit_log")
+            .unwrap();
+        let (status, _) = ask(&app, "POST", VOICE_KEY, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // It may take no other of the person's keys.
+        for (method, path) in [
+            ("GET", "/api/me/desk-key-copies"),
+            ("POST", "/api/me/desk-key-copies/take"),
+        ] {
+            let (status, said) = ask(&app, method, path, json!({})).await;
+            let refusal = (status, said["code"].as_str());
+            let closed = (StatusCode::FORBIDDEN, Some("phone_not_allowed"));
+            assert_eq!(refusal, closed, "{path}");
+        }
+
+        let store = hub.other.store();
+        assert!(store.phone_remove(&hub.person, id).await.unwrap());
+        refused(&app, StatusCode::FORBIDDEN, "phone_removed").await;
     })
     .await;
 }

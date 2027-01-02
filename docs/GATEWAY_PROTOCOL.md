@@ -278,6 +278,38 @@ refusals have no code: `413` for a body over 2 MiB, and `408` for one that
 hasn't all come in 30 seconds.
 Whatever the refusal, the phone hears the sound with its own model.
 
+## A Phone Has the Voice Key (`/api/desk/voices/key`)
+
+A phone paired with Desk asks Fish Audio for its agents' voices itself, so that
+they speak while the computer is busy or away. For that the hub gives it its
+key for voices (`speech/fish_audio/api_key`), and no other key. A hub that does
+offers `desk.phone_voice_key` in the `features` of the `hello` on `/ws/desk`;
+an older one refuses the route with `403` and the code `phone_not_allowed`.
+
+`POST /api/desk/voices/key` is served over the phone's own link alone. It takes
+`{"has": "…"}`, the SHA-256 of the key the phone has, in hex, or `null`. What
+the phone may do is read anew each time. The answer isn't to be stored, and is
+one of:
+
+| Answer | Meaning |
+|--------|---------|
+| `{"state": "key", "provider": "fish_audio", "key": "…"}` | The phone has another, or none. Each one given leaves a row in the audit log, without the key |
+| `{"state": "same"}` | It has that one already |
+| `{"state": "none"}` | There is none: the phone deletes its own. One that only agents think with doesn't count |
+
+A refusal has the person's words in `error`, and one of these in `code`:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| `400` | `invalid` | The body can't be read |
+| `403` | `key_not_yours` | The phone's person isn't the hub's one active administrator: the phone deletes its own |
+| `429` | `busy` | The phone asked more than 20 times in a minute |
+| `503` | `key_unread` | The key couldn't be read, or the audit row written: the phone keeps its own and asks again |
+
+The codes that begin with `phone_` are those of every route of a phone's.
+`phone_not_allowed` here doesn't say by itself that the key is gone, as an
+older hub answers so too. A phone asks as it connects and after `voices_changed`.
+
 ## REST Endpoints
 
 ### POST /api/chat

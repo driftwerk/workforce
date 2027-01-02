@@ -77,6 +77,9 @@ impl IdentityStore for Flaky {
         &self,
         filter: &workforce_identity::store::IdentityFilter,
     ) -> eyre::Result<usize> {
+        if self.fail.load(Ordering::SeqCst) {
+            eyre::bail!("the identity store is down");
+        }
         self.inner.count_filtered(filter)
     }
 }
