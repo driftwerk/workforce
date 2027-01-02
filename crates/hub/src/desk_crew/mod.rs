@@ -58,6 +58,7 @@ mod goal;
 mod goal_check;
 mod handed;
 pub(crate) mod mutes;
+mod search;
 pub(crate) use answers::goes_to_boss;
 pub(crate) use down::{data_volume_filling, data_volume_ok, skill_call_refused};
 pub(crate) use handed::delivering;

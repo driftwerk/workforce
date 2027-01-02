@@ -140,6 +140,7 @@ mod memory_line;
 #[cfg(test)]
 mod memory_line_tests;
 mod memory_recall;
+pub use memory_line::Recollection;
 #[cfg(test)]
 mod model_tests;
 mod modes;

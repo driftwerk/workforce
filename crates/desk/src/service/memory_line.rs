@@ -165,6 +165,23 @@ fn nonce() -> String {
 /// A session and engine's names, by session.
 type Names = std::collections::HashMap<Uuid, (String, String)>;
 
+/// Something Desk remembers, as an overseer's search finds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recollection {
+    /// What [`Desk::overseer_recall_read`] takes.
+    pub reference: String,
+    /// It holds every word searched for, rather than being only near.
+    pub words: bool,
+    /// `exchange`, `compaction`, `decision`, `todo` or `fact`.
+    pub kind: &'static str,
+    pub session: String,
+    pub engine: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub text: String,
+    pub flagged: bool,
+    pub superseded: bool,
+}
+
 impl Desk {
     /// The session `caller` as a reader of session memory, from the
     /// registry: its group and project as the harvest stamps them, and its
@@ -472,6 +489,19 @@ impl Desk {
                 text: full_text(&x.exchange),
             });
         }
+        if matches!(reader, Reader::Overseer(_)) {
+            let of: Vec<_> = shown.iter().map(|s| (s.session, s.group.clone())).collect();
+            let off = self
+                .memory_off(&of)
+                .await
+                .map_err(|e| Some(self.line_memory_failed(caller, e)))?;
+            let asked = shown.first().map(|s| s.id);
+            shown.retain(|s| !off.holds(s.session, s.group.as_deref()));
+            // A note whose session is off, whatever its sources are of.
+            if shown.first().map(|s| s.id) != asked {
+                return Err(None);
+            }
+        }
         let mut sessions: Vec<Uuid> = shown.iter().map(|s| s.session).collect();
         sessions.sort();
         sessions.dedup();
@@ -510,6 +540,71 @@ impl Desk {
             })
             .collect();
         Ok(json!({ "recalled": render(&hits, &nonce()) }))
+    }
+
+    /// What Desk remembers of `q` for an overseer that sees `seen`, at most
+    /// `limit`, what holds every word first, and what to say of the search
+    /// itself; kept as the overseer's read.
+    pub async fn overseer_recall(
+        &self,
+        seen: &crate::scope::Seen,
+        q: &str,
+        limit: usize,
+    ) -> Result<(Vec<Recollection>, Option<&'static str>), String> {
+        // A machine's engine doesn't keep the groups that bound a reader.
+        if self.0.opts.memory.machine {
+            return Err(crate::memory::MACHINE_RECALL.into());
+        }
+        let failed = |e| self.line_memory_failed(Uuid::nil(), e);
+        let r = Recall {
+            q: q.to_string(),
+            limit,
+            tool: "crew.search",
+            ..Default::default()
+        };
+        let found = self
+            .memory_recall(&Reader::Overseer(seen.clone()), &r)
+            .await
+            .map_err(failed)?;
+        let mut sessions: Vec<Uuid> = found.hits.iter().map(|(r, _)| r.session).collect();
+        sessions.sort();
+        sessions.dedup();
+        let names = self.hit_names(&sessions).await.map_err(failed)?;
+        let hits = found
+            .hits
+            .iter()
+            .map(|(r, _)| {
+                let (session, engine) = name_of(&names, r.session);
+                Recollection {
+                    reference: reference_of(r),
+                    words: found.words.contains(&r.id),
+                    kind: kind_word(r),
+                    session: session.to_string(),
+                    engine: engine.to_string(),
+                    at: r.at,
+                    text: excerpt(&row_text(r), EXCERPT),
+                    flagged: r.flagged,
+                    superseded: r.item.as_ref().is_some_and(|i| i.superseded),
+                }
+            })
+            .collect();
+        Ok((hits, found.notice))
+    }
+
+    /// The exchange or note `reference` names, in full, for an overseer that
+    /// sees `seen`; refused in the same words whether it is another's or
+    /// none. Kept as the overseer's read.
+    pub async fn overseer_recall_read(
+        &self,
+        seen: &crate::scope::Seen,
+        reference: &str,
+    ) -> Result<Value, String> {
+        if self.0.opts.memory.machine {
+            return Err(crate::memory::MACHINE_RECALL.into());
+        }
+        let reader = Reader::Overseer(seen.clone());
+        self.recall_read_as(Uuid::nil(), &reader, reference.to_string())
+            .await
     }
 
     /// The words a session reads when session memory fails it, logged.

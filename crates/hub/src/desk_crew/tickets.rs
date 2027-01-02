@@ -482,10 +482,11 @@ impl CrewHub {
     /// from, part by part, as Desk judges them: the person's, their bosses'
     /// or Desk's as its own, the rest as outside content.
     pub(super) async fn ticket_tool(&self, b: &Bound, input: &Value) -> Result<Value, String> {
-        let key = super::actions::ticket_key(input["ticket"].as_str().map(str::to_string))?;
-        let t = self.ticket_named(&key, None, Some(&b.seen)).await?;
-        let key = t.key.clone().unwrap_or(key);
+        let t = self
+            .ticket_to_read(input["ticket"].as_str(), &b.seen)
+            .await?;
         let id = t.ticket.id;
+        let key = t.key.clone().unwrap_or_else(|| id.to_string());
         let board = self.desk.store().board(t.ticket.board).await.ok().flatten();
         // Only the needs on boards this scope sees are named.
         let mut seen_needs = Vec::new();

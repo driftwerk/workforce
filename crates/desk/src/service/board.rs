@@ -692,6 +692,36 @@ impl Desk {
         Ok((out, total))
     }
 
+    /// The tickets that answer `q` ([`crate::everything::ticket_near`]) on the
+    /// boards of groups `sees` holds, each with its board's name.
+    pub async fn tickets_near(
+        &self,
+        q: &str,
+        sees: impl Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<(TicketView, String, crate::everything::Near)>, DeskError> {
+        let mut out = Vec::new();
+        for b in self.boards().await? {
+            if !sees(b.group.as_deref()) {
+                continue;
+            }
+            for v in self.tickets(b.id, &TicketQuery::default()).await? {
+                let own = b
+                    .prefix
+                    .as_ref()
+                    .map(|p| format!("{p}-{}", v.ticket.number));
+                let keys: Vec<&str> = v.key.as_deref().into_iter().chain(own.as_deref()).collect();
+                // Its title as it is, not as it is said: that is cut, and
+                // has words of Desk's own beside it.
+                let title = &v.ticket.title;
+                if let Some(near) = crate::everything::ticket_near(q, &keys, title, &v.ticket.body)
+                {
+                    out.push((v, b.name.clone(), near));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Tickets for the palette: by their words, or by their key.
     pub async fn search_tickets(&self, q: &str) -> Result<Vec<TicketView>, DeskError> {
         let key = match board::parse_key(q) {
@@ -1577,7 +1607,7 @@ impl Desk {
         key: &str,
         reaches: impl Fn(&Board) -> bool,
     ) -> Result<Option<Ticket>, DeskError> {
-        let Some(key) = crate::board_sync::parse_issue_key(key) else {
+        let Some(key) = crate::board_sync::parse_any_key(key) else {
             return Ok(None);
         };
         for t in self

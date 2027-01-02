@@ -776,7 +776,7 @@ async fn retired_of(
 /// Desk's own hangs on ([`crate::boss::channels::inward_rows`]) whose
 /// threads the person hasn't written in since ([`left_retired`]): those
 /// the DM shows no row of. None when they can't be read.
-async fn inward_of(
+pub(crate) async fn inward_of(
     state: &GatewayState,
     store: &dyn SessionStore,
     owner: &str,
@@ -804,7 +804,7 @@ async fn inward_of(
 /// it is and its store, of the one `search` names alone when it names one:
 /// a boss's finished threads left out unless asked for, and those of the
 /// retired channels the listing leaves out never found.
-async fn threads_found(
+pub(crate) async fn threads_found(
     state: &GatewayState,
     owner: &str,
     agents: Vec<(Speaker, Arc<dyn SessionStore>)>,

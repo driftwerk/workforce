@@ -332,9 +332,11 @@ pub mod fake {
                 .map(|(of, relevance)| IndexHit { of, relevance })
                 .collect();
             hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
-            if !q.all_found {
-                hits.truncate(q.limit);
-            }
+            // As the hub's own: all it found is of three times what is wanted.
+            hits.truncate(match q.all_found {
+                true => q.limit.saturating_mul(3),
+                false => q.limit,
+            });
             Ok(Some(hits))
         }
     }

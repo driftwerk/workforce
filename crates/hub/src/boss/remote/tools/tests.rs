@@ -130,7 +130,14 @@ fn a_remote_boss_is_offered_no_field_of_a_call_it_cant_make() {
         assert!(send.get(gone).is_none(), "send: {gone}");
     }
     let read = fields("crew.read");
-    for gone in ["digest_id", "offset", "turns", "agent_id", "dm_id"] {
+    for gone in [
+        "digest_id",
+        "offset",
+        "turns",
+        "agent_id",
+        "dm_id",
+        "thread_of",
+    ] {
         assert!(read.get(gone).is_none(), "read: {gone}");
     }
     for kept in ["session_id", "facet", "message_id", "rich_output"] {

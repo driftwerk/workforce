@@ -829,6 +829,65 @@ async fn kept(
     .await
 }
 
+/// What a session whose memory is off said doesn't hide from an overseer
+/// what another said, though what is unrelated fills the index's answer.
+#[tokio::test]
+async fn what_is_off_hides_nothing_else_from_an_overseer() {
+    use super::memory_recall::Recall;
+    use crate::memory::reach::Reader;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool.clone());
+        let (web, off) = (session(dir.path(), "acme-web"), session(dir.path(), "old"));
+        store.put(&web).await.unwrap();
+        store.put(&off).await.unwrap();
+        let index = Arc::new(FakeIndex::default());
+        let (d, _cancel) = start(&pool, dir.path(), &index).await;
+        harvested(&d, &store, web.id, 6).await;
+        harvested(&d, &store, off.id, 6).await;
+        let long = "And much else besides. ".repeat(40);
+        let exact = kept(&store, web.id, 100, 40, "Zanzibar", &long).await;
+        index.near.lock().insert(exact, 0.3);
+        for n in 0..60 {
+            let other = kept(&store, web.id, 200 + n, 0, "Tidy the notes", "Tidied.").await;
+            index.near.lock().insert(other, 0.5);
+        }
+        for n in 0..50 {
+            let hidden = kept(&store, off.id, 300 + n, 0, "zanzibar", "zanzibar").await;
+            index.near.lock().insert(hidden, 0.1);
+        }
+        until(&d, "indexed", async || {
+            let s = d.memory_index_status().await.unwrap();
+            s.backlog == 0 && s.failing.is_none()
+        })
+        .await;
+        q::<Uuid>(
+            &store,
+            "UPDATE sessions SET memory = 'off' WHERE id = $1 RETURNING id",
+            &[&off.id],
+        )
+        .await;
+        let seen = crate::scope::Seen::new(
+            crate::scope::Scope::Ungrouped,
+            Default::default(),
+            Default::default(),
+        );
+        let r = Recall {
+            q: "zanzibar".into(),
+            limit: 5,
+            tool: "crew.search",
+            ..Default::default()
+        };
+        let found = d.memory_recall(&Reader::Overseer(seen), &r).await.unwrap();
+        assert!(!found.keyword_only);
+        let ids: Vec<Uuid> = found.hits.iter().map(|(r, _)| r.id).collect();
+        assert_eq!(ids, [exact]);
+        assert!(found.words.contains(&exact));
+    })
+    .await;
+}
+
 /// A search whose words an old exchange holds, all of them, while many
 /// newer ones are only near it in meaning and crowd it out of the index's
 /// answer.
