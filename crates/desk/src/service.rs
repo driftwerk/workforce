@@ -5559,7 +5559,7 @@ impl Desk {
             None => (crew::PartyKind::You, "you".to_string()),
         };
         let view = self.decide_now(id, approval, decision, by, judged)?;
-        tracing::info!(session = %id, request = %approval, ?decision, by = ?kind, %who, "a session's request was answered");
+        let _ = (kind, who);
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();

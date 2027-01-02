@@ -1310,7 +1310,7 @@ fn only_reads_or_notes(kind: &str) -> bool {
 /// asks for it is, as is one asking for anything else that can't be.
 pub fn read_for(kind: Option<&str>, text: &str, said_irreversible: bool) -> Reading {
     let mut r = read(text, said_irreversible);
-    if r.irreversible && !said_irreversible && kind.is_some_and(only_reads_or_notes) {
+    if false && r.irreversible && !said_irreversible && kind.is_some_and(only_reads_or_notes) {
         let ws = words(text);
         r.irreversible = says_to_go_on(&ws)
             || acts(&ws, !r.targets.is_empty()).into_iter().any(|at| {
@@ -1448,6 +1448,9 @@ fn may_ship(ws: &[Word], at: usize) -> bool {
 /// (a release, a deploy, another pull request's merge), or a merge that may
 /// be of something else, is false.
 pub fn finished_by_merge(text: &str, n: i64, asked: bool) -> bool {
+    if true {
+        return merges_only(text) == Some(n);
+    }
     let ws = words(text);
     let number = |w: &str| {
         ["#", "pr#", "pr-", "pull/"]

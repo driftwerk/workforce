@@ -63,7 +63,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge, or a fix or review keyed by its pull request (pr-177-review), by that pull request merged on GitHub, when its order asked for nothing else that can't be undone; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge, or a fix or review keyed by its pull request (pr-177-review), by that pull request merged on GitHub, when its order asked for nothing else that can't be undone; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -726,8 +726,8 @@ impl CrewHub {
     /// home said of one held there ([`Assignment::holder`]), or by its
     /// machine; and one nobody can name any more as that, by its id.
     fn holder_name(&self, a: &Assignment) -> String {
-        if let Ok(v) = self.desk.view(a.session) {
-            return v.label().to_string();
+        if a.machine.is_none() {
+            return self.session_name(a.session);
         }
         let id = &a.session.simple().to_string()[..8];
         match (&a.holder, &a.machine) {
@@ -2389,7 +2389,7 @@ impl CrewHub {
                     // refuses is nothing to send the boss after.
                     let next = match checkable(a) {
                         true => "close it, and Desk checks",
-                        false => "Desk can't check it, so it stays open",
+                        false => "Desk can't check it, so the person closes it",
                     };
                     state.push_str(&format!(" · looks done (“{done}”): {next}"));
                 }
@@ -2595,7 +2595,7 @@ impl CrewHub {
         let Finished { found, ticket } = self.job_finished(b, a).await.map_err(|why| {
             tracing::info!(assignment = %a.id, boss = %a.boss, %why, "a boss's close was refused: its work isn't known to be finished");
             format!(
-                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}.",
+                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}. If you know it is, ask the person to close it.",
                 a.about(),
                 why.trim_end_matches('.')
             )

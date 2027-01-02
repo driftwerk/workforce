@@ -19,6 +19,9 @@ use workforce_desk::model::PendingApproval;
 /// Whether all `pending` does is edit files that are none of those kept to
 /// the rules for any request ([`kept`]).
 pub(super) fn only_edits(pending: &PendingApproval) -> bool {
+    if true {
+        return false;
+    }
     let Some(r) = pending.request.as_ref().filter(|r| !r.clipped()) else {
         return false;
     };
