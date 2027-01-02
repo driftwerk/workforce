@@ -3,7 +3,7 @@
 //! reconcile and a rebuild compare and reset. Postgres is the record; the
 //! index is made again from it whenever it must be.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eyre::{Context, Result};
 use uuid::Uuid;
@@ -730,6 +730,30 @@ fn bound_sql(first: usize) -> String {
 
 impl DeskStore {
     /// The exchanges and notes `ids` names that still exist.
+    /// The words of each exchange of `ids`: what was asked and answered and
+    /// what its steps were given, without the labels and the tools' names
+    /// its passages have, which nearly every exchange would hold.
+    pub async fn exchange_words(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+        self.pool()
+            .get()
+            .await?
+            .query(
+                "SELECT id, ask, answer, steps FROM memory_exchanges WHERE id = ANY($1)",
+                &[&ids],
+            )
+            .await
+            .context("reading exchanges' words")?
+            .iter()
+            .map(|r| {
+                let steps: Vec<crate::memory::record::Step> =
+                    serde_json::from_value(r.try_get(3)?).unwrap_or_default();
+                let mut text = vec![r.try_get::<_, String>(1)?, r.try_get(2)?];
+                text.extend(steps.into_iter().map(|s| s.input));
+                Ok((r.try_get(0)?, text.join("\n")))
+            })
+            .collect()
+    }
+
     pub async fn recall_rows(&self, ids: &[Uuid]) -> Result<Vec<RecallRow>> {
         let client = self.pool().get().await?;
         let mut rows = client
@@ -858,10 +882,9 @@ impl DeskStore {
             .map(PassageKind::as_str)
             .collect();
         let mut found: Vec<(Uuid, f32, chrono::DateTime<chrono::Utc>)> = Vec::new();
-        // No starts are no words, which match nothing.
-        let starts = starts.unwrap_or_default();
-        let query =
-            "(SELECT websearch_to_tsquery('simple', $1) || to_tsquery('simple', $8) AS query)";
+        // No starts are null, which leaves the words alone.
+        let query = "(SELECT COALESCE(websearch_to_tsquery('simple', $1) || \
+                       to_tsquery('simple', $8::text), websearch_to_tsquery('simple', $1)) AS query)";
         if exchanges {
             for r in client
                 .query(

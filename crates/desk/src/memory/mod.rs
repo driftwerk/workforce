@@ -14,6 +14,7 @@ pub mod rank;
 pub mod reach;
 pub mod record;
 pub mod render;
+pub mod words;
 
 use std::borrow::Cow;
 use std::collections::HashSet;

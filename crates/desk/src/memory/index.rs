@@ -30,8 +30,6 @@ pub struct IndexHit {
     /// the hub's recall floors were tuned on where the meaning matched,
     /// else the words' fused score.
     pub relevance: f32,
-    /// A passage of it was found by its words alone, its meaning unscored.
-    pub by_words: bool,
 }
 
 /// How a page of what Postgres says the index holds differs from what it
@@ -328,11 +326,7 @@ pub mod fake {
             }
             let mut hits: Vec<IndexHit> = best
                 .into_iter()
-                .map(|(of, relevance)| IndexHit {
-                    of,
-                    relevance,
-                    by_words: !near.contains_key(&of),
-                })
+                .map(|(of, relevance)| IndexHit { of, relevance })
                 .collect();
             hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
             hits.truncate(q.limit);

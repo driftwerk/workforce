@@ -902,6 +902,26 @@ async fn what_holds_every_word_the_person_typed_comes_before_what_is_only_near_i
         }
         let none = d.memory_search(&query("zeppelin")).await.unwrap();
         assert!(none.hits.iter().all(|h| !h.words));
+        // A word only a step holds is held, though its meaning is far; so is
+        // part of a ticket's key, which Postgres keeps whole.
+        q::<Uuid>(
+            &store,
+            "UPDATE memory_exchanges SET steps = '[{\"id\":\"t1\",\"tool\":\"Bash\",\"input\":\"just zanzibar\",\"result\":\"\",\"failed\":false}]', \
+               answer = answer || ' See ACM-1389.' WHERE id = $1 RETURNING id",
+            &[&exact],
+        )
+        .await;
+        index.near.lock().insert(exact, 0.95);
+        for q in ["zanzibar", "1389", "acm-1389", "acm-13"] {
+            let found = d.memory_search(&query(q)).await.unwrap();
+            assert!(found.hits[0].words, "{q}");
+            assert_eq!(found.hits[0].hit.ask, "What is left before launch?", "{q}");
+            assert!(found.hits[1..].iter().all(|h| !h.words), "{q}");
+        }
+        for q in ["asked", "bash"] {
+            let found = d.memory_search(&query(q)).await.unwrap();
+            assert!(found.hits.iter().all(|h| !h.words), "{q} is a label of it");
+        }
         // What is hardly near isn't shown for words nothing holds.
         index.near.lock().values_mut().for_each(|n| *n = 0.6);
         let none = d.memory_search(&query("zeppelin")).await.unwrap();
@@ -932,6 +952,17 @@ async fn what_holds_every_word_the_person_typed_comes_before_what_is_only_near_i
             .unwrap();
         assert_eq!(recalled.hits.len(), 10);
         assert!(recalled.hits.iter().all(|(r, _)| r.id != exact));
+        // Nor is what is hardly near left out of it.
+        index.near.lock().values_mut().for_each(|n| *n = 0.5);
+        let recall = Recall {
+            q: "zeppelin".into(),
+            limit: 10,
+            tool: "recall",
+            ..Default::default()
+        };
+        let recalled = d.memory_recall(&reader, &recall).await.unwrap();
+        assert_eq!(recalled.hits.len(), 10);
+        assert!(recalled.words.is_empty());
 
         // With the index down, a word's start finds it still.
         index.down.store(true, Ordering::SeqCst);
