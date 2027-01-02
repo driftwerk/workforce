@@ -6173,7 +6173,7 @@ impl Desk {
                 "the person is in control of it, or its boss doesn't answer it".into(),
             ));
         }
-        let pty = {
+        {
             let st = self.0.state.lock();
             let live = st
                 .live
@@ -6195,9 +6195,13 @@ impl Desk {
             let keys = record
                 .and_then(|r| engine::interrupt_keys(r.engine))
                 .ok_or_else(|| DeskError::Invalid("its engine takes no Esc from Desk".into()))?;
-            (Arc::clone(&live.pty), keys)
-        };
-        pty.0.write(pty.1)?;
+            // Sent while what was just checked is still held, so Desk hears
+            // nothing in between: not that it was answered, nor that the
+            // session asks something else. A write only queues the keys, so
+            // it never blocks. Claude Code can still have moved on before
+            // its hook reaches Desk, which no lock of Desk's covers.
+            live.pty.write(keys)?;
+        }
         self.change(id, |r, l| {
             if let Some(l) = l.filter(|l| l.pending.as_ref().is_some_and(|p| p.id == pending)) {
                 l.ask_ended();
