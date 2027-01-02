@@ -1490,13 +1490,21 @@ async fn a_drop_racing_a_start_leaves_no_session_working_on_the_dropped_ticket()
         assert_eq!(t.ticket.state, TicketState::Dropped);
         assert!(d.0.store.starting().await.unwrap().is_empty());
         if let Ok(s) = started {
-            // Started first: the drop stopped it.
-            let v = d.view(s.id).unwrap();
-            assert!(
-                !matches!(v.state, SessionState::Starting | SessionState::Working),
-                "{:?}",
-                v.state
-            );
+            // Started first: the drop stopped it. A stop ends its process
+            // and the session reads as stopped once that exit is seen, so
+            // it is waited for, as any stop is.
+            let v = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let v = d.view(s.id).unwrap();
+                    if !v.live {
+                        break v;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the dropped ticket's session ends");
+            assert_eq!(v.state, SessionState::Stopped);
         }
     })
     .await;
