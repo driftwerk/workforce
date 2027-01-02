@@ -159,7 +159,11 @@ async fn asks_question(d: &Desk, s: uuid::Uuid, ws: &mut Server) -> SessionView 
                     {"label": "release", "description": "The release branch."}]}]}}),
     )
     .await;
-    for i in 0..10 {
+    eprintln!(
+        "DIAG s={s} sessions={:?}",
+        d.list().iter().map(|v| (v.id, v.engine, v.state)).collect::<Vec<_>>()
+    );
+    for i in 0..3 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let v = d.view(s).unwrap();
         eprintln!(

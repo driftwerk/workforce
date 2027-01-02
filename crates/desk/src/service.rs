@@ -2932,6 +2932,13 @@ impl Desk {
     /// session changed.
     fn saved(&self, st: &mut State, before: Option<SessionView>, r: SessionRecord) {
         let said = st.person_said.remove(&r.id);
+        eprintln!(
+            "DIAG saved id={} {:?} -> {:?} pending={}",
+            r.id,
+            before.as_ref().map(|b| b.state),
+            r.state,
+            st.live.get(&r.id).is_some_and(|l| l.pending.is_some()),
+        );
         if st.forgotten.contains(&r.id) {
             // Forgotten while it was changed elsewhere (a resume that failed
             // to launch): it stays forgotten.
@@ -9670,7 +9677,7 @@ impl Desk {
         let home = self.0.env.get("HOME").map(PathBuf::from);
         let mut children = HashSet::new();
         while let Some(Seen { thread, event }) = rx.recv().await {
-            eprintln!("DIAG event thread={thread} {event:?}");
+            eprintln!("DIAG event id={id} thread={thread} {event:?}");
             // A call of its own thread's or a sub-agent's is the session's spend.
             if let CodexEvent::Usage(spend) = event {
                 self.spend_live(id, spend);
@@ -10127,6 +10134,10 @@ impl Desk {
                     | CodexEvent::TurnStarted => {}
                 }
             });
+            eprintln!(
+                "DIAG after id={id} state={:?}",
+                self.view(id).ok().map(|v| (v.state, v.pending.map(|p| p.answerable)))
+            );
             self.codex_wait_arm(id);
             if let (Some(reader), Some(end), Some(reply)) = (reader, read, said_whole) {
                 self.read_later(id, end, reader, reply);
