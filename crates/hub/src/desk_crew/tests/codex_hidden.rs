@@ -159,6 +159,18 @@ async fn asks_question(d: &Desk, s: uuid::Uuid, ws: &mut Server) -> SessionView 
                     {"label": "release", "description": "The release branch."}]}]}}),
     )
     .await;
+    for i in 0..10 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let v = d.view(s).unwrap();
+        eprintln!(
+            "DIAG test {i}: state={:?} pending={:?} last_input={:?} unbound={} any={}",
+            v.state,
+            v.pending.as_ref().map(|p| (&p.tool, p.answerable)),
+            d.last_input_of(s),
+            d.boss_unbound("desk"),
+            d.any_boss_unbound(),
+        );
+    }
     eventually("the question held", async || {
         d.view(s)
             .ok()

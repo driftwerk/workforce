@@ -1955,6 +1955,7 @@ impl Follower {
             (Some(id), Some(method)) => {
                 let params = v.get("params").cloned().unwrap_or(Value::Null);
                 let following = self.thread.clone();
+                eprintln!("DIAG request {method} following={following:?}");
                 let ours = |thread: &str| following.as_deref() == Some(thread);
                 if owner_of(method) != Owner::Desk {
                     // Its thread as it names it (`conversationId` on the

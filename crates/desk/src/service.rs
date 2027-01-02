@@ -9670,6 +9670,7 @@ impl Desk {
         let home = self.0.env.get("HOME").map(PathBuf::from);
         let mut children = HashSet::new();
         while let Some(Seen { thread, event }) = rx.recv().await {
+            eprintln!("DIAG event thread={thread} {event:?}");
             // A call of its own thread's or a sub-agent's is the session's spend.
             if let CodexEvent::Usage(spend) = event {
                 self.spend_live(id, spend);
@@ -9979,6 +9980,12 @@ impl Desk {
             // are in control of it.
             let for_boss = matches!(&event, CodexEvent::Question { asks: Some(_), .. })
                 && self.holds_dialog_for_boss(id);
+            if matches!(&event, CodexEvent::Question { .. }) {
+                eprintln!(
+                    "DIAG question for_boss={for_boss} answerer={}",
+                    self.0.state.lock().charges.dialogs.contains_key(&id),
+                );
+            }
             // Its reply, and at its turn's end its rollout's: whole, and
             // the card's start with it.
             let heard = match (&event, &tail) {
