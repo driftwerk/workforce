@@ -17,10 +17,16 @@
 //! need a second pair of eyes") isn't found by [`speaks_of_it`], so the note
 //! with no rule found names what the rules may ask for too: finding one only
 //! makes the wording stricter.
+//!
+//! Whether a merge is *let through* is read apart from that wording, and
+//! never by a rule's word stems ([`Asks`], [`only_checks`]): a hold refuses
+//! it, and any rule that isn't known to ask for passed checks alone has the
+//! boss decide it (VEL-94).
 
 use uuid::Uuid;
 
 use crate::directive;
+use crate::preference::Preference;
 
 /// Said with every automatic note on a pull request's checks or review but
 /// one that says the session is held: none of them ends a hold.
@@ -134,6 +140,185 @@ pub fn hold_over(directive: Uuid, merging: Option<Merging>) -> String {
         "{}: that directive no longer stands. That ends this hold alone. {next}",
         hold_said(directive)
     )
+}
+
+/// Why a merge whose checks passed isn't allowed at once, and is its boss's
+/// to decide ([`Desk::merge_asks`](crate::Desk::merge_asks)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// The person has standing directives, or an order still open.
+    Directed,
+    /// A saved preference of theirs covers the session and may ask for more
+    /// than passed checks, or their preferences couldn't be read.
+    Preferred,
+    /// The boss is served from another computer, which keeps their rules.
+    Elsewhere,
+}
+
+impl Asks {
+    /// What its session is told of it; `none` says why no check applies,
+    /// when none does.
+    pub fn said(self, none: Option<&str>) -> String {
+        let why = match (self, none) {
+            (Self::Directed, None) => return crate::plan::MERGE_DIRECTED.into(),
+            (Self::Directed, Some(why)) => return crate::plan::merge_directed_unchecked(why),
+            (Self::Preferred, _) => "a saved preference of the person's may ask for more, so Desk's boss decides this merge by it.",
+            (Self::Elsewhere, _) => "the person's rules are kept on the computer Desk's boss runs on, so it decides this merge by them.",
+        };
+        match none {
+            None => format!("Its checks passed; {why}"),
+            Some(none) => format!("Desk read its checks: {none}; {why}"),
+        }
+    }
+}
+
+/// What a request does of merging a pull request, as Desk reads it
+/// ([`Desk::merge_seen`](crate::Desk::merge_seen)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// It merges none.
+    No,
+    /// It seems to, or Desk can't tell that it doesn't: a commit's message
+    /// that mentions one, a command in a variable.
+    Unclear,
+    /// It merges one.
+    Merges,
+}
+
+/// Why a request by a session held for `directive` that Desk can't tell
+/// merges nothing is refused.
+pub fn held_unclear_why(directive: Uuid) -> String {
+    let short = directive.simple().to_string();
+    format!(
+        "This session is on hold for the person's directive {}, and Desk can't tell that this merges nothing.",
+        &short[..8]
+    )
+}
+
+/// Why a merge by a session held for `directive` is refused.
+pub fn held_why(directive: Uuid) -> String {
+    let short = directive.simple().to_string();
+    format!(
+        "This session is on hold for the person's directive {}, so it merges nothing.",
+        &short[..8]
+    )
+}
+
+/// What a held session does instead of its merge.
+pub const HELD_INSTEAD: &str = "Carry on with what your hold lets you do, and don't merge another way, until Desk tells you the hold is over. If this only mentions a merge and runs none, put that text in a file and run it again.";
+
+/// Why a merge is refused while Desk can't read whether its session is held.
+pub const HOLD_UNREAD: &str =
+    "Desk couldn't read whether this session is on hold, so its merge isn't allowed for now.";
+
+/// What a session does instead of one refused as [`HOLD_UNREAD`].
+pub const HOLD_UNREAD_INSTEAD: &str =
+    "Carry on with other work and ask again in a few minutes; don't merge another way.";
+
+/// Whether `p` is known to ask nothing of a merge but that its checks
+/// passed: the starter directive's own words for that, or words that say
+/// only that, each of them known here ("a session wants to merge with CI
+/// red → make it wait for green"). A word that isn't known, in its case or
+/// in what to do, makes this false: unsure, a rule may ask for more.
+pub fn only_checks(p: &Preference) -> bool {
+    let starter = directive::find("merge").is_some_and(|d| {
+        p.when_text == d.when
+            && ["yes", "checks"]
+                .iter()
+                .any(|k| d.answer(k).is_some_and(|a| a.then == p.then_text))
+    });
+    starter || (merge_case(&p.when_text) && waits_for_green(&p.then_text))
+}
+
+/// `text` in lowercase words, its punctuation aside; none when it holds a
+/// character no plain words of these do (a quote, a number sign, another
+/// script's letter), which may say anything.
+fn plain_words(text: &str) -> Option<Vec<String>> {
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    text.chars()
+        .all(|c| c.is_ascii_lowercase() || " ',.-".contains(c))
+        .then(|| {
+            text.split([' ', ',', '.', '-'])
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+/// Whether the case `when` is plainly a session's own merge, whatever its
+/// checks say.
+fn merge_case(when: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "a",
+        "an",
+        "the",
+        "any",
+        "its",
+        "own",
+        "session",
+        "sessions",
+        "session's",
+        "wants",
+        "to",
+        "merge",
+        "merges",
+        "pull",
+        "request",
+        "requests",
+        "pr",
+        "prs",
+        "is",
+        "are",
+        "ready",
+        "for",
+        "with",
+        "ci",
+        "check",
+        "checks",
+        "red",
+        "green",
+        "failing",
+        "running",
+        "pending",
+    ];
+    plain_words(when).is_some_and(|w| {
+        w.iter().all(|w| KNOWN.contains(&w.as_str()))
+            && w.iter().any(|w| w == "merge" || w == "merges")
+    })
+}
+
+/// Whether `then` says only to merge once checks passed, or to wait until
+/// they have.
+fn waits_for_green(then: &str) -> bool {
+    const MERGES: &[&str] = &["merge it", "merge", "it merges", "let it merge"];
+    const WAITS: &[&str] = &["make it wait", "have it wait", "it waits", "wait"];
+    const CHECKS: &[&str] = &[
+        "ci", "the", "all", "every", "each", "its", "check", "checks", "is", "are", "has", "have",
+    ];
+    const PASSED: &[&str] = &["green", "pass", "passes", "passed"];
+    let Some(words) = plain_words(then) else {
+        return false;
+    };
+    let said = words.join(" ");
+    let after = |leads: &[&str], links: &[&str]| {
+        leads.iter().find_map(|l| {
+            let rest = said.strip_prefix(l)?.strip_prefix(' ')?;
+            let rest = rest.strip_prefix("only ").unwrap_or(rest);
+            links
+                .iter()
+                .find_map(|k| rest.strip_prefix(k)?.strip_prefix(' '))
+        })
+    };
+    let Some(rest) =
+        after(MERGES, &["once", "when", "after", "if"]).or_else(|| after(WAITS, &["for", "until"]))
+    else {
+        return false;
+    };
+    // The checks, then that they passed, and nothing after it.
+    let rest: Vec<&str> = rest.split(' ').collect();
+    rest.split_last().is_some_and(|(last, checks)| {
+        PASSED.contains(last) && checks.iter().all(|w| CHECKS.contains(w))
+    })
 }
 
 /// Whether `rule`, one of the person's in words, speaks of merging or of
@@ -253,6 +438,75 @@ mod tests {
             ))),
             Merging::Rules
         );
+    }
+
+    /// VEL-94: a preference is passed over for a merge only when every word
+    /// of it is known to ask for passed checks alone; any other may ask for
+    /// more, in words nobody foresaw too.
+    #[test]
+    fn only_a_rule_known_to_ask_for_passed_checks_alone_asks_for_nothing_more() {
+        use crate::preference::{PrefScope, PrefSource, MAIN};
+        let only = |when: &str, then: &str| {
+            only_checks(&Preference::new(
+                MAIN,
+                when,
+                then,
+                PrefScope::All,
+                PrefSource::Said,
+            ))
+        };
+        let d = directive::find("merge").unwrap();
+        for key in ["yes", "checks"] {
+            assert!(only(d.when, d.answer(key).unwrap().then), "{key}");
+        }
+        assert!(!only(d.when, d.answer("no").unwrap().then));
+        let wants = "When a session wants to merge";
+        for (when, then) in [
+            (
+                "a session wants to merge with CI red",
+                "make it wait for green",
+            ),
+            (wants, "merge it only once every check has passed."),
+            (wants, "wait until CI is green"),
+            (
+                "a session's PR is ready to merge",
+                "merge when all checks pass",
+            ),
+        ] {
+            assert!(only(when, then), "{when} → {then}");
+        }
+        for (when, then) in [
+            (wants, "merge only once CI is green and any review is done"),
+            (wants, "merge it once CI is green, then tell me"),
+            (wants, "get a second pair of eyes"),
+            (wants, "don't merge"),
+            (wants, "wait"),
+            (wants, "wait for me"),
+            // Green, and still not to merge.
+            (wants, "make it wait if CI is green"),
+            (wants, "merge it once CI is green twice"),
+            (wants, "merge it once it's green on staging"),
+            (wants, "merge it once CI is green ✋"),
+            ("a session wants to merge a release", "wait for green"),
+            ("a session wants to merge on Fridays", "wait for green"),
+            // Of something else: it isn't known to ask nothing here.
+            ("CI is red", "make it wait for green"),
+            ("a session runs staging tests", "use the staging key"),
+        ] {
+            assert!(!only(when, then), "{when} → {then}");
+        }
+    }
+
+    #[test]
+    fn a_merge_left_to_its_boss_is_told_why() {
+        assert_eq!(Asks::Directed.said(None), crate::plan::MERGE_DIRECTED);
+        for asks in [Asks::Directed, Asks::Preferred, Asks::Elsewhere] {
+            assert!(asks.said(None).starts_with("Its checks passed; "));
+            let none = asks.said(Some("no check applies to it"));
+            assert!(none.to_lowercase().contains("no check applies"), "{none}");
+            assert!(!none.contains("checks passed"), "{none}");
+        }
+        assert!(!Asks::Preferred.said(None).contains("directive"));
     }
 
     #[test]

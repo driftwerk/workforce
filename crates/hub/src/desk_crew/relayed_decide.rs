@@ -2542,10 +2542,14 @@ async fn decide_one(
         Ok(_) if slot.is_none() => refuse(Code::Paced, "its home decides no more for it just now"),
         Ok(_) if crew.only_unread(&agent, &o) => refuse(Code::Paced, SPEND_UNREAD),
         Ok(_) if !crew.relay_in_force(&agent, &o) => refuse(Code::NotInForce, NOT_AT_HOME),
-        Ok(call) => match tokio::time::timeout(
-            HERE_WITHIN,
-            crew.decision_call(&service, call.system(), &prompt),
-        )
+        Ok(call) => match tokio::time::timeout(HERE_WITHIN, async {
+            let rules = match call {
+                Call::Request => crew.rules_away(&agent, group, &prompt).await,
+                _ => String::new(),
+            };
+            let prompt = format!("{prompt}{rules}");
+            crew.decision_call(&service, call.system(), &prompt).await
+        })
         .await
         {
             Ok(Ok(called)) => Ok(called.text),

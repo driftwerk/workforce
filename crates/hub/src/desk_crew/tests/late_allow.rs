@@ -343,8 +343,8 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
             "{prompt}"
         );
         // Only the wording: passed checks don't make it a plain ALLOW, as the
-        // person may ask for more. No rule of theirs is kept here, and none
-        // kept at her home is in what her call is given.
+        // person may ask for more. No rule of theirs is kept here: her home
+        // adds its own to what her call is given.
         let rule = "a rule of the person's asks for a review";
         assert!(prompt.contains(rule), "{prompt}");
         assert!(
@@ -363,6 +363,47 @@ async fn a_devbox_sessions_green_merge_is_decided_by_its_home_and_never_left_wai
         checks_say(&b.base, &b.head, "completed", r#""failure""#);
         let red = answered(ask(&b.url, &b.merge())).await;
         assert_eq!(behavior(&red), "deny", "{red}");
+        assert_eq!(b.take(true).await, Vec::<Value>::new());
+    })
+    .await;
+}
+
+/// VEL-94: so is one Desk reads no target in (its URL, GitHub's REST merge),
+/// as her rules are kept at home; a command that only mentions a merge is
+/// allowed at once, as any other is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_devbox_sessions_green_merge_is_asked_of_its_home_however_it_is_written() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Devbox::start(dir.path(), pool).await;
+        std::fs::write(
+            b.base.join("github/repos_acme_web_pulls_7"),
+            json!({"number": 7, "state": "open", "head": {"sha": b.head}}).to_string(),
+        )
+        .unwrap();
+        for merge in [
+            "gh pr merge https://github.com/acme/web/pull/7 --squash",
+            "gh api -X PUT repos/acme/web/pulls/7/merge",
+        ] {
+            let asked = ask(&b.url, merge);
+            let given = tokio::select! {
+                given = b.handed() => given,
+                _ = async { while !asked.is_finished() { tokio::time::sleep(Duration::from_millis(20)).await } } => {
+                    panic!("answered with its home never asked: {merge}")
+                }
+            };
+            let prompt = given["prompt"].as_str().unwrap();
+            assert!(prompt.contains("Desk's own facts of this merge"), "{prompt}");
+            b.decided(
+                &given["decideId"],
+                "DENY: nobody looked at it\nINSTEAD: wait",
+                Some(json!([])),
+            )
+            .await;
+            assert_eq!(behavior(&answered(asked).await), "deny", "{merge}");
+        }
+        let commit = "git commit -m 'Fix the gh pr merge gate'";
+        assert_eq!(behavior(&answered(ask(&b.url, commit)).await), "allow");
         assert_eq!(b.take(true).await, Vec::<Value>::new());
     })
     .await;

@@ -2707,6 +2707,422 @@ async fn a_sessions_own_merge_no_check_applies_to_is_allowed_saying_so() {
     .await;
 }
 
+/// What the boss, or Desk for it, answers `command`, asked at `url`.
+async fn answered(url: &str, command: &str) -> Value {
+    let asked = super::decides_at_once::asked(url, command);
+    tokio::time::timeout(Duration::from_secs(20), asked)
+        .await
+        .expect("decided within seconds")
+        .unwrap()
+}
+
+/// Whether `answer` allows its request, and the words of one that doesn't.
+fn said_of(answer: &Value) -> (Value, String) {
+    let words = &answer["hookSpecificOutput"]["decision"]["message"];
+    (
+        super::decides_at_once::behavior(answer),
+        words.as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// A preference of the person's for every session: when `when`, `then`.
+fn prefers(when: &str, then: &str) -> workforce_desk::preference::Preference {
+    use workforce_desk::preference::{PrefScope, PrefSource, Preference};
+    Preference::new(MAIN, when, then, PrefScope::All, PrefSource::Said)
+}
+
+/// VEL-94: a held session's merge is refused for its hold, its checks
+/// passed or not and whatever else it runs, with no model asked that might
+/// allow it. With the hold over, and no rule, a green one is allowed at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_sessions_green_merge_is_refused_for_its_hold_with_no_model_asked() {
+    use super::decides_at_once::decides;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        decides(&llm, "gh pr merge", "ALLOW: every check passed").await;
+        let h = held_on(
+            &d,
+            web.id,
+            "desk",
+            Until::Condition("the release is out".into()),
+        )
+        .await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        for command in [merge.clone(), format!("make docs && {merge}")] {
+            let (did, why) = said_of(&answered(&url, &command).await);
+            assert_eq!(did, "deny", "held, it merges nothing: {command}");
+            assert!(
+                why.contains("on hold for the person's directive"),
+                "{command}: {why}"
+            );
+            assert!(
+                why.contains("until Desk tells you the hold is over"),
+                "{why}"
+            );
+        }
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+
+        d.store().hold_end(web.id).await.unwrap();
+        withdrawn(&d, &h).await;
+        let (did, why) = said_of(&answered(&url, &merge).await);
+        assert_eq!(did, "allow", "{why}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+    })
+    .await;
+}
+
+/// VEL-94: a hold stops a merge, never reading: a held session's search for
+/// the words is allowed at once, and a command Desk can't tell merges
+/// nothing is refused as just that, not as a merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_session_still_reads_what_mentions_a_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        held_on(
+            &d,
+            web.id,
+            "desk",
+            Until::Condition("the release is out".into()),
+        )
+        .await;
+        let (did, why) = said_of(&answered(&url, "grep -rn 'gh pr merge' docs").await);
+        assert_eq!(did, "allow", "held, it still reads: {why}");
+        let commit = "git commit -m 'Fix the gh pr merge gate'";
+        let (did, why) = said_of(&answered(&url, commit).await);
+        assert_eq!(did, "deny", "{why}");
+        assert!(why.contains("can't tell that this merges nothing"), "{why}");
+        assert!(why.contains("put that text in a file"), "{why}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+    })
+    .await;
+}
+
+/// VEL-94: while Desk can't read whether a session is held, its green merge
+/// isn't allowed at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_green_merge_isnt_allowed_at_once_while_its_hold_cant_be_read() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool.clone(), &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO boss_holds (session_id, boss, owner, directive_id, question, until) \
+                 VALUES ($1, 'desk', 'you', $1, $1, 'someday')",
+                &[&web.id],
+            )
+            .await
+            .unwrap();
+        let (did, why) = said_of(&answered(&url, &merge).await);
+        assert_eq!(did, "deny", "its hold can't be read");
+        assert!(
+            why.contains("couldn't read whether this session is on hold"),
+            "{why}"
+        );
+        client
+            .execute("DELETE FROM boss_holds WHERE session_id = $1", &[&web.id])
+            .await
+            .unwrap();
+        let (did, why) = said_of(&answered(&url, &merge).await);
+        assert_eq!(did, "allow", "{why}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+    })
+    .await;
+}
+
+/// VEL-94: a saved preference that covers the session and may ask for more
+/// than passed checks, in words Desk doesn't look for too, has its boss
+/// decide a green merge, that preference in front of it: never allowed at
+/// once, and never refused for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preference_that_asks_for_more_has_the_boss_decide_a_green_merge() {
+    use super::decides_at_once::decides;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        let rule = prefers("a PR is ready", "it needs a second pair of eyes");
+        d.store().preference_put(&rule).await.unwrap();
+        decides(&llm, "gh pr merge", "ALLOW: Sam looked at it").await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let (did, why) = said_of(&answered(&url, &merge).await);
+        let calls = calls_about(&llm, "gh pr merge").await;
+        assert_eq!(calls.len(), 1, "its boss decides it");
+        assert!(calls[0].contains("may bear on this merge"), "{}", calls[0]);
+        assert!(calls[0].contains("second pair of eyes"), "{}", calls[0]);
+        assert_eq!(did, "allow", "as its boss decided: {why}");
+    })
+    .await;
+}
+
+/// VEL-94: so too a merge that isn't classed as one: a connector's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preference_that_asks_for_more_has_the_boss_decide_a_connectors_merge() {
+    use super::decides_at_once::decides;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        let rule = prefers("a PR is ready", "it needs a second pair of eyes");
+        d.store().preference_put(&rule).await.unwrap();
+        decides(
+            &llm,
+            "merge_pull_request",
+            "DENY: nobody looked at it\nINSTEAD: wait",
+        )
+        .await;
+        let body = json!({"hook_event_name": "PermissionRequest",
+            "tool_name": "mcp__github__merge_pull_request",
+            "tool_input": {"owner": "acme", "repo": "web", "pullNumber": 7}});
+        let (did, _) = said_of(&hook(&url, body).await);
+        let calls = calls_about(&llm, "merge_pull_request").await;
+        assert_eq!(calls.len(), 1, "its boss decides a connector's merge");
+        assert!(calls[0].contains("second pair of eyes"), "{}", calls[0]);
+        assert_eq!(did, "deny");
+    })
+    .await;
+}
+
+/// VEL-94: with no hold, a preference that asks for passed checks alone, or
+/// one for another repository, stops no green merge: it is allowed at once,
+/// with no model asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_green_merge_no_rule_asks_more_of_is_still_allowed_at_once() {
+    use workforce_desk::preference::PrefScope;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        let green = prefers(
+            "a session wants to merge with CI red",
+            "make it wait for green",
+        );
+        d.store().preference_put(&green).await.unwrap();
+        let mut elsewhere = prefers("a pull request is ready", "have it reviewed first");
+        elsewhere.scope = PrefScope::Repo("globex/api".into());
+        d.store().preference_put(&elsewhere).await.unwrap();
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let (did, why) = said_of(&answered(&url, &merge).await);
+        assert_eq!(did, "allow", "{why}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+    })
+    .await;
+}
+
+/// VEL-94: a hold given while its boss decides a merge refuses it all the
+/// same, the boss's own allow beside that call and the call's answer alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_given_while_its_merge_is_decided_refuses_it_whatever_the_boss_says() {
+    use super::super::actions::Action;
+    use wiremock::matchers::body_string_contains;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        let order = NewItem::ask("desk", OpenKind::Order, None, "Keep the changelog short.");
+        d.store().item_open(&order).await.unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains(super::super::decide::MARK))
+            .and(body_string_contains("gh pr merge"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(8))
+                    .set_body_json(json!({
+                        "id": "d1", "object": "chat.completion", "model": "mock",
+                        "choices": [{"index": 0, "message": {"role": "assistant",
+                            "content": "ALLOW: every check passed"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                    })),
+            )
+            .with_priority(1)
+            .mount(&llm)
+            .await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let asked = super::decides_at_once::asked(&url, &merge);
+        eventually("its boss asked", async || {
+            (!calls_about(&llm, "gh pr merge").await.is_empty()).then_some(())
+        })
+        .await;
+        held_on(
+            &d,
+            web.id,
+            "desk",
+            Until::Condition("the release is out".into()),
+        )
+        .await;
+        let approval = d.view(web.id).unwrap().pending.expect("it waits").id;
+        let allow = Action::Approve {
+            session: web.id,
+            approval,
+        };
+        let by = crew.by_overseer("Its checks passed.").unwrap();
+        let refused = crew.perform(&allow, by).await;
+        let why = refused.expect_err("held, its boss's own allow isn't done");
+        assert!(why.contains("on hold for the person's directive"), "{why}");
+        let answer = tokio::time::timeout(Duration::from_secs(30), asked)
+            .await
+            .expect("decided")
+            .unwrap();
+        let (did, why) = said_of(&answer);
+        assert_eq!(did, "deny", "held since it was asked");
+        assert!(why.contains("on hold for the person's directive"), "{why}");
+    })
+    .await;
+}
+
+/// VEL-94: the boss deciding a merge is told of each review still running
+/// of what it merges, and its head, beside the newest one recorded: one for
+/// the session's work, and one the merge alone names.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_head() {
+    use super::decides_at_once::decides;
+    use workforce_desk::plan::{PrReview, ReviewOf};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        checks_say(&base, &head, "completed", r#""success""#);
+        let order = NewItem::ask("desk", OpenKind::Order, None, "Keep the changelog short.");
+        d.store().item_open(&order).await.unwrap();
+        decides(&llm, "gh pr merge", "DENY: not yet\nINSTEAD: wait").await;
+
+        let pr = PrRef::new("acme", "web", 7);
+        let (old, other) = ("a".repeat(40), "b".repeat(40));
+        let verdict = |head: &str, by: uuid::Uuid| PrReview {
+            boss: "desk".into(),
+            pr: pr.clone(),
+            head_sha: head.into(),
+            clean: true,
+            by_session: by,
+            at: chrono::Utc::now(),
+        };
+        let earlier = verdict(&old, uuid::Uuid::new_v4());
+        d.store().pr_review_put(&earlier).await.unwrap();
+        // Each at work on its turn: Desk reads no verdict of it yet.
+        // Under way before it is linked: Desk never sees it at rest.
+        let mut reviews = Vec::new();
+        for (name, at, for_session) in [
+            ("its review", &head, Some(web.id)),
+            ("another", &other, None),
+        ] {
+            let r = new_session(&d, &base.join("web-review"), name).await;
+            let of = ReviewOf {
+                pr: pr.clone(),
+                head_sha: at.clone(),
+                for_session,
+            };
+            let begun = json!({"hook_event_name": "UserPromptSubmit", "prompt": "Review it."});
+            hook(&hook_url(&base, r.id).await, begun).await;
+            d.store().pr_review_link(r.id, "desk", &of).await.unwrap();
+            reviews.push(r.id);
+        }
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        answered(&url, &merge).await;
+        let calls = calls_about(&llm, "gh pr merge").await;
+        let running = |at: &str| format!("a review of acme/web#7 at head {at} is still running");
+        for at in [&head, &other] {
+            assert!(
+                calls.iter().any(|c| c.contains(&running(at))),
+                "{}: {calls:?}",
+                running(at)
+            );
+        }
+        let newest = format!("the newest review recorded of acme/web#7 is clean, at head {old}");
+        assert!(calls.iter().any(|c| c.contains(&newest)), "{newest}");
+
+        // So too one that names its pull request by its branch alone, and a
+        // connector's: no link to this session's work says it is #7.
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(base.join("web"))
+            .output()
+            .unwrap();
+        let branch = String::from_utf8(branch.stdout).unwrap();
+        let open = format!(
+            "repos/acme/web/pulls?state=open&per_page=1&head=acme:{}",
+            branch.trim()
+        );
+        std::fs::write(
+            base.join("github").join(open.replace('/', "_")),
+            json!([{"number": 7, "head": {"sha": head}}]).to_string(),
+        )
+        .unwrap();
+        decides(&llm, "merge_pull_request", "DENY: not yet\nINSTEAD: wait").await;
+        answered(&url, "gh pr merge --squash --delete-branch").await;
+        let body = json!({"hook_event_name": "PermissionRequest",
+            "tool_name": "mcp__github__merge_pull_request",
+            "tool_input": {"owner": "acme", "repo": "web", "pullNumber": 7}});
+        hook(&url, body).await;
+        for about in ["--delete-branch", "merge_pull_request"] {
+            let calls = calls_about(&llm, about).await;
+            assert!(
+                calls.iter().any(|c| c.contains(&running(&other))),
+                "{about}: {calls:?}"
+            );
+        }
+
+        // Its verdict said, it runs no more.
+        let said = verdict(&head, reviews[0]);
+        d.store().pr_review_put(&said).await.unwrap();
+        let facts = crew.merge_facts("desk", web.id).await;
+        assert!(!facts.contains(&running(&head)), "{facts}");
+        assert!(facts.contains(&format!("clean, at head {head}")), "{facts}");
+    })
+    .await;
+}
+
 /// A review whose pull request moved on while it read records nothing of
 /// the head it read: it is closed, its worktree removed, and the new head
 /// is reviewed once its ticket's session rests.
