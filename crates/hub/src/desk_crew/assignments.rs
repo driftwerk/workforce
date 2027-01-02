@@ -1506,6 +1506,21 @@ impl CrewHub {
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
     ) -> Option<String> {
+        self.conflict_closing(boss, session, pending, elsewhere, true)
+            .await
+    }
+
+    /// [`Self::request_conflict`], closing what is over in its way only if
+    /// it `closes`: not for a request that goes whatever this says, which
+    /// has nothing to wait for.
+    pub(super) async fn conflict_closing(
+        &self,
+        boss: &str,
+        session: Uuid,
+        pending: &workforce_desk::model::PendingApproval,
+        elsewhere: Option<&[Assignment]>,
+        closes: bool,
+    ) -> Option<String> {
         if !cant_be_undone(pending) {
             return None;
         }
@@ -1516,15 +1531,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let mut kept: Vec<Assignment> = match self.desk.store().assignments_live().await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
-                return Some(
-                    "Desk couldn't read which jobs your sessions hold just now, and this looks like it can't be taken back"
-                        .into(),
-                );
-            }
+        let kept = match self.live_jobs().await {
+            Ok(kept) => kept,
+            Err(why) => return Some(why),
         };
         let repo = self
             .place_of(session)
@@ -1536,18 +1545,34 @@ impl CrewHub {
         let conflict = self
             .conflict_with(boss, session, pending, repo, &kept, elsewhere)
             .await?;
-        let in_its_way: Vec<Assignment> = kept
-            .iter()
-            .filter(|a| stands_beside(a, session, repo))
-            .cloned()
-            .collect();
-        let over = self.close_merged(&in_its_way).await;
-        if over.is_empty() {
+        if !closes {
             return Some(conflict);
         }
-        kept.retain(|a| !over.contains(&a.id));
-        self.conflict_with(boss, session, pending, repo, &kept, elsewhere)
-            .await
+        let in_its_way: Vec<Assignment> = kept
+            .into_iter()
+            .filter(|a| stands_beside(a, session, repo))
+            .collect();
+        if self.close_merged(&in_its_way).await.is_empty() {
+            return Some(conflict);
+        }
+        // As they are now: one may have been given while GitHub was read.
+        match self.live_jobs().await {
+            Ok(kept) => {
+                self.conflict_with(boss, session, pending, repo, &kept, elsewhere)
+                    .await
+            }
+            Err(why) => Some(why),
+        }
+    }
+
+    /// Every live job kept here, or why a request can't be compared with
+    /// them.
+    async fn live_jobs(&self) -> Result<Vec<Assignment>, String> {
+        self.desk.store().assignments_live().await.map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
+            "Desk couldn't read which jobs your sessions hold just now, and this looks like it can't be taken back"
+                .to_string()
+        })
     }
 
     /// Why `pending` of `session`, which looks like it can't be undone,

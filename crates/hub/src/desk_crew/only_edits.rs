@@ -50,7 +50,12 @@ pub(super) fn only_edits(pending: &PendingApproval) -> bool {
         },
         _ => return false,
     };
-    !files.is_empty() && !files.iter().any(|f| kept(f))
+    // One named from a folder is judged by where that is.
+    let within = |f: &str| match &r.cwd {
+        Some(at) => Path::new(at).join(f).to_string_lossy().into_owned(),
+        None => f.to_string(),
+    };
+    !files.is_empty() && !files.iter().any(|f| f.is_empty() || kept(&within(f)))
 }
 
 /// Whether the file at `path` is one whose change keeps the rules for any
@@ -165,6 +170,10 @@ fn pieces(line: &str) -> Option<Vec<Piece>> {
                     return None;
                 }
                 let twice = chars.next_if_eq(&c).is_some();
+                // `<<-`: its end may be indented, and isn't `-EOF`.
+                if c == '<' && chars.peek() == Some(&'-') {
+                    return None;
+                }
                 match (c, twice) {
                     ('>', _) => out.push(Piece::Into),
                     ('<', true) => out.push(Piece::Here),
@@ -237,6 +246,10 @@ mod tests {
     use super::*;
 
     fn asked(tool: &str, input: Value) -> bool {
+        asked_in(None, tool, input)
+    }
+
+    fn asked_in(cwd: Option<&str>, tool: &str, input: Value) -> bool {
         only_edits(&PendingApproval {
             id: uuid::Uuid::new_v4(),
             tool: tool.into(),
@@ -249,7 +262,7 @@ mod tests {
             request: Some(Request {
                 tool: tool.into(),
                 input,
-                cwd: None,
+                cwd: cwd.map(str::to_string),
                 read_only: false,
             }),
             call: None,
@@ -292,6 +305,7 @@ mod tests {
             "cat > notes.md <<'EOF'\nA note.\nEOF\ngh pr merge 177\nEOF",
             "cat > notes.md <<EOF\n$(gh pr merge 177)\nEOF",
             "cat > notes.md <<EOF\n`gh pr merge 177`\nEOF",
+            "cat > notes.md <<-'EOF'\nA note.\nEOF\ngh pr merge 177\n-EOF",
             "echo \"$(gh pr merge 177)\" > notes.md",
             "echo done > notes.md\ngh pr merge 177",
             "echo done > notes.md; gh pr merge 177",
@@ -326,6 +340,9 @@ mod tests {
         ] {
             assert!(!asked("Write", json!({ "file_path": path })), "{path}");
         }
+        let note = json!({ "command": "echo 'Merge #177.' > boss.md" });
+        assert!(asked_in(Some("/work/web"), "Bash", note.clone()));
+        assert!(!asked_in(Some("/work/web/.claude/commands"), "Bash", note));
         for (tool, input) in [
             ("Edit", json!({ "paths": ["a.md", "deploy.yml"] })),
             ("Edit", json!({ "paths": ["a.md"], "grantRoot": "/work" })),

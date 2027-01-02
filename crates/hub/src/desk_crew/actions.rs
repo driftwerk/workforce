@@ -1987,7 +1987,7 @@ impl CrewHub {
                 .and_then(|v| v.pending)
                 .filter(|p| p.id == *approval);
             if let Some(p) = pending {
-                if let Some(conflict) = Box::pin(self.request_conflict(
+                if let Some(conflict) = Box::pin(self.conflict_closing(
                     &by.party.id,
                     *session,
                     &p,
@@ -1997,6 +1997,7 @@ impl CrewHub {
                         true => order.held_elsewhere.as_deref(),
                         false => Some(&[]),
                     },
+                    !unbound,
                 ))
                 .await
                 {
