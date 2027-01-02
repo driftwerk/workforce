@@ -9,10 +9,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::serve::AgentService;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use workforce_common::oversight::Oversight;
 use workforce_desk::conversations::{FoundThread, MatchKind, ThreadsSearch};
 use workforce_desk::everything::{in_order, session_near, Near, Place};
+use workforce_desk::scope::Seen;
 use workforce_desk::Speaker;
 
 use super::tools::Bound;
@@ -37,6 +40,11 @@ const EACH: usize = 20;
 const MESSAGES: usize = 5;
 /// How long one place has to answer; past it the others are given alone.
 const WITHIN: Duration = Duration::from_secs(15);
+/// How long one machine has, so the rest are given before [`WITHIN`] ends.
+const MACHINE_WITHIN: Duration = Duration::from_secs(10);
+/// The threads read, as ⌘K reads them: the store gives the best match
+/// first, and the nearest and newest of these are shown.
+const THREADS_READ: usize = 50;
 const EXCERPT: usize = 400;
 
 pub fn schema() -> Value {
@@ -80,7 +88,28 @@ impl Hit {
     }
 }
 
-type Found = Result<Vec<Hit>, String>;
+/// What one place answered.
+#[derive(Default)]
+struct Answer {
+    hits: Vec<Hit>,
+    /// It has more than it gave.
+    more: bool,
+    /// What of it couldn't be searched.
+    missing: Vec<String>,
+    /// What it says of its own search.
+    notice: Option<&'static str>,
+}
+
+impl From<Vec<Hit>> for Answer {
+    fn from(hits: Vec<Hit>) -> Self {
+        Answer {
+            hits,
+            ..Answer::default()
+        }
+    }
+}
+
+type Found = Result<Answer, String>;
 
 /// `hits` once each and in order, at most `limit`, and whether there were
 /// more: a message a thread hangs on, or was said in one, is the thread's.
@@ -139,7 +168,7 @@ fn thread_hit(q: &str, t: &FoundThread) -> Option<Hit> {
     Some(Hit {
         kind: "thread",
         near: if named { Near::Title } else { Near::Text },
-        at: t.matches.iter().map(|m| m.at).max(),
+        at: Some(m.at),
         title: t.name.clone().unwrap_or_else(|| "A thread".into()),
         of: Some(format!("{}, said by {}", t.agent, m.who.name)),
         text: Some(m.excerpt.clone()),
@@ -148,12 +177,64 @@ fn thread_hit(q: &str, t: &FoundThread) -> Option<Hit> {
     })
 }
 
-/// What `place` found, or that it couldn't be searched.
-async fn within(place: &'static str, found: impl std::future::Future<Output = Found>) -> Found {
-    tokio::time::timeout(WITHIN, found)
-        .await
-        .unwrap_or_else(|_| Err("it took too long".into()))
-        .map_err(|why| format!("{place} couldn't be searched: {why}"))
+/// What `place` found, or that it couldn't be searched. On a task of its
+/// own: a store that holds its thread holds up no other place, nor the time
+/// this one has.
+async fn within(
+    place: &'static str,
+    found: impl std::future::Future<Output = Found> + Send + 'static,
+) -> Answer {
+    let why = match tokio::time::timeout(WITHIN, tokio::spawn(found)).await {
+        Ok(Ok(Ok(answer))) => return answer,
+        Ok(Ok(Err(why))) => why,
+        Ok(Err(e)) => {
+            tracing::error!(place, error = %e, "a place crew.search reads failed");
+            "something went wrong".into()
+        }
+        Err(_) => "it took too long".into(),
+    };
+    Answer {
+        missing: vec![format!("{place} couldn't be searched: {why}")],
+        ..Answer::default()
+    }
+}
+
+/// What `machines` answered of their sessions named `q`, each with its
+/// rows, or none when it didn't answer.
+fn on_machines(q: &str, machines: Vec<(String, Option<Vec<Value>>)>) -> Answer {
+    let mut out = Answer::default();
+    for (machine, rows) in machines {
+        let Some(rows) = rows else {
+            out.missing.push(format!(
+                "Sessions on {machine} couldn't be searched: it didn't answer"
+            ));
+            continue;
+        };
+        out.hits.extend(rows.iter().filter_map(|row| {
+            let (id, name) = (row["id"].as_str()?, row["name"].as_str()?);
+            Some(Hit {
+                kind: "session",
+                near: session_near(q, name, name)?,
+                at: row["since"].as_str().and_then(|s| s.parse().ok()),
+                title: name.to_string(),
+                of: Some(format!("on {machine}")),
+                text: None,
+                open: json!({ "session_id": format!("{machine}/{id}") }),
+                messages: Vec::new(),
+            })
+        }));
+    }
+    out
+}
+
+/// The boss a search is for, as each place's own task holds it.
+#[derive(Clone)]
+struct For {
+    crew: Arc<CrewHub>,
+    service: Arc<AgentService>,
+    oversight: Oversight,
+    seen: Seen,
+    q: String,
 }
 
 impl CrewHub {
@@ -173,28 +254,43 @@ impl CrewHub {
         let limit = input["limit"]
             .as_u64()
             .map_or(SHOWN, |n| (n as usize).clamp(1, SHOWN_MAX));
-        let notice = parking_lot::Mutex::new(None);
-        let (tickets, sessions, machines, said, threads, memory) = tokio::join!(
-            within("Tickets", self.tickets_found(b, q)),
-            within("Sessions", async { Ok(self.sessions_found(b, q)) }),
-            within("Your machines' sessions", self.machine_sessions_found(b, q)),
-            within("Your conversation with the person", self.said_found(b, q)),
-            within("Threads", self.threads_said(b, q)),
-            within("What Desk remembers", async {
-                let (hits, said) = self.memory_found(b, q).await?;
-                *notice.lock() = said;
-                Ok(hits)
-            }),
+        let by = For {
+            crew: Arc::clone(self),
+            service: Arc::clone(&b.service),
+            oversight: b.oversight.clone(),
+            seen: b.seen.clone(),
+            q: q.to_string(),
+        };
+        let (b1, b2, b3, b4, b5, b6) = (
+            by.clone(),
+            by.clone(),
+            by.clone(),
+            by.clone(),
+            by.clone(),
+            by,
         );
-        let (mut hits, mut missing) = (Vec::new(), Vec::new());
+        let (tickets, sessions, machines, said, threads, memory) = tokio::join!(
+            within("Tickets", async move { b1.tickets().await }),
+            within("Sessions", async move { Ok(b2.sessions()) }),
+            within("Your machines' sessions", async move {
+                Ok(b3.machine_sessions().await)
+            }),
+            within("Your conversation with the person", async move {
+                b4.said().await
+            }),
+            within("Threads", async move { b5.threads().await }),
+            within("What Desk remembers", async move { b6.memory().await }),
+        );
+        let (mut hits, mut missing, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut more = false;
         for found in [tickets, sessions, machines, said, threads, memory] {
-            match found {
-                Ok(h) => hits.extend(h),
-                Err(why) => missing.push(why),
-            }
+            hits.extend(found.hits);
+            missing.extend(found.missing);
+            notes.extend(found.notice);
+            more |= found.more;
         }
-        let (hits, more) = together(hits, limit);
-        let mut notes: Vec<&str> = notice.into_inner().into_iter().collect();
+        let (hits, cut) = together(hits, limit);
+        more |= cut;
         match hits.first() {
             None if missing.is_empty() => notes.push("Nothing found."),
             None => notes.push("Nothing found in the rest."),
@@ -217,17 +313,21 @@ impl CrewHub {
             "note": (!notes.is_empty()).then(|| notes.join(" ")),
         }))
     }
+}
 
-    async fn tickets_found(&self, b: &Bound, q: &str) -> Found {
+impl For {
+    async fn tickets(&self) -> Found {
+        let q = self.q.as_str();
         let found = self
+            .crew
             .desk
-            .tickets_near(q, |g| b.seen.sees(g))
+            .tickets_near(q, |g| self.seen.sees(g))
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "reading the boards for crew.search failed");
                 "the boards could not be read just now".to_string()
             })?;
-        Ok(found
+        let hits: Vec<Hit> = found
             .into_iter()
             .map(|(v, board, near)| {
                 let t = &v.ticket;
@@ -243,18 +343,21 @@ impl CrewHub {
                     messages: Vec::new(),
                 }
             })
-            .collect())
+            .collect();
+        Ok(hits.into())
     }
 
-    fn sessions_found(&self, b: &Bound, q: &str) -> Vec<Hit> {
-        self.desk
+    fn sessions(&self) -> Answer {
+        let hits: Vec<Hit> = self
+            .crew
+            .desk
             .list()
             .into_iter()
-            .filter(|v| b.seen.sees(v.group.as_ref().map(|g| g.id.as_str())))
+            .filter(|v| self.seen.sees(v.group.as_ref().map(|g| g.id.as_str())))
             .filter_map(|v| {
                 Some(Hit {
                     kind: "session",
-                    near: session_near(q, v.label(), &v.name)?,
+                    near: session_near(&self.q, v.label(), &v.name)?,
                     at: Some(v.updated_at),
                     title: v.label().to_string(),
                     of: Some(v.engine.title().to_string()),
@@ -263,74 +366,58 @@ impl CrewHub {
                     messages: Vec::new(),
                 })
             })
-            .collect()
+            .collect();
+        hits.into()
     }
 
     /// The sessions of that name on the person's machines, each machine
     /// asked for what its grant lets this boss see.
-    async fn machine_sessions_found(self: &Arc<Self>, b: &Bound, q: &str) -> Found {
-        let boss = b.service.agent_id.as_str();
-        let ceiling = self.ceiling_now(boss, &b.oversight);
-        let asks =
-            self.machine_grants_of(boss, &b.oversight)
-                .into_iter()
-                .map(|(machine, grant)| {
-                    let (crew, ceiling) = (Arc::clone(self), &ceiling);
-                    async move {
-                        let answer = crew
-                            .relay(
-                                &machine,
-                                &grant,
-                                super::tools::OVERVIEW,
-                                json!({}),
-                                boss,
-                                ceiling,
-                            )
-                            .await;
-                        (machine, answer)
-                    }
-                });
-        let (mut hits, mut unread) = (Vec::new(), Vec::new());
-        for (machine, answer) in futures::future::join_all(asks).await {
-            match answer {
-                Ok(a) if a.status == super::served::ServedStatus::Ok => {
-                    hits.extend(machine_rows(&a.body).iter().filter_map(|row| {
-                        let (id, name) = (row["id"].as_str()?, row["name"].as_str()?);
-                        Some(Hit {
-                            kind: "session",
-                            near: session_near(q, name, name)?,
-                            at: row["since"].as_str().and_then(|s| s.parse().ok()),
-                            title: name.to_string(),
-                            of: Some(format!("on {machine}")),
-                            text: None,
-                            open: json!({ "session_id": format!("{machine}/{id}") }),
-                            messages: Vec::new(),
-                        })
-                    }));
+    async fn machine_sessions(&self) -> Answer {
+        let boss = self.service.agent_id.as_str();
+        let ceiling = self.crew.ceiling_now(boss, &self.oversight);
+        let asks = self
+            .crew
+            .machine_grants_of(boss, &self.oversight)
+            .into_iter()
+            .map(|(machine, grant)| {
+                let ceiling = &ceiling;
+                async move {
+                    let asked = self.crew.relay_within(
+                        &machine,
+                        &grant,
+                        super::tools::OVERVIEW,
+                        json!({}),
+                        (boss, ceiling),
+                        MACHINE_WITHIN,
+                    );
+                    let rows = match tokio::time::timeout(MACHINE_WITHIN, asked).await {
+                        Ok(Ok(a)) if a.status == super::served::ServedStatus::Ok => {
+                            Some(machine_rows(&a.body))
+                        }
+                        _ => None,
+                    };
+                    (machine, rows)
                 }
-                _ => unread.push(machine),
-            }
-        }
-        match (hits.is_empty(), unread.is_empty()) {
-            (true, false) => Err(format!("{} didn't answer", unread.join(", "))),
-            _ => Ok(hits),
-        }
+            });
+        on_machines(&self.q, futures::future::join_all(asks).await)
     }
 
     /// The boss's own conversation with the person.
-    async fn said_found(&self, b: &Bound, q: &str) -> Found {
-        let Some(owner) = self.person(Some(&b.service)) else {
-            return Ok(Vec::new());
+    async fn said(&self) -> Found {
+        let Some(owner) = self.crew.person(Some(&self.service)) else {
+            return Ok(Answer::default());
         };
-        let agent = b.service.agent_id.as_str();
-        let store = b.service.sessions.as_ref();
-        let speaker = Speaker::agent(agent, &super::name_of(&b.service));
-        let inward = crate::desk_conversations::inward_of(&self.state, store, &owner, agent).await;
-        // One past what is shown, so a fuller conversation says so.
-        let found =
-            crate::desk_conversations::search(store, &speaker, &owner, q, None, EACH, &inward)
-                .map_err(|e| e.to_string())?;
-        Ok(found
+        let agent = self.service.agent_id.as_str();
+        let store = self.service.sessions.as_ref();
+        let speaker = Speaker::agent(agent, &super::name_of(&self.service));
+        let inward =
+            crate::desk_conversations::inward_of(&self.crew.state, store, &owner, agent).await;
+        let found = crate::desk_conversations::search(
+            store, &speaker, &owner, &self.q, None, EACH, &inward,
+        )
+        .map_err(|e| e.to_string())?;
+        let more = found.more;
+        let hits = found
             .matches
             .into_iter()
             .map(|m| Hit {
@@ -346,21 +433,27 @@ impl CrewHub {
                 open: json!({ "agent_id": agent, "dm_id": m.id }),
                 messages: vec![m.id],
             })
-            .collect())
+            .collect();
+        Ok(Answer {
+            hits,
+            more,
+            ..Answer::default()
+        })
     }
 
     /// The person's threads with this boss and the agents it oversees.
-    async fn threads_said(&self, b: &Bound, q: &str) -> Found {
-        let Some(owner) = self.person(Some(&b.service)) else {
-            return Ok(Vec::new());
+    async fn threads(&self) -> Found {
+        let Some(owner) = self.crew.person(Some(&self.service)) else {
+            return Ok(Answer::default());
         };
-        let own = b.service.agent_id.as_str();
+        let own = self.service.agent_id.as_str();
         let agents: Vec<_> = self
+            .crew
             .services()
             .into_iter()
             .filter(|s| {
                 let id = s.agent_id.as_str();
-                id == own || self.agent_in(id, &b.seen)
+                id == own || self.crew.agent_in(id, &self.seen)
             })
             .map(|s| {
                 let speaker = Speaker::agent(s.agent_id.as_str(), &super::name_of(&s));
@@ -368,7 +461,7 @@ impl CrewHub {
             })
             .collect();
         let search = ThreadsSearch {
-            query: q.to_string(),
+            query: self.q.clone(),
             agent: None,
             by: None,
             thread: None,
@@ -376,25 +469,30 @@ impl CrewHub {
             after: None,
             finished: true,
             notes: false,
-            limit: EACH,
+            limit: THREADS_READ,
             cursor: None,
         };
-        let found = crate::desk_conversations::threads_found(&self.state, &owner, agents, &search)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(found
-            .threads
-            .into_iter()
-            .filter_map(|t| thread_hit(q, &t))
-            .collect())
+        let found =
+            crate::desk_conversations::threads_found(&self.crew.state, &owner, agents, &search)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(Answer {
+            hits: found
+                .threads
+                .iter()
+                .filter_map(|t| thread_hit(&self.q, t))
+                .collect(),
+            more: found.more,
+            ..Answer::default()
+        })
     }
 
-    async fn memory_found(
-        &self,
-        b: &Bound,
-        q: &str,
-    ) -> Result<(Vec<Hit>, Option<&'static str>), String> {
-        let (found, notice) = self.desk.overseer_recall(&b.seen, q, EACH).await?;
+    async fn memory(&self) -> Found {
+        let (found, notice) = self
+            .crew
+            .desk
+            .overseer_recall(&self.seen, &self.q, EACH)
+            .await?;
         let hits = found
             .into_iter()
             .map(|r| {
@@ -419,7 +517,11 @@ impl CrewHub {
                 }
             })
             .collect();
-        Ok((hits, notice))
+        Ok(Answer {
+            hits,
+            notice,
+            ..Answer::default()
+        })
     }
 }
 
@@ -484,6 +586,26 @@ mod tests {
         let asked = thread_hit("northwind", &found(MatchKind::Anchor, "asked")).unwrap();
         assert_eq!(asked.open, json!({ "agent_id": "scout", "dm_id": "asked" }));
         assert_eq!(asked.near, Near::Title);
+    }
+
+    #[test]
+    fn a_machine_that_doesnt_answer_loses_only_its_own_sessions() {
+        let rows = vec![json!({ "id": "1", "name": "invoice import" })];
+        let found = on_machines(
+            "invoice",
+            vec![("devbox".into(), Some(rows)), ("attic".into(), None)],
+        );
+        assert_eq!(found.hits[0].open, json!({ "session_id": "devbox/1" }));
+        assert_eq!(found.missing.len(), 1);
+        assert!(found.missing[0].contains("attic"), "{:?}", found.missing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_place_that_fails_or_hangs_says_so_and_ends() {
+        let failed = within("Tickets", async { Err("no boards".into()) }).await;
+        assert_eq!(failed.missing, ["Tickets couldn't be searched: no boards"]);
+        let hung = within("Threads", std::future::pending()).await;
+        assert!(hung.missing[0].contains("too long"), "{:?}", hung.missing);
     }
 
     #[test]

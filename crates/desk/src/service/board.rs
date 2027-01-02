@@ -710,8 +710,10 @@ impl Desk {
                     .as_ref()
                     .map(|p| format!("{p}-{}", v.ticket.number));
                 let keys: Vec<&str> = v.key.as_deref().into_iter().chain(own.as_deref()).collect();
-                let title = v.ticket.said_title();
-                if let Some(near) = crate::everything::ticket_near(q, &keys, &title, &v.ticket.body)
+                // Its title as it is, not as it is said: that is cut, and
+                // has words of Desk's own beside it.
+                let title = &v.ticket.title;
+                if let Some(near) = crate::everything::ticket_near(q, &keys, title, &v.ticket.body)
                 {
                     out.push((v, b.name.clone(), near));
                 }
@@ -1605,7 +1607,7 @@ impl Desk {
         key: &str,
         reaches: impl Fn(&Board) -> bool,
     ) -> Result<Option<Ticket>, DeskError> {
-        let Some(key) = crate::board_sync::parse_issue_key(key) else {
+        let Some(key) = crate::board_sync::parse_any_key(key) else {
             return Ok(None);
         };
         for t in self

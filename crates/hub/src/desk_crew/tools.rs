@@ -537,25 +537,42 @@ impl CrewTool {
                 };
                 let speaker = workforce_desk::Speaker::agent(agent, &super::name_of(&service));
                 let dm = input["dm_id"].as_str();
-                let channel = match input["thread_of"].as_str().filter(|_| dm.is_some()) {
-                    Some(parent) => workforce_core::desk::dm_thread_channel(parent),
-                    None => workforce_common::channels::DESK_CHANNEL.to_string(),
+                let read = |channel: &str| {
+                    crate::desk_conversations::page(
+                        service.sessions.as_ref(),
+                        &speaker,
+                        &owner,
+                        channel,
+                        dm.map_or(
+                            workforce_desk::Cursor::Newest,
+                            workforce_desk::Cursor::Around,
+                        ),
+                        dm.map_or(limit, |_| DM_AROUND),
+                    )
                 };
-                let mut page = crate::desk_conversations::page(
-                    service.sessions.as_ref(),
-                    &speaker,
-                    &owner,
-                    &channel,
-                    dm.map_or(
-                        workforce_desk::Cursor::Newest,
-                        workforce_desk::Cursor::Around,
-                    ),
-                    dm.map_or(limit, |_| DM_AROUND),
-                )
-                .map_err(|e| match (dm, e) {
-                    (Some(_), workforce_desk::ConversationError::Invalid(_)) => NO_DM.to_string(),
-                    (_, e) => e.to_string(),
-                })?;
+                let holds =
+                    |p: &workforce_desk::Page| p.messages.iter().any(|m| Some(m.id.as_str()) == dm);
+                // An answer a helper gave in a thread is the thread's, and
+                // kept in the DM: looked for there when not in the thread.
+                let threaded = match input["thread_of"].as_str().filter(|_| dm.is_some()) {
+                    Some(parent) => match read(&workforce_core::desk::dm_thread_channel(parent)) {
+                        Ok(page) => Some(page).filter(holds),
+                        Err(workforce_desk::ConversationError::Invalid(_)) => None,
+                        Err(e) => return Err(e.to_string()),
+                    },
+                    None => None,
+                };
+                let mut page = match threaded {
+                    Some(page) => page,
+                    None => read(workforce_common::channels::DESK_CHANNEL).map_err(|e| {
+                        match (dm, e) {
+                            (Some(_), workforce_desk::ConversationError::Invalid(_)) => {
+                                NO_DM.to_string()
+                            }
+                            (_, e) => e.to_string(),
+                        }
+                    })?,
+                };
                 crate::desk_conversations::with_authors(&crew.desk, &mut page).await;
                 let said = |m: &workforce_desk::conversations::Said, text: String| json!({ "from": m.from, "author": m.author, "text": text, "at": m.at });
                 let messages = match dm {

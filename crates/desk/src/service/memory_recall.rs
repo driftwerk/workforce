@@ -9,15 +9,13 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::memory::GroupMemory;
-use super::{Desk, DeskError};
+use super::{session_item, Desk, DeskError};
 use crate::memory::index::IndexQuery;
 use crate::memory::passage::PassageKind;
 use crate::memory::rank::{rank, Candidate, HitKind, NEAR_ENOUGH};
 use crate::memory::reach::{bound, may_see, one_group, Bound, Reach, Reader, Row};
 use crate::memory::words::Typed;
 use crate::memory_index_store::RecallRow;
-use crate::memory_store::group_key;
 
 /// What is asked of session memory.
 #[derive(Debug, Clone, Default)]
@@ -57,6 +55,10 @@ pub const SESSION_REACH: &str = "memory.session_reach";
 /// as the index's own words-only hits are weighed.
 const WORDS_ONLY: f32 = 0.5;
 
+/// How many times its limit an overseer's search reads, at the most, to
+/// see past the sessions whose memory is off.
+const MOST_WANTED: usize = 48;
+
 /// The sessions and groups whose memory is off.
 pub(super) struct MemoryOff {
     sessions: HashSet<Uuid>,
@@ -76,7 +78,11 @@ impl Desk {
             return Err(DeskError::Invalid("Say what to search for.".into()));
         }
         let limit = r.limit.max(1);
-        let known = self.0.store.memory_groups().await?;
+        let mut known = self.0.store.memory_groups().await?;
+        if matches!(reader, Reader::Overseer(_)) {
+            let off = self.0.store.knows_groups_off().await?;
+            known.retain(|g| g.as_ref().is_none_or(|g| !off.contains(g)));
+        }
         let session_reach = self.session_reach().await;
         let b = bound(reader, session_reach, r.reach, &known)
             .narrowed(r.group.as_ref().map(|g| g.as_deref()), r.session);
@@ -102,83 +108,92 @@ impl Desk {
             .as_ref()
             .map_or((r.q.as_str(), None), |t| t.keyword(&r.q));
         let starts = starts.as_deref();
-        let wanted = limit * 3;
+        let mut wanted = limit * 3;
         let kinds = r.kinds.as_deref();
-        let (found, keyword_only, notice) =
-            match self.indexed(&b, &r.q, kinds, wanted, typed.is_some()).await {
-                Some(mut found) => {
-                    // What the index doesn't hold yet is found by its words; for
-                    // what was typed, so is what it does.
-                    let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
-                    let held = self
-                        .0
-                        .store
-                        .memory_keyword(q, starts, &b, kinds, typed.is_none(), wanted as i64)
-                        .await?;
-                    for (id, rank) in held {
-                        let e = found.entry(id).or_default();
-                        *e = e.max(rank * WORDS_ONLY);
+        let (mut candidates, keyword_only, notice) = loop {
+            let (found, keyword_only, notice) =
+                match self.indexed(&b, &r.q, kinds, wanted, typed.is_some()).await {
+                    Some(mut found) => {
+                        // What the index doesn't hold yet is found by its words; for
+                        // what was typed, so is what it does.
+                        let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
+                        let held = self
+                            .0
+                            .store
+                            .memory_keyword(q, starts, &b, kinds, typed.is_none(), wanted as i64)
+                            .await?;
+                        for (id, rank) in held {
+                            let e = found.entry(id).or_default();
+                            *e = e.max(rank * WORDS_ONLY);
+                        }
+                        (
+                            found,
+                            false,
+                            catching_up.then_some(crate::memory::CATCHING_UP),
+                        )
                     }
-                    (
-                        found,
-                        false,
-                        catching_up.then_some(crate::memory::CATCHING_UP),
-                    )
-                }
-                None => {
-                    let found = self
-                        .0
-                        .store
-                        .memory_keyword(q, starts, &b, kinds, false, wanted as i64)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    (found, true, Some(crate::memory::KEYWORD_ONLY))
-                }
-            };
-        let ids: Vec<Uuid> = found.keys().copied().collect();
-        // Read back from Postgres: a row gone (a purge not yet run) is
-        // dropped, and each is checked against its stored group.
-        let mut candidates: Vec<(RecallRow, Candidate)> = self
-            .0
-            .store
-            .recall_rows(&ids)
-            .await?
-            .into_iter()
-            .filter(|row| {
-                may_see(
-                    reader,
-                    &b,
-                    &Row {
-                        group: row.group.as_deref(),
-                        session: row.session,
-                        project: &row.project,
-                        at: row.at,
-                    },
-                )
-            })
-            .map(|row| {
-                let c = Candidate {
-                    of: row.id,
-                    relevance: found.get(&row.id).copied().unwrap_or(0.0),
-                    kind: kind_of(&row),
-                    at: row.at,
-                    session: row.session,
-                    project: row.project.clone(),
-                    flagged: row.flagged,
-                    superseded: row.item.as_ref().is_some_and(|i| i.superseded),
+                    None => {
+                        let found = self
+                            .0
+                            .store
+                            .memory_keyword(q, starts, &b, kinds, false, wanted as i64)
+                            .await?
+                            .into_iter()
+                            .collect();
+                        (found, true, Some(crate::memory::KEYWORD_ONLY))
+                    }
                 };
-                (row, c)
-            })
-            .collect();
-        if matches!(reader, Reader::Overseer(_)) {
-            let of: Vec<_> = candidates
-                .iter()
-                .map(|(r, _)| (r.session, r.group.clone()))
+            let ids: Vec<Uuid> = found.keys().copied().collect();
+            // Read back from Postgres: a row gone (a purge not yet run) is
+            // dropped, and each is checked against its stored group.
+            let mut candidates: Vec<(RecallRow, Candidate)> = self
+                .0
+                .store
+                .recall_rows(&ids)
+                .await?
+                .into_iter()
+                .filter(|row| {
+                    may_see(
+                        reader,
+                        &b,
+                        &Row {
+                            group: row.group.as_deref(),
+                            session: row.session,
+                            project: &row.project,
+                            at: row.at,
+                        },
+                    )
+                })
+                .map(|row| {
+                    let c = Candidate {
+                        of: row.id,
+                        relevance: found.get(&row.id).copied().unwrap_or(0.0),
+                        kind: kind_of(&row),
+                        at: row.at,
+                        session: row.session,
+                        project: row.project.clone(),
+                        flagged: row.flagged,
+                        superseded: row.item.as_ref().is_some_and(|i| i.superseded),
+                    };
+                    (row, c)
+                })
                 .collect();
-            let off = self.memory_off(&of).await?;
-            candidates.retain(|(r, _)| !off.holds(r.session, r.group.as_deref()));
-        }
+            let found = candidates.len();
+            if matches!(reader, Reader::Overseer(_)) {
+                let of: Vec<_> = candidates
+                    .iter()
+                    .map(|(r, _)| (r.session, r.group.clone()))
+                    .collect();
+                let off = self.memory_off(&of).await?;
+                candidates.retain(|(r, _)| !off.holds(r.session, r.group.as_deref()));
+            }
+            // What is off may have taken the place of what isn't.
+            let crowded = candidates.len() < found && candidates.len() < limit;
+            if !crowded || wanted >= limit * MOST_WANTED {
+                break (candidates, keyword_only, notice);
+            }
+            wanted *= 4;
+        };
         let words = match &typed {
             Some(t) => self.holding(t, &candidates).await?,
             None => HashSet::new(),
@@ -239,19 +254,15 @@ impl Desk {
         &self,
         rows: &[(Uuid, Option<String>)],
     ) -> Result<MemoryOff, DeskError> {
-        let sessions: Vec<Uuid> = rows.iter().map(|(s, _)| *s).collect();
-        let mut off = MemoryOff {
-            sessions: self.0.store.sessions_memory_off(&sessions).await?,
-            groups: HashSet::new(),
-        };
-        let groups: HashSet<&String> = rows.iter().filter_map(|(_, g)| g.as_ref()).collect();
-        for g in groups {
-            let set = self.0.store.setting(&group_key(g)).await?;
-            if !GroupMemory::of(set.as_ref()).harvest {
-                off.groups.insert(g.clone());
-            }
-        }
-        Ok(off)
+        let ids: Vec<Uuid> = rows.iter().map(|(s, _)| *s).collect();
+        let groups: HashSet<String> = self.0.store.knows_groups_off().await?.into_iter().collect();
+        let mut sessions = self.0.store.sessions_memory_off(&ids).await?;
+        // One in such a group now is off too, whatever it was in before.
+        sessions.extend(ids.into_iter().filter(|id| {
+            self.group_of_member(&session_item(*id))
+                .is_some_and(|g| groups.contains(&g))
+        }));
+        Ok(MemoryOff { sessions, groups })
     }
 
     /// Those of `found` that hold every word of `typed`, in what was said

@@ -310,8 +310,8 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
                 false,
             ),
         ],
-        // By what only the other's ticket, session and messages say, by its
-        // ticket's key, and by a ref that is none of its own.
+        // By what only the other's ticket, session and messages say, and by
+        // its ticket's key; its memory has a test of its own.
         "crew.search" => vec![
             (json!({ "search": "plan" }), false),
             (json!({ "search": other.ticket }), false),
@@ -2387,6 +2387,11 @@ async fn a_boss_finds_what_the_persons_own_search_does_and_opens_it() {
         open["thread_of"] = json!(asked);
         let read = told(&c.desk, "crew.history", open).await;
         assert!(read.unwrap().contains("And the Northwind invoices?"));
+        // An answer told in the DM from a thread is found as the thread's.
+        let mut told_in_dm = message["open"].clone();
+        told_in_dm["thread_of"] = json!(asked);
+        let read = told(&c.desk, "crew.history", told_in_dm).await;
+        assert!(read.unwrap().contains("Can you draft the Northwind"));
 
         // A key is that ticket first; a session's name, that session.
         assert_eq!(hits(&c.desk, "lau-2").await[0]["title"], "Order new chairs");
@@ -2481,6 +2486,132 @@ async fn a_bosss_search_of_memory_keeps_to_its_group_and_to_what_is_on() {
         assert_eq!(hits(&c.sarah, "zanzibar").await.len(), 1);
         c.d.forget_memory(acme).await.unwrap();
         none("it was forgotten").await;
+    })
+    .await;
+}
+
+/// A synced ticket is found by its own title, all of it, and never by the
+/// words Desk puts beside one; each opens by what its hit gives, whatever
+/// shape its key has, and one of no key by its id, in scope alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_found_ticket_opens_whatever_its_key_is() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool.clone()).await;
+        let board =
+            c.d.create_board(NewBoard {
+                name: "Issues".into(),
+                group: None,
+                prefix: Some("ISS".into()),
+            })
+            .await
+            .unwrap();
+        let long = format!("Northwind {}zanzibar", "and so on ".repeat(20));
+        let mut ids = Vec::new();
+        for (title, key) in [
+            (long.as_str(), Some("acme/web#12")),
+            ("Northwind invoices", Some("PLATFORM-12")),
+            ("Northwind chairs", None),
+        ] {
+            let t = NewTicket {
+                board: board.id,
+                title: title.into(),
+                body: String::new(),
+                state: Some(TicketState::Todo),
+                needs: vec![],
+            };
+            let t = c.d.create_ticket(t, &By::you()).await.unwrap().ticket.id;
+            if let Some(key) = key {
+                let external = json!({
+                    "system": if key.contains('#') { "github" } else { "linear" },
+                    "key": key, "url": "https://example.com/1", "synced": true,
+                    "remoteUpdatedAt": chrono::Utc::now(), "link": uuid::Uuid::new_v4(),
+                });
+                pool.get()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "UPDATE tickets SET external = $2 WHERE id = $1",
+                        &[&t, &external],
+                    )
+                    .await
+                    .unwrap();
+            }
+            ids.push(t);
+        }
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE boards SET prefix = NULL WHERE id = $1",
+                &[&board.id],
+            )
+            .await
+            .unwrap();
+
+        for q in ["linear", "github", "issue words"] {
+            assert!(hits(&c.desk, q).await.is_empty(), "{q}");
+        }
+        assert_eq!(
+            hits(&c.desk, "web#12").await[0]["open"]["ticket"],
+            "acme/web#12"
+        );
+        assert_eq!(hits(&c.desk, "northwind zanzibar").await.len(), 1);
+        let found = hits(&c.desk, "northwind").await;
+        let mut opens: Vec<&str> = found
+            .iter()
+            .filter_map(|h| h["open"]["ticket"].as_str())
+            .collect();
+        opens.sort();
+        let chairs = ids[2].to_string();
+        let mut all = ["PLATFORM-12", "acme/web#12", chairs.as_str()];
+        all.sort();
+        assert_eq!(opens, all);
+        for key in all {
+            let read = told(&c.desk, "crew.ticket", json!({ "ticket": key })).await;
+            assert!(read.unwrap().contains("Northwind"), "{key}");
+            let refused = told(&c.sarah, "crew.ticket", json!({ "ticket": key })).await;
+            assert!(refused.unwrap_err().contains("There's no"), "{key}");
+        }
+    })
+    .await;
+}
+
+/// A session whose own memory is off, or that is now in a group whose is,
+/// gives an overseer nothing of what it said before, and doesn't crowd out
+/// what the others said.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_off_now_gives_nothing_and_hides_nothing_else() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool.clone()).await;
+        let other = uuid::Uuid::new_v4();
+        let kept = format!("zanzibar {}", "and much else besides ".repeat(40));
+        let kept = remembered(&pool, other, None, &kept).await;
+        let mut moved = String::new();
+        for _ in 0..150 {
+            moved = remembered(&pool, c.loose.id, None, "zanzibar").await;
+        }
+        assert_eq!(hits(&c.desk, "zanzibar").await.len(), 20);
+
+        c.d.change_layout(|l| l.put(&workforce_desk::session_item(c.loose.id), "infra", None))
+            .await
+            .unwrap();
+        c.d.store()
+            .put_setting(
+                &workforce_desk::memory_store::group_key("infra"),
+                &json!({ "harvest": false }),
+            )
+            .await
+            .unwrap();
+        let refs: Vec<Value> = hits(&c.desk, "zanzibar")
+            .await
+            .iter()
+            .map(|h| h["open"]["memory_ref"].clone())
+            .collect();
+        assert_eq!(refs, [json!(kept)]);
+        let read = told(&c.desk, "crew.search", json!({ "memory_ref": moved })).await;
+        assert!(read.is_err());
     })
     .await;
 }

@@ -3157,6 +3157,31 @@ impl CrewHub {
     /// key; with `seen`, only one on a board its scope sees: one on another
     /// scope's board is refused in the words one that isn't there is, so
     /// a key never says what another scope holds.
+    /// The ticket `raw` names, to read: by its key, whatever keeps it
+    /// (`ACM-12`, `PLATFORM-12`, `acme/web#12`), or by its id where its
+    /// board gives it none.
+    pub(super) async fn ticket_to_read(
+        &self,
+        raw: Option<&str>,
+        seen: &Seen,
+    ) -> Result<workforce_desk::TicketView, String> {
+        let raw = raw.map(str::trim).unwrap_or_default();
+        if let Ok(id) = raw.parse::<Uuid>() {
+            let none = || format!("There's no {raw}.");
+            let t = self.desk.ticket(id).await.map_err(|_| none())?;
+            let group = self.desk.group_of_board(t.ticket.board).await;
+            return match group {
+                Ok(g) if seen.sees(g.as_deref()) => Ok(t),
+                _ => Err(none()),
+            };
+        }
+        let key = match workforce_desk::board_sync::parse_any_key(raw) {
+            Some(key) => key,
+            None => ticket_key(Some(raw.to_string()))?,
+        };
+        self.ticket_named(&key, None, Some(seen)).await
+    }
+
     pub(super) async fn ticket_named(
         &self,
         key: &str,

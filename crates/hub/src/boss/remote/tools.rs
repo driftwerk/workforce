@@ -59,9 +59,10 @@ const PICKS: [&str; 3] = ["action", "decision", "kind"];
 /// plans, a session handed between engines, a thread of its DM, the
 /// person's notifications, several sessions closed at once, and a hold,
 /// which names one of the person's directives: it can list none.
-const LOCAL_ONLY: [&str; 17] = [
+const LOCAL_ONLY: [&str; 18] = [
     "agent_id",
     "dm_id",
+    "thread_of",
     "logins",
     "ticket",
     "plan_id",

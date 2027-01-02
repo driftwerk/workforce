@@ -53,16 +53,60 @@ pub fn in_order<T>(rows: &mut [T], place: impl Fn(&T) -> Place) {
     });
 }
 
-/// Whether `q` is a ticket's key: `ACM-12`, or GitHub's `web#12`.
-pub fn is_key(q: &str) -> bool {
-    let q = q.trim();
-    crate::board::parse_key(q).is_some()
-        || crate::board_sync::parse_issue_key(q).is_some()
-        || q.rsplit_once('#').is_some_and(|(repo, n)| {
-            !repo.is_empty()
-                && !repo.contains(char::is_whitespace)
-                && n.parse::<u64>().is_ok_and(|n| n > 0)
-        })
+/// A ticket's key as it is typed.
+#[derive(Debug, PartialEq)]
+enum Key {
+    /// `ACM-12`, upper-cased.
+    Board(String),
+    /// `web#12` or `acme/web#12`, lower-cased.
+    GitHub(String),
+}
+
+impl Key {
+    /// `q` as a key, by ⌘K's own rule: a prefix of two to six letters or
+    /// digits, or a GitHub issue with or without its owner. A longer key is
+    /// still found, as the words it is.
+    fn of(q: &str) -> Option<Key> {
+        let number = |n: &str| {
+            let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+            n.parse::<u64>().ok().filter(|n| digits && *n > 0)
+        };
+        let q = q.trim();
+        if let Some((prefix, n)) = q.split_once('-') {
+            let prefix_ok = (2..=6).contains(&prefix.len())
+                && prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+                && prefix.bytes().all(|b| b.is_ascii_alphanumeric());
+            if let Some(n) = number(n).filter(|_| prefix_ok) {
+                return Some(Key::Board(format!("{}-{n}", prefix.to_ascii_uppercase())));
+            }
+        }
+        let (path, n) = q.split_once('#')?;
+        let n = number(n)?;
+        let (owner, repo) = match path.split_once('/') {
+            Some((owner, repo)) => (Some(owner), repo),
+            None => (None, path),
+        };
+        let owner_ok = owner.is_none_or(|o| {
+            o.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && o.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let repo_ok = !repo.is_empty()
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        (owner_ok && repo_ok).then(|| Key::GitHub(format!("{path}#{n}").to_ascii_lowercase()))
+    }
+
+    /// Whether a ticket's key `key` is this one.
+    fn is(&self, key: &str) -> bool {
+        match self {
+            Key::Board(k) => key.eq_ignore_ascii_case(k),
+            Key::GitHub(k) => {
+                let key = key.to_ascii_lowercase();
+                key == *k || (!k.contains('/') && key.ends_with(&format!("/{k}")))
+            }
+        }
+    }
 }
 
 /// Whether `name` has the key `q` in it, whole: `ACM-8` isn't in `ACM-88`.
@@ -78,10 +122,12 @@ pub fn ticket_near(q: &str, keys: &[&str], title: &str, body: &str) -> Option<Ne
     if words.is_empty() {
         return None;
     }
-    if keys.iter().any(|k| words_of(k) == words) {
+    let key = Key::of(q);
+    let is = |k: &&str| key.as_ref().is_some_and(|q| q.is(k)) || words_of(k) == words;
+    if keys.iter().any(is) {
         return Some(Near::Named);
     }
-    if is_key(q) {
+    if key.is_some() {
         return match (names_key(q, title), names_key(q, body)) {
             (true, _) => Some(Near::Title),
             (_, true) => Some(Near::Text),
@@ -101,7 +147,7 @@ pub fn ticket_near(q: &str, keys: &[&str], title: &str, body: &str) -> Option<Ne
 /// How near the session called `name`, and `before` that was given it, is
 /// to `q`; none when it is no answer.
 pub fn session_near(q: &str, name: &str, before: &str) -> Option<Near> {
-    let key = is_key(q);
+    let key = Key::of(q).is_some();
     let matches = |n: &str| match key {
         true => names_key(q, n),
         false => has_words(q, n),
@@ -156,6 +202,14 @@ mod tests {
             Some(Near::Named),
             "its number on its own board"
         );
+        // GitHub's, with or without its owner, and a number typed with zeros.
+        for q in ["web#12", "WEB#12", "acme/web#12"] {
+            assert_eq!(near(q, "acme/web#12", "Redo", ""), Some(Near::Named), "{q}");
+        }
+        for q in ["web#1", "eb#12", "globex/web#12"] {
+            assert_eq!(near(q, "acme/web#12", "Redo", ""), None, "{q}");
+        }
+        assert_eq!(near("acm-012", "ACM-12", "Redo", ""), Some(Near::Named));
         assert_eq!(redo("", ""), None);
         assert_eq!(redo("--", ""), None);
     }
@@ -177,6 +231,15 @@ mod tests {
         assert_eq!(session_near("acm-8", "ACM-88 filter", "x"), None);
         assert_eq!(
             session_near("billing import", "Invoice import", "billing-import"),
+            Some(Near::Title)
+        );
+        // Past six letters it is words, not a ticket's key.
+        assert_eq!(
+            session_near("invoice-1", "invoice-12", "x"),
+            Some(Near::Title)
+        );
+        assert_eq!(
+            session_near("invoice-2", "invoice-2 import", "x"),
             Some(Near::Title)
         );
         assert_eq!(session_near("zeppelin", "acme-web", "acme-web"), None);
