@@ -346,7 +346,10 @@ pub(super) fn decide_loop(
             let sessions: Vec<Uuid> = tokio::select! {
                 () = cancel.cancelled() => return,
                 Some(mut s) = said.recv() => {
-                    // Handed to another boss: decided again, by that one.
+                    #[cfg(test)]
+                    let _between = crew.decide_gate.lock().await;
+                    // Handed to another boss, or a dialog's question its
+                    // boss's call ended without: decided again.
                     if s.why.is_empty() {
                         asked.remove(&s.approval);
                         continue;
@@ -404,6 +407,10 @@ pub(super) fn decide_loop(
                     }
                 }
             };
+            // Held by a test, nothing more is looked at; taken by one only
+            // between two looks, never during one.
+            #[cfg(test)]
+            let _between = crew.decide_gate.lock().await;
             // What Desk refused is done again each sweep, as its boss decided
             // it, while that boss still decides it.
             if swept && !again.is_empty() {
@@ -792,7 +799,10 @@ impl CrewHub {
                         // Closed since it was looked at: nobody is asked.
                         if crew.desk.dialog_open(view.id, p.id) {
                             crew.answer_dialog(&view, &p, &boss).await;
+                            crew.forget_unanswered(&tx, view.id, p.id, boss);
                         }
+                        #[cfg(test)]
+                        crew.dialogs_ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     } => {}
                 }
             });
@@ -809,6 +819,43 @@ impl CrewHub {
             crew.tell(&tx, &view, &p, boss, decided);
         });
         Outcome::Deciding
+    }
+
+    /// Has the decide loop forget `question`, a dialog's of `session`'s that
+    /// `boss`'s call ended without answering, while it is still open and not
+    /// left to the person: it went behind another ask (Codex's question
+    /// behind its approval). A later sweep hands it over once it shows; the
+    /// loop may never have looked while it was hidden, and so still count it
+    /// as asked.
+    fn forget_unanswered(
+        &self,
+        tx: &mpsc::UnboundedSender<Said>,
+        session: Uuid,
+        question: Uuid,
+        boss: String,
+    ) {
+        if !self.desk.dialog_open(session, question) {
+            return;
+        }
+        // Shown, and no longer answerable: let go to its dialog.
+        let persons = self
+            .desk
+            .view(session)
+            .is_ok_and(|v| v.pending.is_some_and(|q| q.id == question && !q.answerable));
+        if persons {
+            return;
+        }
+        let _ = tx.send(Said {
+            session,
+            approval: question,
+            boss,
+            why: String::new(),
+            left: None,
+            again: None,
+            answerable: true,
+            retry: false,
+            lapsed: false,
+        });
     }
 
     /// [`Self::looked`] at `view`, to the end of the call it hands its
