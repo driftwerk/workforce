@@ -111,8 +111,10 @@ either of two shapes:
 - A **markdown string**, which the skill renders to ADF: headings, emphasis,
   strikethrough, inline and fenced code, links, lists, quotes, breaks and
   tables. A table inside a list item or a quote is written as one line of text
-  per row, because ADF allows no table there. HTML, maths, footnotes and task
-  list markers stay as plain text.
+  per row, because ADF allows no table there. Nor does it allow a heading, a
+  divider or a further quote there: a heading becomes a bold paragraph, a
+  divider a line reading `---`, and an inner quote loses its quoting. HTML,
+  maths, footnotes and task list markers stay as plain text.
 - A complete **ADF object**, which is passed through unchanged.
 
 When reading, `jira.get_issue` and `jira.list_comments` request
