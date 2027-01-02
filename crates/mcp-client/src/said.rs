@@ -20,12 +20,12 @@ const REDACTED: &str = "[REDACTED CREDENTIAL]";
 
 /// The most bytes cleaned: of one text, and of an error's `data` altogether.
 /// Well over what [`SAID_MAX`] characters can keep, as cleaning shortens.
-pub(crate) const CLEAN_BYTES_MAX: usize = 64 * 1024;
+const CLEAN_BYTES_MAX: usize = 64 * 1024;
 /// The most values of an error's `data` cleaned. Each takes at least a
 /// character of its JSON text, so about as many as could be kept.
 const DATA_VALUES_MAX: usize = SAID_MAX;
 /// What stands where a text was too long to clean.
-pub(crate) const LEFT_OUT: &str = "[LEFT OUT: TOO LONG]";
+const LEFT_OUT: &str = "[LEFT OUT: TOO LONG]";
 
 #[cfg(test)]
 thread_local! {

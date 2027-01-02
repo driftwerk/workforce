@@ -25,7 +25,7 @@ use workforce_common::redact::redact_url;
 use crate::auth::AuthProvider;
 use crate::error::McpError;
 use crate::jsonrpc::Response;
-use crate::said::{Said, CLEAN_BYTES_MAX, LEFT_OUT};
+use crate::said::Said;
 use crate::sse::SseParser;
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
@@ -120,18 +120,29 @@ impl Transport {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse().ok());
-            let body = error_body(resp, &said).await;
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|_| "<no body>".to_string());
             return Err(McpError::RateLimited {
-                message: format!("HTTP 429 from {}: {body}", self.redacted_endpoint),
+                message: format!(
+                    "HTTP 429 from {}: {}",
+                    self.redacted_endpoint,
+                    said.clean(&body)
+                ),
                 retry_after_secs,
             });
         }
         if !status.is_success() {
-            let body = error_body(resp, &said).await;
+            let body = resp
+                .text()
+                .await
+                .unwrap_or_else(|_| "<no body>".to_string());
             return Err(McpError::Transport(format!(
-                "HTTP {} from {}: {body}",
+                "HTTP {} from {}: {}",
                 status.as_u16(),
-                self.redacted_endpoint
+                self.redacted_endpoint,
+                said.clean(&body)
             )));
         }
 
@@ -282,16 +293,6 @@ pub(crate) enum PostOutcome {
 
 fn matches_id(value: &serde_json::Value, expected: u64) -> bool {
     value.as_u64() == Some(expected)
-}
-
-/// The cleaned words of an error response's body. No more is read than is
-/// cleaned.
-async fn error_body(resp: reqwest::Response, said: &Said) -> String {
-    match read_capped(resp, CLEAN_BYTES_MAX).await {
-        Ok(bytes) => said.clean(&String::from_utf8_lossy(&bytes)),
-        Err(McpError::BodyTooLarge { .. }) => LEFT_OUT.to_string(),
-        Err(_) => "<no body>".to_string(),
-    }
 }
 
 /// What to log of a malformed frame: nothing after the first few of a stream.
