@@ -233,6 +233,8 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_quiet() {
+    use super::chained::{eventually_or, logged};
+    logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let quiet = all_day(Cadence::preset("very_quiet").unwrap());
@@ -249,9 +251,11 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
         )
         .await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        eventually("the answer is told", async || {
-            (!marks(&hub, answer).is_empty()).then_some(())
-        })
+        eventually_or(
+            "the answer is told",
+            async || (!marks(&hub, answer).is_empty()).then_some(()),
+            async || hub.standing(c.id, &kept, asked).await,
+        )
         .await;
         let told = marks(&hub, answer);
         assert_eq!(
@@ -259,10 +263,14 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
             (1, Some(true), None)
         );
         assert!(kept.store.held(c.id).await.unwrap().is_empty());
-        eventually("the person's words are settled", async || {
-            let rows = kept.inbox(c.id).await;
-            rows.iter().all(|r| r.state == "done").then_some(())
-        })
+        eventually_or(
+            "the person's words are settled",
+            async || {
+                let rows = kept.inbox(c.id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            },
+            async || hub.standing(c.id, &kept, asked).await,
+        )
         .await;
     })
     .await;
