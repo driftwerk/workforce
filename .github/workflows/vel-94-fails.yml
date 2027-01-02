@@ -1,0 +1,101 @@
+name: VEL-94 tests without the fix
+
+# Throwaway: runs VEL-94's tests on a commit that leaves its fix out. Each
+# must fail at its own assertion. Never merged.
+
+on:
+  push:
+    branches: [vel-94-fails-without-the-fix]
+
+permissions: {}
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+  POSTGRESQL_VERSION: "=17.9.0"
+
+jobs:
+  tests:
+    name: Without the fix (${{ matrix.crate }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [desk, hub]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: mkdir -p ui/dist
+      - name: Give the build room to swap
+        uses: ./.github/actions/swap
+      - name: Build the tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: .github/scripts/held-to-memory.sh cargo test -p workforce-${{ matrix.crate }} --all-features --lib --no-run --jobs 2
+      - uses: ./.github/actions/start-postgres
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          name: postgres
+          user: postgres
+      - name: Each fails at its own assertion, and the guard passes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CRATE: ${{ matrix.crate }}
+          WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          RUST_MIN_STACK: "16777216"
+        run: |
+          set -euo pipefail
+          ulimit -n "$(ulimit -Hn)"
+          bin="$(cargo test -p "workforce-$CRATE" --all-features --lib --no-run --message-format=json \
+            | jq -r --arg src "/crates/$CRATE/src/lib.rs" 'select(.reason == "compiler-artifact" and .profile.test
+              and .executable != null and (.target.src_path | endswith($src))) | .executable')"
+          test -x "$bin"
+          wrong=0
+          run() {
+            local name="$1" status=0
+            log="$RUNNER_TEMP/test.log"
+            (cd "crates/$CRATE" && CARGO_MANIFEST_DIR="$PWD" GITHUB_TOKEN='' timeout 300 "$bin" --exact "$name") > "$log" 2>&1 || status=$?
+            cat "$log"
+            grep -q '^running 1 test$' "$log" || { echo "::error::$name didn't run"; wrong=1; }
+            return "$status"
+          }
+          fails() {
+            local status=0
+            run "$1" || status=$?
+            if [ "$status" = 101 ] && grep -qF "$2" "$log"; then
+              echo "AS EXPECTED: $1 failed with: $2"
+            else
+              echo "::error::$1 ended $status, expected to fail with: $2"; wrong=1
+            fi
+          }
+          passes() {
+            if run "$1"; then echo "AS EXPECTED: $1 passes without the fix too"
+            else echo "::error::$1 failed"; wrong=1; fi
+          }
+          if [ "$CRATE" = desk ]; then
+            t=service::charge_tests
+            fails $t::a_held_sessions_green_merge_is_refused_before_it_runs 'held, it merges nothing'
+            fails $t::a_green_merge_a_preference_may_ask_more_of_is_its_bosss_to_decide 'its boss decides it'
+          else
+            t=desk_crew::tests::ships
+            fails $t::a_held_sessions_green_merge_is_refused_for_its_hold_with_no_model_asked 'held, it merges nothing'
+            fails $t::a_green_merge_isnt_allowed_at_once_while_its_hold_cant_be_read "its hold can't be read"
+            fails $t::a_preference_that_asks_for_more_has_the_boss_decide_a_green_merge 'its boss decides it'
+            fails $t::a_preference_that_asks_for_more_has_the_boss_decide_a_connectors_merge "its boss decides a connector's merge"
+            fails $t::a_hold_given_while_its_merge_is_decided_refuses_it_whatever_the_boss_says "held, its boss's own allow isn't done"
+            fails $t::the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_head 'is still running'
+            passes $t::a_green_merge_no_rule_asks_more_of_is_still_allowed_at_once
+          fi
+          exit "$wrong"

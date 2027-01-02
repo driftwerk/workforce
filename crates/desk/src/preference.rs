@@ -9,9 +9,7 @@
 //! When two apply, the more specific scope wins (a repository, then a
 //! group, then every session), then the newer; the decision names both.
 //! The hub checks only that a cited preference is there and active, so
-//! what the person reads is true: it gates nothing by itself. One that
-//! may ask for more of a merge than passed checks only has that merge
-//! decided by the boss, never allowed at once ([`crate::merging::Asks`]).
+//! what the person reads is true: it gates nothing.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

@@ -23,7 +23,7 @@ use super::{Desk, DeskError, Live};
 use crate::charge::{self, Charge, How, NotChargeable, Wheel};
 use crate::crew::{self, By, Kind, Party, PartyKind};
 use crate::line::{Delivery, LineKind, LineMessage};
-use crate::merging::{self, speaks_of_it, Asks, Merging};
+use crate::merging::{speaks_of_it, Merging};
 use crate::model::{DeskEvent, SessionState, SessionView};
 use crate::plan::MergeCheck;
 use crate::scope::Scope;
@@ -1301,13 +1301,11 @@ impl Desk {
     /// fully has it and the person isn't in it: refused, a merge of a pull
     /// request ([`crate::computer::boss::merges_a_pull`]) while a check
     /// failed or still runs at its head, or none ran though one applies
-    /// ([`Self::merge_check`]), or its session is held
-    /// ([`Self::merge_hold`]); asked, for its boss to decide by the
-    /// person's rules, a merge whose checks passed while they may ask for
-    /// more ([`Self::merge_asks`]), or a push straight to a default branch
-    /// ([`Self::pushes_a_default`]) while they have directives
-    /// ([`Self::directed`]). Else it runs: said why, a merge no check
-    /// applies to.
+    /// ([`Self::merge_check`]); asked, for its boss to decide by the
+    /// person's directives, a merge whose checks passed, or a push straight
+    /// to a default branch ([`Self::pushes_a_default`]), while the person
+    /// has any ([`Self::directed`]). Else it runs: said why, a merge no
+    /// check applies to.
     pub(crate) async fn ship_check(
         &self,
         id: Uuid,
@@ -1366,9 +1364,6 @@ impl Desk {
             cli_session: None,
         };
         if merges {
-            if let Some((why, instead)) = self.merge_hold(id).await {
-                return Some(ServedCheck::Deny(format!("{why} {instead}")));
-            }
             let none = match self.merge_check(id, &pending).await {
                 MergeCheck::Refused(why) => {
                     return Some(ServedCheck::Deny(crate::plan::merge_refused(&why)));
@@ -1376,10 +1371,13 @@ impl Desk {
                 MergeCheck::NoneApply(why) => Some(why),
                 MergeCheck::Passed => None,
             };
-            return match self.merge_asks_in(id, boss, group).await {
-                Some(asks) => Some(ServedCheck::Ask(asks.said(none.as_deref()))),
-                None => {
-                    none.map(|why| ServedCheck::Say(format!("Desk lets this merge run: {why}.")))
+            return match (self.directed_in(boss, group).await, none) {
+                (true, Some(why)) => Some(ServedCheck::Ask(crate::plan::merge_directed_unchecked(
+                    &why,
+                ))),
+                (true, None) => Some(ServedCheck::Ask(crate::plan::MERGE_DIRECTED.into())),
+                (false, why) => {
+                    why.map(|why| ServedCheck::Say(format!("Desk lets this merge run: {why}.")))
                 }
             };
         }
@@ -1414,141 +1412,6 @@ impl Desk {
                 i.kind == crate::open_item::OpenKind::Order
                     && i.state == crate::open_item::OpenState::Open
             })
-    }
-
-    /// Why a merge by `session` is refused whatever its checks say, and what
-    /// it does instead: it is under a hold Desk keeps, or whether it is
-    /// couldn't be read.
-    pub async fn merge_hold(&self, session: Uuid) -> Option<(String, &'static str)> {
-        match self.store().hold_standing(session).await {
-            Ok(None) => None,
-            Ok(Some(h)) => Some((merging::held_why(h.directive_id), merging::HELD_INSTEAD)),
-            Err(e) => {
-                tracing::warn!(%session, error = %format!("{e:#}"), "a session's hold couldn't be read: its merge isn't allowed");
-                Some((merging::HOLD_UNREAD.into(), merging::HOLD_UNREAD_INSTEAD))
-            }
-        }
-    }
-
-    /// Why a merge by `session` whose checks passed is `boss`'s to decide,
-    /// never allowed at once; none when nothing of the person's may ask for
-    /// more than passed checks.
-    pub async fn merge_asks(&self, session: Uuid, boss: &str) -> Option<Asks> {
-        let group = self.full_of(boss).group;
-        self.merge_asks_in(session, boss, group.as_deref()).await
-    }
-
-    /// [`Self::merge_asks`], `boss` acting fully in `group`.
-    async fn merge_asks_in(&self, session: Uuid, boss: &str, group: Option<&str>) -> Option<Asks> {
-        if self.directed_in(boss, group).await {
-            return Some(Asks::Directed);
-        }
-        if crate::grant::is_served(boss) {
-            return Some(Asks::Elsewhere);
-        }
-        match self.merge_preferences_in(session, group).await {
-            Ok(prefs) if prefs.is_empty() => None,
-            Ok(_) => Some(Asks::Preferred),
-            Err(e) => {
-                tracing::warn!(%session, error = %format!("{e:#}"), "the person's preferences couldn't be read: a merge isn't allowed at once");
-                Some(Asks::Preferred)
-            }
-        }
-    }
-
-    /// The person's saved preferences for `boss` that may ask for more of a
-    /// merge by `session` than passed checks: each that covers it, whatever
-    /// it speaks of, but one known to ask for those alone
-    /// ([`merging::only_checks`]). Those that speak of merging or reviews
-    /// come first, then in the order they win.
-    pub async fn merge_preferences(
-        &self,
-        session: Uuid,
-        boss: &str,
-    ) -> eyre::Result<Vec<crate::preference::Preference>> {
-        let group = self.full_of(boss).group;
-        self.merge_preferences_in(session, group.as_deref()).await
-    }
-
-    /// [`Self::merge_preferences`] of the boss that acts fully in `group`.
-    async fn merge_preferences_in(
-        &self,
-        session: Uuid,
-        group: Option<&str>,
-    ) -> eyre::Result<Vec<crate::preference::Preference>> {
-        use crate::preference::{boss_scope_of, ranked, PrefScope};
-        let scope = boss_scope_of(group);
-        let mut prefs: Vec<_> = self
-            .store()
-            .preferences_of(crate::rooms::YOU, &scope, false)
-            .await?
-            .into_iter()
-            .filter(|p| p.directive.is_none() && !merging::only_checks(p))
-            .collect();
-        if prefs.is_empty() {
-            return Ok(prefs);
-        }
-        let in_group = self.view(session).ok().and_then(|v| v.group.map(|g| g.id));
-        let repo = match prefs.iter().any(|p| matches!(p.scope, PrefScope::Repo(_))) {
-            // Git is asked off the async workers.
-            true => {
-                let desk = self.clone();
-                tokio::task::spawn_blocking(move || desk.repo_of_session(session)).await?
-            }
-            false => None,
-        };
-        prefs.retain(|p| {
-            // One for a repository may cover a session whose own isn't known.
-            (repo.is_none() && matches!(p.scope, PrefScope::Repo(_)))
-                || p.scope.covers(in_group.as_deref(), repo.as_deref())
-        });
-        let mut prefs = ranked(prefs);
-        // Stable: each part stays in the order they win.
-        prefs.sort_by_key(|p| !speaks_of_it(&p.rule()));
-        Ok(prefs)
-    }
-
-    /// Whether `pending` merges a pull request, or seems to and Desk can't
-    /// tell that it doesn't: by `gh`, or by a connector's own tool.
-    pub fn seems_to_merge(pending: &crate::model::PendingApproval) -> bool {
-        use crate::computer::boss::{looks_like_merges, merges_a_pull, merges_to_check};
-        let Some(r) = &pending.request else {
-            return looks_like_merges(&pending.detail) > 0;
-        };
-        let command = r.input["command"].as_str();
-        if r.tool != "Bash" {
-            return (!r.read_only && connector_merges(&r.tool))
-                || command.is_some_and(|c| looks_like_merges(c) > 0);
-        }
-        let command = command.unwrap_or(&pending.detail);
-        merges_a_pull(command)
-            || (looks_like_merges(command) > 0
-                && merges_to_check(command).is_none_or(|m| !m.is_empty()))
-    }
-
-    /// The pull requests `id`'s request `pending` names by number to merge:
-    /// not one it names another way, or that Desk can't tell.
-    pub async fn merges_named(
-        &self,
-        id: Uuid,
-        pending: &crate::model::PendingApproval,
-    ) -> Vec<crate::plan::PrRef> {
-        let (desk, p) = (self.clone(), pending.clone());
-        let targets = tokio::task::spawn_blocking(move || desk.merge_targets(id, &p))
-            .await
-            .unwrap_or_default();
-        targets
-            .into_iter()
-            .filter_map(|t| {
-                let t = t.ok()?;
-                match t.pull {
-                    crate::plan::Pull::Number(n) => {
-                        Some(crate::plan::PrRef::new(&t.owner, &t.repo, n))
-                    }
-                    crate::plan::Pull::Branch(_) => None,
-                }
-            })
-            .collect()
     }
 
     /// What `session`, run by `boss`, may do with its own pull request at
@@ -1797,7 +1660,18 @@ impl Desk {
             {
                 return None;
             }
-            return (!connector_merges(&r.tool)).then(Vec::new);
+            // A connector's own merge of one (`merge_pull_request`).
+            let tool = r.tool.to_lowercase();
+            let seems = [
+                "merge_pull",
+                "merge_pr",
+                "mergepull",
+                "pull_merge",
+                "pulls_merge",
+            ]
+            .iter()
+            .any(|m| tool.contains(m));
+            return (!seems).then(Vec::new);
         }
         if r.clipped() {
             return None;
@@ -2433,21 +2307,6 @@ pub(crate) enum Shipped {
     /// It merges or pushes, and nothing of it was read, as the boss that has
     /// its session (this one) didn't act fully.
     NotFully(String),
-}
-
-/// Whether `tool`, a connector's, merges a pull request by its name
-/// (`merge_pull_request`).
-fn connector_merges(tool: &str) -> bool {
-    let tool = tool.to_lowercase();
-    [
-        "merge_pull",
-        "merge_pr",
-        "mergepull",
-        "pull_merge",
-        "pulls_merge",
-    ]
-    .iter()
-    .any(|m| tool.contains(m))
 }
 
 /// The command `tool` runs with `input`, when it may merge or push.
