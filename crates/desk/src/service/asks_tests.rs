@@ -902,6 +902,78 @@ async fn a_prompt_only_the_terminal_shows_carries_the_call_it_is_about() {
     .await;
 }
 
+/// The Esc that clears a prompt is sent while Desk still holds what it
+/// checked, so no hook saying the prompt was answered, or that another is
+/// asked, is heard between the two.
+#[tokio::test]
+async fn a_prompts_esc_is_sent_before_desk_hears_anything_else() {
+    /// A terminal noting what it is sent, and whether Desk's state was held
+    /// then.
+    struct Noting {
+        d: Desk,
+        sent: Arc<parking_lot::Mutex<Vec<(Vec<u8>, bool)>>>,
+    }
+    impl crate::pty::Io for Noting {
+        fn write(&self, input: &[u8]) -> eyre::Result<()> {
+            // Waited for: a lock another thread only passes through is free
+            // again well within it.
+            let wait = std::time::Duration::from_millis(500);
+            let held = self.d.0.state.try_lock_for(wait).is_none();
+            self.sent.lock().push((input.to_vec(), held));
+            Ok(())
+        }
+        fn resize(&self, _: u16, _: u16) -> eyre::Result<()> {
+            Ok(())
+        }
+        fn kill(&self) {}
+    }
+
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+        let s = asking_session(&d, dir.path()).await;
+        prompted(&d, s.id, "ship the migration").await;
+        d.set_full(std::collections::HashMap::from([(
+            "crew".to_string(),
+            crate::charge::FullGrant {
+                anywhere: true,
+                unbound: true,
+                ..Default::default()
+            },
+        )]));
+        d.set_dialog_answerers(std::collections::HashMap::from([(
+            s.id,
+            super::DialogAnswerer {
+                boss: "crew".into(),
+                gap: chrono::Duration::zero(),
+            },
+        )]));
+        let notice = json!({"hook_event_name": "Notification", "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use Bash"});
+        post(&d, s.id, notice).await;
+        let p = d.view(s.id).unwrap().pending.expect("its dialog waits");
+
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let noting = Noting {
+            d: d.clone(),
+            sent: Arc::clone(&sent),
+        };
+        let screen = crate::pty::Screen::new(80, 24, 100, None);
+        let stand_in = Arc::new(crate::pty::Pty::from_parts(screen, Box::new(noting), None));
+        let swap = |pty| {
+            let mut st = d.0.state.lock();
+            std::mem::replace(&mut st.live.get_mut(&s.id).unwrap().pty, pty)
+        };
+        let real = swap(stand_in);
+        let by = crate::crew::By::manager("crew", "crew", "Stuck.");
+        let cleared = d.clear_dialog(s.id, p.id, by);
+        drop(swap(real));
+        cleared.unwrap();
+        assert_eq!(*sent.lock(), vec![(b"\x1b".to_vec(), true)]);
+    })
+    .await;
+}
+
 /// A prompt only its terminal's dialog shows is cleared (Esc) only by the
 /// boss its requests are held for, or by the person: another boss, even
 /// one at Act fully, presses nothing there.
