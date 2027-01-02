@@ -809,6 +809,140 @@ async fn the_person_searches_the_index_and_keywords_stand_in_when_it_is_down() {
     .await;
 }
 
+/// Keeps an exchange of `session`'s, `days` old, and says its id.
+async fn kept(
+    store: &DeskStore,
+    session: Uuid,
+    n: i32,
+    days: i32,
+    ask: &str,
+    answer: &str,
+) -> Uuid {
+    q(
+        store,
+        "INSERT INTO memory_exchanges (id, engine, key, session, project, folder, seq, at, ended, \
+           asker, ask, answer, steps) VALUES (gen_random_uuid(), 'claude', 'kept-' || $2::int, $1, \
+           '/dev/acme', '/dev/acme', $2, now() - make_interval(days => $3), \
+           now() - make_interval(days => $3), 'person', $4, $5, '[]') RETURNING id",
+        &[&session, &n, &days, &ask, &answer],
+    )
+    .await
+}
+
+/// A search whose words an old exchange holds, all of them, while many
+/// newer ones are only near it in meaning and crowd it out of the index's
+/// answer.
+#[tokio::test]
+async fn what_holds_every_word_the_person_typed_comes_before_what_is_only_near_it() {
+    use super::memory_recall::Recall;
+    use crate::memory::reach::Reader;
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        DeskStore::migrate(&pool).await.unwrap();
+        let store = DeskStore::from_pool(pool.clone());
+        let web = session(dir.path(), "acme-web");
+        store.put(&web).await.unwrap();
+        let index = Arc::new(FakeIndex::default());
+        let (d, _cancel) = start(&pool, dir.path(), &index).await;
+        harvested(&d, &store, web.id, 6).await;
+        let long = format!(
+            "{} Then the Northwind checklists go out.",
+            "Sent. ".repeat(200)
+        );
+        let exact = kept(
+            &store,
+            web.id,
+            100,
+            40,
+            "What is left before launch?",
+            &long,
+        )
+        .await;
+        for n in 0..40 {
+            let near = kept(
+                &store,
+                web.id,
+                200 + n,
+                0,
+                "Tidy the release notes",
+                "Tidied.",
+            )
+            .await;
+            index.near.lock().insert(near, 0.9);
+        }
+        index.near.lock().insert(exact, 0.3);
+        until(&d, "indexed", async || {
+            let s = d.memory_index_status().await.unwrap();
+            s.backlog == 0 && s.failing.is_none()
+        })
+        .await;
+
+        let found = d
+            .memory_search(&query("Northwind Checklist"))
+            .await
+            .unwrap();
+        assert!(!found.keyword_only);
+        assert_eq!(found.hits[0].hit.ask, "What is left before launch?");
+        assert!(
+            found.hits[0].words,
+            "it holds both, past what is shown of it"
+        );
+        assert!(found.hits.len() > 1, "what is near is still found");
+        assert!(
+            found.hits[1..].iter().all(|h| !h.words),
+            "and said to be only near"
+        );
+
+        // Each word alone finds it too, and words nothing holds find
+        // nothing said to hold them.
+        for q in ["northwind", "checklist", "\"northwind checklists\""] {
+            let found = d.memory_search(&query(q)).await.unwrap();
+            assert!(found.hits[0].words, "{q}");
+            assert_eq!(found.hits[0].hit.ask, "What is left before launch?", "{q}");
+        }
+        let none = d.memory_search(&query("zeppelin")).await.unwrap();
+        assert!(none.hits.iter().all(|h| !h.words));
+        // What is hardly near isn't shown for words nothing holds.
+        index.near.lock().values_mut().for_each(|n| *n = 0.6);
+        let none = d.memory_search(&query("zeppelin")).await.unwrap();
+        assert!(none.hits.is_empty(), "{:?}", none.hits);
+        let found = d.memory_search(&query("northwind")).await.unwrap();
+        assert_eq!(found.hits.len(), 1);
+        index.near.lock().values_mut().for_each(|n| *n = 0.9);
+        index.near.lock().insert(exact, 0.3);
+
+        // What a session recalls is as it was: by the index's own weights.
+        let reader = Reader::Session {
+            id: web.id,
+            group: None,
+            project: "/dev/acme".into(),
+            work: Vec::new(),
+        };
+        let recalled = d
+            .memory_recall(
+                &reader,
+                &Recall {
+                    q: "Northwind Checklist".into(),
+                    limit: 10,
+                    tool: "recall",
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(recalled.hits.len(), 10);
+        assert!(recalled.hits.iter().all(|(r, _)| r.id != exact));
+
+        // With the index down, a word's start finds it still.
+        index.down.store(true, Ordering::SeqCst);
+        let found = d.memory_search(&query("north check")).await.unwrap();
+        assert!(found.keyword_only);
+        assert_eq!(found.hits.len(), 1);
+        assert!(found.hits[0].words);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_session_never_recalls_another_groups_memory_whatever_it_asks() {
     use super::memory_recall::Recall;

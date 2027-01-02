@@ -371,7 +371,7 @@ impl MemoryIndex for VellevDeskIndex {
                 })
             })
             .await?;
-        let mut best: HashMap<uuid::Uuid, f32> = HashMap::new();
+        let mut best: HashMap<uuid::Uuid, (f32, bool)> = HashMap::new();
         for f in found.results {
             let Some(of) = f
                 .object
@@ -386,12 +386,17 @@ impl MemoryIndex for VellevDeskIndex {
                 Some(c) => workforce_memory::embedding::map_score(&self.score_map, c),
                 None => f.score.unwrap_or(0.0).clamp(0.0, 1.0) * WORDS_ONLY,
             };
-            let b = best.entry(of).or_insert(relevance);
+            let (b, by_words) = best.entry(of).or_insert((relevance, false));
             *b = b.max(relevance);
+            *by_words |= f.certainty.is_none();
         }
         let mut hits: Vec<IndexHit> = best
             .into_iter()
-            .map(|(of, relevance)| IndexHit { of, relevance })
+            .map(|(of, (relevance, by_words))| IndexHit {
+                of,
+                relevance,
+                by_words,
+            })
             .collect();
         hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
         hits.truncate(q.limit);

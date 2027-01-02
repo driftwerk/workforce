@@ -838,10 +838,12 @@ impl DeskStore {
     /// The exchanges and notes within `bound` whose words match `q`, of
     /// `kinds` (all when none), best first, each with its rank from 0 to 1:
     /// every one, or (`unindexed`) only those the search index doesn't hold
-    /// yet, or ever will (past the cap).
+    /// yet, or ever will (past the cap). With `starts` (a `to_tsquery` of
+    /// them), the starts of words match too.
     pub async fn memory_keyword(
         &self,
         q: &str,
+        starts: Option<&str>,
         bound: &Bound,
         kinds: Option<&[PassageKind]>,
         unindexed: bool,
@@ -856,18 +858,22 @@ impl DeskStore {
             .map(PassageKind::as_str)
             .collect();
         let mut found: Vec<(Uuid, f32, chrono::DateTime<chrono::Utc>)> = Vec::new();
+        // No starts are no words, which match nothing.
+        let starts = starts.unwrap_or_default();
+        let query =
+            "(SELECT websearch_to_tsquery('simple', $1) || to_tsquery('simple', $8) AS query)";
         if exchanges {
             for r in client
                 .query(
                     &format!(
                         "SELECT id, ts_rank_cd(tsv, query, 32), at FROM memory_exchanges, \
-                           websearch_to_tsquery('simple', $1) query \
+                           {query} asked \
                          WHERE tsv @@ query AND (NOT $2 OR indexed_at IS NULL OR past_cap) AND {} \
                          ORDER BY ts_rank_cd(tsv, query, 32) DESC, at DESC LIMIT $3",
                         bound_sql(4)
                     ),
                     &[
-                        &q, &unindexed, &limit, &named, &ungrouped, &sessions, &projects,
+                        &q, &unindexed, &limit, &named, &ungrouped, &sessions, &projects, &starts,
                     ],
                 )
                 .await
@@ -881,14 +887,15 @@ impl DeskStore {
                 .query(
                     &format!(
                         "SELECT id, ts_rank_cd(to_tsvector('simple', text), query, 32), valid_from \
-                         FROM memory_items, websearch_to_tsquery('simple', $1) query \
-                         WHERE to_tsvector('simple', text) @@ query AND kind = ANY($8) \
+                         FROM memory_items, {query} asked \
+                         WHERE to_tsvector('simple', text) @@ query AND kind = ANY($9) \
                            AND valid_to IS NULL AND (NOT $2 OR indexed_at IS NULL) AND {} \
                          ORDER BY 2 DESC, valid_from DESC LIMIT $3",
                         bound_sql(4)
                     ),
                     &[
-                        &q, &unindexed, &limit, &named, &ungrouped, &sessions, &projects, &notes,
+                        &q, &unindexed, &limit, &named, &ungrouped, &sessions, &projects, &starts,
+                        &notes,
                     ],
                 )
                 .await

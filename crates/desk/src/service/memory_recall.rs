@@ -4,7 +4,7 @@
 //! the read kept. Without an index ready, Postgres's keyword search stands
 //! in under the same bound, and the answer says so.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{Desk, DeskError};
 use crate::memory::index::IndexQuery;
 use crate::memory::passage::PassageKind;
-use crate::memory::rank::{rank, Candidate, HitKind};
+use crate::memory::rank::{rank, Candidate, HitKind, NEAR_ENOUGH};
 use crate::memory::reach::{bound, may_see, one_group, Bound, Reach, Reader, Row};
 use crate::memory_index_store::RecallRow;
 
@@ -42,6 +42,9 @@ pub struct Recalled {
     pub notice: Option<&'static str>,
     /// The most a session's recall covers, as this one read it.
     pub session_reach: Reach,
+    /// Those of `hits` that hold every word searched for, where the person
+    /// searched: they come first. A session's recall doesn't tell them apart.
+    pub words: HashSet<Uuid>,
 }
 
 /// The setting key of the person's narrower session reach.
@@ -50,6 +53,33 @@ pub const SESSION_REACH: &str = "memory.session_reach";
 /// Relevance given a hit found by its words in Postgres, beside the index's:
 /// as the index's own words-only hits are weighed.
 const WORDS_ONLY: f32 = 0.5;
+
+/// The words of a search of the person's as the starts of words, as they
+/// are typed; none when it is written in the search's own syntax (a phrase
+/// in quotes, a `-word` to leave out, an `or`), which is kept to.
+fn starts_of(q: &str) -> Option<String> {
+    let written = q.contains('"')
+        || q.split_whitespace()
+            .any(|w| w.starts_with('-') || w.eq_ignore_ascii_case("or"));
+    (!written).then(|| crate::board::search_query(q)).flatten()
+}
+
+/// What an index found of an exchange or a note.
+#[derive(Debug, Clone, Copy, Default)]
+struct Found {
+    relevance: f32,
+    /// By its words alone, in some passage of it.
+    by_words: bool,
+}
+
+impl Found {
+    fn by_words(relevance: f32) -> Self {
+        Self {
+            relevance,
+            by_words: true,
+        }
+    }
+}
 
 impl Desk {
     /// The hits `reader` may read for `r`.
@@ -73,22 +103,36 @@ impl Desk {
                 keyword_only: self.memory_index_up().is_none(),
                 notice: None,
                 session_reach,
+                words: HashSet::new(),
             });
         }
+        // The person looks for what they typed: what holds every word of it
+        // is found whatever the index made of it, and goes first. Sessions
+        // and the overseer recall by the index's own weights.
+        let person = matches!(reader, Reader::Person);
+        let starts = person.then(|| starts_of(&r.q)).flatten();
+        let mut words: HashSet<Uuid> = HashSet::new();
         let wanted = limit * 3;
         let kinds = r.kinds.as_deref();
         let (found, keyword_only, notice) = match self.indexed(&b, &r.q, kinds, wanted).await {
             Some(mut found) => {
-                // What the index doesn't hold yet is found by its words.
+                // What the index doesn't hold yet is found by its words; for
+                // the person, so is what it does.
                 let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
-                let unindexed = self
+                let held = self
                     .0
                     .store
-                    .memory_keyword(&r.q, &b, kinds, true, wanted as i64)
+                    .memory_keyword(&r.q, starts.as_deref(), &b, kinds, !person, wanted as i64)
                     .await?;
-                for (id, words) in unindexed {
+                if person {
+                    words.extend(held.iter().map(|(id, _)| *id));
+                    found.retain(|id, f| {
+                        words.contains(id) || f.by_words || f.relevance >= NEAR_ENOUGH
+                    });
+                }
+                for (id, rank) in held {
                     let e = found.entry(id).or_default();
-                    *e = e.max(words * WORDS_ONLY);
+                    e.relevance = e.relevance.max(rank * WORDS_ONLY);
                 }
                 (
                     found,
@@ -97,13 +141,17 @@ impl Desk {
                 )
             }
             None => {
-                let found = self
+                let found: HashMap<Uuid, Found> = self
                     .0
                     .store
-                    .memory_keyword(&r.q, &b, kinds, false, wanted as i64)
+                    .memory_keyword(&r.q, starts.as_deref(), &b, kinds, false, wanted as i64)
                     .await?
                     .into_iter()
+                    .map(|(id, relevance)| (id, Found::by_words(relevance)))
                     .collect();
+                if person {
+                    words.extend(found.keys());
+                }
                 (found, true, Some(crate::memory::KEYWORD_ONLY))
             }
         };
@@ -131,7 +179,7 @@ impl Desk {
             .map(|row| {
                 let c = Candidate {
                     of: row.id,
-                    relevance: found.get(&row.id).copied().unwrap_or(0.0),
+                    relevance: found.get(&row.id).map_or(0.0, |f| f.relevance),
                     kind: kind_of(&row),
                     at: row.at,
                     session: row.session,
@@ -144,11 +192,13 @@ impl Desk {
             .collect();
         let mut rows: HashMap<Uuid, RecallRow> =
             candidates.iter().map(|(r, _)| (r.id, r.clone())).collect();
-        let ranked = rank(
+        let mut ranked = rank(
             candidates.into_iter().map(|(_, c)| c).collect(),
             Utc::now(),
             reader,
         );
+        // Stable: each keeps its rank among its own.
+        ranked.sort_by_key(|(c, _)| !words.contains(&c.of));
         let hits: Vec<(RecallRow, f32)> = ranked
             .into_iter()
             .take(limit)
@@ -179,6 +229,7 @@ impl Desk {
             keyword_only,
             notice,
             session_reach,
+            words,
         })
     }
 
@@ -190,7 +241,7 @@ impl Desk {
         q: &str,
         kinds: Option<&[PassageKind]>,
         wanted: usize,
-    ) -> Option<HashMap<Uuid, f32>> {
+    ) -> Option<HashMap<Uuid, Found>> {
         let index = self.memory_index_up()?;
         let query = IndexQuery {
             text: q.to_string(),
@@ -199,7 +250,7 @@ impl Desk {
             kinds: kinds.map(<[PassageKind]>::to_vec),
             limit: wanted,
         };
-        let mut found = HashMap::new();
+        let mut found: HashMap<Uuid, Found> = HashMap::new();
         for (collection, group) in b.collections.iter().zip(&b.groups) {
             match index.search(collection, &query).await {
                 // The index has no collection where Postgres says it holds
@@ -222,8 +273,9 @@ impl Desk {
                 },
                 Ok(Some(hits)) => {
                     for h in hits {
-                        let e = found.entry(h.of).or_insert(h.relevance);
-                        *e = e.max(h.relevance);
+                        let e = found.entry(h.of).or_default();
+                        e.relevance = e.relevance.max(h.relevance);
+                        e.by_words |= h.by_words;
                     }
                 }
                 Err(e) => {
