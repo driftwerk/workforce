@@ -810,6 +810,39 @@ async fn a_long_jsonrpc_error_is_cut() {
 }
 
 #[tokio::test]
+async fn a_very_long_http_error_body_is_left_out() {
+    for status in [429, 500] {
+        let errors = errors_when_answered(move |_| {
+            ResponseTemplate::new(status).set_body_string("long ".repeat(20_000))
+        })
+        .await;
+        for err in errors {
+            let said = err.to_string();
+            assert!(said.ends_with(": [LEFT OUT: TOO LONG]"), "{said}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_http_error_body_is_read_by_its_charset() {
+    for status in [429, 500] {
+        let errors = errors_when_answered(move |_| {
+            let body: Vec<u8> = format!("no access for {OPAQUE_TOKEN}.")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            ResponseTemplate::new(status).set_body_raw(body, "text/plain; charset=utf-16le")
+        })
+        .await;
+        for err in errors {
+            let said = err.to_string();
+            assert!(said.contains("no access for "), "{said}");
+            assert!(!said.contains(OPAQUE_TOKEN), "{said}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_http_error_body_keeps_its_words_but_not_the_token_sent() {
     for status in [403, 429, 500] {
         let errors = errors_when_answered(move |_| {
