@@ -16,84 +16,6 @@ env:
   POSTGRESQL_VERSION: "=17.9.0"
 
 jobs:
-  without-config-change:
-    name: Phone tests without the config change
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      packages: read
-    env:
-      GITHUB_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          persist-credentials: false
-      - name: Take the config change out
-        run: |
-          set -euo pipefail
-          f=crates/hub/src/desk_phones/tests.rs
-          sed -i \
-            -e '/let settings = format!("{CONVERSING}/d' \
-            -e 's/hub_until(pool, dir, &settings, stopped)/hub_until(pool, dir, CONVERSING, stopped)/' "$f"
-          git diff --stat
-          git diff
-          grep -qF 'hub_until(pool, dir, CONVERSING, stopped)' "$f"
-          if grep -qF 'let settings = format!("{CONVERSING}' "$f"; then
-            echo "::error::the config change is still there"; exit 1
-          fi
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: test
-          save-if: false
-      - run: mkdir -p ui/dist
-      - name: Give the build room to swap
-        uses: ./.github/actions/swap
-      - name: Build the hub's tests
-        run: .github/scripts/held-to-memory.sh cargo test -p workforce-hub --all-features --lib --no-run --jobs 2
-      - uses: ./.github/actions/start-postgres
-        with:
-          name: postgres
-          user: postgres
-      - name: Each must fail at its own assertion
-        env:
-          GITHUB_TOKEN: ''
-          WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-          RUST_MIN_STACK: "16777216"
-        run: |
-          set -euo pipefail
-          bin="$(cargo test -p workforce-hub --all-features --lib --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null
-                and (.target.src_path | endswith("/crates/hub/src/lib.rs"))) | .executable')"
-          test -x "$bin"
-          ulimit -n "$(ulimit -Hn)"
-          out="$RUNNER_TEMP/out"
-          mkdir -p "$out"
-          wrong=0
-          check() {
-            local name="$1" expected="$2" status=0
-            (cd crates/hub && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$bin" --exact "desk_phones::tests::$name") \
-              > "$out/$name.log" 2>&1 || status=$?
-            cat "$out/$name.log"
-            if [ "$status" = 101 ] && grep -qF "$expected" "$out/$name.log"; then
-              echo "AS EXPECTED: $name failed with: $expected"
-            else
-              echo "::error::$name ended $status, expected to fail with: $expected"
-              wrong=1
-            fi
-          }
-          check a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it 'answered before its model was asked'
-          check a_conversing_boss_keeps_a_message_once_while_its_phone_reaches_it 'it is asked in time'
-          check a_message_a_conversing_boss_was_given_is_answered_as_kept 'it is asked in time'
-          exit "$wrong"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: without-config-change
-          path: ${{ runner.temp }}/out
-          retention-days: 7
-          if-no-files-found: warn
-
   very-quiet-repeat:
     name: Very quiet answer test, 300 times
     runs-on: ubuntu-latest
@@ -133,18 +55,27 @@ jobs:
           test -x "$BIN"
           ulimit -n "$(ulimit -Hn)"
           OUT="$RUNNER_TEMP/out"
-          mkdir -p "$OUT/failed"
+          mkdir -p "$OUT/failed" "$OUT/passed"
           TEST=boss::tests::updates::the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_quiet
           export BIN OUT TEST
           one() {
             local n="$1" status=0 log="$OUT/run-$1.log" began ended
             began="$(date +%s.%N)"
-            (cd crates/hub && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$BIN" --exact "$TEST") > "$log" 2>&1 || status=$?
+            (cd crates/hub && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$BIN" --exact "$TEST" --show-output) > "$log" 2>&1 || status=$?
             ended="$(date +%s.%N)"
             # A run that ran no test is no pass.
             if [ "$status" = 0 ] && ! grep -q 'test result: ok. 1 passed' "$log"; then status=no-test; fi
-            echo "$n $status $(echo "$ended - $began" | bc)" >> "$OUT/summary.txt"
-            if [ "$status" = 0 ]; then rm "$log"; else mv "$log" "$OUT/failed/"; fi
+            # Whether a quick reply went out before the first turn ended, and
+            # how many rounds that turn took; "?" where the log doesn't say.
+            local quick rounds
+            quick="$(awk '/a quick reply was owed.*outcome="sent/ { q = 1 }
+              /a boss turn ended/ { print (q ? "quick" : "no-quick"); e = 1; exit }
+              END { if (!e) print "?" }' "$log")"
+            rounds="$(awk 'match($0, /Agent run complete rounds=[0-9]+/) {
+                print substr($0, RSTART + 26, RLENGTH - 26); f = 1; exit }
+              END { if (!f) print "?" }' "$log")"
+            echo "$n $status $(echo "$ended - $began" | bc) $quick $rounds" >> "$OUT/summary.txt"
+            if [ "$status" = 0 ]; then mv "$log" "$OUT/passed/"; else mv "$log" "$OUT/failed/"; fi
           }
           export -f one
           seq 1 300 | xargs -P 8 -n 1 bash -c 'one "$1"' _
@@ -152,7 +83,10 @@ jobs:
           failed="$(awk '$2 != "0"' "$OUT/summary.txt" | wc -l)"
           slowest="$(sort -k3 -rn "$OUT/summary.txt" | awk 'NR <= 10')"
           echo "ran $ran, failed $failed"
-          echo "slowest (run, status, seconds):"
+          echo "runs by status, quick reply and first turn's rounds:"
+          awk '{ n[($2 == "0" ? "passed" : "failed") " " $4 " rounds=" $5]++ }
+            END { for (k in n) print n[k], k }' "$OUT/summary.txt" | sort -k2
+          echo "slowest (run, status, seconds, quick reply, rounds):"
           echo "$slowest"
           [ "$ran" = 300 ] && [ "$failed" = 0 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
