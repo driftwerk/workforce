@@ -52,6 +52,8 @@ pub(crate) enum Unrecorded {
     Moved(String),
     /// It moved on while it was read (a turn begun): read once it rests.
     Moving,
+    /// A turn of it is under way: read once it ends.
+    Busy,
     No(String),
 }
 
@@ -60,6 +62,7 @@ impl std::fmt::Display for Unrecorded {
         f.write_str(match self {
             Self::NoVerdict => NO_VERDICT,
             Self::Moving => "It moved on while it was read: record it once its turn has ended.",
+            Self::Busy => "It's still reviewing: record its verdict once its turn has ended.",
             Self::Moved(why) | Self::No(why) => why,
         })
     }
@@ -76,6 +79,23 @@ impl From<&str> for Unrecorded {
         Self::No(why.into())
     }
 }
+
+/// Where a test holds a read of a review, for a turn to begin under it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ReadAt {
+    /// A look has found it at rest, and hasn't begun to read it.
+    Start,
+    /// It is being read, its reply not yet.
+    Reply,
+}
+
+/// What a held read says it was reached by, and waits on to go on.
+#[cfg(test)]
+pub(super) type ReadGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// What Desk does of a pull request green at a head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,9 +476,33 @@ impl CrewHub {
         out
     }
 
-    /// Records the verdict of review session `id` that `boss`, as
-    /// `service`, runs, once its turn has ended: the review kept, and its
-    /// final reply.
+    /// Holds the next read of `id` to reach `at`: what is sent once it does,
+    /// and what lets it go on.
+    #[cfg(test)]
+    pub(super) fn hold_read(
+        &self,
+        id: Uuid,
+        at: ReadAt,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, at_it) = tokio::sync::oneshot::channel();
+        let (go, gone) = tokio::sync::oneshot::channel();
+        self.read_gates.lock().insert((id, at), (reached, gone));
+        (at_it, go)
+    }
+
+    /// Waits here while a test holds this read ([`Self::hold_read`]).
+    #[cfg(test)]
+    pub(super) async fn read_held(&self, id: Uuid, at: ReadAt) {
+        let gate = self.read_gates.lock().remove(&(id, at));
+        if let Some((reached, go)) = gate {
+            let _ = reached.send(());
+            let _ = go.await;
+        }
+    }
+
     /// The review `boss`'s review session `id` gave, as Desk recorded it
     /// once the session was done ([`Self::record_of`]): none until then.
     pub(super) async fn recorded_by(&self, boss: &str, id: Uuid) -> Option<PrReview> {
@@ -477,6 +521,9 @@ impl CrewHub {
             .filter(|r| r.by_session == id)
     }
 
+    /// Records the verdict of review session `id` that `boss`, as
+    /// `service`, runs, once its turn has ended: the review kept, and its
+    /// final reply.
     pub(super) async fn record_of(
         &self,
         service: &AgentService,
@@ -507,7 +554,7 @@ impl CrewHub {
         }
         let pr = link.pr;
         if v.state.busy() {
-            return Err("It's still reviewing: record its verdict once its turn has ended.".into());
+            return Err(Unrecorded::Busy);
         }
         let head = Self::head_of(&github::in_time(self.pull_now(service, &pr)).await?)?;
         let folder = match workspace::workspace_of(&v.cwd).await {
@@ -515,6 +562,8 @@ impl CrewHub {
             _ => None,
         }
         .ok_or("Its folder's HEAD couldn't be read.")?;
+        #[cfg(test)]
+        self.read_held(id, ReadAt::Reply).await;
         let page = self
             .desk
             .transcript_page(id, TranscriptAsk::default())
@@ -525,7 +574,9 @@ impl CrewHub {
             .and_then(|x| x["answer"].as_str())
             .unwrap_or_default()
             .to_string();
-        let clean = verdict_at(&reply, &folder, &head)?;
+        let verdict = verdict_at(&reply, &folder, &head);
+        // Before the verdict counts for anything: a turn begun under the read
+        // has no reply yet, which says nothing of the review.
         if self
             .desk
             .view(id)
@@ -533,6 +584,7 @@ impl CrewHub {
         {
             return Err(Unrecorded::Moving);
         }
+        let clean = verdict?;
         let review = PrReview {
             boss: boss.to_string(),
             pr,
