@@ -318,6 +318,29 @@ async fn compared(b: &Boss) -> Vec<Uuid> {
     held.into_iter().map(|a| a.id).collect()
 }
 
+/// A session's request to run `command`, whole.
+fn asking(command: &str) -> PendingApproval {
+    PendingApproval {
+        id: Uuid::new_v4(),
+        tool: "Bash".into(),
+        detail: command.lines().next().unwrap_or_default().into(),
+        since: chrono::Utc::now(),
+        answerable: true,
+        choices: Vec::new(),
+        why: None,
+        options: None,
+        request: Some(workforce_desk::model::Request {
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+            cwd: None,
+            read_only: false,
+        }),
+        call: None,
+        agent: None,
+        cli_session: None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
     with_stores(|pool, store| async move {
@@ -352,20 +375,7 @@ async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
         assert_eq!(compared(&b).await, [a.id]);
 
         // What is asked to run beside it waits for the person meanwhile.
-        let asking = PendingApproval {
-            id: Uuid::new_v4(),
-            tool: "Bash".into(),
-            detail: "gh workflow run release.yml -f release=4".into(),
-            since: chrono::Utc::now(),
-            answerable: true,
-            choices: Vec::new(),
-            why: None,
-            options: None,
-            request: None,
-            call: None,
-            agent: None,
-            cli_session: None,
-        };
+        let asking = asking("gh workflow run release.yml -f release=4");
         let beside = Uuid::new_v4();
         let blocked = async || {
             b.crew
@@ -834,8 +844,20 @@ fn without_a_fact_s_replaces(input: &mut Value) -> bool {
     fact.get("replaces") == Some(&corrects) && fact.remove("replaces").is_some()
 }
 
+/// `said` doesn't leave closing a job to the person (VEL-160).
+fn sends_nobody_to_the_person(said: &str) {
+    for no in [
+        "the person can close it",
+        "person to close it",
+        "the person closes it",
+        "closing it is the person",
+    ] {
+        assert!(!said.contains(no), "{no}: {said}");
+    }
+}
+
 /// The list sends it only where it can go: a job that looks done is one to
-/// close when Desk can check it, else the person's; and none is moved with
+/// close when Desk can check it, else stays open; and none is moved with
 /// `replaces`, which its orders don't take.
 #[tokio::test(flavor = "multi_thread")]
 async fn its_list_says_only_what_it_can_do() {
@@ -873,20 +895,30 @@ async fn its_list_says_only_what_it_can_do() {
             line("→ web ·").contains("close it, and Desk checks"),
             "{listed}"
         );
-        assert!(
-            line("→ api ·").contains("so the person closes it"),
-            "{listed}"
-        );
+        assert!(line("→ api ·").contains("so it stays open"), "{listed}");
         assert!(line(&short(gone.id)).contains("holder gone"), "{listed}");
         assert!(!listed.contains("replaces"), "{listed}");
         let refused = close(&b, &gone, "cancelled").await.unwrap_err();
         assert!(!refused.contains("replaces"), "{refused}");
+        // Nor to the person, who has no way in the app to close one.
+        let release = holds(&b.d, "desk", "release", "4").await;
+        let unchecked = close(&b, &release, "done").await.unwrap_err();
+        let told = [
+            listed,
+            &refused,
+            &unchecked,
+            super::super::assignments::CLOSE_DESCRIPTION,
+        ];
+        for said in told {
+            sends_nobody_to_the_person(said);
+        }
         for name in crate::boss::tools::NAMES {
             let t = b.overseer.tools.get(name).unwrap();
             let mut input = t.input_schema();
             let corrects = without_a_fact_s_replaces(&mut input);
             assert_eq!(corrects, name == "crew.plan", "{name}: {input}");
             let text = format!("{} {input}", t.description());
+            sends_nobody_to_the_person(&text);
             assert!(!text.contains("replaces"), "{name}: {text}");
         }
     })
@@ -1174,6 +1206,375 @@ async fn a_review_s_start_github_never_answers_is_refused_in_time_and_starts_not
         let start = CURRENT_USER_ID.scope(PERSON.to_string(), b.call("crew.start", input));
         refused_in_time(&gh, 8, start).await;
         assert!(b.d.list().iter().all(|s| s.goal != "Review acme/web#8"));
+    })
+    .await;
+}
+
+/// What the fixes and reviews that were stuck said, in made-up words: a
+/// merge is spoken of, never asked for.
+const FIXING: &str = "You are fixing what the review found. Desk will merge it once it is green.";
+
+/// A job of `kind` on a pull request, sent the day before #1 merged, its
+/// order kept as it was before Desk kept how it named it.
+fn on_a_pull(kind: &str, key: &str, text: &str) -> Assignment {
+    let mut a = job_of("desk", kind, key, json!({}));
+    a.action = Some(json!({ "tool": "crew.nudge", "input": {} }));
+    a.text = text.into();
+    a.sent_at = "2026-11-19T10:00:00Z".parse().unwrap();
+    a
+}
+
+/// A fix, a review and an old merge close once GitHub says the pull request
+/// their key names merged, here or held on a machine; in any other state,
+/// or with more to do that can't be undone, they stay open (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn work_on_a_pull_request_closes_once_github_says_it_merged() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        for (kind, key, text, machine) in [
+            ("review-fix", "pr-1-review-m2", FIXING, Some("devbox")),
+            ("review", "pr-1-review-d3738110", FIXING, None),
+            ("fix", "pr-1-review-fixes-818773be", FIXING, None),
+            ("merge", "1", "Merge #1 once it is green.", None),
+        ] {
+            let mut a = on_a_pull(kind, key, text);
+            a.machine = machine.map(str::to_string);
+            keep(&b.d, &a).await;
+            let closed = close(&b, &a, "done").await.unwrap().to_string();
+            assert!(closed.contains("acme/web#1 merged at"), "{key}: {closed}");
+            assert_eq!(kept(&b, &a).await.state, AssignmentState::Done, "{key}");
+        }
+        for (key, why) in [
+            ("pr-2-review-m2", "acme/web#2 is still open"),
+            ("pr-3-review-m2", "acme/web#3 is closed without merging"),
+            ("pr-4-review-m2", "acme/web#4 couldn't be checked"),
+            ("pr-9-review-m2", "may be another server's"),
+            ("pr-1-2", "doesn't name its pull request by number"),
+        ] {
+            let a = on_a_pull("review-fix", key, FIXING);
+            keep(&b.d, &a).await;
+            stays_open(&b, &a, why).await;
+        }
+        let more = on_a_pull(
+            "fix",
+            "pr-1-review-m3",
+            "Fix #1 and merge it, then dispatch release 4.",
+        );
+        keep(&b.d, &more).await;
+        stays_open(&b, &more, "something besides #1").await;
+        // Given since it merged: what it asks may be yet to do.
+        let mut late = on_a_pull("fix", "pr-1-review-m4", FIXING);
+        late.sent_at = chrono::Utc::now();
+        keep(&b.d, &late).await;
+        stays_open(&b, &late, "after this was sent").await;
+        // Taken over from an order that asked for more.
+        let mut moved = on_a_pull("fix", "pr-1-review-m5", FIXING);
+        moved.replaces = Some(more.id);
+        keep(&b.d, &moved).await;
+        stays_open(&b, &moved, "the order it took over from").await;
+    })
+    .await;
+}
+
+/// Jobs whose work is over hold up no other session's request: each is
+/// closed by what GitHub says as it stands in the way, the newer one as
+/// well as the older. One that isn't over, or can't be told, still does,
+/// and so does the same live merge (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_job_holds_up_no_other_sessions_request() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        b.open_dm();
+        let older = on_a_pull("merge", "1", "Merge #1 once it is green.");
+        let mut newer = on_a_pull("review-fix", "pr-1-review-m2", FIXING);
+        newer.sent_at = "2026-11-19T12:00:00Z".parse().unwrap();
+        for a in [&older, &newer] {
+            keep(&b.d, a).await;
+        }
+        let beside = Uuid::new_v4();
+        let merge = asking("gh pr merge 8 --squash");
+        let conflict =
+            async |p: &PendingApproval| b.crew.request_conflict("desk", beside, p, Some(&[])).await;
+        assert_eq!(conflict(&merge).await, None, "both are over");
+        for a in [&older, &newer] {
+            let now = kept(&b, a).await;
+            assert_eq!(now.state, AssignmentState::Done);
+            assert_eq!(now.closed_by.as_deref(), Some("desk"));
+            let why = now.closed_why.unwrap();
+            assert!(why.contains("acme/web#1 merged at"), "{why}");
+        }
+        eventually("both closes in Activity", async || {
+            let page = b.d.activity(Filter::All, None, 100).await.unwrap();
+            let closes = page
+                .events
+                .iter()
+                .filter(|e| e.kind == Kind::AssignmentClosed && e.text.contains("Desk checked"));
+            (closes.count() == 2).then_some(())
+        })
+        .await;
+
+        for (key, text) in [
+            ("pr-2-review-m2", FIXING),
+            ("pr-3-review-m2", FIXING),
+            ("pr-4-review-m2", FIXING),
+            ("pr-1-review-m3", "Fix #1, then dispatch release 4."),
+        ] {
+            let over = on_a_pull("review-fix", "pr-1-review-m6", FIXING);
+            let live = on_a_pull("review-fix", key, text);
+            for a in [&over, &live] {
+                keep(&b.d, a).await;
+            }
+            let why = conflict(&merge).await.expect(key);
+            assert!(why.contains(&short(live.id)), "{key}: {why}");
+            assert!(why.contains("a session that has gone ("), "{key}: {why}");
+            assert_eq!(kept(&b, &over).await.state, AssignmentState::Done);
+            assert_eq!(kept(&b, &live).await.state, AssignmentState::Open);
+            b.d.store()
+                .assignment_close(live.id, AssignmentState::Cancelled, "person", "Moot.")
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // The merge another session still has to do.
+        let same = holds(&b.d, "desk", "merge", "#2").await;
+        let why = conflict(&asking("gh pr merge 2 --squash")).await.unwrap();
+        assert!(why.contains(&short(same.id)), "{why}");
+
+        // A note that speaks of a merge is an edit, and merges nothing; a
+        // workflow is read as any request.
+        let writes = |file: &str| asking(&format!("cat > {file} <<'EOF'\ngh pr merge 177\nEOF"));
+        assert_eq!(conflict(&writes("notes.md")).await, None);
+        for held_to_it in [
+            writes(".github/workflows/ci.yml"),
+            asking("gh pr merge 177"),
+        ] {
+            assert!(conflict(&held_to_it).await.is_some(), "{held_to_it:?}");
+        }
+    })
+    .await;
+}
+
+/// The jobs that go with an allow relayed to a machine are those whose work
+/// isn't over, each with what its holder is called here (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_relayed_to_a_machine_carries_no_finished_job() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        b.open_dm();
+        let mut over = on_a_pull("review-fix", "pr-1-review-m2", FIXING);
+        over.machine = Some("devbox".into());
+        keep(&b.d, &over).await;
+        let s = session_in(&b.d, dir.path(), "web", "web-fix").await;
+        let mut live = on_a_pull("review-fix", "pr-2-review-m2", FIXING);
+        live.session = s.id;
+        keep(&b.d, &live).await;
+
+        let (service, o) = b.crew.overseer_named("desk").unwrap();
+        let ceiling = b.crew.ceiling_now(service.agent_id.as_str(), &o);
+        let call = json!({ "session_id": Uuid::new_v4(), "approval_id": Uuid::new_v4() });
+        let (sent, left_out) = b
+            .crew
+            .with_jobs_held("desk", "devbox", "acme", "crew.approve", call, &ceiling)
+            .await
+            .unwrap();
+        assert!(!left_out);
+        let jobs = sent["held_jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        assert_eq!(jobs[0]["id"], json!(live.id));
+        assert_eq!(jobs[0]["holder"], "web-fix");
+        assert_eq!(kept(&b, &over).await.state, AssignmentState::Done);
+
+        // As the machine reads it, which has no such session.
+        let mut there: Assignment = serde_json::from_value(jobs[0].clone()).unwrap();
+        there.session = Uuid::new_v4();
+        let merge = asking("gh pr merge 8 --squash");
+        let refused = async |jobs: &[Assignment]| {
+            b.crew
+                .request_conflict("desk", s.id, &merge, Some(jobs))
+                .await
+                .unwrap()
+        };
+        let why = refused(std::slice::from_ref(&there)).await;
+        assert!(why.starts_with("web-fix holds "), "{why}");
+        // From a home that doesn't say.
+        there.holder = None;
+        let why = refused(std::slice::from_ref(&there)).await;
+        assert!(why.starts_with("a session that has gone ("), "{why}");
+    })
+    .await;
+}
+
+/// A home's decision of a machine's request goes with the jobs still to do:
+/// one whose work is over is closed while its model answers (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_homes_decision_carries_no_finished_job() {
+    use super::super::relayed_decide::{DECIDED, TAKE};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let uri = gh.uri();
+        let (overseer, llm) = agent_configured(dir.path(), "desk", "ok", &[], |c| {
+            c.github.base_url = uri;
+        })
+        .await;
+        let key = format!("users/{PERSON}/skills/github/token");
+        overseer
+            .vault
+            .as_ref()
+            .unwrap()
+            .set(&key, "their-token")
+            .unwrap();
+        write_config(&overseer, super::relayed_decide::SARAH_FULL);
+        let d = desk(pool, dir.path()).await;
+        let state = hub_with(std::slice::from_ref(&overseer), None);
+        let crew = CrewHub::start(state, d.clone(), FAST, CancellationToken::new());
+        crew.tooled(&overseer).await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, "desk")
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        super::decides_at_once::decides(&llm, "gh pr merge 8", "ALLOW: it is green").await;
+        let item = format!("session:devbox/{}", Uuid::new_v4());
+        d.change_layout(|l| l.create("acme", "Acme", std::slice::from_ref(&item), None))
+            .await
+            .unwrap();
+        crew.read_spent_today(&crew.overseers()).await;
+        *crew.relay_wait.lock() = Duration::from_millis(400);
+        let over = on_a_pull("review-fix", "pr-1-review-m2", FIXING);
+        let live = on_a_pull("review-fix", "pr-2-review-m2", FIXING);
+        for a in [&over, &live] {
+            keep(&d, a).await;
+        }
+
+        let id = Uuid::new_v4();
+        let prompt = format!("{} decide `gh pr merge 8`", super::super::decide::MARK);
+        let answer: Arc<parking_lot::Mutex<Option<Value>>> = Arc::default();
+        let poller = {
+            let (crew, answer) = (Arc::clone(&crew), Arc::clone(&answer));
+            let mut queued = vec![json!({ "decideId": id, "prompt": prompt })];
+            tokio::spawn(async move {
+                loop {
+                    for c in crew.relay_take(Duration::from_millis(200)).await {
+                        let mut body = match c.tool.as_str() {
+                            TAKE if c.input["inForce"] == true => {
+                                json!({ "full": true, "decisions": std::mem::take(&mut queued) })
+                            }
+                            TAKE => json!({ "full": false, "decisions": [] }),
+                            _ => json!({ "taken": true }),
+                        };
+                        if c.tool == TAKE {
+                            body["countFrom"] = c.input["countFrom"].clone();
+                            body["spentUsd"] = json!(0.0);
+                        }
+                        if c.tool == DECIDED {
+                            *answer.lock() = Some(c.input.clone());
+                        }
+                        let status = ServedStatus::Ok;
+                        crew.relay_answer(c.id, RelayAnswer { status, body });
+                    }
+                }
+            })
+        };
+        let sent = eventually("the decision, answered", async || answer.lock().clone()).await;
+        poller.abort();
+        assert_eq!(sent["text"], "ALLOW: it is green", "{sent}");
+        let jobs: Vec<&Value> = sent["heldJobs"].as_array().unwrap().iter().collect();
+        assert_eq!(jobs.len(), 1, "{sent}");
+        assert_eq!(jobs[0]["id"], json!(live.id));
+        let now = d.store().assignment(over.id).await.unwrap().unwrap();
+        assert_eq!(now.state, AssignmentState::Done);
+    })
+    .await;
+}
+
+/// A review's order is kept as one that can't be undone only when it asks
+/// for something that can't be, whatever it speaks of (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_sent_to_a_session_is_kept_by_what_it_asks() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        b.open_dm();
+        for (key, text, cant_be_undone) in [
+            (
+                "pr-1-review-a",
+                "Review #1. Desk will merge it after.",
+                false,
+            ),
+            ("pr-2-review-a", "Review #2, then merge it.", true),
+            ("pr-3-review-a", "Review #3, then dispatch release 4.", true),
+        ] {
+            let s = session_in(&b.d, dir.path(), "web", key).await;
+            let nudge = Action::Nudge {
+                to: Target::Session(s.id),
+                message: text.into(),
+                reply_to: None,
+            };
+            let order = Order {
+                job: Declared::Job {
+                    kind: "review".into(),
+                    target: Some("acme/web".into()),
+                    key: key.into(),
+                },
+                ..Default::default()
+            };
+            let by = b.crew.by_overseer("It is ready.").unwrap();
+            b.crew.perform_with(&nudge, by, &order).await.unwrap();
+            let live = b.d.store().assignments_of("desk", true).await.unwrap();
+            let a = live.iter().find(|a| a.session == s.id).expect(key);
+            assert_eq!(a.irreversible, cant_be_undone, "{text}");
+        }
+    })
+    .await;
+}
+
+/// A merged pull request doesn't prove what else an order asks for that
+/// can't be undone: its boss can't close it, and Desk doesn't (VEL-160).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_that_asks_for_a_release_too_stays_open_once_its_pull_request_merged() {
+    with_stores(|pool, store| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = github().await;
+        let b = boss(dir.path(), pool, store, "act", &gh).await;
+        b.open_dm();
+        for (kind, key, text) in [
+            (
+                "fix",
+                "pr-1-review-a",
+                "Fix #1 and merge it, then dispatch release 4.",
+            ),
+            (
+                "review",
+                "pr-1-review-b",
+                "Review #1. Desk will merge it. Then deploy it.",
+            ),
+            ("merge", "1", "Merge #1, then dispatch release 4."),
+        ] {
+            let a = on_a_pull(kind, key, text);
+            keep(&b.d, &a).await;
+            let refused = close(&b, &a, "done").await;
+            assert!(refused.is_err(), "{text}: {refused:?}");
+            let beside = b
+                .crew
+                .request_conflict(
+                    "desk",
+                    Uuid::new_v4(),
+                    &asking("gh pr merge 8 --squash"),
+                    Some(&[]),
+                )
+                .await;
+            assert!(beside.is_some(), "{text}");
+            assert_eq!(kept(&b, &a).await.state, AssignmentState::Open, "{text}");
+        }
     })
     .await;
 }

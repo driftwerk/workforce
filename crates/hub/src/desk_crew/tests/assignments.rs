@@ -631,7 +631,7 @@ async fn the_bosss_turns_read_its_open_assignments_and_its_word_alone_closes_non
         )
         .await;
         // Its word that it is done closes nothing: a release names nothing
-        // Desk can check, so the person closes it.
+        // Desk can check.
         assert!(
             closed.contains("stays open") && closed.contains("nothing Desk can check it by"),
             "{closed}"

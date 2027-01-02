@@ -4,9 +4,11 @@
 //! What is checked comes from the assignment as it was kept, never from
 //! what the boss says as it closes it, nor from what its order's words
 //! name:
-//! - a merge, by its pull request alone, on GitHub, as its order named it:
-//!   GitHub says it merged, read now, as the person, and its link says it is
-//!   that one on github.com. Only when that merge is all its order asks for;
+//! - a merge, or a fix or review keyed by its pull request (`pr-177-review`),
+//!   by that pull request alone, on GitHub: GitHub says it merged, read now,
+//!   as the person, and its link says it is that one on github.com. Only
+//!   when its order asks for nothing else that can't be undone
+//!   ([`finished_by_merge`]);
 //! - a ticket's job, or any other whose order handed out a ticket, by that
 //!   ticket: it was moved to Done here since the order was sent. When one
 //!   was finished in Jira, Linear or GitHub isn't known.
@@ -15,14 +17,26 @@
 //! doesn't know, a release or a deploy that handed out no ticket), and what
 //! can't be read just now, isn't known to be finished: the assignment stays
 //! open, and the boss is told why.
+//!
+//! Desk closes the first kind itself too, by the same check, when one would
+//! hold up another session's request ([`CrewHub::close_merged`], VEL-160).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use futures::future::{join_all, BoxFuture, FutureExt};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use workforce_desk::assignment::{merges_only, Assignment, Job};
+use workforce_agent::runner::CURRENT_USER_ID;
+use workforce_agent::AgentService;
+use workforce_desk::assignment::{
+    finished_by_merge, irreversible, short, Assignment, AssignmentState, Job,
+};
 use workforce_desk::board::{parse_key, Ticket, TicketState};
 use workforce_desk::board_sync::is_remote_party;
 use workforce_desk::charge::{repo_name, RepoName, DEFAULT_HOST};
-use workforce_desk::crew::{one_line, Event, Kind};
+use workforce_desk::crew::{one_line, Event, Kind, Party};
 
 use super::assignments::Declared;
 use super::github::in_time;
@@ -32,8 +46,23 @@ use super::CrewHub;
 /// Where an assignment's action keeps how its order named the job.
 const NAMED: &str = "job";
 
-/// The one kind a pull request's merge shows finished.
+/// The kind that is a pull request's merge itself.
 const MERGE: &str = "merge";
+
+/// The other kinds of work on a pull request, which is over once it merged.
+const ON_A_PULL: &[&str] = &[
+    "fix",
+    "fixes",
+    "review",
+    "reviews",
+    "re-review",
+    "rereview",
+    "code-review",
+    "security-review",
+    "review-fix",
+    "review-fixes",
+    "fix-review",
+];
 
 /// `action`, as an assignment keeps it, with how its order named the job
 /// (`named`, of [`named_as`]).
@@ -73,7 +102,8 @@ pub(super) fn named_as(
 }
 
 /// Whether the host of the repository of the job `said` has to be looked
-/// up: a merge's, which a close reads, named without one.
+/// up: that of work on a pull request, which a close reads, named without
+/// one.
 pub(super) fn needs_host(said: &Declared) -> bool {
     let Declared::Job {
         kind,
@@ -83,27 +113,31 @@ pub(super) fn needs_host(said: &Declared) -> bool {
     else {
         return false;
     };
-    Job::new(kind, target, key).is_some_and(|j| j.kind == MERGE)
-        && repo_name(target).is_some_and(|t| t.host.is_none())
+    Job::new(kind, target, key).is_some_and(|j| {
+        j.kind == MERGE || (ON_A_PULL.contains(&j.kind.as_str()) && leading_pull(key).is_some())
+    }) && repo_name(target).is_some_and(|t| t.host.is_none())
 }
 
 /// What an assignment's work is checked by.
 #[derive(Debug, PartialEq, Eq)]
 enum Check {
-    /// A pull request on GitHub: its repository and number.
-    Pull(String, u64),
+    /// A pull request on GitHub: its repository and number, and since when
+    /// it has to have merged to show it, for what isn't its merge itself.
+    Pull(String, u64, Option<DateTime<Utc>>),
     /// A ticket: its key, and its id when that was kept.
     Ticket(String, Option<Uuid>),
 }
 
-/// What `a` is checked by, or why nothing can say it is finished.
-fn check_of(a: &Assignment) -> Result<Check, String> {
+/// What `a` is checked by, or why nothing can say it is finished. `host`:
+/// that of its repository as Desk looked it up, when its order kept none
+/// ([`lacks_host`]).
+fn check_of(a: &Assignment, host: Option<&str>) -> Result<Check, String> {
     let job = a.kept_job();
     match &job {
         None if a.job_key.is_some() => {
             Err("which job it is can't be told from how it was recorded".into())
         }
-        Some(j) if j.kind == MERGE => pull_of(a, j),
+        Some(j) if j.kind == MERGE => pull_of(a, j, host),
         Some(j) if like_a_merge(&j.kind) => Err(format!(
             "“{}” isn't plainly the merge of a pull request, so neither one merging nor a ticket in Done shows it finished",
             one_line(&j.kind, 40)
@@ -113,10 +147,14 @@ fn check_of(a: &Assignment) -> Result<Check, String> {
             let id = handed_out(a).filter(|(k, _)| *k == key).and_then(|h| h.1);
             Ok(Check::Ticket(key, id))
         }
+        // One that handed out a ticket is that ticket's.
+        Some(j) if ON_A_PULL.contains(&j.kind.as_str()) && handed_out(a).is_none() => {
+            pull_of(a, j, host)
+        }
         _ => handed_out(a)
             .map(|(key, id)| Check::Ticket(key, id))
             .ok_or_else(|| {
-                "it is neither the merge of a pull request nor work on a ticket, so there is nothing Desk can check it by"
+                "it is neither work on a pull request nor on a ticket, so there is nothing Desk can check it by"
                     .into()
             }),
     }
@@ -150,41 +188,69 @@ fn like_a_merge(kind: &str) -> bool {
     })
 }
 
-/// The pull request `a`'s merge `job` is of, as its order named it: never
-/// one its one form only looks like.
-fn pull_of(a: &Assignment, job: &Job) -> Result<Check, String> {
-    let named = a.action.as_ref().map(|k| &k[NAMED]);
-    let Some(named) = named.filter(|n| n.is_object()) else {
-        return Err(
-            "it is a merge recorded before Desk kept how its pull request was named, so Desk can't tell which one it is"
-                .into(),
-        );
-    };
-    match named["host"].as_str() {
+/// How `a`'s order named its job, when Desk kept that: not before #916.
+fn named(a: &Assignment) -> Option<&Value> {
+    a.action
+        .as_ref()
+        .map(|k| &k[NAMED])
+        .filter(|n| n.is_object())
+}
+
+/// Whether `a`'s order kept no host for its repository.
+fn lacks_host(a: &Assignment) -> bool {
+    named(a).is_none_or(|n| !n["host"].is_string())
+}
+
+/// The pull request `a`'s `job`, its merge or work on it, is of, as its
+/// order named it: never one its one form only looks like.
+fn pull_of(a: &Assignment, job: &Job, host: Option<&str>) -> Result<Check, String> {
+    let named = named(a);
+    match named.and_then(|n| n["host"].as_str()).or(host) {
         Some(DEFAULT_HOST | "www.github.com") => {}
-        Some(_) => return Err("it is a merge that isn't on GitHub, which Desk can't check".into()),
+        Some(_) => {
+            return Err("its pull request isn't on GitHub, which Desk can't check".into());
+        }
+        // Recorded before Desk kept one: its repository and number name one
+        // pull request on GitHub, whose link is checked ([`is_the_pull`]).
+        None if named.is_none() => {}
         None => {
             return Err(
-                "it is a merge in a repository whose host Desk doesn't know, so it can't tell whether that is GitHub"
+                "its pull request is in a repository whose host Desk doesn't know, so it can't tell whether that is GitHub"
                     .into(),
             )
         }
     }
     let repo = repo_name(&job.target)
         .filter(|r| r.host.is_none())
-        .ok_or("it is a merge whose repository wasn't named as owner/name")?;
-    let n = named["key"]
-        .as_str()
-        .and_then(pull_number)
-        .ok_or("it is a merge that doesn't name its pull request by number")?;
+        .ok_or("its repository wasn't named as owner/name")?;
+    let merge = job.kind == MERGE;
+    // As it was written; else its one form, which reads the branch `v2` as
+    // 2: for a merge its order has to name that number too, as below.
+    let key = named.and_then(|n| n["key"].as_str()).unwrap_or(&job.key);
+    let n = match merge {
+        true => pull_number(key).or_else(|| leading_pull(key)),
+        false => leading_pull(key),
+    }
+    .ok_or("its key doesn't name its pull request by number, and nothing else that might be one")?;
     // Its order, whole as it was sent: "merge #8, then dispatch release 4"
     // isn't finished once #8 merges.
-    if merges_only(&a.text).and_then(|m| u64::try_from(m).ok()) != Some(n) {
+    if !i64::try_from(n).is_ok_and(|n| finished_by_merge(&a.text, n, merge)) {
+        return Err(match merge {
+            true => format!(
+                "its order doesn't plainly ask for the merge of #{n} and nothing else that can't be undone, so that merge alone wouldn't show it finished"
+            ),
+            false => format!(
+                "its order may ask for something besides #{n} that can't be undone, so its merge alone wouldn't show it finished"
+            ),
+        });
+    }
+    // Its boss said it can't be undone, and its words don't say what can't.
+    if !merge && a.irreversible && !irreversible(&a.text) {
         return Err(format!(
-            "its order doesn't plainly ask for the merge of #{n} and nothing else that can't be undone, so that merge alone wouldn't show it finished"
+            "it was sent as one that can't be undone and its order doesn't say what can't be, so the merge of #{n} alone wouldn't show it finished"
         ));
     }
-    Ok(Check::Pull(repo.path, n))
+    Ok(Check::Pull(repo.path, n, (!merge).then_some(a.sent_at)))
 }
 
 /// The number `key` names a pull request by, written plainly: `711`,
@@ -192,15 +258,55 @@ fn pull_of(a: &Assignment, job: &Job) -> Result<Check, String> {
 /// among them.
 fn pull_number(key: &str) -> Option<u64> {
     let k = key.trim().to_lowercase();
-    let k = ["pull request", "pull-request", "pr"]
-        .iter()
-        .find_map(|w| k.strip_prefix(w))
+    let k = said_to_be_one(&k)
         .unwrap_or(k.as_str())
         .trim_start_matches([' ', '#', '-']);
     if k.is_empty() || !k.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     k.parse().ok().filter(|n| *n > 0)
+}
+
+/// `key` after the words that say it names a pull request.
+fn said_to_be_one(key: &str) -> Option<&str> {
+    ["pull request", "pull-request", "pull", "pr"]
+        .iter()
+        .find_map(|w| key.strip_prefix(w))
+}
+
+/// The number of the pull request `key` starts by naming, said to be one,
+/// with what work on it that is after it: `pr-177-review-m2`,
+/// `pr-201-review-fixes-6110b8d0`. None when what comes after may be another
+/// number of its kind, a release, or more work (`pr-177-178`,
+/// `pr-177-release-4`): then it could mean more than one thing.
+fn leading_pull(key: &str) -> Option<u64> {
+    let key = key.trim().to_lowercase();
+    let rest = said_to_be_one(&key)?.trim_start_matches([' ', '#', '-']);
+    let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    let at = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let (number, after) = rest.split_at(at);
+    let seps = ['-', '_', ' '];
+    if !(after.is_empty() || after.starts_with(seps)) {
+        return None;
+    }
+    let another = after.split(seps).filter(|w| !w.is_empty()).any(|w| {
+        // A commit's short hash may be all digits; a pull request's number
+        // is shorter.
+        (digits(w) && w.len() < 7)
+            || w.strip_prefix(['r', 'v']).is_some_and(digits)
+            || said_to_be_one(w).is_some()
+            || matches!(w, "and" | "or" | "to" | "then" | "plus")
+            || ["releas", "deploy", "promot", "merge", "ship"]
+                .iter()
+                .any(|m| w.contains(m))
+            || !w.chars().all(char::is_alphanumeric)
+    });
+    number
+        .parse()
+        .ok()
+        .filter(|n| *n > 0 && !another && number.len() <= 9)
 }
 
 /// Whether `link`, a pull request's own as the server that answered gave
@@ -248,7 +354,28 @@ fn ticket_key(key: &str) -> Option<String> {
 /// Whether `a` names anything its work can be checked by, so that its boss
 /// can close it: else only the person can.
 pub(super) fn checkable(a: &Assignment) -> bool {
-    check_of(a).is_ok()
+    check_of(a, None).is_ok()
+}
+
+/// A pull request GitHub says merged: in words, and when.
+#[derive(Debug, Clone)]
+struct Merged {
+    found: String,
+    at: Option<DateTime<Utc>>,
+}
+
+impl Merged {
+    /// That it shows work sent at `since` finished (none: its merge itself):
+    /// it merged after that, or why it doesn't.
+    fn shows(self, since: Option<DateTime<Utc>>) -> Result<String, String> {
+        match since {
+            Some(sent) if self.at.is_none_or(|at| at <= sent) => Err(format!(
+                "{}, but not that it did after this was sent, so that doesn't show this finished",
+                self.found
+            )),
+            _ => Ok(self.found),
+        }
+    }
 }
 
 /// Whether a ticket's history line says it went to Done, whatever a title
@@ -271,9 +398,9 @@ impl CrewHub {
     /// What shows the work of `a`, one of the boss `b`'s assignments, to be
     /// finished; or why Desk can't say it is.
     pub(super) async fn job_finished(&self, b: &Bound, a: &Assignment) -> Result<Finished, String> {
-        match check_of(a)? {
-            Check::Pull(repo, n) => {
-                let found = self.pull_merged(b, &repo, n).await?;
+        match self.check_for(a).await? {
+            Check::Pull(repo, n, since) => {
+                let found = self.pull_merged(&b.service, &repo, n).await?.shows(since)?;
                 Ok(Finished {
                     found,
                     ticket: None,
@@ -283,11 +410,156 @@ impl CrewHub {
         }
     }
 
-    /// That GitHub says `repo`#`n` merged, read now, within what the person
-    /// waits for ([`in_time`]); or why it doesn't.
-    async fn pull_merged(&self, b: &Bound, repo: &str, n: u64) -> Result<String, String> {
+    /// [`check_of`], with what its record alone doesn't say: its
+    /// repository's host, and what the orders it took over from ask for,
+    /// which "take it from here" leaves to do.
+    async fn check_for(&self, a: &Assignment) -> Result<Check, String> {
+        let host = self.host_looked_up(a).await;
+        let check = check_of(a, host.as_deref())?;
+        let Check::Pull(_, n, _) = &check else {
+            return Ok(check);
+        };
+        let (mut before, mut seen) = (a.replaces, HashSet::from([a.id]));
+        while let Some(id) = before {
+            let old = match seen.insert(id) {
+                true => self.desk.store().assignment(id).await.ok().flatten(),
+                false => None,
+            }
+            .ok_or("the order it took over from couldn't be read")?;
+            if !i64::try_from(*n).is_ok_and(|n| finished_by_merge(&old.text, n, false)) {
+                return Err(format!(
+                    "the order it took over from may ask for something besides #{n} that can't be undone, so its merge alone wouldn't show it finished"
+                ));
+            }
+            before = old.replaces;
+        }
+        Ok(check)
+    }
+
+    /// The host of the repository of `a`'s pull request, when its order
+    /// kept none: its session's own repository's, here or on its machine,
+    /// when that is the one it names.
+    async fn host_looked_up(&self, a: &Assignment) -> Option<String> {
+        if !lacks_host(a) || check_of(a, Some(DEFAULT_HOST)).is_err() {
+            return None;
+        }
+        let job = a.kept_job()?;
+        let origin = match &a.machine {
+            Some(m) => self.origin_on(&a.boss, m, a.session).await,
+            None => {
+                let (desk, session) = (self.desk.clone(), a.session);
+                tokio::task::spawn_blocking(move || desk.origin_of_session(session))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        origin
+            .filter(|o| o.path.eq_ignore_ascii_case(&job.target))
+            .and_then(|o| o.host)
+    }
+
+    /// Closes those of `jobs`, of any boss of this hub's, whose work on a
+    /// pull request GitHub says is over ([`Self::pull_merged`]): the ids of
+    /// those closed. For a request they would hold up. What can't be read,
+    /// or isn't known to be finished, stays as it is. Each pull request is
+    /// read once, all at once, as the person whose boss it is.
+    ///
+    /// Boxed: it is awaited from inside what a boss does, and asks a
+    /// machine, which that is part of too.
+    pub(super) fn close_merged<'a>(
+        &'a self,
+        jobs: &'a [Assignment],
+    ) -> BoxFuture<'a, HashSet<Uuid>> {
+        async move {
+            let looked = join_all(
+                jobs.iter()
+                    .filter(|a| a.irreversible && a.state == AssignmentState::Open)
+                    .map(|a| async move {
+                        match self.check_for(a).await {
+                            Ok(Check::Pull(repo, n, since)) => Some((a, repo, n, since)),
+                            _ => None,
+                        }
+                    }),
+            )
+            .await;
+            let looked: Vec<_> = looked.into_iter().flatten().collect();
+            let pulls: HashSet<(String, String, u64)> = looked
+                .iter()
+                .map(|(a, repo, n, _)| (a.boss.clone(), repo.clone(), *n))
+                .collect();
+            let read: HashMap<_, _> = join_all(pulls.into_iter().map(|key| async move {
+                let (boss, repo, n) = &key;
+                let merged = match self.overseer_named(boss) {
+                    Some((service, _)) => match self.person(Some(&service)) {
+                        Some(person) => {
+                            CURRENT_USER_ID
+                                .scope(person, self.pull_merged(&service, repo, *n))
+                                .await
+                        }
+                        None => Err("nobody's GitHub to read it with".to_string()),
+                    },
+                    None => Err("its boss isn't one here".to_string()),
+                };
+                (key, merged)
+            }))
+            .await
+            .into_iter()
+            .collect();
+            let mut closed = HashSet::new();
+            for (a, repo, n, since) in looked {
+                let pull = format!("{repo}#{n}");
+                let found = match read.get(&(a.boss.clone(), repo, n)) {
+                    Some(r) => r.clone().and_then(|m| m.shows(since)),
+                    None => continue,
+                };
+                let found = match found {
+                    Ok(found) => found,
+                    Err(why) => {
+                        tracing::info!(assignment = %a.id, boss = %a.boss, %pull, %why, "a job that holds up a request stays open: its work isn't known to be finished");
+                        continue;
+                    }
+                };
+                let why = format!("Desk checked: {found}");
+                let done = self
+                    .desk
+                    .store()
+                    .assignment_close_checked(a.id, a.state, None, "desk", &why)
+                    .await;
+                match done {
+                    Ok(Some(c)) => {
+                        tracing::info!(assignment = %a.id, boss = %a.boss, %pull, "Desk closed a job that held up a request: its pull request merged");
+                        self.note_assignment(
+                            Kind::AssignmentClosed,
+                            &Party::manager(&c.boss, &c.boss),
+                            &c,
+                            format!("closed {} ({}) as done. {why}", short(c.id), c.about()),
+                        );
+                        closed.insert(c.id);
+                    }
+                    // It changed meanwhile: whoever changed it said how.
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(assignment = %a.id, error = %format!("{e:#}"), "a finished job couldn't be closed")
+                    }
+                }
+            }
+            closed
+        }
+        .boxed()
+    }
+
+    /// When GitHub says `repo`#`n` merged, read now as the person whose
+    /// turn it is, with `service`, within what the person waits for
+    /// ([`in_time`]); or why it doesn't.
+    async fn pull_merged(
+        &self,
+        service: &Arc<AgentService>,
+        repo: &str,
+        n: u64,
+    ) -> Result<Merged, String> {
         let asked = json!({ "repo": repo, "number": n, "fresh": true });
-        let pr = in_time(self.pr_tool(&b.service, &asked))
+        let pr = in_time(self.pr_tool(service, &asked))
             .await
             .map_err(|why| format!("{repo}#{n} couldn't be checked: {why}"))?;
         // What Desk last read, GitHub not answering now.
@@ -302,11 +574,14 @@ impl CrewHub {
                     "{repo}#{n} couldn't be checked: by its link, the merged pull request that was read isn't {repo}#{n} on {DEFAULT_HOST}, so it may be another server's, or its repository's name changed"
                 ));
             }
-            let at = pr["merged_at"]
-                .as_str()
+            let said = pr["merged_at"].as_str();
+            let when = said
                 .map(|t| format!(" at {}", one_line(t, 40)))
                 .unwrap_or_default();
-            return Ok(format!("GitHub says {repo}#{n} merged{at}"));
+            return Ok(Merged {
+                found: format!("GitHub says {repo}#{n} merged{when}"),
+                at: said.and_then(|t| t.parse().ok()),
+            });
         }
         let state = match pr["state"].as_str() {
             Some("open") => "still open",
@@ -355,7 +630,7 @@ impl CrewHub {
         }
         if moved.is_none() && t.external.is_some() && t.state_at != t.created_at {
             return Err(format!(
-                "ticket {key} is in Done, but Desk couldn't read yet whether it was moved there here or elsewhere: try again in a moment. If Desk keeps saying this, closing it is the person's"
+                "ticket {key} is in Done, but Desk couldn't read yet whether it was moved there here or elsewhere: try again in a moment"
             ));
         }
         let by = moved.map(|e| {
@@ -428,17 +703,20 @@ mod tests {
     }
 
     fn sent(kind: &str, target: &str, key: &str) -> Result<Check, String> {
-        check_of(&kept(kind, target, key, "crew.nudge", json!({})))
+        check_of(&kept(kind, target, key, "crew.nudge", json!({})), None)
     }
 
     fn handing_out(kind: &str, key: &str) -> Result<Check, String> {
         let ticket = json!({ "ticket": "ACM-3" });
-        check_of(&kept(kind, "acme/web", key, "crew.assign_ticket", ticket))
+        check_of(
+            &kept(kind, "acme/web", key, "crew.assign_ticket", ticket),
+            None,
+        )
     }
 
     #[test]
     fn a_merge_is_checked_by_its_pull_request_number_and_nothing_else() {
-        let pull = |n| Ok(Check::Pull("acme/web".into(), n));
+        let pull = |n| Ok(Check::Pull("acme/web".into(), n, None));
         for key in ["348", "#348", "pr-348", "PR 348", "pull request #348"] {
             assert_eq!(sent("merge", "acme/web", key), pull(348), "{key}");
         }
@@ -466,13 +744,13 @@ mod tests {
         let asking = |text: &str| {
             let mut a = kept("merge", "acme/web", "348", "crew.nudge", json!({}));
             a.text = text.into();
-            check_of(&a)
+            check_of(&a, None)
         };
         for text in [
             "Merge #348.",
             "Merge PR #348 once it's green, then tell me.",
         ] {
-            let pull = Check::Pull("acme/web".into(), 348);
+            let pull = Check::Pull("acme/web".into(), 348, None);
             assert_eq!(asking(text), Ok(pull), "{text}");
         }
         for text in [
@@ -541,14 +819,123 @@ mod tests {
         assert!(why.contains("host Desk doesn't know"), "{why}");
         assert!(sent("merge", "git@github.com:acme/api.git", "5").is_ok());
         assert!(sent("merge", "web", "5").is_err(), "whose isn't said");
-        let mut before = kept("merge", "acme/web", "5", "crew.nudge", json!({}));
-        before.action = Some(json!({ "tool": "crew.nudge", "input": {} }));
-        let why = check_of(&before).unwrap_err();
-        assert!(why.contains("recorded before"), "{why}");
-        assert!(!checkable(&before));
+        // Looked up since, as its session's own repository says.
+        let unsaid = kept("merge", "acme/api", "5", "crew.nudge", json!({}));
+        assert!(lacks_host(&unsaid) && !checkable(&unsaid));
+        assert!(check_of(&unsaid, Some("github.com")).is_ok());
+        let why = check_of(&unsaid, Some("gitlab.com")).unwrap_err();
+        assert!(why.contains("isn't on GitHub"), "{why}");
         // A slash in a key makes a release no merge, and no ticket's job.
         assert!(sent("release", "acme", "merge/5").is_err());
         assert!(sent("release", "acme/web", "ticket/vel-7").is_err());
+    }
+
+    /// One recorded before Desk kept how its order named it: by its one
+    /// form, when its repository and that name one pull request (VEL-160).
+    #[test]
+    fn a_job_recorded_before_its_name_was_kept_is_checked_by_its_plain_key() {
+        let before = |kind: &str, key: &str, text: &str| {
+            let mut a = kept(kind, "acme/web", key, "crew.nudge", json!({}));
+            a.action = Some(json!({ "tool": "crew.nudge", "input": {} }));
+            a.text = text.into();
+            a
+        };
+        let merge = before("merge", "194", "Merge #194 once it's green.");
+        let pull = Ok(Check::Pull("acme/web".into(), 194, None));
+        assert_eq!(check_of(&merge, None), pull);
+        assert!(checkable(&merge));
+        // Where Desk can tell it is elsewhere, it isn't GitHub's.
+        let why = check_of(&merge, Some("gitlab.com")).unwrap_err();
+        assert!(why.contains("isn't on GitHub"), "{why}");
+        // The branch v2, whose one form is the number 2.
+        let branch = before("merge", "v2", "Merge v2 once it's green.");
+        assert_eq!(branch.kept_job().unwrap().key, "2");
+        assert!(check_of(&branch, None).is_err());
+        let fix = before("review-fix", "pr-177-review-m2", "You are fixing #177.");
+        let pull = Ok(Check::Pull("acme/web".into(), 177, Some(fix.sent_at)));
+        assert_eq!(check_of(&fix, None), pull);
+    }
+
+    /// A fix or a review is of the pull request its key starts by naming,
+    /// and only when that could mean nothing else (VEL-160).
+    #[test]
+    fn a_fix_or_review_is_checked_by_the_pull_request_its_key_plainly_names() {
+        let of = |kind: &str, key: &str, text: &str| {
+            let mut a = kept(kind, "acme/web", key, "crew.nudge", json!({}));
+            a.text = text.into();
+            (check_of(&a, None), a.sent_at)
+        };
+        let fixing = "You are fixing what the review found. Don't merge or deploy.";
+        for (kind, key, n) in [
+            ("review-fix", "pr-177-review-m2", 177),
+            ("review", "pr-201-review-d3738110", 201),
+            ("fix", "pr-201-review-fixes-818773be", 201),
+            ("fix", "pr-202-review-fixes-6110b8d0", 202),
+            ("fix", "pr-202-review-fixes-61108801", 202),
+            ("fix", "PR 194", 194),
+        ] {
+            let (check, sent) = of(kind, key, fixing);
+            let pull = Ok(Check::Pull("acme/web".into(), n, Some(sent)));
+            assert_eq!(check, pull, "{kind} {key}");
+        }
+        for (kind, key) in [
+            ("fix", "pr-177-178"),
+            ("fix", "pr-177-and-pr-178"),
+            ("fix", "pr-177-pr178"),
+            ("fix", "pr-177-release-4"),
+            ("fix", "pr-177-r4"),
+            ("fix", "pr-177-then-deploy"),
+            ("fix", "pr-177.2"),
+            ("fix", "pr-177b"),
+            ("fix", "177"),
+            ("fix", "vel-160-pr-177"),
+            ("fix", "the-date-picker"),
+            ("fix", "pr-0"),
+            ("review", "https://github.com/acme/web/pull/177"),
+        ] {
+            let (check, _) = of(kind, key, fixing);
+            assert!(check.is_err(), "{kind} {key}: {check:?}");
+        }
+        // Another kind, whatever its key.
+        for kind in ["implement", "release", "notes"] {
+            assert!(of(kind, "pr-177", fixing).0.is_err(), "{kind}");
+        }
+        for text in [
+            "Fix #177, then dispatch release 4.",
+            "Fix #177 and merge it, then deploy.",
+            "Fix #177 and merge #178.",
+        ] {
+            let why = of("fix", "pr-177", text).0.unwrap_err();
+            assert!(why.contains("something besides #177"), "{text}: {why}");
+        }
+        // Said by its boss to be one that can't be undone, with no word of
+        // what can't be.
+        let mut a = kept("fix", "acme/web", "pr-177", "crew.nudge", json!({}));
+        a.irreversible = true;
+        a.text = "Clear the queue #177 left.".into();
+        let why = check_of(&a, None).unwrap_err();
+        assert!(why.contains("doesn't say what can't be"), "{why}");
+        // One that handed out a ticket is that ticket's: its words say
+        // nothing of what the ticket asks.
+        let ticket = handing_out("fix", "pr-177");
+        assert_eq!(ticket, Ok(Check::Ticket("ACM-3".into(), None)));
+    }
+
+    #[test]
+    fn work_shows_finished_only_by_a_merge_after_it_was_sent() {
+        let at = |t: &str| t.parse::<DateTime<Utc>>().ok();
+        let merged = |t: Option<&str>| Merged {
+            found: "GitHub says acme/web#1 merged".into(),
+            at: t.and_then(at),
+        };
+        let sent = at("2026-12-07T10:00:00Z");
+        assert!(merged(Some("2026-12-08T12:08:35Z")).shows(sent).is_ok());
+        for before in [Some("2026-12-06T10:00:00Z"), Some("soon"), None] {
+            let why = merged(before).shows(sent).unwrap_err();
+            assert!(why.contains("after this was sent"), "{why}");
+            // Its merge itself is over, whenever it was.
+            assert!(merged(before).shows(None).is_ok());
+        }
     }
 
     #[test]
@@ -611,6 +998,13 @@ mod tests {
         assert!(needs("merge", Some("acme/web")));
         assert!(needs("PR", Some("acme/web")));
         assert!(!needs("release", Some("acme/web")));
+        // A fix's too, when its key names a pull request.
+        assert!(!needs("fix", Some("acme/web")));
+        assert!(needs_host(&Declared::Job {
+            kind: "review-fix".into(),
+            target: Some("acme/web".into()),
+            key: "pr-5-review-m2".into(),
+        }));
         assert!(!needs("merge", Some("github.com/acme/web")));
         assert!(!needs_host(&Declared::Unsaid));
     }

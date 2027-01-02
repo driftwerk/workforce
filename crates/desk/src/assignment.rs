@@ -112,6 +112,10 @@ pub struct Assignment {
     /// ([`merges_only`]). None when it asks for more, or nothing says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merges_only: Option<i64>,
+    /// As its home sends it to a machine: what its session is called there,
+    /// which a machine that doesn't have it can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
     pub urgent: bool,
     /// Whether it holds its job against every other session: irreversible,
     /// or a job the boss named.
@@ -177,6 +181,7 @@ impl Assignment {
             targets: Vec::new(),
             irreversible: false,
             merges_only: None,
+            holder: None,
             urgent: false,
             claims: false,
             state: AssignmentState::Sending,
@@ -226,6 +231,7 @@ impl Assignment {
             job_key,
             targets,
             irreversible,
+            holder,
             urgent,
             claims,
             state,
@@ -260,6 +266,7 @@ impl Assignment {
             targets,
             irreversible,
             merges_only,
+            holder,
             urgent,
             claims,
             state,
@@ -1145,6 +1152,414 @@ pub fn merges_only(text: &str) -> Option<i64> {
     (!acts.is_empty() && acts.iter().all(merges_it)).then_some(number)
 }
 
+/// The verbs a list of what not to do names ("don't push, merge or deploy").
+const LISTED: &[&str] = &[
+    "push",
+    "force-push",
+    "commit",
+    "rebase",
+    "merge",
+    "tag",
+    "release",
+    "deploy",
+    "publish",
+    "dispatch",
+    "promote",
+    "rollback",
+    "migrate",
+    "delete",
+    "ship",
+    "start",
+    "run",
+    "or",
+    "nor",
+    "it",
+    "anything",
+];
+
+/// Whether the verb at `at` is said not to be done: turned down just before
+/// it ([`negated`]), or one of a list that is ("don't push, merge or
+/// deploy"). Only a list of such verbs joined by an "or": "don't wait,
+/// merge #8" asks for the merge.
+fn ruled_out(ws: &[Word], at: usize) -> bool {
+    if negated(ws, at) {
+        return true;
+    }
+    let listed = |w: &&Word| w.sentence == ws[at].sentence && LISTED.contains(&w.text.as_str());
+    let before = ws[..at].iter().rev().take_while(listed).count();
+    let after = ws[at + 1..].iter().take_while(listed).count();
+    let first = at - before;
+    let turned_down = first.checked_sub(1).is_some_and(|i| {
+        ws[i].sentence == ws[at].sentence
+            && matches!(ws[i].text.as_str(), "not" | "never" | "dont" | "t")
+    });
+    turned_down
+        && ws[first..=at + after]
+            .iter()
+            .any(|w| matches!(w.text.as_str(), "or" | "nor"))
+}
+
+/// Whether the word "merge" at `at` only speaks of a merge: somebody else's
+/// ("Desk will merge it"), whether or how there should be one ("say whether
+/// to merge #8", "check it's safe to merge"), or one that is over ("notes
+/// on merge #8"). Anything that isn't plainly so asks for it.
+fn only_mentions_merge(ws: &[Word], at: usize) -> bool {
+    let clause: Vec<&str> = ws[..at]
+        .iter()
+        .rev()
+        .take_while(|w| w.clause == ws[at].clause)
+        .map(|w| w.text.as_str())
+        .collect();
+    // Nearest first.
+    let word = |i: usize| clause.get(i).copied().unwrap_or_default();
+    if matches!(word(0), "before" | "after" | "until" | "since")
+        || (matches!(word(0), "on" | "about" | "by" | "via")
+            && !matches!(word(1), "later" | "go" | "going" | "carry" | "move"))
+    {
+        return true;
+    }
+    // Who merges it: never the session itself, nor one told to after it.
+    let will = |w: &str| {
+        matches!(
+            w,
+            "will" | "ll" | "would" | "d" | "can" | "could" | "may" | "might"
+        )
+    };
+    let who = match word(0) {
+        w if will(w) || w == "should" => word(1),
+        w => w,
+    };
+    let others = matches!(who, "we" | "i" | "they" | "he" | "she");
+    let named = matches!(who, "desk" | "person" | "boss" | "someone" | "somebody")
+        && (will(word(0)) || word(0) == "should");
+    let itself = will(word(0)) && (who == "it" || who.strip_prefix('#').is_some_and(digits));
+    if others || named || itself {
+        return true;
+    }
+    // Whether, or how, it should be: nothing else said to be done since.
+    if word(0) != "to" {
+        return false;
+    }
+    let goes_on = |w: &&str| {
+        matches!(
+            *w,
+            "and" | "then" | "but" | "so" | "you" | "please" | "when" | "once" | "get"
+        )
+    };
+    let told = clause.iter().any(|w| {
+        matches!(
+            *w,
+            "say" | "tell" | "check" | "judge" | "report" | "decide" | "confirm"
+        )
+    });
+    let weighed = clause
+        .iter()
+        .position(|w| matches!(*w, "whether" | "how" | "why" | "if"));
+    match weighed {
+        Some(i) => !clause[..i].iter().any(goes_on) && (clause[i] != "if" || told),
+        None => told && matches!(word(1), "safe" | "ready" | "fit") && !clause.iter().any(goes_on),
+    }
+}
+
+/// Whether `ws` tells a session to go on with what it only spoke of ("if
+/// it's ready to merge, go ahead"): then a mention may be an order.
+fn says_to_go_on(ws: &[Word]) -> bool {
+    ws.windows(2).any(|w| {
+        matches!(
+            (w[0].text.as_str(), w[1].text.as_str()),
+            ("go", "ahead" | "on" | "for")
+                | ("do", "it" | "so" | "that")
+                | ("if", "so")
+                | ("carry", "on")
+                | ("it", "yourself")
+        )
+    }) || ws.iter().any(|w| w.text == "proceed")
+}
+
+/// Whether a job of `kind` is only to read or write something down: a
+/// review, or notes. `review-fix` is a fix.
+fn only_reads_or_notes(kind: &str) -> bool {
+    let mut words = kind.split('-');
+    words.clone().any(|w| {
+        matches!(
+            w,
+            "review" | "reviews" | "rereview" | "note" | "notes" | "summary"
+        )
+    }) && words.all(|w| {
+        matches!(
+            w,
+            "review"
+                | "reviews"
+                | "rereview"
+                | "re"
+                | "note"
+                | "notes"
+                | "summary"
+                | "code"
+                | "security"
+                | "design"
+                | "independent"
+                | "second"
+                | "final"
+        )
+    })
+}
+
+/// [`read`], for an order that hands out a job of `kind`. A review or notes
+/// job isn't one that can't be undone for only speaking of a merge; one that
+/// asks for it is, as is one asking for anything else that can't be.
+pub fn read_for(kind: Option<&str>, text: &str, said_irreversible: bool) -> Reading {
+    let mut r = read(text, said_irreversible);
+    if r.irreversible && !said_irreversible && kind.is_some_and(only_reads_or_notes) {
+        let ws = words(text);
+        r.irreversible = says_to_go_on(&ws)
+            || acts(&ws, !r.targets.is_empty()).into_iter().any(|at| {
+                !ruled_out(&ws, at) && !(ws[at].text == "merge" && only_mentions_merge(&ws, at))
+            });
+    }
+    r
+}
+
+/// Parts of words that speak of shipping, compared with a word's hyphens
+/// left out: an order that has one, not ruled out, may ask for it.
+const SHIPPING: &[&str] = &[
+    "releas",
+    "deploy",
+    "promot",
+    "dispatch",
+    "publish",
+    "rollback",
+    "rollout",
+    "migrat",
+    "terraform",
+    "destroy",
+    "golive",
+    "cutover",
+];
+
+/// Whether the word at `at` may ask for something to ship, or to act for
+/// good, that [`acts`] doesn't tell: "ship it", "push to main", "get it
+/// deployed", "run scripts/deploy.sh".
+fn may_ship(ws: &[Word], at: usize) -> bool {
+    let t = ws[at].text.as_str();
+    let prev = at.checked_sub(1).map_or("", |i| ws[i].text.as_str());
+    // A file it names: only one it is told to run.
+    if t.contains('/') || t.contains('.') {
+        return matches!(
+            prev,
+            "run"
+                | "runs"
+                | "execute"
+                | "start"
+                | "launch"
+                | "trigger"
+                | "call"
+                | "then"
+                | "bash"
+                | "sh"
+                | "zsh"
+        ) && (SHIPPING.iter().any(|m| t.contains(*m))
+            || t.contains("scripts/")
+            || [".sh", ".py", ".js", ".ts", ".rb"]
+                .iter()
+                .any(|e| t.ends_with(*e)));
+    }
+    let bare = t.replace('-', "");
+    // R4: a release, whatever is said of it.
+    if bare
+        .strip_prefix('r')
+        .is_some_and(|n| digits(n) && n.len() <= 3)
+    {
+        return true;
+    }
+    let first = at == 0 || ws[at - 1].clause != ws[at].clause;
+    // "Then deploy", "get it released", "until it's deployed".
+    let said_to = first
+        || matches!(
+            prev,
+            "and"
+                | "then"
+                | "to"
+                | "also"
+                | "please"
+                | "now"
+                | "get"
+                | "it"
+                | "them"
+                | "be"
+                | "is"
+                | "s"
+                | "are"
+                | "gets"
+                | "you"
+                | "must"
+                | "should"
+                | "or"
+                | "do"
+        );
+    // "Do the cutover", "send the email".
+    let done = || {
+        DETERMINERS.contains(&prev)
+            && at.checked_sub(2).is_some_and(|i| {
+                matches!(
+                    ws[i].text.as_str(),
+                    "do" | "perform"
+                        | "handle"
+                        | "finish"
+                        | "complete"
+                        | "make"
+                        | "send"
+                        | "post"
+                        | "start"
+                        | "begin"
+                        | "off"
+                        | "run"
+                )
+            })
+    };
+    let then_main = || {
+        ws[at + 1..]
+            .iter()
+            .take(4)
+            .take_while(|n| n.sentence == ws[at].sentence)
+            .any(|n| matches!(n.text.as_str(), "main" | "master"))
+    };
+    let ships = SHIPPING.iter().any(|m| bare.contains(*m))
+        || matches!(
+            bare.as_str(),
+            "ship" | "email" | "emails" | "announce" | "announcement"
+        );
+    (ships && ((said_to && !noun_at(ws, at)) || done()))
+        || (matches!(bare.as_str(), "prod" | "production")
+            && matches!(prev, "to" | "into" | "onto"))
+        || (bare == "live"
+            && matches!(
+                prev,
+                "go" | "goes" | "going" | "take" | "put" | "make" | "it"
+            ))
+        || (bare == "push" && then_main())
+}
+
+/// Whether the merge of pull request `n` is all `text`, an order on that
+/// pull request, asks for that can't be taken back: so that once it merged,
+/// nothing such is left of it. It may speak of other things (a push to its
+/// branch, checks to run, what not to do), and need not ask for the merge,
+/// unless `asked`. Anything else it may ask for that ships or acts for good
+/// (a release, a deploy, another pull request's merge), or a merge that may
+/// be of something else, is false.
+pub fn finished_by_merge(text: &str, n: i64, asked: bool) -> bool {
+    let ws = words(text);
+    let number = |w: &str| {
+        ["#", "pr#", "pr-", "pull/"]
+            .iter()
+            .find_map(|p| w.strip_prefix(*p))
+            .unwrap_or(w)
+            .parse::<i64>()
+            .ok()
+    };
+    let named = targets_at(&ws);
+    let pulls = |own: bool| {
+        named
+            .iter()
+            .any(|(_, t)| t.kind == TargetKind::Pr && (number(&t.id) == Some(n)) == own)
+    };
+    // "Merge #8 and 9": told to do to it what is done to the one before.
+    let joined = |i: usize| {
+        i.checked_sub(1).is_some_and(|p| {
+            matches!(
+                ws[p].text.as_str(),
+                "and" | "also" | "or" | "&" | "plus" | "then"
+            )
+        })
+    };
+    // One it names that isn't `n` of its own repository.
+    let another = |i: usize| {
+        let w = ws[i].text.as_str();
+        let of_another = w.split_once('#').is_some_and(|(before, k)| {
+            digits(k) && (!matches!(before, "" | "pr") || number(k) != Some(n))
+        });
+        let linked = w
+            .split_once("pull/")
+            .is_some_and(|(_, k)| number(k.split(['/', '?']).next().unwrap_or(k)) != Some(n));
+        // "#8-10".
+        let range = w
+            .trim_start_matches('#')
+            .split_once('-')
+            .is_some_and(|(a, b)| digits(a) && digits(b) && b.len() <= 6);
+        let counted = || {
+            ws.get(i + 1)
+                .is_some_and(|c| COUNTED.contains(&c.text.as_str()))
+        };
+        let bare = digits(w) && w.len() <= 6 && joined(i) && number(w) != Some(n) && !counted();
+        of_another || linked || bare || range
+    };
+    let others = pulls(false) || (0..ws.len()).any(another);
+    // A release it names, unless it is told to leave it alone.
+    let released = ws.chunk_by(|a, b| a.clause == b.clause).any(|c| {
+        targets_at(c)
+            .iter()
+            .any(|(at, t)| t.kind == TargetKind::Release && !ruled_out(c, *at))
+    });
+    if released || (0..ws.len()).any(|i| may_ship(&ws, i) && !ruled_out(&ws, i)) {
+        return false;
+    }
+    let mut merges = false;
+    for at in acts(&ws, true) {
+        if ruled_out(&ws, at) {
+            continue;
+        }
+        if ws[at].text != "merge" {
+            return false;
+        }
+        if only_mentions_merge(&ws, at) {
+            continue;
+        }
+        let same = |w: &&Word| w.clause == ws[at].clause;
+        let mut object = ws[at + 1..]
+            .iter()
+            .take_while(same)
+            .map(|w| w.text.as_str())
+            .skip_while(|w| BEFORE_A_PULL.contains(w) && *w != "this");
+        let what = object.next().unwrap_or_default();
+        // The default branch brought into its own.
+        if matches!(what, "main" | "master" | "origin/main" | "origin/master")
+            && matches!(object.next(), Some("into" | "in"))
+            && !object.any(|w| environment(w).is_some() || w == "main" || w == "master")
+        {
+            continue;
+        }
+        let in_its_sentence = ws
+            .iter()
+            .enumerate()
+            .any(|(i, w)| w.sentence == ws[at].sentence && another(i));
+        let it = matches!(
+            what,
+            "" | "it"
+                | "this"
+                | "that"
+                | "once"
+                | "when"
+                | "after"
+                | "if"
+                | "only"
+                | "as"
+                | "yourself"
+                | "now"
+                | "then"
+                | "and"
+        );
+        let its_own = (number(what) == Some(n) && !in_its_sentence) || (it && !others);
+        if !its_own {
+            return false;
+        }
+        merges = true;
+    }
+    if merges && (0..ws.len()).any(|i| joined(i) && another(i)) {
+        return false;
+    }
+    !asked || (merges && pulls(true))
+}
+
 /// Whether `ws` asks for an irreversible act only to say not to do it.
 fn is_negated_order(ws: &[Word]) -> bool {
     ws.iter().enumerate().any(|(i, w)| {
@@ -1595,6 +2010,112 @@ mod tests {
         // From a home that doesn't say it yet.
         let read: Assignment = serde_json::from_value(more).unwrap();
         assert_eq!(read.merges_only, None);
+    }
+
+    /// Once a pull request merged, nothing that can't be taken back is left
+    /// of an order on it that asks for that merge alone, or for none. One
+    /// that may ask for anything else isn't finished by it (VEL-160).
+    #[test]
+    fn an_order_is_finished_by_a_merge_only_when_it_asks_for_nothing_else_for_good() {
+        // What orders on a pull request say besides, as they are written.
+        for text in [
+            "Merge #8 at its checked head once its 26 checks pass. Don't push, merge or deploy anything else.",
+            "You are fixing what the review of #8 found. Push the fix to its branch, run the tests, and don't merge, deploy or release.",
+            "Review #8 at a532215c. Desk will merge it once you're done.",
+            "Fix the two findings on PR 8, then merge it.",
+            "Fix them on #8. Merge main into your branch first.",
+            "Fix the deploy script's comment in #8, and say whether to merge.",
+            "Never merge #8 yourself.",
+        ] {
+            assert!(finished_by_merge(text, 8, false), "{text}");
+        }
+        for text in [
+            "Merge #8.",
+            "#8 is green. Merge it.",
+            "gh pr merge 8 --squash",
+            "Merge #8 at its checked head once its 26 checks pass. Don't push, merge or deploy anything else.",
+        ] {
+            assert!(finished_by_merge(text, 8, true), "{text}");
+        }
+        // A merge's order that doesn't ask for it.
+        for text in ["Ticket VEL-9 is yours to work on.", "Don't merge #8.", ""] {
+            assert!(!finished_by_merge(text, 8, true), "{text}");
+        }
+        for text in [
+            "Merge #8, then dispatch release 4.",
+            "Fix #8 and merge it, then dispatch release 4.",
+            "Fix #8, then release 4.",
+            "Fix #8, then do R4.",
+            "Fix #8. Then ship it.",
+            "Fix #8 and get it deployed.",
+            "Fix #8, then do the cutover.",
+            "Fix #8 and go live.",
+            "Fix #8 and push to main.",
+            "Fix #8 and take it into production.",
+            "Fix #8, then run scripts/deploy.sh.",
+            "Fix #8, then run promote.yml.",
+            "Fix #8, then force-push the branch.",
+            "Fix #8, then roll back release 3.",
+            "Fix #8, then email the customers.",
+            // A no to one thing says nothing of the next.
+            "Don't wait, deploy #8 now.",
+            "Don't merge #8 and deploy it.",
+            // Another merge, or one that may be.
+            "Merge #8 and #9.",
+            "Merge #8 and 9.",
+            "Merge #8. Also 9.",
+            "Merge #8-10.",
+            "Fix #8 and merge #9.",
+            "Fix #8 after #9, then merge it.",
+            "Merge o/other#8.",
+            "Fix #8, then merge main into production.",
+            "Fix #8, then merge the docs PR.",
+        ] {
+            assert!(!finished_by_merge(text, 8, false), "{text}");
+            assert!(!finished_by_merge(text, 8, true), "{text}");
+        }
+    }
+
+    /// A review or notes job speaks of merges without asking for one; one
+    /// that asks for it, or for anything else that can't be undone, is held
+    /// to it whatever its kind (VEL-160).
+    #[test]
+    fn a_review_that_only_speaks_of_a_merge_can_be_undone() {
+        for (kind, text) in [
+            ("review", "Review #8 at a532215c. Desk will merge it after."),
+            ("review", "Review #8 before we merge #8, and report."),
+            ("review", "Review #8 and say whether to merge it."),
+            ("review", "Check it's safe to merge #8."),
+            ("code-review", "Review #8. Don't push, merge or deploy."),
+            ("notes", "Write notes on merge #8."),
+            ("notes", "Write down how #8 can merge #9's branch."),
+        ] {
+            assert!(read(text, false).irreversible, "{text}: as it was read");
+            assert!(!read_for(Some(kind), text, false).irreversible, "{text}");
+            // Of any other kind, or none: as it was.
+            for other in [Some("merge"), Some("review-fix"), Some("release"), None] {
+                assert!(read_for(other, text, false).irreversible, "{text}");
+            }
+            // Its boss's word that it can't be undone stands.
+            assert!(read_for(Some(kind), text, true).irreversible, "{text}");
+        }
+        for text in [
+            "Review #8, then merge it.",
+            "Review #8 and merge it.",
+            "Review #8. If it's fine, merge #8.",
+            "Review #8. You can merge #8 once it's green.",
+            "Review it then merge #8.",
+            "Review #8. If it's ready to merge, go ahead.",
+            "Check whether #8 is ready to merge, and if so do it.",
+            "Don't wait, merge #8.",
+            "Review #8, then dispatch release 4.",
+            "Review #8 and deploy it to production.",
+            "Review #8. Desk will merge it, then you dispatch release 4.",
+        ] {
+            for kind in ["review", "notes"] {
+                assert!(read_for(Some(kind), text, false).irreversible, "{text}");
+            }
+        }
     }
 
     #[test]
