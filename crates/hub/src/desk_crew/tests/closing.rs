@@ -1584,9 +1584,103 @@ async fn a_pull_request_desk_cant_read_or_place_keeps_a_session_open_however_man
     .await;
 }
 
+/// VEL-215: whatever its account names, a session stays open over a pull
+/// request it was seen to open, and over a branch it committed on and pushed
+/// that GitHub can't be asked about. A bare number made in another worktree
+/// of its repository is confirmed there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_session_opened_keeps_it_open_though_its_account_says_nothing() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", ACT, &[]).await;
+        d.boss_bounds_with(workforce_desk::charge::Bounds {
+            home: base.clone(),
+            ..Default::default()
+        });
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        let sha = "a".repeat(40);
+        let web = base.join("web");
+        repo(&web, "git@github.com:acme/web.git");
+
+        let opened = finished(&d, &crew, &base, &web, "opened", &boss, How::Started).await;
+        d.store()
+            .opened_pull_put(opened.id, &PrRef::new("acme", "web", 70))
+            .await
+            .unwrap();
+        seen(&crew, 70, &sha, true, false);
+
+        let pushed = base.join("web-pushed");
+        repo(&pushed, "git@github.com:acme/web.git");
+        let branch = finished(&d, &crew, &base, &pushed, "branch", &boss, How::Started).await;
+        git(&pushed, &["checkout", "-q", "-b", "fix-71"]);
+        git(&pushed, &["commit", "-q", "--allow-empty", "-m", "Fix"]);
+        git(
+            &pushed,
+            &["update-ref", "refs/remotes/origin/fix-71", "HEAD"],
+        );
+        // Its upstream is another branch, and it was pushed without `-u`.
+        git(
+            &pushed,
+            &["update-ref", "refs/remotes/origin/release", "HEAD~1"],
+        );
+        git(
+            &pushed,
+            &["branch", "-q", "--set-upstream-to=origin/release"],
+        );
+
+        let main = base.join("web-main");
+        repo(&main, "git@github.com:acme/web.git");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "fix-64", "../web-two"],
+        );
+        let two = base.join("web-two");
+        git(&two, &["commit", "-q", "--allow-empty", "-m", "Fix"]);
+        let head = super::ships::head_of(&two);
+        git(&two, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let second = finished(&d, &crew, &base, &main, "second", &boss, How::Started).await;
+        names_as(&d, second.id, "#64").await;
+        crew.pull_seen(
+            "acme/web",
+            64,
+            Pull {
+                number: 64,
+                merged: true,
+                head: Some(head),
+                branch: Some("fix-64".into()),
+                ..Default::default()
+            },
+        );
+
+        *crew.close_settle.lock() = chrono::Duration::zero();
+        let kept = [
+            (&opened, "its PR #70 is still open"),
+            (
+                &branch,
+                "GitHub couldn't say whether its branch release has a PR open; GitHub \
+                 couldn't say whether its branch fix-71 has a PR open",
+            ),
+        ];
+        for (s, why) in kept {
+            eventually(why, async || crew.kept_said(s.id, why).then_some(())).await;
+        }
+        eventually(
+            "the one confirmed by its other worktree closed",
+            async || (state(&d, second.id) == SessionState::Closed).then_some(()),
+        )
+        .await;
+        for (s, why) in kept {
+            assert_ne!(state(&d, s.id), SessionState::Closed, "{why}");
+        }
+    })
+    .await;
+}
+
 /// A session the boss started whose ticket a newer session carries now is
-/// finished (DW-860), its pull request still open with it: the sweep closes
-/// it. One whose ticket is still its own stays.
+/// finished (DW-860): the sweep closes it, over its open pull request only
+/// once the newer one is kept as carrying that one (VEL-215). One whose
+/// ticket is still its own stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_a_newer_one_took_its_ticket_from_closes() {
     with_test_pool(workforce_desk::store::build_pool, |pool| async move {
@@ -1644,6 +1738,13 @@ async fn a_session_a_newer_one_took_its_ticket_from_closes() {
             .unwrap();
 
         *crew.close_settle.lock() = chrono::Duration::zero();
+        eventually("held while only it has the pull request", async || {
+            crew.kept_said(old.id, "its PR #61 is still open")
+                .then_some(())
+        })
+        .await;
+        let pr = PrRef::new("acme", "web", 61);
+        d.store().opened_pull_put(newer.id, &pr).await.unwrap();
         eventually("the superseded one closed", async || {
             (state(&d, old.id) == SessionState::Closed).then_some(())
         })

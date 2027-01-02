@@ -188,6 +188,29 @@ fn asks_for(tool: &str, input: Value) -> Value {
     json!({"hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": input})
 }
 
+/// VEL-215: what a session's `gh pr create` printed is kept as opened by it.
+#[tokio::test]
+async fn a_pull_request_a_session_opens_is_kept() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _logged) = logged_desk(pool, dir.path(), fake_cli(dir.path())).await;
+        let s = asking_session(&d, dir.path()).await;
+        post(
+            &d,
+            s.id,
+            json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_0",
+                "tool_input": {"command": "gh pr create --fill"},
+                "tool_response": {"stdout": "https://github.com/acme/web/pull/42\n", "stderr": ""}}),
+        )
+        .await;
+        assert_eq!(
+            d.store().opened_pulls(s.id).await.unwrap(),
+            [crate::plan::PrRef::new("acme", "web", 42)]
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn calls_run_beside_an_ask_never_end_it() {
     with_test_pool(build_pool, |pool| async move {

@@ -568,18 +568,7 @@ where
     R: Fn(&'static str, Value) -> F,
     F: Future<Output = Result<Value, GithubError>>,
 {
-    let fresh = |k: &Kept<Option<Vec<Listed>>>| believed(k, now, |_, age| age < BRANCH_AGAIN);
-    let listed = through(
-        seen,
-        branches,
-        (repo.to_string(), branch.to_string()),
-        fresh,
-        || read(github::BRANCH, json!({ "repo": repo, "branch": branch })),
-        listed_of,
-        true,
-        now,
-    )
-    .await?;
+    let listed = branch_list(seen, read, repo, branch, now).await?;
     let Some(n) = its_pull(&listed.value) else {
         return Ok(listed.map(|_| None));
     };
@@ -590,6 +579,54 @@ where
         held: listed.held.or(p.held),
         value: Some(p.value),
     })
+}
+
+/// Every open pull request from `branch` on `repo`, as its list says,
+/// through `seen`: one branch can have several, into different bases.
+pub(crate) async fn branch_open<R, F>(
+    seen: &Mutex<GithubSeen>,
+    read: &R,
+    repo: &str,
+    branch: &str,
+    now: Instant,
+) -> Result<Vec<u64>, Unseen>
+where
+    R: Fn(&'static str, Value) -> F,
+    F: Future<Output = Result<Value, GithubError>>,
+{
+    let listed = branch_list(seen, read, repo, branch, now).await?;
+    Ok(listed
+        .value
+        .iter()
+        .filter(|l| l.open)
+        .map(|l| l.number)
+        .collect())
+}
+
+/// `branch`'s pull requests on `repo`, through `seen`.
+async fn branch_list<R, F>(
+    seen: &Mutex<GithubSeen>,
+    read: &R,
+    repo: &str,
+    branch: &str,
+    now: Instant,
+) -> Answer<Vec<Listed>>
+where
+    R: Fn(&'static str, Value) -> F,
+    F: Future<Output = Result<Value, GithubError>>,
+{
+    let fresh = |k: &Kept<Option<Vec<Listed>>>| believed(k, now, |_, age| age < BRANCH_AGAIN);
+    through(
+        seen,
+        branches,
+        (repo.to_string(), branch.to_string()),
+        fresh,
+        || read(github::BRANCH, json!({ "repo": repo, "branch": branch })),
+        listed_of,
+        true,
+        now,
+    )
+    .await
 }
 
 /// A branch's pull requests from GitHub's list of them.
@@ -797,6 +834,20 @@ impl CrewHub {
         branch_pull(&self.github_seen, &read, repo, branch, Instant::now()).await
     }
 
+    /// Every open pull request from `branch` on `repo`, as GitHub says,
+    /// read as the person.
+    pub(crate) async fn branch_open(
+        &self,
+        service: &Arc<AgentService>,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<u64>, Unseen> {
+        let read = self
+            .github_reader(service, github::PULLS)
+            .ok_or(Unseen::NotConnected)?;
+        branch_open(&self.github_seen, &read, repo, branch, Instant::now()).await
+    }
+
     /// The pull request that is `branch`'s work on `repo` as GitHub said
     /// within `within` of `now`: nothing is read for it.
     pub(super) fn branch_pull_kept(
@@ -860,6 +911,20 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn every_open_pull_request_of_a_branch_is_told() {
+        let seen = Mutex::new(GithubSeen::default());
+        let read = |_: &'static str, _: Value| async {
+            Ok::<Value, GithubError>(json!({"pulls": [
+                {"number": 12, "state": "open"},
+                {"number": 11, "state": "open"},
+                {"number": 9, "state": "closed"},
+            ]}))
+        };
+        let open = branch_open(&seen, &read, "acme/web", "fix", Instant::now()).await;
+        assert_eq!(open, Ok(vec![12, 11]));
+    }
 
     #[test]
     fn a_branchs_kept_pull_is_given_within_its_bound_until_forgotten() {
