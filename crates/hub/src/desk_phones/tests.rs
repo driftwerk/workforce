@@ -19,9 +19,11 @@ use workforce_agent::runner::{InjectedMessage, CURRENT_SESSION_ID};
 use workforce_agent::tools::approval::SelfServe;
 use workforce_common::channels::desk::DeskSignal;
 use workforce_common::channels::DESK_CHANNEL;
+use workforce_common::config_files::{self, WORKSPACE_CONFIG};
 use workforce_common::session::{MessageRole, SessionMessage};
 use workforce_common::settings::{
-    AccessMode, AgentAccessConfig, OwnerType, ScopeFilterConfig, WorkforceConfig,
+    AccessMode, AgentAccessConfig, AgentWorkspaceConfig, OwnerType, ScopeFilterConfig,
+    WorkforceConfig,
 };
 use workforce_desk::crew::{By, Party};
 use workforce_desk::floor::DecideRef;
@@ -1103,7 +1105,8 @@ impl Hub {
     }
 
     /// Has what is new to Scout checked against `topic`, which asks its
-    /// model.
+    /// model. Its config says so too: a reload publishes what that says, and
+    /// one of what the setup wrote comes whenever the watcher gets to it.
     fn scoped(&self, topic: &str) {
         let scope = ScopeFilterConfig {
             custom_prompt: Some(topic.into()),
@@ -1111,8 +1114,16 @@ impl Hub {
         };
         let gate = ScopeGate::new(HashMap::new());
         let scout = self.phones.state.registry.get("scout").unwrap();
+        files_scope(&scout, Some(topic));
         scout.set_scope_gate(Arc::clone(&gate));
         gate.upsert("scout".into(), scope);
+    }
+
+    /// Has nothing new to Scout checked any more, reloads or not.
+    fn unscoped(&self) {
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        files_scope(&scout, None);
+        scout.set_scope_gate(ScopeGate::new(HashMap::new()));
     }
 
     /// The person's DM with Scout, filled past where it compacts: its session.
@@ -1169,6 +1180,21 @@ impl Hub {
         let gate = &self.phones.state.access_gate;
         gate.upsert("scout".into(), others);
     }
+}
+
+/// Gives `scout`'s config the scope that keeps to `topic`, or none, the rest
+/// of it as it was.
+fn files_scope(scout: &AgentService, topic: Option<&str>) {
+    let path = scout.workspace.join(WORKSPACE_CONFIG);
+    let text = config_files::read(&path).unwrap().unwrap_or_default();
+    let mut config: toml_edit::DocumentMut = text.parse().unwrap();
+    match topic {
+        Some(topic) => config["scope"]["custom_prompt"] = toml_edit::value(topic),
+        None => {
+            config.remove("scope");
+        }
+    }
+    AgentWorkspaceConfig::write(&scout.workspace, &config.to_string()).unwrap();
 }
 
 /// Whether the phone on `app` is told it may message each agent it lists.
@@ -1902,6 +1928,9 @@ async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
             let phone = hub.paired(may_run).await;
             let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
             hub.scoped(TOPIC);
+            // A reload that comes only now leaves the check standing.
+            let scout = hub.phones.state.registry.get("scout").unwrap();
+            scout.reload_config().await.unwrap();
             let mut shown = hub.phones.state.broadcast_tx.subscribe();
             let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
             let id = Uuid::new_v4();
@@ -2002,8 +2031,7 @@ async fn a_message_a_conversing_boss_was_given_is_answered_as_kept() {
         let again = async {
             held.begun().await;
             // Unchecked, as the model is held.
-            let scout = hub.phones.state.registry.get("scout").unwrap();
-            scout.set_scope_gate(ScopeGate::new(HashMap::new()));
+            hub.unscoped();
             let again = ask(&app, "POST", SAY, body.clone()).await;
             Meanwhile::KeptFromScout.happens(&hub, phone).await;
             held.go_on();

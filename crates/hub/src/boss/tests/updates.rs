@@ -233,6 +233,8 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_quiet() {
+    use super::chained::{eventually_or, logged};
+    logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let quiet = all_day(Cadence::preset("very_quiet").unwrap());
@@ -249,9 +251,16 @@ async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_
         )
         .await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        eventually("the answer is told", async || {
-            (!marks(&hub, answer).is_empty()).then_some(())
-        })
+        eventually_or(
+            "the answer is told",
+            async || (!marks(&hub, answer).is_empty()).then_some(()),
+            // A notice still waiting says it was late; all done with no
+            // answer, lost.
+            async || {
+                let standing = hub.standing(c.id, &kept, "[Unanswered]").await;
+                format!("{standing}\nheld: {:?}", kept.store.held(c.id).await)
+            },
+        )
         .await;
         let told = marks(&hub, answer);
         assert_eq!(
