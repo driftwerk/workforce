@@ -29,7 +29,6 @@ use futures::future::{join_all, BoxFuture, FutureExt};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use workforce_agent::runner::CURRENT_USER_ID;
-use workforce_agent::AgentService;
 use workforce_desk::assignment::{
     finished_by_merge, irreversible, short, Assignment, AssignmentState, Job,
 };
@@ -42,6 +41,7 @@ use super::assignments::Declared;
 use super::github::in_time;
 use super::tools::Bound;
 use super::CrewHub;
+use crate::serve::AgentService;
 
 /// Where an assignment's action keeps how its order named the job.
 const NAMED: &str = "job";

@@ -370,14 +370,6 @@ impl Asking {
     }
 }
 
-impl Asking {
-    /// Whether its machine may compare it with the jobs its boss holds
-    /// (R5): not one that changes nothing.
-    fn may_be_compared(&self) -> bool {
-        self.class != workforce_desk::computer::boss::Class::Read.as_str()
-    }
-}
-
 /// The most notices for the person a machine keeps for one boss until its
 /// home takes them.
 const MOST_NOTES: usize = 16;
@@ -2485,9 +2477,6 @@ async fn take(
         let (Some(id), Some(prompt)) = (d["decideId"].as_str(), d["prompt"].as_str()) else {
             continue;
         };
-        // One said to be read-only is never compared with the jobs held.
-        let compared = serde_json::from_value::<Asking>(d["asking"].clone())
-            .map_or(true, |a| a.may_be_compared());
         tokio::spawn(decide_one(
             Arc::clone(&crew),
             Arc::clone(&service),
@@ -2495,7 +2484,7 @@ async fn take(
             k.clone(),
             id.to_string(),
             prompt.to_string(),
-            Call::of(d["kind"].as_str()).map(|c| (c, compared)),
+            Call::of(d["kind"].as_str()),
             Arc::clone(&pumps),
             Arc::clone(&lost),
         ));
@@ -2503,8 +2492,7 @@ async fn take(
 }
 
 /// One decision a machine handed back, made on the overseer's own model
-/// here and answered to it. `call`: what it decides, and whether its machine
-/// may compare the request with the jobs held here (R5).
+/// here and answered to it.
 async fn decide_one(
     crew: Arc<CrewHub>,
     service: Arc<AgentService>,
@@ -2512,14 +2500,12 @@ async fn decide_one(
     k: (String, String),
     id: String,
     prompt: String,
-    call: Option<(Call, bool)>,
+    call: Option<Call>,
     pumps: Pumps,
     lost: Arc<Mutex<Unanswered>>,
 ) {
     let (machine, group) = &k;
     let agent = service.agent_id.as_str().to_string();
-    let compared = call.is_some_and(|(c, compared)| compared && c == Call::Request);
-    let call = call.map(|(c, _)| c);
     let refuse = |code: Code, why: &str| Err::<String, _>((code, why.to_string()));
     let checked = match call.filter(|_| prompt.starts_with(super::decide::MARK)) {
         None => Err((Code::NotADecision, "not a decision its home takes")),
@@ -2533,10 +2519,11 @@ async fn decide_one(
     // hold up the request there: while the model answers, and to its end
     // whether or not this waits for it.
     let closes_by = tokio::time::Instant::now() + CLOSES_WITHIN;
-    let closing = (compared && checked.is_ok() && crew.relay_in_force(&agent, &o)).then(|| {
-        let (crew, agent) = (Arc::clone(&crew), agent.clone());
-        tokio::spawn(async move { crew.close_merged_of(&agent).await })
-    });
+    let closing =
+        (matches!(checked, Ok(Call::Request)) && crew.relay_in_force(&agent, &o)).then(|| {
+            let (crew, agent) = (Arc::clone(&crew), agent.clone());
+            tokio::spawn(async move { crew.close_merged_of(&agent).await })
+        });
     // Room for it: a take hands out no more than there is, so this waits
     // only on calls just begun; a call counts once it is to be made.
     let slot = match checked {
