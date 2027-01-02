@@ -59,7 +59,10 @@ pub struct Typed {
     /// It uses the search's own syntax: a phrase in quotes, a `-word` to
     /// leave out, an `or`.
     written: bool,
+    /// Its words without the marks that syntax would read.
     plain: String,
+    /// A `to_tsquery` of `plain`, each word as far as it is typed.
+    starts: Vec<String>,
 }
 
 impl Typed {
@@ -67,6 +70,7 @@ impl Typed {
         let mut sides = vec![Side::default()];
         let mut written = false;
         let mut plain: Vec<&str> = Vec::new();
+        let mut starts = Vec::new();
         // Every other piece is inside quotes, if they are closed.
         let quotes = q.matches('"').count() / 2 * 2;
         let mut leave_out = false;
@@ -93,7 +97,10 @@ impl Typed {
             while let Some(token) = tokens.next() {
                 // `-"a phrase"`
                 leave_out = token == "-" && tokens.peek().is_none() && piece.ends_with('-');
-                if token.eq_ignore_ascii_case("or") {
+                // Between two sides; at an end, a word still being typed.
+                let side = sides.last().expect("never empty");
+                let ending = i == quotes && tokens.peek().is_none();
+                if token.eq_ignore_ascii_case("or") && *side != Side::default() && !ending {
                     written = true;
                     sides.push(Side::default());
                     continue;
@@ -116,6 +123,13 @@ impl Typed {
                 // no start of `cargo`.
                 let ended = !bare.ends_with(char::is_alphanumeric);
                 let last = words.len().saturating_sub(1);
+                let asked = bare
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty());
+                starts.extend(asked.enumerate().map(|(i, w)| {
+                    let end = if ended && i == last { "" } else { ":*" };
+                    format!("{}{end}", w.to_lowercase())
+                }));
                 side.all
                     .extend(words.into_iter().enumerate().map(|(i, w)| Run {
                         words: vec![w],
@@ -127,6 +141,7 @@ impl Typed {
             sides,
             written,
             plain: plain.join(" "),
+            starts,
         }
     }
 
@@ -148,7 +163,8 @@ impl Typed {
         if self.written {
             (q, None)
         } else {
-            (&self.plain, crate::board::search_query(&self.plain))
+            let starts = (!self.starts.is_empty()).then(|| self.starts.join(" & "));
+            (&self.plain, starts)
         }
     }
 }
@@ -201,6 +217,8 @@ mod tests {
         assert!(!holds("-contract", "Acme's launch"));
         assert!(holds("zebra or acme", "Acme's launch"));
         assert!(!holds("zebra or acme", "launch"));
+        assert!(holds("acme or", "Acme's orders"));
+        assert!(!holds("acme or", "Acme's launch"));
         // A quote not closed yet is typed on the way to one.
         assert!(holds("\"go li", "go live"));
     }
@@ -218,6 +236,7 @@ mod tests {
         );
         assert_eq!(asked("acme -launch"), ("acme -launch".into(), None));
         assert_eq!(asked("\"go live\""), ("\"go live\"".into(), None));
+        assert_eq!(asked("C++"), ("C++".into(), Some("c".into())));
         assert_eq!(asked("++"), (String::new(), None));
     }
 }

@@ -911,7 +911,6 @@ async fn what_holds_every_word_the_person_typed_comes_before_what_is_only_near_i
             &[&exact],
         )
         .await;
-        index.near.lock().insert(exact, 0.95);
         for q in ["zanzibar", "1389", "acm-1389", "acm-13"] {
             let found = d.memory_search(&query(q)).await.unwrap();
             assert!(found.hits[0].words, "{q}");

@@ -19,6 +19,9 @@ pub struct IndexQuery {
     /// Only these kinds, when set.
     pub kinds: Option<Vec<PassageKind>>,
     pub limit: usize,
+    /// Give all that was found for `limit`, not only the nearest in meaning:
+    /// one found by its words may be far down, and is for the asker to judge.
+    pub all_found: bool,
 }
 
 /// A passage a search found.
@@ -329,7 +332,9 @@ pub mod fake {
                 .map(|(of, relevance)| IndexHit { of, relevance })
                 .collect();
             hits.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then(a.of.cmp(&b.of)));
-            hits.truncate(q.limit);
+            if !q.all_found {
+                hits.truncate(q.limit);
+            }
             Ok(Some(hits))
         }
     }

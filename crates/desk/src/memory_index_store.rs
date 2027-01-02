@@ -729,31 +729,26 @@ fn bound_sql(first: usize) -> String {
 }
 
 impl DeskStore {
-    /// The exchanges and notes `ids` names that still exist.
-    /// The words of each exchange of `ids`: what was asked and answered and
-    /// what its steps were given, without the labels and the tools' names
-    /// its passages have, which nearly every exchange would hold.
-    pub async fn exchange_words(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+    /// What the steps of each exchange of `ids` were given, a line each;
+    /// not their tools' names, which nearly every exchange has.
+    pub async fn step_inputs(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
         self.pool()
             .get()
             .await?
             .query(
-                "SELECT id, ask, answer, steps FROM memory_exchanges WHERE id = ANY($1)",
+                "SELECT id, (SELECT COALESCE(string_agg(s->>'input', chr(10)), '') \
+                       FROM jsonb_array_elements(steps) s) \
+                     FROM memory_exchanges WHERE id = ANY($1)",
                 &[&ids],
             )
             .await
-            .context("reading exchanges' words")?
+            .context("reading exchanges' steps")?
             .iter()
-            .map(|r| {
-                let steps: Vec<crate::memory::record::Step> =
-                    serde_json::from_value(r.try_get(3)?).unwrap_or_default();
-                let mut text = vec![r.try_get::<_, String>(1)?, r.try_get(2)?];
-                text.extend(steps.into_iter().map(|s| s.input));
-                Ok((r.try_get(0)?, text.join("\n")))
-            })
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
             .collect()
     }
 
+    /// The exchanges and notes `ids` names that still exist.
     pub async fn recall_rows(&self, ids: &[Uuid]) -> Result<Vec<RecallRow>> {
         let client = self.pool().get().await?;
         let mut rows = client

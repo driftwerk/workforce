@@ -90,37 +90,38 @@ impl Desk {
         let starts = starts.as_deref();
         let wanted = limit * 3;
         let kinds = r.kinds.as_deref();
-        let (found, keyword_only, notice) = match self.indexed(&b, &r.q, kinds, wanted).await {
-            Some(mut found) => {
-                // What the index doesn't hold yet is found by its words; for
-                // what was typed, so is what it does.
-                let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
-                let held = self
-                    .0
-                    .store
-                    .memory_keyword(q, starts, &b, kinds, typed.is_none(), wanted as i64)
-                    .await?;
-                for (id, rank) in held {
-                    let e = found.entry(id).or_default();
-                    *e = e.max(rank * WORDS_ONLY);
+        let (found, keyword_only, notice) =
+            match self.indexed(&b, &r.q, kinds, wanted, typed.is_some()).await {
+                Some(mut found) => {
+                    // What the index doesn't hold yet is found by its words; for
+                    // what was typed, so is what it does.
+                    let catching_up = self.0.store.index_backlog(Some(&b.groups)).await? > 0;
+                    let held = self
+                        .0
+                        .store
+                        .memory_keyword(q, starts, &b, kinds, typed.is_none(), wanted as i64)
+                        .await?;
+                    for (id, rank) in held {
+                        let e = found.entry(id).or_default();
+                        *e = e.max(rank * WORDS_ONLY);
+                    }
+                    (
+                        found,
+                        false,
+                        catching_up.then_some(crate::memory::CATCHING_UP),
+                    )
                 }
-                (
-                    found,
-                    false,
-                    catching_up.then_some(crate::memory::CATCHING_UP),
-                )
-            }
-            None => {
-                let found = self
-                    .0
-                    .store
-                    .memory_keyword(q, starts, &b, kinds, false, wanted as i64)
-                    .await?
-                    .into_iter()
-                    .collect();
-                (found, true, Some(crate::memory::KEYWORD_ONLY))
-            }
-        };
+                None => {
+                    let found = self
+                        .0
+                        .store
+                        .memory_keyword(q, starts, &b, kinds, false, wanted as i64)
+                        .await?
+                        .into_iter()
+                        .collect();
+                    (found, true, Some(crate::memory::KEYWORD_ONLY))
+                }
+            };
         let ids: Vec<Uuid> = found.keys().copied().collect();
         // Read back from Postgres: a row gone (a purge not yet run) is
         // dropped, and each is checked against its stored group.
@@ -215,25 +216,23 @@ impl Desk {
         typed: &Typed,
         found: &[(RecallRow, Candidate)],
     ) -> Result<HashSet<Uuid>, DeskError> {
-        let mut words = HashSet::new();
-        let mut stepped = Vec::new();
-        for (r, _) in found {
-            // With steps, a word to leave out may be in them.
-            if r.stepped {
-                stepped.push(r.id);
-            } else if typed.in_text(&format!("{}\n{}", r.ask, r.answer)) {
-                words.insert(r.id);
-            }
-        }
-        if !stepped.is_empty() {
-            let texts = self.0.store.exchange_words(&stepped).await?;
-            words.extend(
-                texts
-                    .iter()
-                    .filter(|(_, t)| typed.in_text(t))
-                    .map(|(id, _)| *id),
-            );
-        }
+        let stepped: Vec<Uuid> = found
+            .iter()
+            .filter(|(r, _)| r.stepped)
+            .map(|(r, _)| r.id)
+            .collect();
+        let inputs = match stepped.is_empty() {
+            true => HashMap::new(),
+            false => self.0.store.step_inputs(&stepped).await?,
+        };
+        let words = found
+            .iter()
+            .filter(|(r, _)| {
+                let steps = inputs.get(&r.id).map_or("", String::as_str);
+                typed.in_text(&format!("{}\n{}\n{steps}", r.ask, r.answer))
+            })
+            .map(|(r, _)| r.id)
+            .collect();
         Ok(words)
     }
 
@@ -245,6 +244,7 @@ impl Desk {
         q: &str,
         kinds: Option<&[PassageKind]>,
         wanted: usize,
+        all_found: bool,
     ) -> Option<HashMap<Uuid, f32>> {
         let index = self.memory_index_up()?;
         let query = IndexQuery {
@@ -253,6 +253,7 @@ impl Desk {
             projects: b.projects.clone(),
             kinds: kinds.map(<[PassageKind]>::to_vec),
             limit: wanted,
+            all_found,
         };
         let mut found = HashMap::new();
         for (collection, group) in b.collections.iter().zip(&b.groups) {
