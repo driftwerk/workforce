@@ -329,6 +329,16 @@ pub enum DeskError {
     Internal(#[from] eyre::Report),
 }
 
+/// What a refusal of a start under an id Desk has, or had, says. A home
+/// reads it from a machine's ([`crew::MachineRefused::StartedAlready`]), and
+/// every Desk that takes a start's id says it so: never reworded.
+pub const STARTED_ALREADY: &str = "has started already";
+
+/// The refusal of a start under `id`, which Desk has, or had.
+fn started_already(id: Uuid) -> DeskError {
+    DeskError::Conflict(format!("the session {id} {STARTED_ALREADY}"))
+}
+
 type Answer = oneshot::Sender<Value>;
 
 pub(crate) struct Live {
@@ -4177,9 +4187,7 @@ impl Desk {
     /// for that id. An id Desk has, or had, is refused.
     pub async fn create_handed(&self, new: NewSession, id: Uuid) -> Result<SessionView, DeskError> {
         if id.is_nil() || self.0.store.get(id).await?.is_some() {
-            return Err(DeskError::Conflict(format!(
-                "the session {id} has started already"
-            )));
+            return Err(started_already(id));
         }
         let by = By::you().in_desks_words();
         self.start_session(new, Some(id), None, Some(by), true, false)
@@ -4272,7 +4280,66 @@ impl Desk {
     /// Starts `new`; `deps`: its folder's dependencies are installed as it
     /// starts ([`crate::deps`]): a plan's ticket, its folder vouched for by
     /// the plan's approval, or a folder the person chose.
+    ///
+    /// It runs on its own, so once begun it starts or is undone though its
+    /// asker leaves: cut off part way, its record would stay, starting for
+    /// ever with nothing running. One still waiting for an earlier start of
+    /// its id hasn't begun, and goes with its asker.
     async fn start_session(
+        &self,
+        new: NewSession,
+        id: Option<Uuid>,
+        boss: Option<&Party>,
+        by: Option<By>,
+        folder_chosen: bool,
+        deps: bool,
+    ) -> Result<SessionView, DeskError> {
+        let starting = match id {
+            Some(id) => Some(self.start_lock(id).lock_owned().await),
+            None => None,
+        };
+        // What the turn or the phone asking for it says is read here: on its
+        // own, it runs in neither.
+        let by = by.map(|by| By {
+            outside: self.carried_by(&by),
+            ..by
+        });
+        let start =
+            self.clone()
+                .start_whole(new, id, boss.cloned(), by, folder_chosen, deps, starting);
+        let start = crate::phone::speaking(crate::phone::speaker(), start).in_current_span();
+        match tokio::spawn(start).await {
+            Ok(started) => started,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(e) => Err(DeskError::Internal(eyre::eyre!(
+                    "the start was cut off: {e}"
+                ))),
+            },
+        }
+    }
+
+    /// [`Self::start_here`] with all it needs its own, `starting` (its id's
+    /// [`Self::start_lock`]) held until it is over.
+    fn start_whole(
+        self,
+        new: NewSession,
+        id: Option<Uuid>,
+        boss: Option<Party>,
+        by: Option<By>,
+        folder_chosen: bool,
+        deps: bool,
+        starting: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> futures::future::BoxFuture<'static, Result<SessionView, DeskError>> {
+        Box::pin(async move {
+            let _starting = starting;
+            self.start_here(new, id, boss.as_ref(), by, folder_chosen, deps)
+                .await
+        })
+    }
+
+    /// [`Self::start_session`]'s work, its id's [`Self::start_lock`] held.
+    async fn start_here(
         &self,
         new: NewSession,
         id: Option<Uuid>,
@@ -4286,15 +4353,9 @@ impl Desk {
             return Err(DeskError::Invalid("a session needs a name".into()));
         }
         let named = id.is_some();
-        let _starting = match id {
-            Some(id) => Some(self.start_lock(id).lock_owned().await),
-            None => None,
-        };
         let id = match id {
             Some(id) if self.had(id) => {
-                return Err(DeskError::Conflict(format!(
-                    "the session {id} has started already"
-                )))
+                return Err(started_already(id));
             }
             Some(id) => id,
             None => Uuid::new_v4(),
@@ -4307,9 +4368,7 @@ impl Desk {
             // other state that isn't here is what a failed start left.
             let kept = self.0.store.get(id).await?;
             if kept.is_some_and(|r| r.state == SessionState::Closed) || self.had(id) {
-                return Err(DeskError::Conflict(format!(
-                    "the session {id} has started already"
-                )));
+                return Err(started_already(id));
             }
         }
         let group = new

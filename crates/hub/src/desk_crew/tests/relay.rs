@@ -2797,4 +2797,10 @@ fn a_machines_taken_refusal_carries_its_holder() {
         super::super::machine_refusal("devbox", &json!({"code": workforce_desk::grant::NOT_HELD})),
         MachineRefused::NotHeld(w) if w == "devbox refused it."
     ));
+    // As every Desk that takes a start's id says it, with no code.
+    let said = format!("the session {h} has started already");
+    assert!(matches!(
+        super::super::machine_refusal("devbox", &json!({ "error": said })),
+        MachineRefused::StartedAlready(w) if w == said
+    ));
 }

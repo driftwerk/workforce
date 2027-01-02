@@ -342,10 +342,7 @@ impl Desk {
             let there = id.and_then(|id| self.view(id).ok())?;
             Some(match there.group.as_ref().is_some_and(|g| g.id == group) {
                 true => Ok(there),
-                false => Err(DeskError::Conflict(format!(
-                    "the session {} has started already",
-                    there.id
-                ))),
+                false => Err(super::started_already(there.id)),
             })
         };
         if let Some(there) = started() {

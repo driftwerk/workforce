@@ -930,6 +930,10 @@ pub enum MachineRefused {
     /// ([`crate::worktree::TAKEN`]), by the session there it names, if any:
     /// nothing was done, and no retry changes it.
     WorktreeTaken(String, Option<uuid::Uuid>),
+    /// It refused a start as it has, or had, a session under the id the
+    /// start gave ([`crate::STARTED_ALREADY`]): an earlier try's, under way,
+    /// running or over. Which isn't known, and never that none started.
+    StartedAlready(String),
     /// It may have had it, but no answer came: what it did isn't known.
     Unknown(String),
 }
@@ -941,6 +945,7 @@ impl std::fmt::Display for MachineRefused {
             | Self::Refused(w)
             | Self::NotHeld(w)
             | Self::WorktreeTaken(w, _)
+            | Self::StartedAlready(w)
             | Self::Unknown(w) => f.write_str(w),
         }
     }

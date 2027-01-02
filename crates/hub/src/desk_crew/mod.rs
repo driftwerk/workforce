@@ -432,6 +432,9 @@ pub struct CrewHub {
     /// Held while the overseer starts a session: counting its busy
     /// sessions and starting one more are one step.
     starting: tokio::sync::Mutex<()>,
+    /// The start on a machine last looked for there
+    /// ([`Self::retry_machine_starts`]): the next pass takes the one after.
+    looked_for: Mutex<Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>>,
     /// The plan tickets whose session failed to start: each is tried again
     /// after a wait that doubles.
     plan_failed: Mutex<HashMap<uuid::Uuid, plan::Failed>>,
@@ -1220,6 +1223,7 @@ impl CrewHub {
             test_reads: Mutex::default(),
             work: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
+            looked_for: Mutex::default(),
             plan_failed: Mutex::default(),
             plan_failed_kept: tokio::sync::Mutex::default(),
             plan_watch: Mutex::default(),
@@ -2117,7 +2121,9 @@ impl CrewHub {
 
 /// What `machine`'s refusal `body` of a call says: that it doesn't hold
 /// the plan's grant yet, that the worktree there is taken (by the session
-/// it names by its id, if any), or why else.
+/// it names by its id, if any), that it has, or had, the session started
+/// (no code of its own: an older Desk there says only the words), or why
+/// else.
 pub(crate) fn machine_refusal(
     machine: &str,
     body: &serde_json::Value,
@@ -2133,6 +2139,7 @@ pub(crate) fn machine_refusal(
             let holder = body["holder"].as_str().and_then(|h| h.parse().ok());
             MachineRefused::WorktreeTaken(why, holder)
         }
+        _ if why.contains(workforce_desk::STARTED_ALREADY) => MachineRefused::StartedAlready(why),
         _ => MachineRefused::Refused(why),
     }
 }

@@ -623,7 +623,9 @@ impl Desk {
         );
         let git = match content {
             Content::Brief => {
-                let (branch, head, dirty) = crate::worktree::state_of(Path::new(&r.cwd)).await;
+                let (branch, head, dirty) = crate::worktree::state_of(Path::new(&r.cwd))
+                    .await
+                    .map_err(|e| DeskError::Invalid(e.to_string()))?;
                 GitState {
                     branch: self.redacted(branch.as_deref()),
                     head,
@@ -950,7 +952,9 @@ impl Desk {
         let (cwd, branch) = match c.ask.place {
             Place::SameFolder => (r.cwd.clone(), None),
             Place::NewWorktree => {
-                let (now_on, head, _) = crate::worktree::state_of(Path::new(&r.cwd)).await;
+                let (now_on, head, _) = crate::worktree::state_of(Path::new(&r.cwd))
+                    .await
+                    .map_err(|e| DeskError::Invalid(e.to_string()))?;
                 let head = head.ok_or_else(|| {
                     DeskError::Invalid(format!(
                         "{} isn't in a git repository, so it has no worktree to branch from.",

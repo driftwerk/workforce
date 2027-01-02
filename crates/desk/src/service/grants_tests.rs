@@ -1141,3 +1141,133 @@ async fn a_plans_start_sent_again_while_it_starts_is_that_session() {
     })
     .await;
 }
+
+/// A plan's start whose asker leaves once its record is made, and before it
+/// runs, still ends whole: it runs, in its plan's grant, and is what a start
+/// sent again is given; or, when it fails, nothing of it stays, and one sent
+/// again starts.
+#[tokio::test]
+async fn a_start_whose_asker_leaves_part_way_runs_or_is_undone() {
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = engine(pool.clone(), dir.path(), true).await;
+        super::tests::eventually("who runs what", async || d.charges_loaded().then_some(())).await;
+        let group = crate::grant::plan_key(Uuid::new_v4());
+        let grant = json!({"grantVersion": 1, "revision": 1, "name": "Speed up recall",
+                           "boss": "local:desk", "level": "act", "sees": "everything",
+                           "members": []});
+        put(&d, &group, grant).await;
+        let start = |id: Uuid| {
+            let mut new = super::given_tests::asking(dir.path(), "acme-7", "Fix the login");
+            new.group = Some(group.clone());
+            let d = d.clone();
+            tokio::spawn(async move {
+                d.create_held(new, "local:desk", Some(id), false, None, None)
+                    .await
+            })
+        };
+        // What its first prompt carries in is written once it is on Desk, and
+        // before it runs.
+        for fails in [false, true] {
+            let id = Uuid::new_v4();
+            let mut client = pool.get().await.unwrap();
+            let held = client.transaction().await.unwrap();
+            held.batch_execute("LOCK TABLE session_starts IN ACCESS EXCLUSIVE MODE")
+                .await
+                .unwrap();
+            if fails {
+                held.batch_execute(
+                    "ALTER TABLE session_starts \
+                     ADD CONSTRAINT full_up CHECK (session IS NULL) NOT VALID",
+                )
+                .await
+                .unwrap();
+            }
+            let asked = start(id);
+            super::tests::eventually("its record", async || d.view(id).ok()).await;
+            asked.abort();
+            assert!(asked.await.unwrap_err().is_cancelled());
+            held.commit().await.unwrap();
+            if fails {
+                super::tests::eventually("it undone", async || d.view(id).is_err().then_some(()))
+                    .await;
+                // Its undoing ends with its start.
+                drop(d.start_lock(id).lock_owned().await);
+                assert!(d.charge_of(id).is_none());
+                assert!(d.store().get(id).await.unwrap().is_none());
+                sql(
+                    &d,
+                    "ALTER TABLE session_starts DROP CONSTRAINT full_up",
+                    &[],
+                )
+                .await;
+            } else {
+                // Its stand-in CLI ran, and ended at once.
+                super::tests::eventually("it run", async || {
+                    let now = d.view(id).ok()?.state;
+                    (now != SessionState::Starting).then_some(())
+                })
+                .await;
+            }
+            let again = start(id).await.unwrap().unwrap();
+            assert_eq!(again.id, id);
+            assert_eq!(again.group.map(|g| g.id), Some(group.clone()));
+            assert!(d.charge_of(id).is_some());
+        }
+    })
+    .await;
+}
+
+/// A start whose git hangs as it makes the worktree is given up on in its
+/// time and undone: git stopped, no session, no worktree and no branch. Its
+/// id starts once git answers again.
+#[tokio::test]
+async fn a_start_whose_git_hangs_is_undone_with_nothing_half_made() {
+    use crate::worktree::tests::{checkouts_hang, stopped};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (repo, beats) = (base.join("web"), base.join("beats"));
+        std::fs::create_dir(&repo).unwrap();
+        crate::worktree::test_repo(&repo).await;
+        checkouts_hang(&repo, &beats).await;
+        let d = engine(pool, &base, true).await;
+        super::tests::eventually("who runs what", async || d.charges_loaded().then_some(())).await;
+        let group = crate::grant::plan_key(Uuid::new_v4());
+        let grant = json!({"grantVersion": 1, "revision": 1, "name": "Speed up recall",
+                           "boss": "local:desk", "level": "act", "sees": "everything",
+                           "members": []});
+        put(&d, &group, grant).await;
+        let id = Uuid::new_v4();
+        let start = || {
+            let mut new = super::given_tests::asking(&repo, "acme-7", "Fix the login");
+            new.group = Some(group.clone());
+            new.worktree = Some("acme-7".into());
+            d.create_held(new, "local:desk", Some(id), false, None, None)
+        };
+        let why = start().await.unwrap_err().to_string();
+        assert!(why.contains("took over 15s"), "{why}");
+        stopped(&beats).await;
+        assert!(d.view(id).is_err());
+        assert!(d.charge_of(id).is_none());
+        assert!(d.store().get(id).await.unwrap().is_none());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        assert!(!repo.join(".worktrees/acme-7").exists());
+        assert!(!git(&["worktree", "list"]).1.contains("acme-7"));
+        assert!(!git(&["rev-parse", "--verify", "-q", "refs/heads/acme-7"]).0);
+
+        assert!(git(&["config", "filter.hangs.smudge", "cat"]).0);
+        let started = start().await.unwrap();
+        assert_eq!(started.id, id);
+        assert!(started.cwd.ends_with("/.worktrees/acme-7"));
+    })
+    .await;
+}

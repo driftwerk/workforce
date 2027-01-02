@@ -3431,14 +3431,27 @@ impl CrewHub {
     async fn retry_machine_starts(&self) {
         // Long past any start still under way: three ticks, at most 90 s.
         let older = (self.timing.tick * 3).min(Duration::from_secs(90));
-        let unsure = self.desk.machine_starts_unsure(older).await;
+        let mut unsure = self.desk.machine_starts_unsure(older).await;
         if unsure.is_empty() {
             return;
         }
-        // One a pass, the oldest: a machine that doesn't answer holds up
-        // no one's starts for long.
+        // One a pass, each in turn from the oldest: a machine that doesn't
+        // answer holds up no one's starts for long, nor does one start whose
+        // outcome stays unknown hold up the rest for good.
         let _one = self.starting.lock().await;
-        if let Some(s) = unsure.into_iter().min_by_key(|s| s.at) {
+        let order = |s: &workforce_desk::plan_store::Starting| (s.at, s.ticket);
+        unsure.sort_by_key(order);
+        let next = {
+            let mut last = self.looked_for.lock();
+            let next = unsure
+                .iter()
+                .find(|s| last.is_some_and(|last| order(s) > last))
+                .or(unsure.first())
+                .copied();
+            *last = next.as_ref().map(order);
+            next
+        };
+        if let Some(s) = next {
             self.finish_start(s, "Its start on a machine wasn't known; Desk looked there.")
                 .await;
         }
