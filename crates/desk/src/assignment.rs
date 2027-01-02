@@ -1185,11 +1185,32 @@ const BANNED: &[&str] = &[
     "run",
 ];
 
+/// What may end a sentence that says not to do something.
+const ENDS_A_BAN: &[&str] = &[
+    "anything", "else", "it", "them", "this", "that", "yourself", "any", "of", "the", "pr",
+];
+
+/// Whether `w` names a pull request by `#` and its number.
+fn hash_number(w: &str) -> bool {
+    w.strip_prefix('#').is_some_and(digits)
+}
+
 /// `ws` without what it plainly says not to do: the no and the verbs right
-/// after it, one or a list with an "or" before its last. What follows them
-/// stays ("don't merge #8 and deploy it" still deploys), as does a no that
-/// only holds for now ("don't deploy until #8 merged").
+/// after it, one or a list with an "or" before its last, when they are all
+/// that is left of their sentence. Any other no may hold only for now, or
+/// for one way of doing it ("don't deploy until #8 merged", "don't release
+/// by hand"), and stays; as do all of them when it goes on to say to do it,
+/// or to wait.
 fn without_bans(ws: &[Word]) -> Vec<Word> {
+    let later = ws.iter().any(|w| {
+        matches!(
+            w.text.as_str(),
+            "wait" | "tomorrow" | "later" | "tonight" | "afterwards" | "afterward" | "monday"
+        )
+    });
+    if later || says_to_go_on(ws) {
+        return ws.to_vec();
+    }
     let text = |i: usize| ws.get(i).map_or("", |w| w.text.as_str());
     let mut out = Vec::new();
     let mut i = 0;
@@ -1232,7 +1253,11 @@ fn without_bans(ws: &[Word]) -> Vec<Word> {
                     | "just"
             )
         });
-        if plain && !for_now {
+        let ended = ws[(after + listed.len()).min(ws.len())..]
+            .iter()
+            .take_while(here)
+            .all(|w| ENDS_A_BAN.contains(&w.text.as_str()) || hash_number(&w.text));
+        if plain && ended && !for_now {
             i = after + listed.len();
         } else {
             out.push(ws[i].clone());
@@ -1259,7 +1284,7 @@ fn only_mentions_merge(ws: &[Word], at: usize) -> bool {
     // merges said: "right after merge it" asks for one.
     let notes = matches!(word(0), "on" | "about") && matches!(word(1), "note" | "notes");
     let ends = ws.get(at + 1).is_none_or(|n| n.clause != ws[at].clause);
-    if notes || (ends && matches!(word(0), "before" | "after" | "until" | "since")) {
+    if notes || (ends && matches!(word(0), "before" | "until" | "since")) {
         return true;
     }
     // Who merges it: never the session itself, nor one told to after it.
@@ -1383,6 +1408,14 @@ const ACTS_ELSEWHERE: &[&str] = &[
     "flip",
     "enable",
     "disable",
+    "bucket",
+    "buckets",
+    "traffic",
+    "upload",
+    "notify",
+    "users",
+    "wiping",
+    "newsletter",
 ];
 
 /// What a session runs on its own work, which changes nothing for good.
@@ -1416,20 +1449,28 @@ fn work_on_its_branch(ws: &[Word], at: usize) -> bool {
                     && CHECKS.contains(&word(at + 2)))
         }
         "push" => {
-            clause().any(|w| w == "branch")
-                && !clause().any(|w| {
-                    matches!(w, "main" | "master" | "and" | "then" | "tag" | "tags")
-                        || w.contains("force")
-                })
+            ws.windows(2).any(|w| {
+                w[1].clause == ws[at].clause
+                    && w[1].text == "branch"
+                    && matches!(w[0].text.as_str(), "its" | "your" | "the" | "own" | "same")
+            }) && !clause().any(|w| {
+                matches!(w, "main" | "master" | "and" | "then" | "tag" | "tags")
+                    || w.contains("force")
+            })
         }
-        "send" | "post" => clause().any(|w| REPORTED.contains(&w)),
-        "start" | "begin" => matches!(next, "from" | "with" | "by" | "at"),
+        "send" | "post" => {
+            clause().any(|w| REPORTED.contains(&w))
+                && (!clause().any(|w| w == "to")
+                    || clause().any(|w| matches!(w, "desk" | "me" | "us" | "pr")))
+        }
+        "start" | "begin" => matches!(next, "from" | "at"),
         _ => {
             (t.contains('/') || t.contains('.'))
                 && t.contains(char::is_alphabetic)
                 && !t.contains('#')
                 && !t.contains("pull/")
                 && !t.contains("pulls/")
+                && !clause().any(|w| matches!(w, "follow" | "steps" | "do" | "runbook"))
                 && !MORE_THAN_A_MERGE
                     .iter()
                     .any(|m| t.replace('-', "").contains(*m))
@@ -1456,7 +1497,8 @@ fn work_on_its_branch(ws: &[Word], at: usize) -> bool {
 pub fn finished_by_merge(text: &str, n: i64, asked: bool) -> bool {
     let ws = without_bans(&words(text));
     if asked {
-        return merges_only_in(&ws) == Some(n);
+        return merges_only_in(&ws) == Some(n)
+            && (0..ws.len()).all(|at| ws[at].text != "merge" || merges_its_own(&ws, at, n));
     }
     let named = targets_at(&ws).into_iter().all(|(_, t)| match t.kind {
         TargetKind::Pr => t.id.parse() == Ok(n),
@@ -1492,7 +1534,40 @@ fn merges_its_own(ws: &[Word], at: usize, n: i64) -> bool {
         .iter()
         .find_map(|p| what.strip_prefix(*p))
         .unwrap_or(what);
-    number.parse() == Ok(n) || matches!(what, "" | "it" | "this" | "that")
+    (number.parse() == Ok(n) || matches!(what, "" | "it" | "this" | "that"))
+        && nothing_after_its_merge(ws, at, object.map(str::to_string).collect())
+}
+
+/// Whether an order that asks for its pull request's merge at `at` asks for
+/// nothing more once it is done: `rest`, what its clause says after what it
+/// merges, only says when, and every later clause is a word back to its
+/// boss, or what is left of saying what not to do. What else there may be
+/// to do for good has no end of words, so here anything else counts.
+fn nothing_after_its_merge(ws: &[Word], at: usize, rest: Vec<String>) -> bool {
+    let when = rest.first().is_none_or(|w| {
+        matches!(
+            w.as_str(),
+            "once" | "when" | "after" | "if" | "as" | "yourself" | "now" | "at" | "in" | "from"
+        ) || w.starts_with("--")
+    }) && !rest.iter().any(|w| matches!(w.as_str(), "and" | "then"));
+    let later = ws.iter().filter(|w| w.clause > ws[at].clause);
+    let later: Vec<&Word> = later.collect();
+    when && later.chunk_by(|a, b| a.clause == b.clause).all(|c| {
+        let said: Vec<&str> = c
+            .iter()
+            .map(|w| w.text.as_str())
+            .skip_while(|w| matches!(*w, "and" | "then" | "please"))
+            .collect();
+        let back = match said[..] {
+            ["report" | "reply" | "watch", ..] => true,
+            ["tell" | "send", who, ..] => matches!(who, "me" | "desk" | "us"),
+            _ => false,
+        };
+        (back && !said.iter().any(|w| matches!(*w, "and" | "then")))
+            || said
+                .iter()
+                .all(|w| ENDS_A_BAN.contains(w) || hash_number(w))
+    })
 }
 
 /// Whether `ws` asks for an irreversible act only to say not to do it.
@@ -1958,6 +2033,7 @@ mod tests {
             "You are fixing what the review of #8 found. Push the fix to its branch, run the tests, and don't merge, deploy or release.",
             "Review #8 at a532215c. Desk will merge it once you're done.",
             "Fix the two findings on PR 8, then merge it.",
+            "Fix #8 and merge it once its checks pass, then tell me. Don't deploy it.",
             "Fix them on #8. Merge main into your branch first.",
             "Work in /work/web. Fix src/list.ts in #8, and say whether to merge.",
             "Fix the merge conflict on #8, then send Desk your report.",
@@ -2023,6 +2099,23 @@ mod tests {
             "Merge #8. With no failures deploy it to staging.",
             "Fix #8 and merge it, then launch it.",
             "Fix #8, then see o/other#9 in.",
+            // A no for now, or to one way of doing it.
+            "Merge #8. Don't deploy now, do it tomorrow.",
+            "Merge #8. Don't deploy. Wait for my word, then do it.",
+            "Merge #8. Don't deploy today: that's for tomorrow.",
+            "Merge #8. Don't deploy first, do it after.",
+            "Merge #8. Don't release by hand, use the button.",
+            "Merge #8. Don't deploy while it is busy, do it at night.",
+            // Whatever else comes once it merged.
+            "Fix #8, then merge it and the docs branch.",
+            "Fix #8, then merge it, then merge that into the fork.",
+            "Fix #8, merge it, then remove the old S3 bucket.",
+            "Fix #8, merge it, then switch everyone to the new version.",
+            "Fix #8, merge it, then get 1.5.0 out.",
+            "Fix #8 and merge it. Turn on the flag.",
+            "Fix #8, then push to the gh-pages branch.",
+            "Fix #8, then post the summary to the newsletter.",
+            "Fix #8, then follow the steps in docs/after.md.",
             // A no that doesn't reach what follows, or holds only for now.
             "Fix #8. Don't push or merge, deploy it.",
             "Fix #8. Don't push, deploy it.",
@@ -2066,6 +2159,7 @@ mod tests {
             "Check whether #8 is ready to merge, and if so do it.",
             "Don't wait, merge #8.",
             "Review #8 and right after merge it.",
+            "Review #8 and right after merge.",
             "Review #8. Once signed off on merge #8.",
             "Review #8. Don't push or tag, merge it.",
             "Review #8, then dispatch release 4.",

@@ -683,7 +683,7 @@ impl CrewHub {
     /// The repository `machine`'s session `id` works in, with the host its
     /// remote names, as Desk there says it to the boss `boss`. None when it
     /// doesn't say in a short while: its order goes all the same.
-    async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
+    pub(super) async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
         let read = async {
             let listed = self
                 .machine_sessions_within(machine, None, boss, json!({ "ids": [id] }))
@@ -788,7 +788,7 @@ impl CrewHub {
         }
     }
     /// Notes `kind` in Activity: the boss `by` did it, to `a`'s session.
-    fn note_assignment(&self, kind: Kind, by: &Party, a: &Assignment, text: String) {
+    pub(super) fn note_assignment(&self, kind: Kind, by: &Party, a: &Assignment, text: String) {
         let subject = self.desk.view(a.session).ok().map(|v| Party::session(&v));
         self.desk.note(Event::new(kind, by.clone(), subject, text));
     }
