@@ -2483,7 +2483,13 @@ async fn news_holds_until_what_it_is_about_moved_on() {
             (AssignmentState::Failed, true),
             (AssignmentState::Done, false),
         ] {
-            let a = Assignment::new("desk", s, "Release 1.2");
+            // Its job declared, as on every assignment the hub saves: the
+            // crew's loop closes one without as it starts.
+            let mut a = Assignment::new("desk", s, "Release 1.2");
+            let release = workforce_desk::assignment::Job::new("release", "acme/web", "1.2");
+            let release = release.unwrap();
+            a.job = Some(release.said());
+            a.job_key = Some(release.as_key());
             d.store().assignment_reserve(&a, None).await.unwrap();
             assert!(holds(format!("assignment:{}", a.id)).await, "not sent yet");
             let closed = d.store().assignment_close(a.id, state, "desk", "a test");

@@ -2171,7 +2171,11 @@ async fn crew_decide_at_home_is_refused_beside_a_release_held_there() {
             uuid::Uuid::new_v4(),
             "Dispatch release 4 now.",
         );
-        job.job_key = Some("acme/web/release/4".into());
+        // Its job declared, as on every assignment the hub saves: the
+        // crew's loop closes one without as it starts.
+        let release = workforce_desk::assignment::Job::new("release", "acme/web", "4").unwrap();
+        job.job = Some(release.said());
+        job.job_key = Some(release.as_key());
         job.irreversible = true;
         job.claims = true;
         let store = e.boss.d.store();
