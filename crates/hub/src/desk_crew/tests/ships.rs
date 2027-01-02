@@ -1704,7 +1704,6 @@ async fn a_review_that_changes_its_verdict_is_read_while_act_fullys_budget_is_sp
             "anywhere = true\nbudget_usd_per_day = 200\n",
         );
         let (overseer, crew, d, _llm) = shipping_with(&base, pool, &gh.server, &budgeted).await;
-        *crew.close_settle.lock() = chrono::Duration::zero();
         implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
         crew.pin_spent_today("desk", 500.0);
@@ -1715,6 +1714,8 @@ async fn a_review_that_changes_its_verdict_is_read_while_act_fullys_budget_is_sp
         })
         .await;
         claude.asked(&asked).await;
+        // Only now: no look reads it while it rests unasked.
+        *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
@@ -1751,7 +1752,6 @@ async fn a_clean_review_left_to_its_boss_is_tried_again_only_to_be_kept() {
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
         let (overseer, crew, d, llm) = shipping(&base, pool.clone(), &gh.server).await;
-        *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
         let recorded = async || {
@@ -1774,6 +1774,8 @@ async fn a_clean_review_left_to_its_boss_is_tried_again_only_to_be_kept() {
         })
         .await;
         claude.asked(&asked).await;
+        // Only now: no look reads it while it rests unasked.
+        *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
