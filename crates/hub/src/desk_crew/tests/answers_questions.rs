@@ -12,7 +12,8 @@
 use super::super::actions::{Action, Target};
 use super::decides_at_once::{calls_about, decides, said, THEIRS};
 use super::*;
-use workforce_desk::crew::Turn;
+use workforce_desk::charge::How;
+use workforce_desk::crew::{By, Party, Turn};
 use workforce_desk::model::SessionState;
 use workforce_desk::open_item::ClosedBy;
 
@@ -292,6 +293,47 @@ async fn a_dialogs_question_is_left_alone_while_the_person_is_in_control() {
             (said(&overseer, &["Cufflink Migration", "Send the three messages"]) > 0).then_some(())
         })
         .await;
+    })
+    .await;
+}
+
+/// Whether a dialog's question is the person's is read from the view it was
+/// looked at by: it stays so when the question closes under that look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_stays_the_persons_by_the_view_it_was_read_from() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (overseer, crew, d, _llm) = overseeing(&base, pool, "ok", &theirs(), &[]).await;
+        let s = new_session(&d, &base, "Cufflink Migration").await;
+        let url = hook_url(&base, s.id).await;
+        let boss = Party::manager("desk", &super::super::name_of(&overseer));
+        d.take_on(s.id, &boss, How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        // The person's wheel until they hand it back: no clock decides it.
+        d.drive(s.id).await.unwrap();
+        hook(
+            &url,
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "plan the sends"}),
+        )
+        .await;
+        hook(
+            &url,
+            json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_use_id": "toolu_q",
+                "tool_input": {"questions": [{"question": "All at once?", "header": "Sending", "multiSelect": false,
+                    "options": [{"label": "Yes", "description": "Fast."}, {"label": "No", "description": "Slow."}]}]}}),
+        )
+        .await;
+        let view = d.view(s.id).unwrap();
+        assert!(view.asks_in_dialog && view.pending.is_some(), "{view:?}");
+
+        hook(&url, json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion", "tool_use_id": "toolu_q"})).await;
+        eventually("the question closed", async || {
+            (!d.asks_in_dialog(s.id)).then_some(())
+        })
+        .await;
+        assert!(crew.dialog_is_persons(&view, "desk"));
     })
     .await;
 }
