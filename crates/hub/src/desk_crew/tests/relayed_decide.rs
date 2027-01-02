@@ -778,7 +778,9 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
 }
 
 /// `agent` holding `n` more live jobs that can't be undone, each with
-/// `brief` and `targets` targets, as kept on the Mac.
+/// `brief` and `targets` targets, as kept on the Mac: its job declared, as
+/// on every assignment the hub saves. One without is from before jobs were
+/// declared, and the crew's loop closes it when it starts.
 pub(super) async fn holding(
     d: &Desk,
     agent: &str,
@@ -789,7 +791,10 @@ pub(super) async fn holding(
     let mut jobs = Vec::new();
     for _ in 0..n {
         let mut a = workforce_desk::assignment::Assignment::new(agent, uuid::Uuid::new_v4(), brief);
-        a.job_key = Some(format!("acme/api/release/{}", a.id.simple()));
+        let key = a.id.simple().to_string();
+        let job = workforce_desk::assignment::Job::new("release", "acme/api", &key).unwrap();
+        a.job = Some(job.said());
+        a.job_key = Some(job.as_key());
         a.targets = (0..targets)
             .map(|t| format!("run:{}{t:04}", a.id.as_u128() % 1_000_000_000))
             .collect();
@@ -806,6 +811,23 @@ pub(super) async fn holding(
         jobs.push(a);
     }
     jobs
+}
+
+/// What [`holding`] saves is still held after what the crew's loop does as
+/// it starts. That loop is spawned, so it may come to it only after a test
+/// has saved its jobs: here it does so after them for certain.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_jobs_a_test_holds_outlast_what_a_restart_settles() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let oversight = "[oversight]\nenabled = false\n";
+        let (_any, crew, d, _llm) = overseeing(dir.path(), pool, "ok", oversight, &[]).await;
+        let jobs = holding(&d, "desk", 3, "Dispatch release 4 now.", 0).await;
+        crew.assignments_after_restart(chrono::Utc::now()).await;
+        let live = d.store().assignments_of("desk", true).await.unwrap();
+        assert_eq!(live.len(), jobs.len(), "{live:?}");
+    })
+    .await;
 }
 
 /// Whether `jobs`, as a machine compares a request with them, are more than
