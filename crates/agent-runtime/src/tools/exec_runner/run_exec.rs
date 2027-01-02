@@ -6,9 +6,11 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use eyre::Result;
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -212,28 +214,34 @@ pub async fn run_exec(
         // (for the agent) and into a buffer (to test for transient retry). The
         // pumps die with this future, so a dropped run leaves no reader holding
         // the sink open.
-        let stdout_sink = sink.clone();
+        let stdout_read = Arc::new(Mutex::new(Pumped::default()));
+        let (stdout_sink, pumped) = (sink.clone(), Arc::clone(&stdout_read));
         let mut stdout_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            match stdout {
-                Some(r) => pump(r, stdout_sink, true, false).await,
-                None => (0usize, String::new()),
+            if let Some(r) = stdout {
+                pump(r, stdout_sink, true, false, &pumped).await;
             }
         }));
-        let stderr_sink = sink.clone();
+        let stderr_read = Arc::new(Mutex::new(Pumped::default()));
+        let (stderr_sink, pumped) = (sink.clone(), Arc::clone(&stderr_read));
         let mut stderr_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            match stderr {
-                Some(r) => pump(r, stderr_sink, false, true).await,
-                None => (0usize, String::new()),
+            if let Some(r) = stderr {
+                pump(r, stderr_sink, false, true, &pumped).await;
             }
         }));
 
         match tokio::time::timeout(timeout, child.wait()).await {
             Ok(wait) => {
                 let status = wait.map_err(|e| eyre::eyre!("Failed to execute command: {e}"))?;
-                let ((stdout_bytes, _), (stderr_bytes, stderr_text)) = child
+                // A process that left the group can hold a pipe open past the
+                // drain, so what was read is counted whether or not it ended.
+                let _ = child
                     .drain_readers(PIPE_DRAIN_DEADLINE, &mut stdout_task, &mut stderr_task)
-                    .await
-                    .unwrap_or_default();
+                    .await;
+                let stdout_bytes = stdout_read.lock().bytes;
+                let Pumped {
+                    bytes: stderr_bytes,
+                    text: stderr_text,
+                } = std::mem::take(&mut *stderr_read.lock());
                 let truncated = stdout_bytes.saturating_add(stderr_bytes) > MAX_OUTPUT_SIZE;
 
                 let exit_code = exit_code_of(&status);
@@ -321,15 +329,13 @@ pub async fn run_interactive(
     let stderr = child.stderr.take();
     let stdout_sink = sink.clone();
     let mut stdout_task = AbortOnDropHandle::new(tokio::spawn(async move {
-        match stdout {
-            Some(r) => pump(r, stdout_sink, true, false).await,
-            None => (0usize, String::new()),
+        if let Some(r) = stdout {
+            pump(r, stdout_sink, true, false, &Mutex::default()).await;
         }
     }));
     let mut stderr_task = AbortOnDropHandle::new(tokio::spawn(async move {
-        match stderr {
-            Some(r) => pump(r, sink, false, false).await,
-            None => (0usize, String::new()),
+        if let Some(r) = stderr {
+            pump(r, sink, false, false, &Mutex::default()).await;
         }
     }));
 
@@ -459,30 +465,39 @@ impl Utf8ChunkDecoder {
     }
 }
 
-/// Stream a child pipe to the sink as `Stdout`/`Stderr` events. Returns the
-/// total bytes read and (when `capture`) the decoded text up to the output cap,
-/// which the retry classifier inspects without re-reading the consumed stream.
+/// What a pump has read so far, kept outside it so that it survives a pump
+/// abandoned before its pipe reached EOF.
+#[derive(Default)]
+struct Pumped {
+    bytes: usize,
+    /// The decoded text up to the output cap, kept only when capturing.
+    text: String,
+}
+
+/// Stream a child pipe to the sink as `Stdout`/`Stderr` events, recording in
+/// `pumped` the bytes read and (when `capture`) their text, which the retry
+/// classifier inspects without re-reading the consumed stream.
 async fn pump<R>(
     reader: R,
     sink: mpsc::Sender<ServerFrame>,
     is_stdout: bool,
     capture: bool,
-) -> (usize, String)
-where
+    pumped: &Mutex<Pumped>,
+) where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(reader);
     let mut buf = vec![0u8; READ_CHUNK_SIZE];
     let mut decoder = Utf8ChunkDecoder::default();
-    let mut total = 0usize;
-    let mut captured = String::new();
 
-    let emit = |chunk: String, captured: &mut String| {
+    let emit = |read: usize, chunk: String| {
+        let mut pumped = pumped.lock();
+        pumped.bytes += read;
         if chunk.is_empty() {
             return None;
         }
-        if capture && captured.len() < MAX_OUTPUT_SIZE {
-            captured.push_str(&chunk);
+        if capture && pumped.text.len() < MAX_OUTPUT_SIZE {
+            pumped.text.push_str(&chunk);
         }
         Some(if is_stdout {
             ServerFrame::Stdout { chunk }
@@ -495,20 +510,18 @@ where
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                total += n;
-                if let Some(event) = emit(decoder.push(&buf[..n]), &mut captured) {
+                if let Some(event) = emit(n, decoder.push(&buf[..n])) {
                     if sink.send(event).await.is_err() {
-                        return (total, captured);
+                        return;
                     }
                 }
             }
         }
     }
 
-    if let Some(event) = emit(decoder.finish(), &mut captured) {
+    if let Some(event) = emit(0, decoder.finish()) {
         let _ = sink.send(event).await;
     }
-    (total, captured)
 }
 
 #[cfg(test)]
