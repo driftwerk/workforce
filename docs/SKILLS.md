@@ -145,7 +145,7 @@ When `project_keys` are configured, calling `jira.get_issue` with `OPS-42` auto-
 |------|-------------|
 | `jira.search` | JQL search via the v3 `/search/jql` endpoint with cursor pagination |
 | `jira.get_issue` | Full issue + comments + rendered description |
-| `jira.create_issue` | Create issue (plain-text descriptions auto-wrapped to ADF) |
+| `jira.create_issue` | Create issue (markdown descriptions rendered to ADF) |
 | `jira.update_issue` | Update fields, including custom fields via passthrough |
 | `jira.delete_issue` | Permanent delete |
 | `jira.assign_issue` | Assign by `accountId`; pass `null` to unassign |

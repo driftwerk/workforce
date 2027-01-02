@@ -105,21 +105,15 @@ real tenant rather than erroring.
 
 Jira REST v3 requires `description` and comment `body` fields to be
 [Atlassian Document Format](https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/),
-not plain strings. The skill auto-wraps a plain string into a minimal ADF doc
-so agents can pass natural text:
+not plain strings. Descriptions, comment bodies and worklog comments take
+either of two shapes:
 
-```json
-{
-  "type": "doc",
-  "version": 1,
-  "content": [
-    { "type": "paragraph", "content": [{ "type": "text", "text": "<your text>" }] }
-  ]
-}
-```
-
-If you need rich content (links, headings, code blocks), pass a complete ADF
-object directly — the skill detects objects and passes them through unchanged.
+- A **markdown string**, which the skill renders to ADF: headings, emphasis,
+  strikethrough, inline and fenced code, links, lists, quotes, breaks and
+  tables. A table inside a list item or a quote is written as one line of text
+  per row, because ADF allows no table there. HTML, maths, footnotes and task
+  list markers stay as plain text.
+- A complete **ADF object**, which is passed through unchanged.
 
 When reading, `jira.get_issue` and `jira.list_comments` request
 `expand=renderedFields` / `expand=renderedBody` so the rendered HTML is
@@ -151,11 +145,11 @@ Use `jira.get_issue` first to discover the field IDs on your tenant, or query
 |------|----------|-------|
 | `jira.search` | `POST /rest/api/3/search/jql` | New endpoint replacing the deprecated `/search`. Use `next_page_token` from the response for pagination. |
 | `jira.get_issue` | `GET /rest/api/3/issue/{key}?expand=renderedFields,changelog` | Returns summary, description (HTML), status, assignee, reporter, labels, comment count; with `changelog: true`, the newest 100 changelog entries, their values wrapped. |
-| `jira.create_issue` | `POST /rest/api/3/issue` | Required: `summary`, `issue_type`. Auto-wraps `description` to ADF. |
+| `jira.create_issue` | `POST /rest/api/3/issue` | Required: `summary`, `issue_type`. Renders a markdown `description` to ADF. |
 | `jira.update_issue` | `PUT /rest/api/3/issue/{key}` | Only sends supplied fields. Use `fields` for custom fields. `rank_before_issue` / `rank_after_issue` rank it with `PUT /rest/agile/1.0/issue/rank`. |
 | `jira.delete_issue` | `DELETE /rest/api/3/issue/{key}` | Requires delete permission. |
 | `jira.assign_issue` | `PUT /rest/api/3/issue/{key}/assignee` | Pass `account_id` (use `jira.search_users` to find IDs). `null` unassigns. |
-| `jira.add_comment` | `POST /rest/api/3/issue/{key}/comment` | Auto-wraps body to ADF. |
+| `jira.add_comment` | `POST /rest/api/3/issue/{key}/comment` | Renders a markdown body to ADF. |
 | `jira.list_comments` | `GET /rest/api/3/issue/{key}/comment?expand=renderedBody` | Returns rendered HTML. |
 | `jira.list_transitions` | `GET /rest/api/3/issue/{key}/transitions` | Returns ids and display names. |
 | `jira.transition_issue` | `POST /rest/api/3/issue/{key}/transitions` | Accepts a transition id (preferred) or name. Looks up the id by name automatically. |

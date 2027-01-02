@@ -96,7 +96,9 @@ Jira REST v3 requires `description` and comment `body` fields to be in [Atlassia
   - Fenced code blocks with language hints
   - `[links](url)`, bullet and ordered lists (including nested)
   - Blockquotes, hard and soft breaks
-  - Tables degrade to a placeholder; images render as hyperlinked alt-text
+  - Tables; inside a list item or a quote, each row is written as a line of text
+  - Images render as hyperlinked alt-text
+  - HTML, maths, footnotes and task list markers stay as plain text
  - `null` or empty string: Creates an empty ADF document
 - **Raw ADF object**: Passed through unchanged if you need special formatting
 
