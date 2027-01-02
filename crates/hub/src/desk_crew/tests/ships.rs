@@ -1349,7 +1349,6 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
         let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
-        *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
         let _says = SaysTries(crew.clone(), review.id);
@@ -1365,6 +1364,8 @@ async fn a_clean_review_kept_back_while_the_person_drives_is_told_once_they_hand
         })
         .await;
         claude.asked(&asked).await;
+        // Only now: no look reads it while it rests unasked.
+        *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;
@@ -1398,7 +1399,6 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         let head = pull_request(&base);
         let gh = Github::at(&head).await;
         let (overseer, crew, d, _llm) = shipping(&base, pool, &gh.server).await;
-        *crew.close_settle.lock() = chrono::Duration::zero();
         let web = implementing(&d, &overseer, &base).await;
         let review = reviewing(&d, &overseer, &base).await;
         let _says = SaysTries(crew.clone(), review.id);
@@ -1410,6 +1410,8 @@ async fn a_clean_review_waiting_on_the_person_outlasts_failed_github_reads() {
         })
         .await;
         claude.asked(&asked).await;
+        // Only now: no look reads it while it rests unasked.
+        *crew.close_settle.lock() = chrono::Duration::zero();
         claude
             .replies(&d, review.id, &format!("Good.\n\nREVIEW: clean {head}"))
             .await;

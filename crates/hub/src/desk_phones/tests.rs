@@ -117,11 +117,15 @@ async fn hub_compacting(pool: PostgresPool, dir: &std::path::Path, oversight: &s
 }
 
 /// [`hub`], Scout overseeing in one conversation, its crew's loops stopped:
-/// no turn of Scout's runs on what the person says.
+/// no turn of Scout's runs on what the person says. Its settings say it is
+/// for [`TOPIC`]: Scout's watcher reads them again a while after they are
+/// written, and drops a scope they don't name. Nothing is checked against it
+/// until [`Hub::scoped`].
 async fn hub_conversing(pool: PostgresPool, dir: &std::path::Path) -> Hub {
     let stopped = CancellationToken::new();
     stopped.cancel();
-    hub_until(pool, dir, CONVERSING, stopped).await
+    let settings = format!("{CONVERSING}[scope]\ncustom_prompt = \"{TOPIC}\"\n");
+    hub_until(pool, dir, &settings, stopped).await
 }
 
 /// [`hub_overseen`], its crew's loops running until `stop`.
@@ -1121,6 +1125,14 @@ impl Hub {
         gate.upsert("scout".into(), scope);
     }
 
+    /// Reads Scout's settings again now, as its watcher does on its own
+    /// time: a scope set by [`Hub::scoped`] that they don't name is gone
+    /// after it.
+    async fn rereads_settings(&self) {
+        let scout = self.phones.state.registry.get("scout").unwrap();
+        scout.reload_config().await.unwrap();
+    }
+
     /// The person's DM with Scout, filled past where it compacts: its session.
     fn filled_dm(&self) -> String {
         let scout = self.phones.state.registry.get("scout").unwrap();
@@ -1908,6 +1920,7 @@ async fn a_conversing_boss_is_given_no_message_whose_phone_doesnt_reach_it() {
             let phone = hub.paired(may_run).await;
             let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
             hub.scoped(TOPIC);
+            hub.rereads_settings().await;
             let mut shown = hub.phones.state.broadcast_tx.subscribe();
             let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
             let id = Uuid::new_v4();
@@ -1963,6 +1976,7 @@ async fn a_conversing_boss_keeps_a_message_once_while_its_phone_reaches_it() {
             let phone = hub.paired(true).await;
             let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
             hub.scoped(TOPIC);
+            hub.rereads_settings().await;
             let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
             let id = Uuid::new_v4();
             let body = json!({ "id": id, "text": "Go on." });
@@ -2000,6 +2014,7 @@ async fn a_message_a_conversing_boss_was_given_is_answered_as_kept() {
         let phone = hub.paired(false).await;
         let app = hub.phones.router(&hub.phones.connect(phone).await.unwrap());
         hub.scoped(TOPIC);
+        hub.rereads_settings().await;
         let mut held = ModelHeld::on(&hub._llm, TOPIC).await;
         let id = Uuid::new_v4();
         let body = json!({ "id": id, "text": "Go on." });
@@ -2007,9 +2022,10 @@ async fn a_message_a_conversing_boss_was_given_is_answered_as_kept() {
         let says = ask(&app, "POST", SAY, body.clone());
         let again = async {
             held.begun().await;
-            // Unchecked, as the model is held.
+            // Unchecked, as the model is held. With no gate at all: one
+            // attached anew would be given the settings' scope.
             let scout = hub.phones.state.registry.get("scout").unwrap();
-            scout.set_scope_gate(ScopeGate::new(HashMap::new()));
+            *scout.scope_gate.write() = None;
             let again = ask(&app, "POST", SAY, body.clone()).await;
             Meanwhile::KeptFromScout.happens(&hub, phone).await;
             held.go_on();

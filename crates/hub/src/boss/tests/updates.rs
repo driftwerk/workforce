@@ -233,36 +233,53 @@ async fn each_report_reaches_the_person_as_their_settings_say_and_an_answer_alwa
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_turn_given_to_answer_the_person_gets_its_answer_through_under_very_quiet() {
+    use super::chained::{eventually_or, logged};
+    logged();
     on_postgres(|pool, kept| async move {
         let dir = tempfile::tempdir().unwrap();
         let quiet = all_day(Cadence::preset("very_quiet").unwrap());
         let hub = Hub::start(dir.path(), pool, &kept, &written(&quiet)).await;
         let c = hub.conversation().await;
         let asked = "Did the nightly build pass?";
-        hub.calls(asked, "crew.sessions", json!({})).await;
-        crate::desk_crew::tests::says_once(&hub.llm, asked, "").await;
         let answer = "Yes: the nightly build passed.";
+        // Mounted first: the turn given to answer carries `asked` too, and
+        // the replies below must not take its request.
         hub.calls(
             "[Unanswered]",
             "crew.tell_person",
             json!({ "text": answer }),
         )
         .await;
+        hub.calls(asked, "crew.sessions", json!({})).await;
+        // Two empty replies: a slow turn sends the person a quick reply,
+        // which adds a round, and "ok" there would count as the answer.
+        crate::desk_crew::tests::says_once(&hub.llm, asked, "").await;
+        crate::desk_crew::tests::says_once(&hub.llm, asked, "").await;
         hub.tell(&c, NoticeKind::Person, asked).await;
-        eventually("the answer is told", async || {
-            (!marks(&hub, answer).is_empty()).then_some(())
-        })
+        eventually_or(
+            "the answer is told",
+            async || (!marks(&hub, answer).is_empty()).then_some(()),
+            async || hub.standing(c.id, &kept, asked).await,
+        )
         .await;
+        // It was the turn given to answer that told it, not the first.
+        let sent = hub.sent().await;
+        assert!(!sent[0].contains("[Unanswered]"));
+        assert!(sent.iter().any(|body| body.contains("[Unanswered]")));
         let told = marks(&hub, answer);
         assert_eq!(
             (told.len(), told[0].notify, told[0].said.as_deref()),
             (1, Some(true), None)
         );
         assert!(kept.store.held(c.id).await.unwrap().is_empty());
-        eventually("the person's words are settled", async || {
-            let rows = kept.inbox(c.id).await;
-            rows.iter().all(|r| r.state == "done").then_some(())
-        })
+        eventually_or(
+            "the person's words are settled",
+            async || {
+                let rows = kept.inbox(c.id).await;
+                rows.iter().all(|r| r.state == "done").then_some(())
+            },
+            async || hub.standing(c.id, &kept, asked).await,
+        )
         .await;
     })
     .await;
