@@ -2779,6 +2779,39 @@ async fn a_held_sessions_green_merge_is_refused_for_its_hold_with_no_model_asked
     .await;
 }
 
+/// VEL-94: a hold stops a merge, never reading: a held session's search for
+/// the words is allowed at once, and a command Desk can't tell merges
+/// nothing is refused as just that, not as a merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_session_still_reads_what_mentions_a_merge() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        pull_request(&base);
+        let gh = MockServer::start().await;
+        super::super::github::tests::no_writes(&gh).await;
+        let (overseer, _crew, d, llm) = shipping(&base, pool, &gh).await;
+        let web = implementing(&d, &overseer, &base).await;
+        let url = hook_url(&base, web.id).await;
+        held_on(
+            &d,
+            web.id,
+            "desk",
+            Until::Condition("the release is out".into()),
+        )
+        .await;
+        let (did, why) = said_of(&answered(&url, "grep -rn 'gh pr merge' docs").await);
+        assert_eq!(did, "allow", "held, it still reads: {why}");
+        let commit = "git commit -m 'Fix the gh pr merge gate'";
+        let (did, why) = said_of(&answered(&url, commit).await);
+        assert_eq!(did, "deny", "{why}");
+        assert!(why.contains("can't tell that this merges nothing"), "{why}");
+        assert!(why.contains("put that text in a file"), "{why}");
+        assert!(calls_about(&llm, "gh pr merge").await.is_empty());
+    })
+    .await;
+}
+
 /// VEL-94: while Desk can't read whether a session is held, its green merge
 /// isn't allowed at once.
 #[tokio::test(flavor = "multi_thread")]
@@ -3018,6 +3051,7 @@ async fn the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_hea
         let earlier = verdict(&old, uuid::Uuid::new_v4());
         d.store().pr_review_put(&earlier).await.unwrap();
         // Each at work on its turn: Desk reads no verdict of it yet.
+        // Under way before it is linked: Desk never sees it at rest.
         let mut reviews = Vec::new();
         for (name, at, for_session) in [
             ("its review", &head, Some(web.id)),
@@ -3029,9 +3063,9 @@ async fn the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_hea
                 head_sha: at.clone(),
                 for_session,
             };
-            d.store().pr_review_link(r.id, "desk", &of).await.unwrap();
             let begun = json!({"hook_event_name": "UserPromptSubmit", "prompt": "Review it."});
             hook(&hook_url(&base, r.id).await, begun).await;
+            d.store().pr_review_link(r.id, "desk", &of).await.unwrap();
             reviews.push(r.id);
         }
         let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
@@ -3047,6 +3081,37 @@ async fn the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_hea
         }
         let newest = format!("the newest review recorded of acme/web#7 is clean, at head {old}");
         assert!(calls.iter().any(|c| c.contains(&newest)), "{newest}");
+
+        // So too one that names its pull request by its branch alone, and a
+        // connector's: no link to this session's work says it is #7.
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(base.join("web"))
+            .output()
+            .unwrap();
+        let branch = String::from_utf8(branch.stdout).unwrap();
+        let open = format!(
+            "repos/acme/web/pulls?state=open&per_page=1&head=acme:{}",
+            branch.trim()
+        );
+        std::fs::write(
+            base.join("github").join(open.replace('/', "_")),
+            json!([{"number": 7, "head": {"sha": head}}]).to_string(),
+        )
+        .unwrap();
+        decides(&llm, "merge_pull_request", "DENY: not yet\nINSTEAD: wait").await;
+        answered(&url, "gh pr merge --squash --delete-branch").await;
+        let body = json!({"hook_event_name": "PermissionRequest",
+            "tool_name": "mcp__github__merge_pull_request",
+            "tool_input": {"owner": "acme", "repo": "web", "pullNumber": 7}});
+        hook(&url, body).await;
+        for about in ["--delete-branch", "merge_pull_request"] {
+            let calls = calls_about(&llm, about).await;
+            assert!(
+                calls.iter().any(|c| c.contains(&running(&other))),
+                "{about}: {calls:?}"
+            );
+        }
 
         // Its verdict said, it runs no more.
         let said = verdict(&head, reviews[0]);

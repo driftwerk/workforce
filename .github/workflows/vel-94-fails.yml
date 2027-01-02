@@ -85,7 +85,7 @@ jobs:
             else echo "::error::$1 failed"; wrong=1; fi
           }
           if [ "$CRATE" = desk ]; then
-            t=service::charge_tests
+            t=service::charge::tests
             fails $t::a_held_sessions_green_merge_is_refused_before_it_runs 'held, it merges nothing'
             fails $t::a_green_merge_a_preference_may_ask_more_of_is_its_bosss_to_decide 'its boss decides it'
           else
@@ -96,6 +96,8 @@ jobs:
             fails $t::a_preference_that_asks_for_more_has_the_boss_decide_a_connectors_merge "its boss decides a connector's merge"
             fails $t::a_hold_given_while_its_merge_is_decided_refuses_it_whatever_the_boss_says "held, its boss's own allow isn't done"
             fails $t::the_boss_deciding_a_merge_is_told_of_a_review_still_running_and_its_head 'is still running'
+            fails desk_crew::tests::late_allow::a_devbox_sessions_green_merge_is_asked_of_its_home_however_it_is_written 'answered with its home never asked'
+            fails desk_crew::tests::relayed_decide::the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_with_its_own_model "a merge's call is given the person's rules"
             passes $t::a_green_merge_no_rule_asks_more_of_is_still_allowed_at_once
           fi
           exit "$wrong"

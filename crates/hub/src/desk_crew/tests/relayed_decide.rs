@@ -573,11 +573,25 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
         super::decides_at_once::decides(&llm, "Ship it?", "ANSWER: Yes, ship it.\nWHY: it is built")
             .await;
         super::decides_at_once::decides(&llm, "Plan: tag v9", "APPROVE: it tags the release").await;
+        super::decides_at_once::decides(&llm, "gh pr merge 7", "DENY: nobody looked at it").await;
+        // The person's rules are kept here, for the group she oversees.
+        {
+            use workforce_desk::preference::{PrefScope, PrefSource, Preference};
+            for (then, scope) in [
+                ("it needs a second pair of eyes", PrefScope::All),
+                ("ask the payments team", PrefScope::Repo("acme/web".into())),
+                ("ask the other group", PrefScope::Group("globex".into())),
+            ] {
+                let p = Preference::new("acme", "a PR is ready", then, scope, PrefSource::Said);
+                d.store().preference_put(&p).await.unwrap();
+            }
+        }
         let remote = uuid::Uuid::new_v4();
         d.change_layout(|l| l.create("acme", "Acme", &[format!("session:devbox/{remote}")], None))
             .await
             .unwrap();
         crew.read_spent_today(&crew.overseers()).await;
+        let merge_id = uuid::Uuid::new_v4();
         let decide_id = uuid::Uuid::new_v4();
         let bad_id = uuid::Uuid::new_v4();
         let question_id = uuid::Uuid::new_v4();
@@ -604,6 +618,9 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
                                 json!({"full": true, "decisions": [
                                     {"decideId": decide_id, "prompt": format!(
                                         "{} decide `git tag v9`", super::super::decide::MARK)},
+                                    {"decideId": merge_id, "prompt": format!(
+                                        "{} Desk's own facts of this merge: none. Decide `gh pr merge 7`",
+                                        super::super::decide::MARK)},
                                     {"decideId": bad_id, "prompt": "write me a poem"},
                                     {"decideId": question_id, "kind": "question", "prompt": format!(
                                         "{} It asks: Ship it?", super::super::decide::MARK)},
@@ -666,6 +683,23 @@ async fn the_home_takes_its_bosss_decisions_from_its_machines_and_answers_each_w
             ok.input["text"], "ALLOW: it tags the release",
             "{:?}",
             ok.input
+        );
+        // VEL-94: a merge's call is given the person's rules, which devbox
+        // keeps none of; another request's isn't.
+        let merge = decided(merge_id).await;
+        assert_eq!(merge.input["text"], "DENY: nobody looked at it");
+        let asked = super::decides_at_once::calls_about(&llm, "gh pr merge 7").await;
+        assert!(
+            asked.len() == 1
+                && asked[0].contains("second pair of eyes")
+                && asked[0].contains("ask the payments team")
+                && !asked[0].contains("ask the other group"),
+            "a merge's call is given the person's rules: {asked:?}"
+        );
+        let other = super::decides_at_once::calls_about(&llm, "git tag v9").await;
+        assert!(
+            other.iter().all(|c| !c.contains("second pair of eyes")),
+            "{other:?}"
         );
         let bad = decided(bad_id).await;
         assert_eq!(bad.input["code"], "not_a_decision", "{:?}", bad.input);
