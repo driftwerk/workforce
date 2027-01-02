@@ -54,6 +54,7 @@ fn assignment(r: &Row) -> Result<Assignment> {
         targets: r.try_get(9)?,
         irreversible: r.try_get(10)?,
         merges_only: None,
+        holder: None,
         urgent: r.try_get(11)?,
         claims: r.try_get(12)?,
         state: AssignmentState::parse(&state)?,
@@ -402,7 +403,8 @@ impl DeskStore {
             .transpose()
     }
 
-    /// Closes assignment `id` as done, by its boss and why, when it is
+    /// Closes assignment `id` as done, by `by` (`boss`, or `desk` itself)
+    /// and why, when it is
     /// still in the state `was` its work was checked in, and `ticket`, when
     /// that is what showed it finished, is still in Done. The row as it now
     /// is; none when either changed meanwhile: nothing is closed.
@@ -411,6 +413,7 @@ impl DeskStore {
         id: Uuid,
         was: AssignmentState,
         ticket: Option<Uuid>,
+        by: &str,
         why: &str,
     ) -> Result<Option<Assignment>> {
         let client = self.pool().get().await?;
@@ -418,13 +421,13 @@ impl DeskStore {
             .query_opt(
                 &format!(
                     "UPDATE boss_assignments a SET state = 'done', closed_at = now(), \
-                     closed_by = 'boss', closed_why = $3 \
+                     closed_by = $5, closed_why = $3 \
                      WHERE a.id = $1 AND a.state = $2 AND a.state IN {LIVE} \
                      AND ($4::uuid IS NULL OR EXISTS \
                      (SELECT 1 FROM tickets t WHERE t.id = $4 AND t.state = 'done')) \
                      RETURNING {COLUMNS}, NULL::timestamptz"
                 ),
-                &[&id, &was.as_str(), &why, &ticket],
+                &[&id, &was.as_str(), &why, &ticket, &by],
             )
             .await?
             .as_ref()
@@ -917,7 +920,7 @@ mod tests {
             store.assignment_reserve(&a, None).await.unwrap();
             let close = async |was, ticket| {
                 store
-                    .assignment_close_checked(a.id, was, ticket, "It is live.")
+                    .assignment_close_checked(a.id, was, ticket, "boss", "It is live.")
                     .await
                     .unwrap()
             };

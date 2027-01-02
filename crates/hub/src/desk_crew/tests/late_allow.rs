@@ -271,7 +271,7 @@ impl Devbox {
         let jobs: Vec<workforce_desk::assignment::Assignment> =
             serde_json::from_value(json!(jobs)).unwrap();
         self.crew
-            .request_conflict(SARAH, self.session, &p, Some(&jobs))
+            .request_conflict(SARAH, self.session, &p, Some(&jobs), true)
             .await
     }
 
@@ -1187,7 +1187,7 @@ async fn a_merge_beside_another_pull_requests_is_no_conflict_and_beside_anything
         // No list said is never no conflict.
         let said = b
             .crew
-            .request_conflict(SARAH, b.session, &request, None)
+            .request_conflict(SARAH, b.session, &request, None, true)
             .await;
         assert!(said.is_some_and(|w| w.contains("didn't say which jobs")));
 

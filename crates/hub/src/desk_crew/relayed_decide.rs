@@ -156,6 +156,10 @@ const AHEAD: Duration = Duration::from_millis(1_000);
 /// How long after the last take that showed the two clocks too far apart a
 /// machine says so.
 const APART_FOR: Duration = FRESH.saturating_mul(2);
+/// How long an answer waits, from when its decision began, for this home to
+/// close the jobs whose work is over (GitHub is read for it): well under
+/// what its machine waits, so a slow read never costs the answer.
+const CLOSES_WITHIN: Duration = Duration::from_secs(15);
 /// How long the overseer's model may take: 5 s under the machine's wait.
 const HERE_WITHIN: Duration = super::decide::WITHIN.saturating_sub(Duration::from_secs(5));
 
@@ -2511,6 +2515,15 @@ async fn decide_one(
         )),
         Some(c) => Ok(c),
     };
+    // Only here can a job whose work is over be told, so that it doesn't
+    // hold up the request there: while the model answers, and to its end
+    // whether or not this waits for it.
+    let closes_by = tokio::time::Instant::now() + CLOSES_WITHIN;
+    let closing =
+        (matches!(checked, Ok(Call::Request)) && crew.relay_in_force(&agent, &o)).then(|| {
+            let (crew, agent) = (Arc::clone(&crew), agent.clone());
+            tokio::spawn(async move { crew.close_merged_of(&agent).await })
+        });
     // Room for it: a take hands out no more than there is, so this waits
     // only on calls just begun; a call counts once it is to be made.
     let slot = match checked {
@@ -2576,6 +2589,9 @@ async fn decide_one(
         Err((code, why)) => json!({"decideId": id, "error": why, "code": code.as_str()}),
     };
     let ceiling = crew.ceiling_now(&agent, &o);
+    if let (Some(closing), true) = (closing, input.get("text").is_some()) {
+        let _ = tokio::time::timeout_at(closes_by, closing).await;
+    }
     // The jobs the boss holds here, for the machine to compare the request
     // with (R5); none said when they couldn't be read or don't fit, and the
     // machine then leaves an irreversible one to the person.

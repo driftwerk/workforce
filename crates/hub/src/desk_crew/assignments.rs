@@ -53,6 +53,7 @@ use workforce_desk::update_cadence::Saying;
 
 use super::actions::{Action, Handout, Target as To, STATUS_QUESTION};
 use super::job_finished::{checkable, named_as, needs_host, with_named, Finished};
+use super::only_edits::only_edits;
 use super::picture::Deciding;
 use super::refusal::{Refusal, Refused};
 use super::CrewHub;
@@ -62,7 +63,7 @@ pub(crate) const CLOSE: &str = "crew.assignment";
 /// The boss's tool that lists them.
 pub(crate) const LIST: &str = "crew.assignments";
 
-pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge its order asked for alone, by its pull request, named by number, merged on GitHub; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why: the person can close it. state release lets a held one go to its new holder once you know its old holder didn't start it.";
+pub(crate) const CLOSE_DESCRIPTION: &str = "Close one of your assignments (id, as a:… from crew.assignments) once its work is finished: state done; note says why, in a sentence the person reads. Desk checks first, and never closes one on your word alone: a merge, or a fix or review keyed by its pull request (pr-177-review), by that pull request merged on GitHub, when its order asked for nothing else that can't be undone; a ticket's job, or other work whose order handed out a ticket, by that ticket having been moved to Done in Desk since it was sent, not in Jira, Linear or GitHub. Its session isn't told. When it isn't finished or that can't be checked, it stays open and you are told why. state release lets a held one go to its new holder once you know its old holder didn't start it.";
 pub(crate) const LIST_DESCRIPTION: &str = "Your assignments: every job you gave a session (each order that declared its job), with who holds it, when it was sent, delivered and answered, and whether it can be undone. With all, the last day's closed ones too. A job one session holds isn't given to another: move it with crew.nudge's replaces.";
 
 /// How long a held assignment waits for its old holder to answer its
@@ -127,8 +128,29 @@ pub(super) fn cant_be_undone(pending: &workforce_desk::model::PendingApproval) -
             .join(" "),
         c => c.as_str().unwrap_or_default().to_string(),
     });
+    // A file's name, or the words written in it, ask for nothing.
+    if only_edits(pending) {
+        return false;
+    }
     assignment::irreversible(&format!("{} {}", pending.tool, pending.detail))
         || command.is_some_and(|c| c.replace("\\\n", " ").lines().any(assignment::irreversible))
+}
+
+/// The job `a` is kept as, read from its one key.
+fn job_in(a: &Assignment) -> Option<Job> {
+    a.job_key.as_deref().and_then(Job::of_key)
+}
+
+/// Whether `a` is another session's live job that can't be undone, in
+/// `repo`, where `session` works, or where one of them acts isn't known.
+fn stands_beside(a: &Assignment, session: Uuid, repo: Option<&str>) -> bool {
+    a.irreversible
+        && a.state.live()
+        && a.session != session
+        && match (job_in(a), repo) {
+            (Some(j), Some(r)) => j.target == r,
+            _ => true,
+        }
 }
 
 /// What a boss's order says of the job it hands out: the job it declares,
@@ -151,6 +173,14 @@ pub(crate) enum Declared {
 }
 
 impl Declared {
+    /// The kind of the job it declares, in its one form ([`Job::new`]).
+    fn kind(&self) -> Option<String> {
+        match self {
+            Self::Job { kind, key, .. } => Job::new(kind, "a/b", key).map(|j| j.kind),
+            _ => None,
+        }
+    }
+
     fn of(v: &Value) -> Self {
         let field = |o: &serde_json::Map<String, Value>, k: &str| {
             o.get(k)
@@ -653,7 +683,7 @@ impl CrewHub {
     /// The repository `machine`'s session `id` works in, with the host its
     /// remote names, as Desk there says it to the boss `boss`. None when it
     /// doesn't say in a short while: its order goes all the same.
-    async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
+    pub(super) async fn origin_on(&self, boss: &str, machine: &str, id: Uuid) -> Option<RepoName> {
         let read = async {
             let listed = self
                 .machine_sessions_within(machine, None, boss, json!({ "ids": [id] }))
@@ -692,11 +722,18 @@ impl CrewHub {
             .map_or(true, |v| v.state == SessionState::Closed)
     }
 
-    /// What an assignment's holder is called.
+    /// What an assignment's holder is called: as Desk here has it, as its
+    /// home said of one held there ([`Assignment::holder`]), or by its
+    /// machine; and one nobody can name any more as that, by its id.
     fn holder_name(&self, a: &Assignment) -> String {
-        match &a.machine {
-            Some(m) => format!("{m}'s session {}", &a.session.simple().to_string()[..8]),
-            None => self.session_name(a.session),
+        if let Ok(v) = self.desk.view(a.session) {
+            return v.label().to_string();
+        }
+        let id = &a.session.simple().to_string()[..8];
+        match (&a.holder, &a.machine) {
+            (Some(name), _) => crew::one_line(name, 80),
+            (None, Some(m)) => format!("{m}'s session {id}"),
+            (None, None) => format!("a session that has gone ({id})"),
         }
     }
 
@@ -751,7 +788,7 @@ impl CrewHub {
         }
     }
     /// Notes `kind` in Activity: the boss `by` did it, to `a`'s session.
-    fn note_assignment(&self, kind: Kind, by: &Party, a: &Assignment, text: String) {
+    pub(super) fn note_assignment(&self, kind: Kind, by: &Party, a: &Assignment, text: String) {
         let subject = self.desk.view(a.session).ok().map(|v| Party::session(&v));
         self.desk.note(Event::new(kind, by.clone(), subject, text));
     }
@@ -838,7 +875,11 @@ impl CrewHub {
             ),
         };
         let job = job_of(&order.job, repo.as_deref(), old.as_ref())?;
-        let r = assignment::read(read_as.as_deref().unwrap_or(&text), order.irreversible);
+        let r = assignment::read_for(
+            order.job.kind().as_deref(),
+            read_as.as_deref().unwrap_or(&text),
+            order.irreversible,
+        );
         let Some(job) = job else {
             if r.irreversible {
                 return Err(no_job());
@@ -1259,7 +1300,7 @@ impl CrewHub {
         };
         // A machine's session's repository isn't known here: the job says it.
         let job = job_of(&order.job, None, old.as_ref())?;
-        let r = assignment::read(text, order.irreversible);
+        let r = assignment::read_for(order.job.kind().as_deref(), text, order.irreversible);
         let Some(job) = job else {
             if r.irreversible {
                 return Err(no_job().into());
@@ -1368,7 +1409,8 @@ impl CrewHub {
 
     /// The irreversible jobs `boss` keeps, for a call relayed to a machine
     /// to carry ([`HELD_JOBS`]), each as the machine compares a request
-    /// there with it (R5, [`Assignment::compared`]).
+    /// there with it (R5, [`Assignment::compared`]), and what its holder is
+    /// called here.
     /// `Err` when they couldn't be read: then nothing is relayed that the
     /// machine would allow on an empty list.
     pub(super) async fn held_irreversible(&self, boss: &str) -> Result<Vec<Assignment>, String> {
@@ -1379,13 +1421,29 @@ impl CrewHub {
             .map(|l| {
                 l.into_iter()
                     .filter(|a| a.irreversible)
-                    .map(Assignment::compared)
+                    .map(|a| {
+                        let holder = Some(self.holder_name(&a));
+                        Assignment {
+                            holder,
+                            ..a.compared()
+                        }
+                    })
                     .collect()
             })
             .map_err(|e| {
                 tracing::warn!(error = %format!("{e:#}"), "a boss's irreversible jobs couldn't be read to relay");
                 "Desk couldn't read which jobs your sessions hold just now".to_string()
             })
+    }
+
+    /// Closes those of `boss`'s jobs kept here that a request elsewhere
+    /// would be held up by though their work is over
+    /// ([`Self::close_merged`]), before they go with its answer. Best
+    /// effort: one that can't be told is sent as it is.
+    pub(super) async fn close_merged_of(&self, boss: &str) {
+        if let Ok(live) = self.desk.store().assignments_live_of(boss).await {
+            self.close_merged(&live).await;
+        }
     }
 
     /// `input`, `agent`'s call of `tool` to `machine`'s sessions under
@@ -1406,6 +1464,9 @@ impl CrewHub {
         if tool != "crew.approve" {
             return Ok((input, false));
         }
+        // Only here can one whose work is over be told: a machine has its
+        // jobs cut short, and another's to close.
+        self.close_merged_of(agent).await;
         let held = self.held_irreversible(agent).await.map_err(|why| {
             format!(
                 "Not allowed: {why}, so this can't be checked against them. It's the person's to answer."
@@ -1434,12 +1495,19 @@ impl CrewHub {
     /// can't be undone ([`assignment::merges_only`], said by its home of one
     /// held there; one not said to be is a conflict), and the session's is
     /// its own and its checks passed ([`Self::own_checked_merge`]).
+    ///
+    /// Before it is the person's, every job kept here that stands in its way
+    /// though its work is over is closed ([`Self::close_merged`]), and it is
+    /// compared with what is left: one finished job never hides another.
+    /// Only if it `closes`: a request that goes whatever this says has
+    /// nothing to wait for.
     pub(super) async fn request_conflict(
         &self,
         boss: &str,
         session: Uuid,
         pending: &workforce_desk::model::PendingApproval,
         elsewhere: Option<&[Assignment]>,
+        closes: bool,
     ) -> Option<String> {
         if !cant_be_undone(pending) {
             return None;
@@ -1451,16 +1519,9 @@ impl CrewHub {
                     .into(),
             );
         };
-        let live: Vec<Assignment> = match self.desk.store().assignments_live().await {
-            // As a home's come: what each asks for read from its whole text.
-            Ok(l) => l.into_iter().map(Assignment::compared).collect(),
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
-                return Some(
-                    "Desk couldn't read which jobs your sessions hold just now, and this looks like it can't be taken back"
-                        .into(),
-                );
-            }
+        let kept = match self.live_jobs().await {
+            Ok(kept) => kept,
+            Err(why) => return Some(why),
         };
         let repo = self
             .place_of(session)
@@ -1468,20 +1529,59 @@ impl CrewHub {
             .0
             .and_then(|r| Job::new("release", &r, "0"))
             .map(|j| j.target);
-        let job = |a: &Assignment| a.job_key.as_deref().and_then(Job::of_key);
+        let repo = repo.as_deref();
+        let conflict = self
+            .conflict_with(boss, session, pending, repo, &kept, elsewhere)
+            .await?;
+        if !closes {
+            return Some(conflict);
+        }
+        let in_its_way: Vec<Assignment> = kept
+            .into_iter()
+            .filter(|a| stands_beside(a, session, repo))
+            .collect();
+        if self.close_merged(&in_its_way).await.is_empty() {
+            return Some(conflict);
+        }
+        // As they are now: one may have been given while GitHub was read.
+        match self.live_jobs().await {
+            Ok(kept) => {
+                self.conflict_with(boss, session, pending, repo, &kept, elsewhere)
+                    .await
+            }
+            Err(why) => Some(why),
+        }
+    }
+
+    /// Every live job kept here, or why a request can't be compared with
+    /// them.
+    async fn live_jobs(&self) -> Result<Vec<Assignment>, String> {
+        self.desk.store().assignments_live().await.map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "which jobs a boss's sessions hold couldn't be read for a request");
+            "Desk couldn't read which jobs your sessions hold just now, and this looks like it can't be taken back"
+                .to_string()
+        })
+    }
+
+    /// Why `pending` of `session`, which looks like it can't be undone,
+    /// conflicts with one of the jobs `kept` here or `elsewhere`, `repo`
+    /// its repository when known ([`Self::request_conflict`]).
+    async fn conflict_with(
+        &self,
+        boss: &str,
+        session: Uuid,
+        pending: &workforce_desk::model::PendingApproval,
+        repo: Option<&str>,
+        kept: &[Assignment],
+        elsewhere: &[Assignment],
+    ) -> Option<String> {
+        // As a home's come: what each asks for read from its whole text.
+        let live: Vec<Assignment> = kept.iter().cloned().map(Assignment::compared).collect();
+        let job = job_in;
         let beside: Vec<&Assignment> = live
             .iter()
             .chain(elsewhere)
-            .filter(|a| {
-                a.irreversible
-                    && a.state.live()
-                    && a.session != session
-                    && match (job(a), &repo) {
-                        (Some(j), Some(r)) => j.target == *r,
-                        // Where one of them acts isn't known: the person's.
-                        _ => true,
-                    }
-            })
+            .filter(|a| stands_beside(a, session, repo))
             .collect();
         if beside.is_empty() {
             return None;
@@ -2302,7 +2402,7 @@ impl CrewHub {
                     // refuses is nothing to send the boss after.
                     let next = match checkable(a) {
                         true => "close it, and Desk checks",
-                        false => "Desk can't check it, so the person closes it",
+                        false => "Desk can't check it, so it stays open",
                     };
                     state.push_str(&format!(" · looks done (“{done}”): {next}"));
                 }
@@ -2410,10 +2510,12 @@ impl CrewHub {
             Some("release") => false,
             Some("cancelled" | "canceled") => {
                 let moves = match self.moves_jobs(boss) {
-                    true => "To give its job to another session, send the order there with replaces; if nobody should do it any more",
-                    false => "If nobody should do it any more, or another session should",
+                    true => {
+                        " To give its job to another session, send the order there with replaces."
+                    }
+                    false => "",
                 };
-                return Err(format!("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. {moves}, ask the person to close it."));
+                return Err(format!("Not closed: you close an assignment only once its work is finished (state done), which Desk checks. One nobody should do any more stays open.{moves}"));
             }
             _ => return Err("Say state: done, or release (a held one).".into()),
         };
@@ -2506,7 +2608,7 @@ impl CrewHub {
         let Finished { found, ticket } = self.job_finished(b, a).await.map_err(|why| {
             tracing::info!(assignment = %a.id, boss = %a.boss, %why, "a boss's close was refused: its work isn't known to be finished");
             format!(
-                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}. If you know it is, ask the person to close it.",
+                "Not closed: {id} ({}) stays open. Desk closes one only once it finds its work finished, and {}.",
                 a.about(),
                 why.trim_end_matches('.')
             )
@@ -2515,7 +2617,7 @@ impl CrewHub {
         let closed = self
             .desk
             .store()
-            .assignment_close_checked(a.id, a.state, ticket, &why)
+            .assignment_close_checked(a.id, a.state, ticket, "boss", &why)
             .await
             .map_err(|e| {
                 tracing::warn!(assignment = %a.id, error = %format!("{e:#}"), "a boss's assignment couldn't be closed");

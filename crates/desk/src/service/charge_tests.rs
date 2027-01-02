@@ -1225,6 +1225,64 @@ async fn asked(d: &Desk, id: Uuid, command: &str) -> Uuid {
     panic!("{command} was never asked");
 }
 
+/// Who allowed or denied each request is logged, by the one place every
+/// answer goes through; never what was asked, nor why (VEL-160).
+#[tokio::test(flavor = "current_thread")]
+async fn who_answered_a_request_is_logged_without_what_it_said() {
+    use crate::model::Decision;
+    let (log, _logging) = crate::testing::Captured::on_this_thread();
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let d = desk(pool, dir.path()).await;
+        let s = new_session(&d, dir.path()).await;
+        idle(&d, s.id).await;
+        d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+            .await
+            .unwrap();
+        d.boss_bounds_with(crate::charge::Bounds {
+            home: dir.path().to_path_buf(),
+            scratch: vec![],
+            withheld: vec![],
+        });
+        let sarah_by = By::manager("sarah", "Sarah", "Its plan says plum-pudding.");
+        for (command, decision, by, said) in [
+            (
+                "echo kumquat-a",
+                Decision::Allow,
+                By::you(),
+                ["Allow", "You", "you"],
+            ),
+            (
+                "echo kumquat-b",
+                Decision::Deny,
+                sarah_by,
+                ["Deny", "Manager", "sarah"],
+            ),
+        ] {
+            let waits = ask_permission(&d, s.id, command);
+            let a = asked(&d, s.id, command).await;
+            d.decide(s.id, a, decision, Some(by)).unwrap();
+            waits.await.unwrap();
+            let log = log.text();
+            let lines: Vec<&str> = log
+                .lines()
+                .filter(|l| l.contains("request was answered") && l.contains(&a.to_string()))
+                .collect();
+            let [line] = lines[..] else {
+                panic!("{command}: {lines:?}");
+            };
+            assert!(line.contains(&s.id.to_string()), "{line}");
+            for part in said {
+                assert!(line.contains(part), "{part}: {line}");
+            }
+            for words in ["kumquat", "plum-pudding", "Bash"] {
+                assert!(!line.contains(words), "{words}: {line}");
+            }
+        }
+    })
+    .await;
+}
+
 /// Desk itself holds a boss to what it may answer on a session it runs:
 /// what can't be undone, a session another boss runs or the person
 /// drives, and the rest of the session are the person's; an answer after
