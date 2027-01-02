@@ -1096,8 +1096,8 @@ impl CrewHub {
 
     /// The open pull requests `v` opened, and those Desk can't read: every
     /// one its tool calls were seen to open ([`workforce_desk::opened`]),
-    /// and, unless it reviews, one of each branch its folder committed on
-    /// since it started and pushed, which covers what no call showed.
+    /// and, unless it reviews, every one of each branch its folder committed
+    /// on since it started and pushed, which covers what no call showed.
     async fn opened(
         &self,
         service: &Arc<AgentService>,
@@ -1131,12 +1131,8 @@ impl CrewHub {
             return (open, unread);
         };
         for branch in workspace::worked_on(&v.cwd, v.created_at.timestamp()).await {
-            match self.branch_pull(service, &origin, &branch).await {
-                Ok(seen) => open.extend(
-                    seen.value
-                        .filter(|p| p.open)
-                        .map(|p| (origin.clone(), p.number)),
-                ),
+            match self.branch_open(service, &origin, &branch).await {
+                Ok(numbers) => open.extend(numbers.into_iter().map(|n| (origin.clone(), n))),
                 Err(_) => unread.push(Unread::Branch(branch.clone())),
             }
         }
