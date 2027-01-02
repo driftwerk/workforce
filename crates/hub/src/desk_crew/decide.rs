@@ -822,11 +822,11 @@ impl CrewHub {
     }
 
     /// Has the decide loop forget `question`, a dialog's of `session`'s that
-    /// `boss`'s call ended without answering, while it is still open and not
-    /// left to the person: it went behind another ask (Codex's question
-    /// behind its approval). A later sweep hands it over once it shows; the
+    /// `boss`'s call ended without answering, while it is still held for its
+    /// boss ([`workforce_desk::Desk::question_held`]): Codex's question gone
+    /// behind its approval. A later sweep hands it over once it shows; the
     /// loop may never have looked while it was hidden, and so still count it
-    /// as asked.
+    /// as asked. One left to the person, or theirs since, stays counted.
     fn forget_unanswered(
         &self,
         tx: &mpsc::UnboundedSender<Said>,
@@ -834,15 +834,7 @@ impl CrewHub {
         question: Uuid,
         boss: String,
     ) {
-        if !self.desk.dialog_open(session, question) {
-            return;
-        }
-        // Shown, and no longer answerable: let go to its dialog.
-        let persons = self
-            .desk
-            .view(session)
-            .is_ok_and(|v| v.pending.is_some_and(|q| q.id == question && !q.answerable));
-        if persons {
+        if !self.desk.question_held(session, question) {
             return;
         }
         let _ = tx.send(Said {

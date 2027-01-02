@@ -289,6 +289,29 @@ async fn a_question_behind_an_approval_is_still_asked_of_its_boss() {
     .await;
 }
 
+/// A question behind an approval that the person has taken meanwhile is
+/// theirs: the decide loop isn't told to forget it, so nothing is said of it
+/// again when it shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_question_the_person_took_is_not_forgotten() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (crew, d, llm, s, mut ws) = held_for_its_boss(&base, pool).await;
+        decides(&llm, QUESTION, ANSWER).await;
+        let _held = crew.decide_gate.lock().await;
+        let question = asks_question(&d, s, &mut ws).await;
+        asks_approval(&d, s, &mut ws, &question).await;
+        d.person_typing(s).unwrap();
+
+        let said = tokio::time::timeout(Duration::from_secs(20), crew.looked_through(question))
+            .await
+            .expect("the look to end");
+        assert!(said.is_empty(), "theirs, not to be forgotten: {said:?}");
+    })
+    .await;
+}
+
 /// A question that has closed before the boss's turn at it is asked of nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_codex_question_that_closed_is_asked_of_nobody() {
