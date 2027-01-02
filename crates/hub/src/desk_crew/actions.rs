@@ -1987,7 +1987,7 @@ impl CrewHub {
                 .and_then(|v| v.pending)
                 .filter(|p| p.id == *approval);
             if let Some(p) = pending {
-                if let Some(conflict) = Box::pin(self.conflict_closing(
+                if let Some(conflict) = Box::pin(self.request_conflict(
                     &by.party.id,
                     *session,
                     &p,

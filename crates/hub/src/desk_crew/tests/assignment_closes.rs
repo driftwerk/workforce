@@ -379,7 +379,7 @@ async fn it_lists_its_jobs_and_closes_one_whose_ticket_is_done() {
         let beside = Uuid::new_v4();
         let blocked = async || {
             b.crew
-                .request_conflict("desk", beside, &asking, Some(&[]))
+                .request_conflict("desk", beside, &asking, Some(&[]), true)
                 .await
         };
         assert!(blocked().await.is_some_and(|w| w.contains(&short(a.id))));
@@ -1297,8 +1297,11 @@ async fn a_finished_job_holds_up_no_other_sessions_request() {
         }
         let beside = Uuid::new_v4();
         let merge = asking("gh pr merge 8 --squash");
-        let conflict =
-            async |p: &PendingApproval| b.crew.request_conflict("desk", beside, p, Some(&[])).await;
+        let conflict = async |p: &PendingApproval| {
+            b.crew
+                .request_conflict("desk", beside, p, Some(&[]), true)
+                .await
+        };
         assert_eq!(conflict(&merge).await, None, "both are over");
         for a in [&older, &newer] {
             let now = kept(&b, a).await;
@@ -1397,7 +1400,7 @@ async fn an_allow_relayed_to_a_machine_carries_no_finished_job() {
         let merge = asking("gh pr merge 8 --squash");
         let refused = async |jobs: &[Assignment]| {
             b.crew
-                .request_conflict("desk", s.id, &merge, Some(jobs))
+                .request_conflict("desk", s.id, &merge, Some(jobs), true)
                 .await
                 .unwrap()
         };
@@ -1570,6 +1573,7 @@ async fn an_order_that_asks_for_a_release_too_stays_open_once_its_pull_request_m
                     Uuid::new_v4(),
                     &asking("gh pr merge 8 --squash"),
                     Some(&[]),
+                    true,
                 )
                 .await;
             assert!(beside.is_some(), "{text}");

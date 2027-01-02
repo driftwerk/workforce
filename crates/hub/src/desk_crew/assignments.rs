@@ -1499,21 +1499,9 @@ impl CrewHub {
     /// Before it is the person's, every job kept here that stands in its way
     /// though its work is over is closed ([`Self::close_merged`]), and it is
     /// compared with what is left: one finished job never hides another.
+    /// Only if it `closes`: a request that goes whatever this says has
+    /// nothing to wait for.
     pub(super) async fn request_conflict(
-        &self,
-        boss: &str,
-        session: Uuid,
-        pending: &workforce_desk::model::PendingApproval,
-        elsewhere: Option<&[Assignment]>,
-    ) -> Option<String> {
-        self.conflict_closing(boss, session, pending, elsewhere, true)
-            .await
-    }
-
-    /// [`Self::request_conflict`], closing what is over in its way only if
-    /// it `closes`: not for a request that goes whatever this says, which
-    /// has nothing to wait for.
-    pub(super) async fn conflict_closing(
         &self,
         boss: &str,
         session: Uuid,
