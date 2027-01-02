@@ -109,6 +109,7 @@ impl Desk {
             .map_or((r.q.as_str(), None), |t| t.keyword(&r.q));
         let starts = starts.as_deref();
         let mut wanted = limit * 3;
+        let mut last = None;
         let kinds = r.kinds.as_deref();
         let (candidates, words, keyword_only, notice) = loop {
             let (found, keyword_only, notice) =
@@ -198,8 +199,10 @@ impl Desk {
             if typed.is_some() && !keyword_only {
                 candidates.retain(|(_, c)| words.contains(&c.of) || c.relevance >= NEAR_ENOUGH);
             }
-            // What is off may have taken the place of what isn't.
-            let crowded = dropped && candidates.len() < limit;
+            // What is off may have taken the place of what isn't, until
+            // asking for more finds no more.
+            let crowded = dropped && candidates.len() < limit && last != Some(found);
+            last = Some(found);
             if !crowded || wanted >= limit * MOST_WANTED {
                 break (candidates, words, keyword_only, notice);
             }

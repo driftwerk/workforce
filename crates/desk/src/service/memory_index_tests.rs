@@ -849,7 +849,7 @@ async fn what_is_off_hides_nothing_else_from_an_overseer() {
         let long = "And much else besides. ".repeat(40);
         let exact = kept(&store, web.id, 100, 40, "Zanzibar", &long).await;
         index.near.lock().insert(exact, 0.3);
-        for n in 0..30 {
+        for n in 0..60 {
             let other = kept(&store, web.id, 200 + n, 0, "Tidy the notes", "Tidied.").await;
             index.near.lock().insert(other, 0.5);
         }
