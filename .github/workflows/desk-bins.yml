@@ -44,12 +44,12 @@ jobs:
       attestations: write
     steps:
       # Where Desk's release checks the hub out, beside Desk.
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: workforce-public-desk
           persist-credentials: false
 
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: driftwerk/workforce-desk
           ref: main
@@ -92,7 +92,7 @@ jobs:
         with:
           subject-path: out/${{ matrix.target }}/workforce
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desk-bins-${{ matrix.target }}
           path: out/${{ matrix.target }}/
@@ -111,7 +111,7 @@ jobs:
       x86_64: ${{ steps.images.outputs.x86_64 }}
       aarch64: ${{ steps.images.outputs.aarch64 }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: driftwerk/workforce-desk
           ref: main
@@ -162,12 +162,12 @@ jobs:
           done
           exit 1
 
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: workforce-public-desk
           persist-credentials: false
 
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: driftwerk/workforce-desk
           ref: main
@@ -226,7 +226,7 @@ jobs:
         with:
           subject-path: out/${{ matrix.arch }}-unknown-linux-gnu/workforce
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desk-bins-${{ matrix.arch }}-unknown-linux-gnu
           path: out/${{ matrix.arch }}-unknown-linux-gnu/
