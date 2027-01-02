@@ -2009,6 +2009,26 @@ impl CrewHub {
                 }
             }
         }
+        // A held session merges nothing on a boss's word, whichever path it
+        // came by: its hold is ended first, and the person's own allow is
+        // theirs to give.
+        if let (crew::PartyKind::Manager, Action::Approve { session, approval }) =
+            (by.party.kind, action)
+        {
+            let merges = self
+                .desk
+                .view(*session)
+                .ok()
+                .and_then(|v| v.pending)
+                .is_some_and(|p| p.id == *approval && workforce_desk::Desk::seems_to_merge(&p));
+            if merges {
+                if let Some((why, _)) = self.desk.merge_hold(*session).await {
+                    return Err(Refused::other(format!(
+                        "Not allowed: {why} End its hold first, once what it waits on is settled."
+                    )));
+                }
+            }
+        }
         // A session the person took back gets nothing from any boss,
         // whichever path its action came by.
         if by.party.kind == crew::PartyKind::Manager {

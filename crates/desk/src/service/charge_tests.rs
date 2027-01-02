@@ -2261,6 +2261,164 @@ async fn a_sessions_own_merge_runs_once_its_checks_pass_with_no_review() {
     .await;
 }
 
+/// A session of Sarah's, acting fully, in `acme/web`, whose pull request 7
+/// passed every check at the head given.
+async fn green_merger(
+    base: &std::path::Path,
+    pool: workforce_postgres::PostgresPool,
+    head: &str,
+) -> (Desk, Uuid) {
+    let web = pushing_repo(base, "web", "git@github.com:acme/web.git", Some("main"));
+    let at = |what: &str| format!("repos/acme/web/commits/{head}/{what}");
+    let passed = r#"{"check_runs":[{"name":"test","status":"completed","conclusion":"success"}]}"#;
+    let tools = gh_answering(
+        base,
+        &[
+            (&at("check-runs?per_page=100"), passed),
+            (&at("status"), r#"{"statuses":[]}"#),
+        ],
+    );
+    let mut o = options(base);
+    o.env
+        .insert("PATH".into(), format!("{}:/usr/bin:/bin", tools.display()));
+    let d = desk_on(pool, o).await;
+    let s = d.create(start_in(&web, None), None).await.unwrap();
+    idle(&d, s.id).await;
+    d.take_on(s.id, &sarah(), How::Handed, &Default::default(), &By::you())
+        .await
+        .unwrap();
+    d.set_full(HashMap::from([(
+        sarah().id,
+        charge::FullGrant {
+            anywhere: true,
+            unbound: true,
+            ..Default::default()
+        },
+    )]));
+    (d, s.id)
+}
+
+/// What Desk says of a call before it runs, and why.
+fn ruled(answer: &Value) -> (Value, String) {
+    let said = &answer["hookSpecificOutput"];
+    let why = said["permissionDecisionReason"].as_str();
+    (
+        said["permissionDecision"].clone(),
+        why.unwrap_or_default().to_string(),
+    )
+}
+
+/// VEL-94: in a mode that asks nothing, a held session's green merge is
+/// refused for its hold before it runs, by its shell's `gh` too; so is one
+/// whose hold Desk can't read. Neither, it runs.
+#[tokio::test]
+async fn a_held_sessions_green_merge_is_refused_before_it_runs() {
+    use crate::hold_store::{Hold, Until};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = "1".repeat(40);
+        let (d, s) = green_merger(&base, pool.clone(), &head).await;
+        let merge = format!("git push && gh pr merge 7 --squash --match-head-commit {head}");
+        let store = d.store();
+        let directive = store
+            .directive_own(
+                crate::rooms::YOU,
+                crate::preference::MAIN,
+                "Releases need my OK",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .hold_put(&Hold {
+                session: s,
+                boss: sarah().id,
+                owner: crate::rooms::YOU.into(),
+                directive_id: directive.id,
+                question: Uuid::new_v4(),
+                until: Until::Condition("the release is out".into()),
+            })
+            .await
+            .unwrap();
+        let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+        assert_eq!(did, "deny", "held, it merges nothing: {why}");
+        assert!(why.contains("on hold for the person's directive"), "{why}");
+        let token = d.0.state.lock().live[&s].token.clone();
+        let shell = d.gh_asked(s, &token, "gh 'pr' 'merge' '7'").await;
+        let why = shell.flatten().expect("refused in its shell");
+        assert!(why.contains("on hold for the person's directive"), "{why}");
+
+        store
+            .preference_set_state(directive.id, crate::preference::PrefState::Retired)
+            .await
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        let unreadable = "UPDATE boss_holds SET until = 'someday' WHERE session_id = $1";
+        assert_eq!(client.execute(unreadable, &[&s]).await.unwrap(), 1);
+        let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+        assert_eq!(did, "deny", "its hold can't be read: {why}");
+        assert!(why.contains("couldn't read whether"), "{why}");
+
+        client
+            .execute("DELETE FROM boss_holds WHERE session_id = $1", &[&s])
+            .await
+            .unwrap();
+        let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+        assert_eq!(did, Value::Null, "it runs: {why}");
+    })
+    .await;
+}
+
+/// VEL-94: in a mode that asks nothing, a green merge that a saved
+/// preference may ask more of is asked, for its boss to decide; one for
+/// another repository, or that asks for passed checks alone, lets it run.
+#[tokio::test]
+async fn a_green_merge_a_preference_may_ask_more_of_is_its_bosss_to_decide() {
+    use crate::preference::{PrefScope, PrefSource, PrefState, Preference, MAIN};
+    with_test_pool(build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let head = "1".repeat(40);
+        let (d, s) = green_merger(&base, pool, &head).await;
+        let merge = format!("gh pr merge 7 --squash --match-head-commit {head}");
+        let store = d.store();
+        let prefers = |when: &str, then: &str, scope: PrefScope| {
+            Preference::new(MAIN, when, then, scope, PrefSource::Said)
+        };
+        let repo = |name: &str| PrefScope::Repo(name.into());
+        for passes in [
+            prefers("a PR is ready", "have it reviewed", repo("globex/api")),
+            prefers(
+                "a session wants to merge with CI red",
+                "make it wait for green",
+                PrefScope::All,
+            ),
+        ] {
+            store.preference_put(&passes).await.unwrap();
+        }
+        let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+        assert_eq!(did, Value::Null, "nothing asks more of it: {why}");
+        for scope in [PrefScope::All, repo("acme/web")] {
+            let more = prefers("a PR is ready", "it needs a second pair of eyes", scope);
+            store.preference_put(&more).await.unwrap();
+            let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+            assert_eq!(did, "ask", "its boss decides it: {why}");
+            assert!(
+                why.contains("a saved preference of the person's may ask for more"),
+                "{why}"
+            );
+            store
+                .preference_set_state(more.id, PrefState::Retired)
+                .await
+                .unwrap();
+        }
+        let (did, why) = ruled(&hook(&d, s, unasked(&merge)).await);
+        assert_eq!(did, Value::Null, "it runs: {why}");
+    })
+    .await;
+}
+
 /// What GitHub says of `acme/infra#55` at [`UNCHECKED`], where it has no
 /// check: a pull request from `restore-guide` into `main` changing `file`
 /// alone, in a repository shaped as the one DW-1222 was seen in, `main`
