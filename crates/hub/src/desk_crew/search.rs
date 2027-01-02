@@ -180,11 +180,14 @@ fn thread_hit(q: &str, t: &FoundThread) -> Option<Hit> {
 /// What `place` found, or that it couldn't be searched. On a task of its
 /// own: a store that holds its thread holds up no other place, nor the time
 /// this one has.
+/// Past its time it is dropped, so none pile up on a store that hangs.
 async fn within(
+    limit: Duration,
     place: &'static str,
     found: impl std::future::Future<Output = Found> + Send + 'static,
 ) -> Answer {
-    let why = match tokio::time::timeout(WITHIN, tokio::spawn(found)).await {
+    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(found));
+    let why = match tokio::time::timeout(limit, reading).await {
         Ok(Ok(Ok(answer))) => return answer,
         Ok(Ok(Err(why))) => why,
         Ok(Err(e)) => {
@@ -270,16 +273,20 @@ impl CrewHub {
             by,
         );
         let (tickets, sessions, machines, said, threads, memory) = tokio::join!(
-            within("Tickets", async move { b1.tickets().await }),
-            within("Sessions", async move { Ok(b2.sessions()) }),
-            within("Your machines' sessions", async move {
+            within(WITHIN, "Tickets", async move { b1.tickets().await }),
+            within(WITHIN, "Sessions", async move { Ok(b2.sessions()) }),
+            within(WITHIN, "Your machines' sessions", async move {
                 Ok(b3.machine_sessions().await)
             }),
-            within("Your conversation with the person", async move {
+            within(WITHIN, "Your conversation with the person", async move {
                 b4.said().await
             }),
-            within("Threads", async move { b5.threads().await }),
-            within("What Desk remembers", async move { b6.memory().await }),
+            within(WITHIN, "Threads", async move { b5.threads().await }),
+            within(
+                WITHIN,
+                "What Desk remembers",
+                async move { b6.memory().await }
+            ),
         );
         let (mut hits, mut missing, mut notes) = (Vec::new(), Vec::new(), Vec::new());
         let mut more = false;
@@ -583,6 +590,13 @@ mod tests {
             json!({ "agent_id": "scout", "dm_id": "answer", "thread_of": "asked" })
         );
         assert_eq!(reply.near, Near::Text);
+        // It is as old as its best match, whatever was said in it since.
+        let mut since = found(MatchKind::Reply, "answer");
+        let mut later = since.matches[0].clone();
+        later.at += chrono::Duration::hours(1);
+        since.matches.push(later);
+        let best = since.matches[0].at;
+        assert_eq!(thread_hit("checklist", &since).unwrap().at, Some(best));
         let asked = thread_hit("northwind", &found(MatchKind::Anchor, "asked")).unwrap();
         assert_eq!(asked.open, json!({ "agent_id": "scout", "dm_id": "asked" }));
         assert_eq!(asked.near, Near::Title);
@@ -600,12 +614,36 @@ mod tests {
         assert!(found.missing[0].contains("attic"), "{:?}", found.missing);
     }
 
-    #[tokio::test(start_paused = true)]
+    /// One that holds its thread, as a store read made synchronously does,
+    /// ends in its time too; what is dropped doesn't go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_place_that_fails_or_hangs_says_so_and_ends() {
-        let failed = within("Tickets", async { Err("no boards".into()) }).await;
+        let short = Duration::from_millis(200);
+        let failed = within(WITHIN, "Tickets", async { Err("no boards".into()) }).await;
         assert_eq!(failed.missing, ["Tickets couldn't be searched: no boards"]);
-        let hung = within("Threads", std::future::pending()).await;
-        assert!(hung.missing[0].contains("too long"), "{:?}", hung.missing);
+        let began = std::time::Instant::now();
+        let held = within(short, "Threads", async {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(Answer::default())
+        })
+        .await;
+        assert!(held.missing[0].contains("too long"), "{:?}", held.missing);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        let going = Arc::new(());
+        let on = Arc::clone(&going);
+        within(short, "What Desk remembers", async move {
+            std::future::pending::<()>().await;
+            drop(on);
+            Ok(Answer::default())
+        })
+        .await;
+        for _ in 0..100 {
+            if Arc::strong_count(&going) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it goes on");
     }
 
     #[test]

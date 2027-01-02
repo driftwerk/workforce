@@ -110,7 +110,7 @@ impl Desk {
         let starts = starts.as_deref();
         let mut wanted = limit * 3;
         let kinds = r.kinds.as_deref();
-        let (mut candidates, keyword_only, notice) = loop {
+        let (candidates, words, keyword_only, notice) = loop {
             let (found, keyword_only, notice) =
                 match self.indexed(&b, &r.q, kinds, wanted, typed.is_some()).await {
                     Some(mut found) => {
@@ -179,6 +179,7 @@ impl Desk {
                 })
                 .collect();
             let found = candidates.len();
+            let mut dropped = false;
             if matches!(reader, Reader::Overseer(_)) {
                 let of: Vec<_> = candidates
                     .iter()
@@ -186,23 +187,24 @@ impl Desk {
                     .collect();
                 let off = self.memory_off(&of).await?;
                 candidates.retain(|(r, _)| !off.holds(r.session, r.group.as_deref()));
+                dropped = candidates.len() < found;
+            }
+            let words = match &typed {
+                Some(t) => self.holding(t, &candidates).await?,
+                None => HashSet::new(),
+            };
+            // Of the rest, only what is near enough in meaning: the index finds
+            // by any one of the words, and something is always nearest.
+            if typed.is_some() && !keyword_only {
+                candidates.retain(|(_, c)| words.contains(&c.of) || c.relevance >= NEAR_ENOUGH);
             }
             // What is off may have taken the place of what isn't.
-            let crowded = candidates.len() < found && candidates.len() < limit;
+            let crowded = dropped && candidates.len() < limit;
             if !crowded || wanted >= limit * MOST_WANTED {
-                break (candidates, keyword_only, notice);
+                break (candidates, words, keyword_only, notice);
             }
             wanted *= 4;
         };
-        let words = match &typed {
-            Some(t) => self.holding(t, &candidates).await?,
-            None => HashSet::new(),
-        };
-        // Of the rest, only what is near enough in meaning: the index finds
-        // by any one of the words, and something is always nearest.
-        if typed.is_some() && !keyword_only {
-            candidates.retain(|(_, c)| words.contains(&c.of) || c.relevance >= NEAR_ENOUGH);
-        }
         let mut rows: HashMap<Uuid, RecallRow> =
             candidates.iter().map(|(r, _)| (r.id, r.clone())).collect();
         let mut ranked = rank(

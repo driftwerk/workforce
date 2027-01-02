@@ -2539,12 +2539,18 @@ async fn a_found_ticket_opens_whatever_its_key_is() {
             }
             ids.push(t);
         }
+        // Linked: its keys are its issues', so one with none yet has no key.
+        let link = json!({
+            "link": uuid::Uuid::new_v4(), "system": "linear", "target": "PLATFORM",
+            "via": { "kind": "thisHub" }, "person": PERSON, "filter": { "kind": "assignedToMe" }, "states": {},
+            "backoffUntil": chrono::Utc::now() + chrono::Duration::days(1),
+        });
         pool.get()
             .await
             .unwrap()
             .execute(
-                "UPDATE boards SET prefix = NULL WHERE id = $1",
-                &[&board.id],
+                "UPDATE boards SET prefix = NULL, sync = $2 WHERE id = $1",
+                &[&board.id, &link],
             )
             .await
             .unwrap();

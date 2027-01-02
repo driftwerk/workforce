@@ -3153,10 +3153,6 @@ impl CrewHub {
         Ok(())
     }
 
-    /// The ticket by its id when it has one (a suggestion's), else by its
-    /// key; with `seen`, only one on a board its scope sees: one on another
-    /// scope's board is refused in the words one that isn't there is, so
-    /// a key never says what another scope holds.
     /// The ticket `raw` names, to read: by its key, whatever keeps it
     /// (`ACM-12`, `PLATFORM-12`, `acme/web#12`), or by its id where its
     /// board gives it none.
@@ -3182,6 +3178,10 @@ impl CrewHub {
         self.ticket_named(&key, None, Some(seen)).await
     }
 
+    /// The ticket by its id when it has one (a suggestion's), else by its
+    /// key; with `seen`, only one on a board its scope sees: one on another
+    /// scope's board is refused in the words one that isn't there is, so
+    /// a key never says what another scope holds.
     pub(super) async fn ticket_named(
         &self,
         key: &str,
