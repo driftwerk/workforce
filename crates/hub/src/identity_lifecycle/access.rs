@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use eyre::Result;
-use workforce_identity::types::IdentityStatus;
+use workforce_identity::store::{IdentityStore, Whom};
+use workforce_identity::types::{Identity, IdentityStatus};
 use workforce_permissions::store::PermissionStore;
 use workforce_permissions::types::{ApproverRef, PermissionFilter, PermissionScope};
 
@@ -14,6 +15,86 @@ use crate::budget_overrides::OverrideScope;
 const LIFECYCLE_ACTOR: &str = "identity-lifecycle";
 
 pub struct IdentityRecord;
+
+/// `target` with the links and email of `source`: what it takes. Of a
+/// `source` an earlier run already took them from, the links are the ones
+/// `from` was recorded with.
+pub(super) fn take_links(
+    from: &Person,
+    source: &Identity,
+    into: &Person,
+    target: &mut Identity,
+) -> Tally {
+    let mut tally = Tally::default();
+    // A verified email goes only with the link it came with.
+    // Decided before any link moves.
+    let moving: Vec<crate::verified_email::Source> = crate::verified_email::Source::ALL
+        .into_iter()
+        .filter(|s| {
+            source.linked_ids.contains_key(s.link()) && !target.linked_ids.contains_key(s.link())
+        })
+        .collect();
+    let is_resumed = source.status == IdentityStatus::Suspended && source.linked_ids.is_empty();
+    let mut links: Vec<(&str, &str)> = match is_resumed {
+        true => from.linked(),
+        false => source
+            .linked_ids
+            .iter()
+            .map(|(platform, id)| (platform.as_str(), id.as_str()))
+            .collect(),
+    };
+    links.sort_unstable();
+    for (platform, id) in links {
+        if let Some(vouched) = crate::verified_email::Source::of_key(platform) {
+            if moving.contains(&vouched) {
+                target.link_id(platform, id);
+            }
+            continue;
+        }
+        // Whom the source chose to be is its own; the target chooses
+        // for itself.
+        if crate::chosen_me::is_chosen_key(platform) {
+            continue;
+        }
+        match target.linked_ids.get(platform) {
+            Some(kept) if kept != id => tally
+                .conflicts
+                .push(format!("{platform}: kept {}'s own link", into.display)),
+            Some(_) => {}
+            None => {
+                tally.item(format!("{platform}:{id}"));
+                target.link_id(platform, id);
+            }
+        }
+    }
+    if let Some(email) = source.email.clone().filter(|_| target.email.is_none()) {
+        tally.item(format!("email {email}"));
+        target.email = Some(email);
+    }
+    tally
+}
+
+/// Suspend `from` and give their links and email to `into`, as both are now:
+/// what moves, saved only when `apply`.
+pub(super) fn move_links<S: IdentityStore + ?Sized>(
+    people: &S,
+    from: &Person,
+    into: &Person,
+    apply: bool,
+) -> Result<Tally> {
+    let mut tally = Tally::default();
+    people.change_people(Whom::These(&[from.id, into.id]), &mut |both| {
+        let [source, target] = both else {
+            eyre::bail!("an identity of the merge is gone");
+        };
+        tally = take_links(from, source, into, target);
+        source.linked_ids.clear();
+        source.email = None;
+        source.status = IdentityStatus::Suspended;
+        Ok(apply)
+    })?;
+    Ok(tally)
+}
 
 #[async_trait]
 impl Holding for IdentityRecord {
@@ -36,9 +117,9 @@ impl Holding for IdentityRecord {
         ))
     }
 
-    /// The source is suspended and loses its linked ids and email before
-    /// the target gains them, so no lookup ever finds both; a platform the
-    /// target already has keeps the target's.
+    /// The source is suspended, and its linked ids and email become the
+    /// target's, at once; a platform the target already has keeps the
+    /// target's.
     async fn merge(
         &self,
         cx: &Context<'_>,
@@ -46,62 +127,9 @@ impl Holding for IdentityRecord {
         into: &Person,
         apply: bool,
     ) -> Result<Tally> {
-        let (Some(mut source), Some(mut target)) = (
-            cx.identities.get_by_id(from.id)?,
-            cx.identities.get_by_id(into.id)?,
-        ) else {
-            eyre::bail!("an identity of the merge is gone");
-        };
-        let mut tally = Tally::default();
-        // A verified email goes only with the link it came with.
-        // Decided before any link moves.
-        let moving: Vec<crate::verified_email::Source> = crate::verified_email::Source::ALL
-            .into_iter()
-            .filter(|s| {
-                source.linked_ids.contains_key(s.link())
-                    && !target.linked_ids.contains_key(s.link())
-            })
-            .collect();
-        for (platform, id) in from.linked() {
-            if let Some(vouched) = crate::verified_email::Source::of_key(platform) {
-                if moving.contains(&vouched) {
-                    target
-                        .linked_ids
-                        .insert(platform.to_string(), id.to_string());
-                }
-                continue;
-            }
-            // Whom the source chose to be is its own; the target chooses
-            // for itself.
-            if crate::chosen_me::is_chosen_key(platform) {
-                continue;
-            }
-            match target.linked_ids.get(platform) {
-                Some(kept) if kept != id => tally
-                    .conflicts
-                    .push(format!("{platform}: kept {}'s own link", into.display)),
-                Some(_) => {}
-                None => {
-                    tally.item(format!("{platform}:{id}"));
-                    target
-                        .linked_ids
-                        .insert(platform.to_string(), id.to_string());
-                }
-            }
-        }
-        let email = source.email.take().filter(|_| target.email.is_none());
-        if let Some(email) = &email {
-            tally.item(format!("email {email}"));
-        }
+        let tally = move_links(cx.identities.as_ref(), from, into, apply)?;
         if apply {
-            source.linked_ids.clear();
-            source.status = IdentityStatus::Suspended;
-            source.updated_at = Utc::now();
-            cx.identities.update(&source)?;
-            crate::standing::forget(source.id);
-            target.email = target.email.or(email);
-            target.updated_at = Utc::now();
-            cx.identities.update(&target)?;
+            crate::standing::forget(from.id);
         }
         Ok(tally)
     }

@@ -212,8 +212,8 @@ hub/src/api_handlers/identity.rs (a route)
   create_identity: if let Some(role_key) = req.role.as_deref() {
   create_identity: require_known_role_key(role)?;
   elevate_identity: .role
-  elevate_identity: let prior_role = identity.role;
-  elevate_identity: let prior_role_key = identity.effective_role_key().to_string();
+  elevate_identity: let (prior_role, prior_status) = (prior.role, prior.status);
+  elevate_identity: let prior_role_key = prior.effective_role_key().to_string();
   elevate_identity: record_role_change(actor, uuid, &prior_role_key, identity.effective_role_key());
   elevate_identity: to_role = ?identity.role,
   extract_claims: role: IdentityRole::SystemAdmin,
@@ -230,11 +230,12 @@ hub/src/api_handlers/identity.rs (a route)
   require_self_or_admin: if claims.role.can_manage_teams() {
   require_team_rights: if claims.role.can_manage_teams() || caller == Some(creator.to_string().as_str()) {
   update_identity: identity.effective_role_key(),
-  update_identity: identity.set_role_key(&role);
-  update_identity: if let Some(role) = req.role {
-  update_identity: let prior_role = identity.effective_role_key().to_string();
-  update_identity: require_known_role_key(&role)?;
-  update_identity: || identity.effective_role_key() != before.effective_role_key()
+  update_identity: if let Some(role) = &req.role {
+  update_identity: if let Some(role) = req.role.as_deref() {
+  update_identity: now.set_role_key(role);
+  update_identity: prior_role = now.effective_role_key().to_string();
+  update_identity: require_known_role_key(role)?;
+  update_identity: || now.effective_role_key() != before.effective_role_key()
 
 hub/src/api_handlers/identity_lifecycle.rs (a route)
   admin: if !crate::authz::is_effective_admin(principal.role, principal.status) {
@@ -244,7 +245,8 @@ hub/src/api_handlers/permissions.rs (a route)
   arg_branches: role_key: &str,
   capabilities_audit: "role": e.role,
   create_custom_role: validate_custom_role_key(&key)?;
-  demote_holders: .filter(|i| i.effective_role_key() == role_key),
+  demote_holders: .filter(|i| i.effective_role_key() == role_key)
+  demote_holders: let is_holder = now.effective_role_key() == role_key;
   demote_holders: role_key: &str,
   effective_permission: "branches": arg_branches(&query.tool_name, &role_key, status, &matrix),
   effective_permission: "user_role": role_key,
@@ -307,7 +309,7 @@ hub/src/desk_pool.rs (whose login the hub's own calls run on)
   holder: .filter(|i| crate::authz::is_effective_admin(i.role, i.status))
 
 hub/src/desk_surface/link.rs (a route)
-  holds_now: crate::desk_floor::holder_read(people.as_ref(), Some(&person))
+  look: true => crate::desk_floor::holder_read(people.as_ref(), Some(&person)),
 
 hub/src/gateway.rs (routes)
   authenticate_ws: identity_role: claims.role.as_str().to_string(),
@@ -406,7 +408,7 @@ identity/src/postgres.rs (the type and its stores)
   create: &identity.effective_role_key(),
   list: let role = filter.role.map(|r| r.as_str().to_string());
   row_to_identity: role_key: role_str,
-  update: &identity.effective_role_key(),
+  save_identity: &identity.effective_role_key(),
 
 identity/src/postgres_migrate.rs (the type and its stores)
   write_identities: &r.role,
@@ -415,7 +417,7 @@ identity/src/sqlite.rs (the type and its stores)
   create: identity.effective_role_key(),
   filter_clause: if let Some(role) = &filter.role {
   parse_row: role_key: role_str,
-  update: identity.effective_role_key(),
+  save: identity.effective_role_key(),
 
 identity/src/types.rs (the type and its stores)
   : pub role_key: String,

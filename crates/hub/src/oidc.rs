@@ -325,31 +325,27 @@ pub fn resolve_identity(
         return Err(eyre!("email domain not allowed by OIDC config"));
     }
 
-    if let Some(mut identity) = store.get_by_linked_id(OIDC_LINKED_ID_KEY, &claims.sub)? {
-        ensure_active(&identity)?;
-        if keep_verified_email(&mut identity, &claims.email) {
-            identity.updated_at = chrono::Utc::now();
-            store.update(&identity)?;
-        }
-        return Ok(IdentityResolution::Found(identity));
+    let is_theirs = |who: &Identity| who.linked_ids.get(OIDC_LINKED_ID_KEY) == Some(&claims.sub);
+    if let Some(linked) = store.get_by_linked_id(OIDC_LINKED_ID_KEY, &claims.sub)? {
+        let identity = store.change(linked.id, &mut |now| {
+            ensure_active(now)?;
+            ensure_unmoved(is_theirs(now))?;
+            Ok(keep_verified_email(now, &claims.email))
+        })?;
+        return found(identity);
     }
 
-    if let Some(mut identity) = store.get_by_email(&claims.email)? {
-        ensure_active(&identity)?;
-        let relinked = identity
-            .linked_ids
-            .get(OIDC_LINKED_ID_KEY)
-            .is_none_or(|existing| existing != &claims.sub);
-        if relinked {
-            identity
-                .linked_ids
-                .insert(OIDC_LINKED_ID_KEY.to_string(), claims.sub.clone());
-        }
-        if keep_verified_email(&mut identity, &claims.email) || relinked {
-            identity.updated_at = chrono::Utc::now();
-            store.update(&identity)?;
-        }
-        return Ok(IdentityResolution::Found(identity));
+    if let Some(known) = store.get_by_email(&claims.email)? {
+        let identity = store.change(known.id, &mut |now| {
+            ensure_active(now)?;
+            ensure_unmoved(now.email == known.email)?;
+            let relinked = !is_theirs(now);
+            if relinked {
+                now.link_id(OIDC_LINKED_ID_KEY, claims.sub.clone());
+            }
+            Ok(keep_verified_email(now, &claims.email) || relinked)
+        })?;
+        return found(identity);
     }
 
     if !config.auto_create_users {
@@ -372,6 +368,18 @@ pub fn resolve_identity(
 
     store.create(&identity)?;
     Ok(IdentityResolution::Created(identity))
+}
+
+fn found(identity: Option<Identity>) -> Result<IdentityResolution> {
+    identity.map(IdentityResolution::Found).ok_or_else(moved)
+}
+
+fn ensure_unmoved(is_unmoved: bool) -> Result<()> {
+    is_unmoved.then_some(()).ok_or_else(moved)
+}
+
+fn moved() -> eyre::Report {
+    eyre!("the identity changed during this sign-in; sign in again")
 }
 
 fn ensure_active(identity: &Identity) -> Result<()> {
@@ -648,6 +656,93 @@ mod tests {
             reloaded.linked_ids.get(OIDC_LINKED_ID_KEY),
             Some(&expected_sub)
         );
+    }
+
+    async fn signing_in_beside_devices(hubs: crate::meanwhile::Hubs, is_linked: bool) {
+        let claims = claims("a@example.com", true);
+        let sub = claims.sub.clone();
+        let mut sam = Identity::new("Sam", IdentityRole::Member).with_email("a@example.com");
+        if is_linked {
+            sam.link_id(OIDC_LINKED_ID_KEY, sub.clone());
+        }
+        let save = async |store: Arc<dyn IdentityStore>, _: Identity| {
+            resolve_identity(&test_config(vec![], true), store.as_ref(), &claims).unwrap();
+        };
+        let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
+        assert_eq!(now.linked_ids[OIDC_LINKED_ID_KEY], sub);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_beside_devices() {
+        crate::meanwhile::with_sqlite(|hubs| signing_in_beside_devices(hubs, true)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_by_email_beside_devices() {
+        crate::meanwhile::with_sqlite(|hubs| signing_in_beside_devices(hubs, false)).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_beside_devices_in_postgres() {
+        crate::meanwhile::with_postgres(|hubs| signing_in_beside_devices(hubs, true)).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_by_email_beside_devices_in_postgres() {
+        crate::meanwhile::with_postgres(|hubs| signing_in_beside_devices(hubs, false)).await;
+    }
+
+    #[test]
+    fn resolve_identity_beside_other_changes() {
+        let sub = "sub-of-a@example.com";
+        let known = |linked: bool| {
+            let who = Identity::new("Sam", IdentityRole::Member)
+                .with_email("a@example.com")
+                .with_linked_id("ios_device:old", "old");
+            match linked {
+                true => who.with_linked_id(OIDC_LINKED_ID_KEY, sub),
+                false => who,
+            }
+        };
+        type Edit = fn(&mut Identity);
+        let resolve = |who: Identity, other: Edit| {
+            let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+            store.create(&who).unwrap();
+            let id = who.id;
+            let meanwhile = crate::meanwhile::Meanwhile::new(Arc::clone(&store), move |store| {
+                let edit = &mut |who: &mut Identity| {
+                    other(who);
+                    Ok(true)
+                };
+                store.change(id, edit).unwrap().unwrap();
+            });
+            let claims = claims("a@example.com", true);
+            let answer = resolve_identity(&test_config(vec![], true), &meanwhile, &claims);
+            (answer.is_ok(), store.get_by_id(id).unwrap().unwrap())
+        };
+        for linked in [true, false] {
+            let (resolved, now) = resolve(known(linked), |who| {
+                who.linked_ids.remove("ios_device:old");
+                who.display_name = "Samira".into();
+            });
+            assert!(resolved);
+            assert_eq!(now.linked_ids[OIDC_LINKED_ID_KEY], sub);
+            assert!(!now.linked_ids.contains_key("ios_device:old"));
+            assert_eq!(now.display_name, "Samira");
+
+            let (resolved, now) =
+                resolve(known(linked), |who| who.status = IdentityStatus::Suspended);
+            assert!(!resolved);
+            assert_eq!(now.status, IdentityStatus::Suspended);
+        }
+        let (resolved, now) = resolve(known(true), |who| who.unlink_id(OIDC_LINKED_ID_KEY));
+        assert!(!resolved);
+        assert!(!now.linked_ids.contains_key(OIDC_LINKED_ID_KEY));
+        let (resolved, now) = resolve(known(false), |who| who.email = None);
+        assert!(!resolved);
+        assert!(!now.linked_ids.contains_key(OIDC_LINKED_ID_KEY));
     }
 
     #[test]

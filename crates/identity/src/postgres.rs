@@ -31,7 +31,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use eyre::{Context, Result};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 use uuid::Uuid;
 use workforce_postgres::{
     MigrationRun, MigrationRunner, MigrationSet, PostgresConfig, PostgresError, PostgresPool,
@@ -39,7 +39,10 @@ use workforce_postgres::{
 
 use crate::lifecycle::{LifecycleOp, LifecycleOpStore, OpStatus};
 use crate::remote_mcp_token::{RemoteMcpToken, RemoteMcpTokenStore};
-use crate::store::{IdentityAndTeamStore, IdentityFilter, IdentityStore, LinksChange};
+use crate::store::{
+    change_held, ensure_all_read, Held, IdentityAndTeamStore, IdentityFilter, IdentityStore,
+    PeopleChange, Whom,
+};
 use crate::team::{JoinRequest, Team, TeamStore};
 use crate::types::{Identity, IdentityRole, IdentityStatus, ProvisioningSource};
 
@@ -155,6 +158,117 @@ fn row_to_identity(row: &Row) -> Result<Identity> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// How long a change waits for others that hold the same identities.
+const CHANGE_WAITS: &str = "5s";
+
+/// `whom` as they are now, held until the transaction ends.
+async fn hold_identities(tx: &impl GenericClient, whom: Whom<'_>) -> Result<Vec<Held>> {
+    tx.batch_execute(&format!("SET LOCAL lock_timeout = '{CHANGE_WAITS}'"))
+        .await
+        .context("limit the wait for identities")?;
+    // Without this, a link that another change moves meanwhile could be
+    // missed on whom it moved to.
+    if whom.are_several() {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('identities_together'))",
+            &[],
+        )
+        .await
+        .context("wait to change identities together")?;
+    }
+    let (ids, links) = match whom {
+        Whom::These(ids) => (ids.to_vec(), Vec::new()),
+        Whom::Among { links, .. } => (
+            Vec::new(),
+            links
+                .iter()
+                .map(|(key, linked)| serde_json::json!({ key: linked }))
+                .collect(),
+        ),
+        Whom::Linked { linked, keys, and } => (
+            vec![and],
+            keys.iter()
+                .map(|key| serde_json::json!({ key: linked }))
+                .collect(),
+        ),
+    };
+    let is_everyone = matches!(whom, Whom::Among { .. });
+    let rows = tx
+        .query(
+            "SELECT id, display_name, email, password_hash, role, status,
+                    provisioning_source, linked_ids, created_at, updated_at,
+                    linked_ids @> ANY($2) AS may_have
+             FROM identities WHERE $3 OR id = ANY($1) OR linked_ids @> ANY($2)
+             ORDER BY id FOR UPDATE",
+            &[&ids, &links, &is_everyone],
+        )
+        .await
+        .context("read identities")?;
+    let mut held = rows
+        .iter()
+        .map(|row| {
+            let links = row.try_get("linked_ids")?;
+            Ok(Held {
+                who: row_to_identity(row)?,
+                has_links_read: serde_json::from_value::<HashMap<String, String>>(links).is_ok(),
+                are_links_changed: false,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Whom::These(ids) = whom {
+        held.sort_by_key(|held| ids.iter().position(|id| *id == held.who.id));
+    }
+    match whom {
+        Whom::Linked { .. } => ensure_all_read(held),
+        Whom::Among { .. } => {
+            for (row, held) in rows.iter().zip(&held) {
+                eyre::ensure!(
+                    held.has_links_read || !row.try_get::<_, bool>("may_have")?,
+                    "the links of identity {} can't be read",
+                    held.who.id
+                );
+            }
+            Ok(held)
+        }
+        _ => Ok(held),
+    }
+}
+
+async fn save_identity(client: &impl GenericClient, held: &Held) -> Result<()> {
+    let identity = &held.who;
+    let linked_ids_json = held
+        .are_links_changed
+        .then(|| serde_json::to_value(&identity.linked_ids))
+        .transpose()?;
+    client
+        .execute(
+            "UPDATE identities SET
+                display_name = $1,
+                email = $2,
+                password_hash = $3,
+                role = $4,
+                status = $5,
+                provisioning_source = $6,
+                linked_ids = COALESCE($7, linked_ids),
+                updated_at = $8
+             WHERE id = $9",
+            &[
+                &identity.display_name,
+                &identity.email,
+                &identity.password_hash,
+                &identity.effective_role_key(),
+                &identity.status.as_str(),
+                &identity.provisioning_source.as_str(),
+                &linked_ids_json,
+                &identity.updated_at,
+                &identity.id,
+            ],
+        )
+        .await
+        .context("update identity")?;
+    Ok(())
 }
 
 fn row_to_team(row: &Row) -> Result<Team> {
@@ -276,7 +390,7 @@ impl IdentityStore for PostgresIdentityStore {
                     "SELECT id, display_name, email, password_hash, role, status,
                             provisioning_source, linked_ids, created_at, updated_at
                      FROM identities WHERE linked_ids @> $1
-                     LIMIT 1",
+                     ORDER BY id LIMIT 1",
                     &[&probe],
                 )
                 .await?;
@@ -284,64 +398,18 @@ impl IdentityStore for PostgresIdentityStore {
         })
     }
 
-    fn update(&self, identity: &Identity) -> Result<()> {
-        let identity = identity.clone();
-        self.block_on(async move {
-            let conn = self.pool.get().await?;
-            let linked_ids_json = serde_json::to_value(&identity.linked_ids)?;
-            conn.execute(
-                "UPDATE identities SET
-                    display_name = $1,
-                    email = $2,
-                    password_hash = $3,
-                    role = $4,
-                    status = $5,
-                    provisioning_source = $6,
-                    linked_ids = $7,
-                    updated_at = $8
-                 WHERE id = $9",
-                &[
-                    &identity.display_name,
-                    &identity.email,
-                    &identity.password_hash,
-                    &identity.effective_role_key(),
-                    &identity.status.as_str(),
-                    &identity.provisioning_source.as_str(),
-                    &linked_ids_json,
-                    &identity.updated_at,
-                    &identity.id,
-                ],
-            )
-            .await
-            .context("update identity")?;
-            Ok(())
-        })
-    }
-
-    fn change_links(&self, id: Uuid, change: LinksChange<'_>) -> Result<bool> {
+    fn change_people(&self, whom: Whom<'_>, change: PeopleChange<'_>) -> Result<Vec<Identity>> {
         self.block_on(async move {
             let mut conn = self.pool.get().await?;
             let tx = conn.transaction().await?;
-            let held = tx
-                .query_opt(
-                    "SELECT linked_ids FROM identities WHERE id = $1 FOR UPDATE",
-                    &[&id],
-                )
-                .await
-                .context("read identity links")?;
-            let Some(held) = held else { return Ok(false) };
-            let mut links: HashMap<String, String> =
-                serde_json::from_value(held.try_get("linked_ids")?)
-                    .context("read identity links")?;
-            change(&mut links);
-            tx.execute(
-                "UPDATE identities SET linked_ids = $2, updated_at = $3 WHERE id = $1",
-                &[&id, &serde_json::to_value(&links)?, &Utc::now()],
-            )
-            .await
-            .context("change identity links")?;
-            tx.commit().await?;
-            Ok(true)
+            let mut held = hold_identities(&*tx, whom).await?;
+            if change_held(&mut held, whom, change)? {
+                for held in held.iter().filter(|held| whom.saves(held.who.id)) {
+                    save_identity(&*tx, held).await?;
+                }
+                tx.commit().await?;
+            }
+            Ok(held.into_iter().map(|held| held.who).collect())
         })
     }
 
@@ -351,6 +419,25 @@ impl IdentityStore for PostgresIdentityStore {
             conn.execute("DELETE FROM identities WHERE id = $1", &[&id])
                 .await?;
             Ok(())
+        })
+    }
+
+    fn delete_unused(&self, id: Uuid) -> Result<bool> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let deleted = conn
+                .execute(
+                    "DELETE FROM identities
+                     WHERE id = $1 AND status = $2 AND role = $3 AND display_name = email
+                       AND password_hash IS NULL AND linked_ids = '{}'::JSONB",
+                    &[
+                        &id,
+                        &IdentityStatus::AutoProvisioned.as_str(),
+                        &IdentityRole::Member.as_str(),
+                    ],
+                )
+                .await?;
+            Ok(deleted == 1)
         })
     }
 
@@ -1033,8 +1120,194 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn one_link_of_several() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::one_link_of_several(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn changing_links() {
         with_embedded_pg(|store| crate::store::contract::changing_links(store)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_a_person() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let hub = || async {
+                PostgresIdentityStore::with_pool(pool.clone())
+                    .await
+                    .unwrap()
+            };
+            crate::store::contract::changing_a_person([hub().await, hub().await]).await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_moved_between_people() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let hub = || async {
+                PostgresIdentityStore::with_pool(pool.clone())
+                    .await
+                    .unwrap()
+            };
+            crate::store::contract::a_link_moved_between_people([hub().await, hub().await]).await;
+        })
+        .await;
+    }
+
+    /// Moves the link to `to`, with `held` done while it does.
+    fn move_link(store: &PostgresIdentityStore, to: Uuid, held: &mut dyn FnMut()) {
+        let whom = Whom::Linked {
+            linked: "d",
+            keys: &["ios_device:d".to_string()],
+            and: to,
+        };
+        let moved = store.change_people(whom, &mut |people| {
+            for who in people {
+                who.linked_ids.clear();
+                if who.id == to {
+                    who.link_id("ios_device:d", "d");
+                }
+            }
+            held();
+            Ok(true)
+        });
+        moved.unwrap();
+    }
+
+    /// One hub moves a link to Alex; another moves it to Robin, and waits for
+    /// the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_moved_twice_at_once() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let hub = async || {
+                PostgresIdentityStore::with_pool(pool.clone())
+                    .await
+                    .unwrap()
+            };
+            let (first, second) = (hub().await, hub().await);
+            let sam =
+                Identity::new("Sam", IdentityRole::Member).with_linked_id("ios_device:d", "d");
+            let [alex, robin] =
+                ["Alex", "Robin"].map(|name| Identity::new(name, IdentityRole::Member));
+            for who in [&sam, &alex, &robin] {
+                first.create(who).unwrap();
+            }
+            let hub = tokio::runtime::Handle::current();
+            let waiting = || {
+                tokio::task::block_in_place(|| {
+                    hub.block_on(async {
+                        let conn = pool.get().await.unwrap();
+                        let waits = conn.query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                            &[],
+                        );
+                        waits.await.unwrap().get::<_, bool>(0)
+                    })
+                })
+            };
+            let moving = || {
+                let _on = hub.enter();
+                move_link(&second, robin.id, &mut || {});
+            };
+            std::thread::scope(|scope| {
+                move_link(&first, alex.id, &mut || {
+                    scope.spawn(moving);
+                    let since = std::time::Instant::now();
+                    while !waiting() {
+                        assert!(since.elapsed().as_secs() < 30, "the second never waited");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                });
+            });
+            let people = first.list(&IdentityFilter::default()).unwrap();
+            let holders: Vec<_> = people
+                .iter()
+                .filter(|who| !who.linked_ids.is_empty())
+                .map(|who| who.id)
+                .collect();
+            assert_eq!(holders, [robin.id]);
+        })
+        .await;
+    }
+
+    /// Someone's links stay held on one hub, while another waits to move one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_waits_only_so_long() {
+        with_test_pool(PostgresIdentityStore::build_pool, |pool| async move {
+            let store = PostgresIdentityStore::with_pool(pool).await.unwrap();
+            let sam = Identity::new("Sam", IdentityRole::Member);
+            store.create(&sam).unwrap();
+            let hub = tokio::runtime::Handle::current();
+            let waits = || {
+                let _on = hub.enter();
+                let whom = Whom::Linked {
+                    linked: "d",
+                    keys: &["ios_device:d".to_string()],
+                    and: sam.id,
+                };
+                store.change_people(whom, &mut |_| Ok(false)).is_err()
+            };
+            std::thread::scope(|scope| {
+                move_link(&store, sam.id, &mut || {
+                    let waiting = scope.spawn(waits);
+                    let since = std::time::Instant::now();
+                    while !waiting.is_finished() {
+                        assert!(since.elapsed().as_secs() < 15, "it still waits");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    assert!(waiting.join().unwrap(), "it was made meanwhile");
+                });
+            });
+            assert_eq!(
+                store.get_by_id(sam.id).unwrap().unwrap().linked_ids.len(),
+                1
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unused_ones_deleted() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::unused_ones_deleted(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_people_together() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::two_people_together(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn someone_whose_links_cannot_be_read() {
+        with_embedded_pg(|store| async move {
+            let stored = serde_json::json!({ "slack": 5 });
+            let sam = Identity::new("Sam", IdentityRole::Member);
+            store.create(&sam).unwrap();
+            let conn = store.pool.get().await.unwrap();
+            conn.execute("UPDATE identities SET linked_ids = $1", &[&stored])
+                .await
+                .unwrap();
+            crate::store::contract::only_suspended(store.as_ref(), sam.id);
+            let kept = conn
+                .query_one(
+                    "SELECT linked_ids FROM identities WHERE id = $1",
+                    &[&sam.id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(kept.get::<_, serde_json::Value>(0), stored);
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

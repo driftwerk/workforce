@@ -259,3 +259,50 @@ async fn another_person_s_choice_is_untouchable() {
     crate::verified_email::keep_stored_verified(&std::collections::HashMap::new(), &mut adding);
     assert!(adding.is_empty());
 }
+
+async fn choosing_beside_devices(hubs: crate::meanwhile::Hubs) {
+    let h = hub();
+    let kay = Identity::new("Kay", IdentityRole::Member);
+    let save = async |store: Arc<dyn IdentityStore>, kay: Identity| {
+        *h.handle.write() = Some(store);
+        let choose = ChooseMe::new(On::Linear, &h.tools, Arc::clone(&h.handle));
+        let chose = as_who(&kay, &choose, json!({ "id": KAY, "name": "Kay" })).await;
+        assert!(chose.success, "{:?}", chose.error);
+    };
+    let now = crate::meanwhile::saved_beside_devices(&hubs, kay, save).await;
+    assert_eq!(now.linked_ids.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_beside_devices() {
+    crate::meanwhile::with_sqlite(choosing_beside_devices).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_beside_devices_in_postgres() {
+    crate::meanwhile::with_postgres(choosing_beside_devices).await;
+}
+
+#[tokio::test]
+async fn a_choice_beside_another_link() {
+    let h = hub();
+    let kay = Identity::new("Kay", IdentityRole::Member);
+    h.store.create(&kay).unwrap();
+    let id = kay.id;
+    let store = Arc::clone(&h.store) as Arc<dyn IdentityStore>;
+    let meanwhile = crate::meanwhile::Meanwhile::new(store, move |store| {
+        store
+            .change_links(id, &|links| {
+                links.insert("slack".into(), "U-KAY".into());
+            })
+            .unwrap();
+    });
+    *h.handle.write() = Some(Arc::new(meanwhile));
+    let choose = ChooseMe::new(On::Linear, &h.tools, Arc::clone(&h.handle));
+    let chose = as_who(&kay, &choose, json!({ "id": KAY, "name": "Kay" })).await;
+    assert!(chose.success, "{:?}", chose.error);
+    let now = h.store.get_by_id(id).unwrap().unwrap();
+    assert_eq!(now.linked_ids["slack"], "U-KAY");
+    assert_eq!(now.linked_ids.len(), 2);
+}

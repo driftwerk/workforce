@@ -1980,38 +1980,8 @@ async fn resolve_slack_identity(
     // 2. Link to existing identity by email (e.g. one created via OIDC/Keycloak)
     if let Some(ref email) = email {
         match store.get_by_email(email) {
-            Ok(Some(mut existing)) => {
-                if existing.status == IdentityStatus::Suspended {
-                    return Err(SlackIdentityError::Suspended);
-                }
-                // Link the Slack user ID to the existing identity
-                if existing
-                    .linked_ids
-                    .get("slack")
-                    .is_none_or(|id| id != slack_user_id)
-                {
-                    // The email Slack vouched for was the old account's.
-                    crate::verified_email::forget(
-                        &mut existing,
-                        crate::verified_email::Source::Slack,
-                    );
-                    existing.link_id("slack", slack_user_id);
-                    if let Err(e) = store.update(&existing) {
-                        warn!(
-                            error = %e,
-                            identity_id = %existing.id,
-                            slack_user = %slack_user_id,
-                            "Failed to link Slack ID to existing identity"
-                        );
-                    } else {
-                        info!(
-                            identity_id = %existing.id,
-                            slack_user = %slack_user_id,
-                            email = %email,
-                            "Linked Slack ID to existing identity via email match"
-                        );
-                    }
-                }
+            Ok(Some(existing)) => {
+                let existing = link_slack(store, existing, slack_user_id)?;
                 return Ok(SlackIdentityResolution {
                     identity_id: existing.id.to_string(),
                     role: existing.role.as_str().to_string(),
@@ -2053,6 +2023,143 @@ async fn resolve_slack_identity(
             warn!(error = %e, slack_user = %slack_user_id, "Failed to auto-provision identity");
             Err(SlackIdentityError::Store(e))
         }
+    }
+}
+
+/// `known`, found by the email Slack gives for `slack_user_id`, linked to it.
+fn link_slack(
+    store: &dyn workforce_identity::store::IdentityStore,
+    known: workforce_identity::types::Identity,
+    slack_user_id: &str,
+) -> Result<workforce_identity::types::Identity, SlackIdentityError> {
+    use crate::verified_email::{forget, Source};
+    use workforce_identity::types::IdentityStatus;
+
+    let mut linked = false;
+    let saved = store.change(known.id, &mut |now| {
+        linked = now.email == known.email
+            && now.status != IdentityStatus::Suspended
+            && now
+                .linked_ids
+                .get("slack")
+                .is_none_or(|id| id != slack_user_id);
+        if linked {
+            // The email Slack vouched for was the old account's.
+            forget(now, Source::Slack);
+            now.link_id("slack", slack_user_id);
+        }
+        Ok(linked)
+    });
+    let found = match saved {
+        Ok(Some(now)) if now.email == known.email => now,
+        Ok(_) => {
+            return Err(SlackIdentityError::Store(eyre::eyre!(
+                "identity {} changed while Slack user {slack_user_id} was linked to it",
+                known.id
+            )))
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                identity_id = %known.id,
+                slack_user = %slack_user_id,
+                "Failed to link Slack ID to existing identity"
+            );
+            linked = false;
+            known
+        }
+    };
+    if found.status == IdentityStatus::Suspended {
+        return Err(SlackIdentityError::Suspended);
+    }
+    if linked {
+        info!(
+            identity_id = %found.id,
+            slack_user = %slack_user_id,
+            email = ?found.email,
+            "Linked Slack ID to existing identity via email match"
+        );
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod link_slack_tests {
+    use std::sync::Arc;
+
+    use workforce_identity::sqlite::SqliteIdentityStore;
+    use workforce_identity::store::IdentityStore;
+    use workforce_identity::types::{Identity, IdentityRole, IdentityStatus};
+
+    use super::{link_slack, SlackIdentityError};
+    use crate::meanwhile::Meanwhile;
+
+    /// What linking Sam answers, and Sam then, `other` having been done to him
+    /// by another hub.
+    fn linking(other: fn(&mut Identity)) -> (Result<Identity, SlackIdentityError>, Identity) {
+        let store: Arc<dyn IdentityStore> = Arc::new(SqliteIdentityStore::in_memory().unwrap());
+        let sam = Identity::new("Sam", IdentityRole::Member)
+            .with_email("sam@example.com")
+            .with_linked_id("ios_device:old", "old");
+        store.create(&sam).unwrap();
+        let id = sam.id;
+        let meanwhile = Meanwhile::new(Arc::clone(&store), move |store| {
+            let edit = &mut |who: &mut Identity| {
+                other(who);
+                Ok(true)
+            };
+            store.change(id, edit).unwrap().unwrap();
+        });
+        let answer = link_slack(&meanwhile, sam, "U1");
+        (answer, store.get_by_id(id).unwrap().unwrap())
+    }
+
+    #[test]
+    fn beside_other_links() {
+        let (answer, now) = linking(|who| {
+            who.linked_ids.remove("ios_device:old");
+            who.link_id("jira", "J1");
+        });
+        assert!(answer.is_ok_and(|who| who.linked_ids == now.linked_ids));
+        assert_eq!(now.linked_ids["slack"], "U1");
+        assert_eq!(now.linked_ids["jira"], "J1");
+        assert_eq!(now.linked_ids.len(), 2);
+    }
+
+    async fn linking_beside_devices(hubs: crate::meanwhile::Hubs) {
+        let sam = Identity::new("Sam", IdentityRole::Member).with_email("sam@example.com");
+        let save = async |store: Arc<dyn IdentityStore>, sam: Identity| {
+            assert!(link_slack(store.as_ref(), sam, "U1").is_ok());
+        };
+        let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
+        assert_eq!(now.linked_ids["slack"], "U1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn beside_devices() {
+        crate::meanwhile::with_sqlite(linking_beside_devices).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn beside_devices_in_postgres() {
+        crate::meanwhile::with_postgres(linking_beside_devices).await;
+    }
+
+    #[test]
+    fn beside_a_suspension() {
+        let (answer, now) = linking(|who| who.status = IdentityStatus::Suspended);
+        assert!(matches!(answer, Err(SlackIdentityError::Suspended)));
+        assert_eq!(now.status, IdentityStatus::Suspended);
+        assert!(!now.linked_ids.contains_key("slack"));
+    }
+
+    #[test]
+    fn beside_another_email() {
+        let (answer, now) = linking(|who| who.email = Some("other@example.com".into()));
+        assert!(matches!(answer, Err(SlackIdentityError::Store(_))));
+        assert_eq!(now.email.as_deref(), Some("other@example.com"));
+        assert!(!now.linked_ids.contains_key("slack"));
     }
 }
 

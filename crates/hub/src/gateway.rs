@@ -1397,17 +1397,34 @@ fn suspended_refusal(
     state: &GatewayState,
     identity_id: Option<&str>,
 ) -> Option<axum::response::Response> {
-    let person = crate::standing::suspended(state.identity_store.as_ref(), identity_id?)?;
-    Some(
-        (
-            StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({
-                "error": "suspended",
-                "message": crate::standing::refusal(&person),
-            })),
-        )
-            .into_response(),
+    crate::standing::suspended(state.identity_store.as_ref(), identity_id?)
+        .as_ref()
+        .map(refused_as_suspended)
+}
+
+fn refused_as_suspended(person: &workforce_identity::types::Identity) -> axum::response::Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "suspended",
+            "message": crate::standing::refusal(person),
+        })),
     )
+        .into_response()
+}
+
+/// What `read` finds in the store of people, on a thread it may block.
+async fn read_people<T: Send + 'static>(
+    state: &GatewayState,
+    read: impl FnOnce(Option<&Arc<dyn workforce_identity::store::IdentityStore>>) -> T + Send + 'static,
+) -> Result<T, WsRefusal> {
+    let people = state.identity_store.clone();
+    tokio::task::spawn_blocking(move || read(people.as_ref()))
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "Reading who a WebSocket's token names failed");
+            WsRefusal::Unavailable
+        })
 }
 
 /// Who a WebSocket handshake's token says is connecting: a paired device
@@ -1491,7 +1508,8 @@ mod ws_token_tests {
 pub(crate) enum WsRefusal {
     /// No live device token or JWT.
     Unauthenticated,
-    /// The pairing store could not be read, and no JWT matched.
+    /// The pairing store could not be read, and no JWT matched, or whom the
+    /// token names could not be looked up.
     Unavailable,
     /// The token's person is suspended: its 403.
     Suspended(axum::response::Response),
@@ -1552,12 +1570,18 @@ pub(crate) async fn authenticate_ws(
             .await
         {
             Ok(Some((device, kind))) => {
-                let identity_id = state
-                    .identity_store
-                    .as_ref()
-                    .and_then(|store| identity_for_device(store.as_ref(), &device.id));
-                if let Some(refused) = suspended_refusal(state, identity_id.as_deref()) {
-                    return Err(WsRefusal::Suspended(refused));
+                let device_id = device.id.clone();
+                let (identity_id, suspended) = read_people(state, move |people| {
+                    let person =
+                        people.and_then(|store| identity_for_device(store.as_ref(), &device_id));
+                    let suspended = person
+                        .as_deref()
+                        .and_then(|person| crate::standing::suspended(people, person));
+                    (person, suspended)
+                })
+                .await?;
+                if let Some(person) = suspended {
+                    return Err(WsRefusal::Suspended(refused_as_suspended(&person)));
                 }
                 let signed_in_by = SignedInBy::new(
                     pairing,
@@ -1600,12 +1624,19 @@ pub(crate) async fn authenticate_ws(
 
     if let Some(ref jwt_config) = state.jwt_config {
         if let Ok(claims) = crate::jwt::validate_token(jwt_config, token) {
-            if let Some(refused) = suspended_refusal(state, claims.identity_id.as_deref()) {
-                return Err(WsRefusal::Suspended(refused));
-            }
             let identity_id = claims.identity_id.clone();
             let legacy_unscoped = claims.scopes.is_empty();
-            let claims = crate::jwt::current_claims(state.identity_store.as_ref(), claims);
+            let (claims, suspended) = read_people(state, move |people| {
+                let suspended = claims
+                    .identity_id
+                    .as_deref()
+                    .and_then(|person| crate::standing::suspended(people, person));
+                (crate::jwt::current_claims(people, claims), suspended)
+            })
+            .await?;
+            if let Some(person) = suspended {
+                return Err(WsRefusal::Suspended(refused_as_suspended(&person)));
+            }
             return Ok(WsCaller {
                 device_id: claims.device_id,
                 scopes: (!legacy_unscoped).then_some(claims.scopes),
@@ -9499,14 +9530,15 @@ async fn pair_approve(
     Query(query): Query<WsQuery>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<GatewayState>>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let _caller = require_scope(
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    let caller = require_scope(
         &state,
         &headers,
         query.token.as_deref(),
         crate::jwt::SCOPE_ADMIN,
     )
-    .await?;
+    .await
+    .map_err(IntoResponse::into_response)?;
     // Try channel pairing first
     if let Some(ref pairing) = state.channel_pairing {
         if let Ok(req) = pairing
@@ -9527,38 +9559,51 @@ async fn pair_approve(
     // `identity_hint`; the person-confirmed paths are approve-self and the
     // admin assign below.
     if let Some(ref pairing) = state.device_pairing {
-        if let Ok(approval) = crate::device_link::approve_and_link(
+        let approval = crate::device_link::approve_and_link(
             pairing,
-            state.identity_store.as_deref(),
+            state.identity_store.clone(),
             &code,
-            "admin",
+            crate::device_link::Approver {
+                name: "admin".to_string(),
+                via: "admin_hint",
+                person: caller.identity_id,
+            },
             crate::device_link::LinkChoice::FromHint,
         )
         .await
-        {
-            crate::device_link::audit_device_pair(
-                "admin_hint",
-                _caller.identity_id.as_deref(),
-                &approval,
-            );
-            let device = &approval.device;
-            let mut response = serde_json::json!({
-                "type": "device",
-                "approved": true,
-                "device_name": device.device_name,
-                "device_id": device.id,
-                "token": approval.token,
-                "scopes": device.scopes,
-            });
-            if let Some((identity_id, kind)) = approval.link {
-                response["linked_identity_id"] = serde_json::json!(identity_id);
-                response["linked_via"] = serde_json::json!(kind);
-            }
-            return Ok(Json(response));
+        .map_err(|refused| hint_approval_refused(&refused))?;
+        let device = &approval.device;
+        let mut response = serde_json::json!({
+            "type": "device",
+            "approved": true,
+            "device_name": device.device_name,
+            "device_id": device.id,
+            "token": approval.token,
+            "scopes": device.scopes,
+        });
+        if let Some((identity_id, kind)) = approval.link {
+            response["linked_identity_id"] = serde_json::json!(identity_id);
+            response["linked_via"] = serde_json::json!(kind);
         }
+        return Ok(Json(response));
     }
 
-    Err(StatusCode::NOT_FOUND)
+    Err(StatusCode::NOT_FOUND.into_response())
+}
+
+/// The answer to an admin whose approval `refused`: a used code is as unknown
+/// here as an expired one.
+fn hint_approval_refused(refused: &crate::device_link::ApproveError) -> axum::response::Response {
+    use crate::device_link::ApproveError;
+    let status = match refused {
+        ApproveError::AlreadyUsed => StatusCode::NOT_FOUND,
+        other => other.status(),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": refused.message() })),
+    )
+        .into_response()
 }
 
 /// Reject a pairing code.
@@ -9997,7 +10042,11 @@ async fn device_status(
             Ok(Json(serde_json::json!({ "status": "pending" })))
         }
         workforce_pairing::types::PairingStatus::Approved => {
-            let collectable = req.collectable_token(chrono::Utc::now()).is_some();
+            let now = chrono::Utc::now();
+            if req.awaits_token(now) {
+                return Ok(Json(serde_json::json!({ "status": "pending" })));
+            }
+            let collectable = req.collectable_token(now).is_some();
             // Taken, not read then cleared: of polls racing, one alone is
             // handed the token.
             let taken = match req.pending_token {
@@ -10259,11 +10308,13 @@ async fn pair_device_rotate_self(
         return Err(StatusCode::CONFLICT);
     }
 
-    match pairing.rotate_token_async(device.id).await {
-        Ok(new_token) => Ok(Json(serde_json::json!({
+    match pairing.renew_token_async(device.id, token).await {
+        Ok(Some(new_token)) => Ok(Json(serde_json::json!({
             "rotated": true,
             "token": new_token,
         }))),
+        // No longer the current one by now: as above.
+        Ok(None) => Err(StatusCode::CONFLICT),
         Err(e) => {
             warn!("Device self-rotation failed: {e}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
@@ -18033,16 +18084,29 @@ mod cors_layer_tests {
 mod pairing_auto_link_tests {
     //! Behaviour tests for the pairing-time identity hint that lets the
     //! iOS app skip a separate JWT login. These cover the three resolution
-    //! paths in [`auto_link_device_to_identity`] and the input-normalisation
-    //! rules.
+    //! paths in [`hinted_person`] and the input-normalisation rules.
     use super::*;
-    use crate::device_link::{auto_link_device_to_identity, device_link_key};
+    use crate::device_link::{device_link_key, hinted_person, link_to_identity};
     use workforce_identity::sqlite::SqliteIdentityStore;
     use workforce_identity::store::IdentityStore;
     use workforce_identity::types::*;
 
     fn store() -> SqliteIdentityStore {
         SqliteIdentityStore::in_memory().expect("in-memory identity store")
+    }
+
+    /// Links `device_id` to whom `hint` names, if it names anyone.
+    fn auto_link_device_to_identity(
+        store: &dyn IdentityStore,
+        hint: &str,
+        device_id: &str,
+        device_kind: &str,
+    ) -> eyre::Result<Option<(String, &'static str)>> {
+        let Some((person, how)) = hinted_person(store, hint)? else {
+            return Ok(None);
+        };
+        link_to_identity(store, person, device_id, device_kind)?;
+        Ok(Some((person.to_string(), how)))
     }
 
     #[test]

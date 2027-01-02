@@ -23,6 +23,7 @@
 //! sending rules changed, and `{"type": "pong"}` for each `{"type": "ping"}`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -31,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
 use workforce_common::channels::desk::{DeskDelivered, DeskSignal, DESK_CHANNEL};
 use workforce_desk::phone::{gone, switched, Needs, Phone};
 
@@ -38,7 +40,7 @@ use crate::broadcast::{BroadcastMessage, DESK_DELIVERED};
 use crate::desk_phones::listen;
 use crate::desk_phones::reach::Reach;
 use crate::gateway::{authenticate_ws, desk_features, ws_token, GatewayState};
-use crate::signed_in_by::{self, SignedInBy, READ_WITHIN};
+use crate::signed_in_by::{self, SignedInBy, UNREAD_FOR};
 use crate::socket_limits::{admit, bounded, Origin};
 
 #[derive(Debug, Deserialize)]
@@ -159,10 +161,85 @@ impl<'a> LinkFrame<'a> {
 
 /// Whose link it is: a person, and whether they hold this hub, so hear
 /// what changed of its own (its Desk sessions, its shared logins).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Listener {
     identity: String,
+    holding: Holding,
+}
+
+/// How long a look at whether they hold the hub may take. A link that opens
+/// waits for it; missing one costs little, as the next ping looks again.
+const LOOKS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What is said to those who hold the hub and to no one else.
+static HOLDERS: [LinkFrame<'static>; 4] = [
+    LinkFrame::FloorChanged,
+    LinkFrame::UsageChanged,
+    LinkFrame::AppearanceChanged,
+    LinkFrame::VoicesChanged,
+];
+
+/// Whether a link's person holds this hub, as last read.
+#[derive(Debug)]
+struct Holding {
     holds: bool,
+    read_at: Instant,
+    /// Held by the look under way, for as long as its thread runs.
+    looking: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Holding {
+    fn unread() -> Self {
+        Self {
+            holds: false,
+            read_at: Instant::now(),
+            looking: Arc::default(),
+        }
+    }
+
+    /// Whether they hold it, as last read, which they do for [`UNREAD_FOR`]
+    /// at most: each ping reads it again.
+    fn now(&self) -> bool {
+        self.holds && self.read_at.elapsed() < UNREAD_FOR
+    }
+
+    /// Reads it again, one read at a time.
+    async fn look(&mut self, read: impl FnOnce() -> eyre::Result<bool> + Send + 'static) {
+        let Ok(looking) = Arc::clone(&self.looking).try_lock_owned() else {
+            return;
+        };
+        let read = tokio::task::spawn_blocking(move || {
+            let _looking = looking;
+            read()
+        });
+        if let Ok(Ok(Ok(holds))) = tokio::time::timeout(LOOKS_WITHIN, read).await {
+            self.holds = holds;
+            self.read_at = Instant::now();
+        }
+    }
+}
+
+impl Listener {
+    async fn new(state: &GatewayState, identity: String) -> Self {
+        let mut listener = Self {
+            identity,
+            holding: Holding::unread(),
+        };
+        listener.look(state).await;
+        listener
+    }
+
+    /// Reads again whether they hold the hub.
+    async fn look(&mut self, state: &GatewayState) {
+        let has_desk = crate::desk_driver::desk().is_some();
+        let (people, person) = (state.identity_store.clone(), self.identity.clone());
+        self.holding
+            .look(move || match has_desk {
+                true => crate::desk_floor::holder_read(people.as_ref(), Some(&person)),
+                false => Ok(false),
+            })
+            .await;
+    }
 }
 
 /// What a client sends on a link.
@@ -187,7 +264,7 @@ fn admitted<'a>(msg: &'a BroadcastMessage, listener: &Listener) -> Option<LinkFr
     match DeskSignal::of_frame(&msg.msg_type) {
         Some(signal) if signal.personal() => theirs.then(|| LinkFrame::signal(signal, msg)),
         Some(signal) => (theirs
-            || (msg.target_identity.is_none() && (listener.holds || signal.everyones())))
+            || (msg.target_identity.is_none() && (listener.holding.now() || signal.everyones())))
         .then(|| LinkFrame::signal(signal, msg)),
         None => (msg.msg_type == DESK_DELIVERED && theirs)
             .then_some(msg.delivered.as_ref())
@@ -231,10 +308,7 @@ pub(crate) async fn handler(
         )
             .into_response();
     }
-    let listener = Listener {
-        holds: holds(&state, &identity),
-        identity,
-    };
+    let listener = Listener::new(&state, identity).await;
     let by = By::Token {
         token,
         signed_in_by: caller.signed_in_by,
@@ -257,10 +331,7 @@ pub(crate) async fn phone_handler(
         Ok(allowed) => allowed.person,
         Err(refused) => return refused.into_response(),
     };
-    let listener = Listener {
-        holds: holds(&state, &person),
-        identity: person,
-    };
+    let listener = Listener::new(&state, person).await;
     bounded(ws, LINK_MAX_MESSAGE)
         .on_upgrade(move |socket| run(socket, state, listener, By::Phone(phone)))
         .into_response()
@@ -305,47 +376,19 @@ impl By {
 /// The largest message a hub link takes: its client only pings.
 const LINK_MAX_MESSAGE: usize = 64 * 1024;
 
-/// Whether `identity` holds this hub now.
-fn holds(state: &GatewayState, identity: &str) -> bool {
-    crate::desk_floor::holds_the_hub(
-        state.identity_store.as_ref(),
-        crate::desk_driver::desk().is_some(),
-        Some(identity),
-    )
-}
-
 /// Whether what the link was admitted `by` still names `listener`'s person,
 /// read again on each ping so a revoked device, an expired token or a
 /// suspension ends their link; and, when it does, whether they hold the hub
-/// now, or did when that could last be read.
-async fn still_theirs(state: &GatewayState, by: &By, listener: &Listener) -> Option<bool> {
+/// is read again too.
+async fn still_theirs(state: &GatewayState, by: &By, listener: &mut Listener) -> bool {
     let still = match by.device() {
         Some(device) => device.still_used().await,
         None => by.names(state, &listener.identity).await,
     };
-    if !still {
-        return None;
+    if still && by.device().is_none_or(SignedInBy::is_read) {
+        listener.look(state).await;
     }
-    Some(match by.device().is_none_or(SignedInBy::is_read) {
-        true => holds_now(state, listener).await,
-        false => listener.holds,
-    })
-}
-
-/// Whether `listener` holds this hub now, or did when that could last be
-/// read.
-async fn holds_now(state: &GatewayState, listener: &Listener) -> bool {
-    if crate::desk_driver::desk().is_none() {
-        return false;
-    }
-    let (people, person) = (state.identity_store.clone(), listener.identity.clone());
-    let read = tokio::task::spawn_blocking(move || {
-        crate::desk_floor::holder_read(people.as_ref(), Some(&person))
-    });
-    match tokio::time::timeout(READ_WITHIN, read).await {
-        Ok(Ok(Ok(holds))) => holds,
-        _ => listener.holds,
-    }
+    still
 }
 
 /// The agents the phone a link was admitted `by` talks with now.
@@ -443,16 +486,26 @@ async fn run(socket: WebSocket, state: Arc<GatewayState>, mut listener: Listener
                 Some(Ok(Message::Text(text))) => match serde_json::from_str::<LinkRequest>(&text) {
                     Ok(asked) if by.phone().is_some_and(|p| !p.has(asked.needs())) => {}
                     Ok(LinkRequest::Ping) => {
-                        let Some(holds) = still_theirs(&state, &by, &listener).await else {
+                        let held = listener.holding.now();
+                        if !still_theirs(&state, &by, &mut listener).await {
                             return;
-                        };
-                        listener.holds = holds;
-                        let now = talks_with(&state, &by).await;
-                        if talks != now {
-                            talks = now;
-                            if !send(&mut sender, &LinkFrame::FloorChanged).await {
+                        }
+                        // What changed while they didn't was not said.
+                        let is_new = !held && listener.holding.now();
+                        let missed = HOLDERS
+                            .iter()
+                            .filter(|f| by.phone().is_none() || f.for_phones());
+                        for frame in missed.take_while(|_| is_new) {
+                            if !send(&mut sender, frame).await {
                                 return;
                             }
+                        }
+                        let now = talks_with(&state, &by).await;
+                        // Said once: what was missed begins with it.
+                        let has_moved = talks != now && !is_new;
+                        talks = now;
+                        if has_moved && !send(&mut sender, &LinkFrame::FloorChanged).await {
+                            return;
                         }
                         if !send(&mut sender, &LinkFrame::Pong).await {
                             return;
@@ -487,8 +540,61 @@ mod tests {
     fn listener(identity: &str, holds: bool) -> Listener {
         Listener {
             identity: identity.into(),
-            holds,
+            holding: Holding {
+                holds,
+                ..Holding::unread()
+            },
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_holds_the_hub_while_it_cannot_be_read() {
+        let mut holding = Holding::unread();
+        assert!(!holding.now());
+        holding.look(|| Ok(true)).await;
+        tokio::time::advance(UNREAD_FOR - Duration::from_secs(1)).await;
+        holding.look(|| eyre::bail!("no")).await;
+        assert!(holding.now());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!holding.now());
+        holding.look(|| Ok(true)).await;
+        assert!(holding.now());
+        holding.look(|| Ok(false)).await;
+        assert!(!holding.now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_look_at_a_time() {
+        let mut holding = Holding::unread();
+        holding.look(|| Ok(true)).await;
+        let another = Arc::clone(&holding.looking).lock_owned().await;
+        holding.look(|| Ok(false)).await;
+        assert!(holding.now());
+        drop(another);
+        holding.look(|| Ok(false)).await;
+        assert!(!holding.now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_takes_long() {
+        let mut holding = Holding::unread();
+        holding.look(|| Ok(true)).await;
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let long = holding.look(move || {
+            let _ = ended.recv();
+            Ok(false)
+        });
+        let time_passes = async {
+            tokio::task::yield_now().await;
+            tokio::time::advance(LOOKS_WITHIN).await;
+        };
+        tokio::join!(long, time_passes);
+        assert!(holding.now());
+        assert!(holding.looking.try_lock().is_err(), "its thread still runs");
+        drop(end);
+        drop(holding.looking.lock().await);
+        holding.look(|| Ok(false)).await;
+        assert!(!holding.now());
     }
 
     fn heard(msg: &BroadcastMessage, listener: &Listener) -> Option<serde_json::Value> {
@@ -656,6 +762,19 @@ mod tests {
     }
 
     #[test]
+    fn those_who_hold_the_hub_are_told_what_no_one_else_is() {
+        let told = |holds| {
+            HOLDERS.each_ref().map(|frame| {
+                let frame = serde_json::to_value(frame).unwrap();
+                let signal = DeskSignal::of_frame(frame["type"].as_str().unwrap()).unwrap();
+                let changed = BroadcastMessage::desk_signal(signal, None);
+                heard(&changed, &listener("person-1", holds)) == Some(frame)
+            })
+        };
+        assert_eq!([told(true), told(false)], [[true; 4], [false; 4]]);
+    }
+
+    #[test]
     fn a_link_hears_only_its_own_persons_talks_and_drafts() {
         for (signal, frame) in [
             (DeskSignal::Talks, "talks_changed"),
@@ -684,10 +803,8 @@ mod tests {
         let store: Arc<dyn IdentityStore> = Arc::new(store);
         let link = |who: &Identity| {
             let identity = who.id.to_string();
-            Listener {
-                holds: crate::desk_floor::holds_the_hub(Some(&store), true, Some(&identity)),
-                identity,
-            }
+            let holds = crate::desk_floor::holds_the_hub(Some(&store), true, Some(&identity));
+            listener(&identity, holds)
         };
         let sessions = BroadcastMessage::desk_signal(DeskSignal::Floor, None);
         assert_eq!(
@@ -695,6 +812,117 @@ mod tests {
             Some(serde_json::json!({"type": "floor_changed"}))
         );
         assert_eq!(heard(&sessions, &link(&member)), None);
+    }
+
+    /// A Desk's link on a hub running Desk: what it hears of the hub's own
+    /// sessions, as whose hub it is changes and can't be read.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_goes_by_who_holds_the_hub_now() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::remote_mcp::testing::{fixture_with_devices, pair_device, Fixture};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        use workforce_identity::store::IdentityStore;
+        use workforce_identity::types::{Identity, IdentityRole};
+        use workforce_pairing::{ApprovedDevice, PairingStore};
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let desk = crate::desk_crew::tests::desk(pool, dir.path()).await;
+            crate::desk_driver::install_desk_for_test(desk);
+            let (fixture, devices) = fixture_with_devices(true);
+            let mut sam = Identity::new("Sam", IdentityRole::SystemAdmin);
+            fixture.identities.create(&sam).unwrap();
+            let (mac, token) = pair_device(&fixture, &devices, &mut sam, "mac");
+            let mac = ApprovedDevice {
+                scopes: crate::jwt::device_scopes(),
+                ..mac
+            };
+            devices.register_device(&mac).unwrap();
+
+            let Fixture {
+                state, identities, ..
+            } = fixture;
+            let unread = Arc::new(AtomicUsize::new(0));
+            let state = Arc::new(GatewayState {
+                identity_store: Some(Arc::new(crate::boss_links::tests::Flaky {
+                    inner: identities.clone(),
+                    fail: Arc::default(),
+                    fails_by_id: Arc::clone(&unread),
+                })),
+                ..Arc::try_unwrap(state)
+                    .ok()
+                    .expect("the fixture's only handle")
+            });
+            let app = axum::Router::new()
+                .route("/ws/desk", axum::routing::get(handler))
+                .with_state(Arc::clone(&state));
+            let served = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "ws://{}/ws/desk?token={token}",
+                served.local_addr().unwrap()
+            );
+            tokio::spawn(async move { axum::serve(served, app).await });
+
+            let open = async || tokio_tungstenite::connect_async(&url).await.unwrap().0;
+            let ping = || Ws::text(r#"{"type":"ping"}"#);
+            let says = |signal, whose: Option<&str>| {
+                let said = BroadcastMessage::desk_signal(signal, whose);
+                state.broadcast_tx.send(said).unwrap();
+            };
+            // What a link hears of the hub's own, before what is Sam's.
+            let person = sam.id.to_string();
+            let changes = || {
+                says(DeskSignal::Floor, None);
+                says(DeskSignal::Notices, Some(&person));
+            };
+            macro_rules! hears {
+                ($link:ident, $($kind:literal),+) => {$(
+                    let next = tokio::time::timeout(Duration::from_secs(20), $link.next());
+                    let said = next.await.expect("in time").unwrap().unwrap();
+                    let said: serde_json::Value =
+                        serde_json::from_str(said.to_text().unwrap()).unwrap();
+                    assert_eq!(said["type"], $kind);
+                )+};
+            }
+
+            let mut link = open().await;
+            hears!(link, "hello");
+            changes();
+            hears!(link, "floor_changed", "notices_changed", "threads_changed");
+
+            for role in [IdentityRole::Member, IdentityRole::SystemAdmin] {
+                let holds = role == IdentityRole::SystemAdmin;
+                sam.set_role(role);
+                identities.update(&sam).unwrap();
+                link.send(ping()).await.unwrap();
+                if holds {
+                    hears!(link, "floor_changed", "usage_changed");
+                    hears!(link, "appearance_changed", "voices_changed");
+                }
+                hears!(link, "pong");
+                changes();
+                if holds {
+                    hears!(link, "floor_changed");
+                }
+                hears!(link, "notices_changed", "threads_changed");
+            }
+
+            unread.store(usize::MAX, Ordering::SeqCst);
+            let mut link = open().await;
+            hears!(link, "hello");
+            changes();
+            hears!(link, "notices_changed", "threads_changed");
+            unread.store(0, Ordering::SeqCst);
+            link.send(ping()).await.unwrap();
+            hears!(link, "floor_changed", "usage_changed");
+            hears!(link, "appearance_changed", "voices_changed", "pong");
+            changes();
+            hears!(link, "floor_changed", "notices_changed", "threads_changed");
+        })
+        .await;
     }
 
     #[test]

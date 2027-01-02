@@ -64,6 +64,9 @@ mod monitor_routes;
 #[path = "api/pair_routes.rs"]
 mod pair_routes;
 
+#[path = "api/person_routes.rs"]
+mod person_routes;
+
 #[cfg(feature = "postgres")]
 #[path = "api/picture_routes.rs"]
 mod picture_routes;

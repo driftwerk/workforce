@@ -10,7 +10,7 @@ pub mod store;
 pub mod types;
 
 pub use channel::{ChannelPairingService, SenderCheckResult};
-pub use device::DevicePairingService;
+pub use device::{DevicePairingService, Registered, Slot};
 pub use node::NodePairingService;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresPairingStore;

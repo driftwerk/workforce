@@ -57,15 +57,12 @@ impl IdentityStore for Flaky {
         }
         self.inner.get_by_linked_id(platform, id)
     }
-    fn update(&self, identity: &Identity) -> eyre::Result<()> {
-        self.inner.update(identity)
-    }
-    fn change_links(
+    fn change_people(
         &self,
-        id: Uuid,
-        change: workforce_identity::store::LinksChange<'_>,
-    ) -> eyre::Result<bool> {
-        self.inner.change_links(id, change)
+        whom: workforce_identity::store::Whom<'_>,
+        change: workforce_identity::store::PeopleChange<'_>,
+    ) -> eyre::Result<Vec<Identity>> {
+        self.inner.change_people(whom, change)
     }
     fn delete(&self, id: Uuid) -> eyre::Result<()> {
         self.inner.delete(id)

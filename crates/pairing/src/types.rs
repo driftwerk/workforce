@@ -135,6 +135,10 @@ pub struct DevicePairingRequest {
 /// device then pairs again), so a token never sits in the database for good.
 pub const PENDING_TOKEN_TTL_SECS: i64 = 600;
 
+/// How long after approval a device's token may still be on its way to
+/// [`DevicePairingRequest::pending_token`].
+const TOKEN_KEPT_WITHIN_SECS: i64 = 10;
+
 impl DevicePairingRequest {
     /// The token this request still holds for its device to collect at `now`:
     /// `None` when none was kept, or when it is past
@@ -143,6 +147,16 @@ impl DevicePairingRequest {
         let token = self.pending_token.as_deref()?;
         let approved_at = self.approved_at?;
         (now < approved_at + chrono::Duration::seconds(PENDING_TOKEN_TTL_SECS)).then_some(token)
+    }
+
+    /// Whether its device's token may still be to come: it was approved
+    /// moments ago and holds none. One that is collected or cleared leaves no
+    /// time of approval.
+    pub fn awaits_token(&self, now: DateTime<Utc>) -> bool {
+        let awaits = chrono::Duration::seconds(TOKEN_KEPT_WITHIN_SECS);
+        self.status == PairingStatus::Approved
+            && self.pending_token.is_none()
+            && self.approved_at.is_some_and(|at| now < at + awaits)
     }
 }
 

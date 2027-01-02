@@ -237,6 +237,8 @@ pub mod mcp_serving;
 pub mod mcp_session;
 pub mod mcp_turn;
 pub use hub_core::memory;
+#[cfg(any(test, feature = "test-support"))]
+pub mod meanwhile;
 #[cfg(feature = "postgres")]
 pub mod media_follow;
 #[cfg(feature = "postgres")]

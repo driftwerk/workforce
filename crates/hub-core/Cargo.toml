@@ -89,6 +89,7 @@ tempfile = "3"
 toml = { workspace = true }
 wiremock = "0.6"
 workforce-agent = { path = "../agent-runtime", features = ["s3", "test-support"] }
+workforce-identity = { path = "../identity", features = ["test-support"] }
 workforce-oauth-client = { workspace = true }
 workforce-postgres = { workspace = true, features = ["test-support"] }
 

@@ -27,7 +27,7 @@ use workforce_identity::types::{Identity, IdentityStatus};
 use workforce_pairing::types::{WhoCanConnect, DEFAULT_DEVICE_KIND};
 use workforce_pairing::DevicePairingService;
 
-use crate::device_link::{self, ApproveError, LinkChoice};
+use crate::device_link::{self, ApproveError, Approver, LinkChoice};
 use crate::gateway::{CallerContext, GatewayState};
 use crate::rate_limit::PairingLimits;
 
@@ -115,7 +115,7 @@ async fn signed_in_person(
         .get_by_id(id)
         .map_err(|e| {
             err(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 format!("Looking up your account failed: {e}"),
             )
         })?
@@ -196,9 +196,13 @@ pub async fn approve_self(
     let id = signed.identity.id.to_string();
     let approval = device_link::approve_and_link(
         pairing,
-        state.identity_store.as_deref(),
+        state.identity_store.clone(),
         &device_link::normalise_code(&body.code),
-        &format!("self:{id}"),
+        Approver {
+            name: format!("self:{id}"),
+            via: "self",
+            person: Some(id),
+        },
         LinkChoice::Identity {
             id: signed.identity.id,
             by_admin: false,
@@ -206,7 +210,6 @@ pub async fn approve_self(
     )
     .await
     .map_err(refused)?;
-    device_link::audit_device_pair("self", Some(&id), &approval);
 
     Ok(Json(serde_json::json!({
         "approved": true,
@@ -268,9 +271,13 @@ pub async fn assign(
     let assigner = caller.identity_id.clone();
     let approval = device_link::approve_and_link(
         pairing,
-        Some(store.as_ref()),
+        Some(Arc::clone(store)),
         &device_link::normalise_code(&body.code),
-        &format!("admin:{}", assigner.as_deref().unwrap_or("gateway-token")),
+        Approver {
+            name: format!("admin:{}", assigner.as_deref().unwrap_or("gateway-token")),
+            via: "admin_assign",
+            person: assigner,
+        },
         LinkChoice::Identity {
             id: identity.id,
             by_admin: true,
@@ -278,7 +285,6 @@ pub async fn assign(
     )
     .await
     .map_err(refused)?;
-    device_link::audit_device_pair("admin_assign", assigner.as_deref(), &approval);
 
     Ok(Json(serde_json::json!({
         "approved": true,

@@ -1510,18 +1510,25 @@ fn demote_holders(
         let last = page.len() < PAGE;
         holders.extend(
             page.into_iter()
-                .filter(|i| i.effective_role_key() == role_key),
+                .filter(|i| i.effective_role_key() == role_key)
+                .map(|i| i.id),
         );
         if last {
             break;
         }
     }
-    for identity in &mut holders {
-        identity.set_role(IdentityRole::Member);
-        identity.updated_at = Utc::now();
-        store.update(identity)?;
+    let mut demoted = Vec::new();
+    for id in holders {
+        store.change(id, &mut |now| {
+            let is_holder = now.effective_role_key() == role_key;
+            if is_holder {
+                now.set_role(IdentityRole::Member);
+                demoted.push(id);
+            }
+            Ok(is_holder)
+        })?;
     }
-    Ok(holders.into_iter().map(|identity| identity.id).collect())
+    Ok(demoted)
 }
 
 fn emit_role_audit(caller: &crate::gateway::CallerContext, action: &str, resource: &str) {
@@ -1886,6 +1893,43 @@ mod tests {
         }
         assert_eq!(demote_holders(&store, "auditor").unwrap().len(), 501);
         assert!(demote_holders(&store, "auditor").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_custom_role_deleted_beside_other_changes() {
+        use workforce_identity::store::IdentityStore;
+        use workforce_identity::types::{Identity, IdentityRole};
+        type Edit = fn(&mut Identity);
+        let linked: Edit = |who| who.link_id("slack", "U1");
+        let unlinked: Edit = |who| {
+            who.linked_ids.remove("ios_device:old");
+        };
+        let promoted: Edit = |who| who.set_role(IdentityRole::Manager);
+        for (other, count, role, links) in [
+            (linked, 1, IdentityRole::Member, 2),
+            (unlinked, 1, IdentityRole::Member, 0),
+            (promoted, 0, IdentityRole::Manager, 1),
+        ] {
+            let store: std::sync::Arc<dyn IdentityStore> = std::sync::Arc::new(
+                workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap(),
+            );
+            let mut sam =
+                Identity::new("Sam", IdentityRole::Member).with_linked_id("ios_device:old", "old");
+            sam.set_role_key("auditor");
+            store.create(&sam).unwrap();
+            let id = sam.id;
+            let meanwhile = crate::meanwhile::Meanwhile::new(store.clone(), move |store| {
+                let edit = &mut |who: &mut Identity| {
+                    other(who);
+                    Ok(true)
+                };
+                store.change(id, edit).unwrap().unwrap();
+            });
+            assert_eq!(demote_holders(&meanwhile, "auditor").unwrap().len(), count);
+            let now = store.get_by_id(id).unwrap().unwrap();
+            assert_eq!(now.effective_role_key(), role.as_str());
+            assert_eq!(now.linked_ids.len(), links);
+        }
     }
 
     /// The explorer's two halves must agree: a tool flagged arg-dependent has

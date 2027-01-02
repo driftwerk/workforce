@@ -304,14 +304,11 @@ mod tests {
         fn get_by_linked_id(&self, _: &str, _: &str) -> eyre::Result<Option<Identity>> {
             unimplemented!()
         }
-        fn update(&self, _: &Identity) -> eyre::Result<()> {
-            unimplemented!()
-        }
-        fn change_links(
+        fn change_people(
             &self,
-            _: Uuid,
-            _: workforce_identity::store::LinksChange<'_>,
-        ) -> eyre::Result<bool> {
+            _: workforce_identity::store::Whom<'_>,
+            _: workforce_identity::store::PeopleChange<'_>,
+        ) -> eyre::Result<Vec<Identity>> {
             unimplemented!()
         }
         fn delete(&self, _: Uuid) -> eyre::Result<()> {

@@ -389,20 +389,7 @@ impl Tool for ChooseMe {
             Err(e) => return Ok(ToolResult::failure(e, ms())),
         };
         let key = chosen_key(self.on, &place);
-        // Read again, and write only the caller's own.
-        let mut me = match store.get_by_id(identity.id) {
-            Ok(Some(me)) => me,
-            _ => {
-                return Ok(ToolResult::failure(
-                    "The hub doesn't know who's asking.",
-                    ms(),
-                ))
-            }
-        };
-        let out = if clear {
-            me.linked_ids.remove(&key);
-            json!({ "cleared": true, "place": place })
-        } else {
+        let chosen = (!clear).then(|| {
             let name: String = input["name"]
                 .as_str()
                 .map(str::trim)
@@ -411,17 +398,33 @@ impl Tool for ChooseMe {
                 .chars()
                 .take(80)
                 .collect();
-            let chosen = json!({ "id": id, "name": name });
-            me.linked_ids.insert(key, chosen.to_string());
-            json!({ "chosen": chosen, "place": place })
-        };
-        me.updated_at = chrono::Utc::now();
-        if let Err(e) = store.update(&me) {
-            return Ok(ToolResult::failure(
-                format!("Keeping it failed: {e:#}"),
-                ms(),
-            ));
+            json!({ "id": id, "name": name })
+        });
+        let kept = store.change_links(identity.id, &|links| {
+            match &chosen {
+                Some(chosen) => links.insert(key.clone(), chosen.to_string()),
+                None => links.remove(&key),
+            };
+        });
+        match kept {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(ToolResult::failure(
+                    "The hub doesn't know who's asking.",
+                    ms(),
+                ))
+            }
+            Err(e) => {
+                return Ok(ToolResult::failure(
+                    format!("Keeping it failed: {e:#}"),
+                    ms(),
+                ))
+            }
         }
+        let out = match chosen {
+            Some(chosen) => json!({ "chosen": chosen, "place": place }),
+            None => json!({ "cleared": true, "place": place }),
+        };
         Ok(ToolResult::success(out, ms()))
     }
 }

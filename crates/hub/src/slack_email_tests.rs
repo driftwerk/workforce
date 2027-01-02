@@ -145,3 +145,59 @@ async fn the_sweep_clears_a_deactivated_account_s_email() {
     let ex = store.get_by_id(ex.id).unwrap().unwrap();
     assert!(!ex.linked_ids.contains_key("slack_email"));
 }
+
+/// A Slack that knows Sam.
+async fn slack() -> (wiremock::MockServer, SlackSurface) {
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(path("/users.info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer(full_member())))
+        .mount(&server)
+        .await;
+    let surface = SlackSurface::with_base_url("xoxb-test", server.uri());
+    surface.set_home_team_id("T_HOME".into());
+    (server, surface)
+}
+
+async fn renewing_beside_devices(hubs: crate::meanwhile::Hubs) {
+    let (_server, surface) = slack().await;
+    let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U-SAM");
+    let save = async |store: std::sync::Arc<dyn IdentityStore>, sam: Identity| {
+        assert!(refresh(store.as_ref(), &surface, sam.id).await);
+    };
+    let now = crate::meanwhile::saved_beside_devices(&hubs, sam, save).await;
+    assert_eq!(now.linked_ids["slack_email"], "sam@example.com");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_renewed_beside_devices() {
+    crate::meanwhile::with_sqlite(renewing_beside_devices).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_renewed_beside_devices_in_postgres() {
+    crate::meanwhile::with_postgres(renewing_beside_devices).await;
+}
+
+#[tokio::test]
+async fn an_email_renewed_beside_other_changes() {
+    use std::sync::Arc;
+    let (_server, surface) = slack().await;
+    let store: Arc<dyn IdentityStore> =
+        Arc::new(workforce_identity::sqlite::SqliteIdentityStore::in_memory().unwrap());
+    let sam = Identity::new("Sam", IdentityRole::Member).with_linked_id("slack", "U-SAM");
+    store.create(&sam).unwrap();
+    let id = sam.id;
+    let meanwhile = crate::meanwhile::Meanwhile::new(Arc::clone(&store), move |store| {
+        store
+            .change_links(id, &|links| {
+                links.insert("jira".into(), "J1".into());
+            })
+            .unwrap();
+    });
+    assert!(refresh(&meanwhile, &surface, id).await);
+    let now = store.get_by_id(id).unwrap().unwrap();
+    assert_eq!(now.linked_ids["slack_email"], "sam@example.com");
+    assert_eq!(now.linked_ids["jira"], "J1");
+}

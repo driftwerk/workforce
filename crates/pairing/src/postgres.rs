@@ -557,7 +557,8 @@ impl PairingStore for PostgresPairingStore {
             let changed = conn
                 .execute(
                     "UPDATE device_pairing_requests
-                     SET status = 'approved', approved_by = $1, approved_at = $2, requester = NULL
+                     SET status = 'approved', approved_by = $1, approved_at = $2,
+                         requester = NULL
                      WHERE id = $3 AND status = 'pending'",
                     &[&approved_by, &Utc::now(), &id],
                 )
@@ -599,6 +600,63 @@ impl PairingStore for PostgresPairingStore {
             .await
             .context("upsert approved_devices")?;
             Ok(())
+        })
+    }
+
+    fn register_device_after(
+        &self,
+        device: &ApprovedDevice,
+        earlier: Option<&str>,
+    ) -> Result<bool> {
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let scopes = serde_json::to_value(&device.scopes)?;
+            let changed = match earlier {
+                Some(token_hash) => {
+                    conn.execute(
+                        "UPDATE approved_devices
+                         SET device_name = $1, scopes = $2, token_hash = $3,
+                             prev_token_hash = NULL, created_at = $4, expires_at = $5,
+                             client_id = $6
+                         WHERE id = $7 AND token_hash = $8 AND revoked = FALSE",
+                        &[
+                            &device.device_name,
+                            &scopes,
+                            &device.token_hash,
+                            &device.created_at,
+                            &device.expires_at,
+                            &device.client_id,
+                            &device.id,
+                            &token_hash,
+                        ],
+                    )
+                    .await
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO approved_devices
+                            (id, device_name, scopes, token_hash, created_at, revoked,
+                             expires_at, client_id)
+                         SELECT $1::TEXT, $2::TEXT, $3::JSONB, $4::TEXT, $5::TIMESTAMPTZ,
+                                $6::BOOLEAN, $7::TIMESTAMPTZ, $8::TEXT
+                         WHERE NOT EXISTS (SELECT 1 FROM approved_devices
+                                           WHERE client_id = $8 AND revoked = FALSE)
+                         ON CONFLICT (id) DO NOTHING",
+                        &[
+                            &device.id,
+                            &device.device_name,
+                            &scopes,
+                            &device.token_hash,
+                            &device.created_at,
+                            &device.revoked,
+                            &device.expires_at,
+                            &device.client_id,
+                        ],
+                    )
+                    .await
+                }
+            };
+            Ok(changed.context("register an approved device")? == 1)
         })
     }
 
@@ -656,6 +714,22 @@ impl PairingStore for PostgresPairingStore {
             )
             .await?;
             Ok(())
+        })
+    }
+
+    fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> Result<bool> {
+        let (id, token_hash) = (id.to_string(), token_hash.to_string());
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let changed = conn
+                .execute(
+                    "UPDATE approved_devices SET revoked = TRUE
+                     WHERE id = $1 AND (token_hash = $2 OR prev_token_hash = $2)
+                       AND revoked = FALSE",
+                    &[&id, &token_hash],
+                )
+                .await?;
+            Ok(changed == 1)
         })
     }
 
@@ -741,6 +815,28 @@ impl PairingStore for PostgresPairingStore {
         })
     }
 
+    fn renew_device_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let [id, token_hash, new_token_hash] = [id, token_hash, new_token_hash].map(str::to_string);
+        self.block_on(async move {
+            let conn = self.pool.get().await?;
+            let changed = conn
+                .execute(
+                    "UPDATE approved_devices
+                     SET prev_token_hash = token_hash, token_hash = $1, expires_at = $2
+                     WHERE id = $3 AND token_hash = $4 AND revoked = FALSE",
+                    &[&new_token_hash, &new_expires_at, &id, &token_hash],
+                )
+                .await?;
+            Ok(changed == 1)
+        })
+    }
+
     fn set_device_pending_token(&self, id: &str, token: &str) -> Result<()> {
         let id = id.to_string();
         let token = token.to_string();
@@ -760,7 +856,8 @@ impl PairingStore for PostgresPairingStore {
         self.block_on(async move {
             let conn = self.pool.get().await?;
             conn.execute(
-                "UPDATE device_pairing_requests SET pending_token = NULL WHERE id = $1",
+                "UPDATE device_pairing_requests SET pending_token = NULL, approved_at = NULL
+                 WHERE id = $1",
                 &[&id],
             )
             .await?;
@@ -775,7 +872,7 @@ impl PairingStore for PostgresPairingStore {
             // The old value, from the row as this statement locked it.
             let row = conn
                 .query_opt(
-                    "UPDATE device_pairing_requests AS r SET pending_token = NULL
+                    "UPDATE device_pairing_requests AS r SET pending_token = NULL, approved_at = NULL
                      FROM (SELECT id, pending_token FROM device_pairing_requests
                            WHERE id = $1 AND pending_token IS NOT NULL FOR UPDATE) AS old
                      WHERE r.id = old.id AND r.pending_token IS NOT NULL
@@ -1321,6 +1418,53 @@ mod tests {
                 "pre-rotation token_hash must not validate after re-pair"
             );
             assert!(s.validate_device_token_hash("tok_c").unwrap().is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_approved_as_the_token_changes() {
+        with_embedded_pg(|store| async move {
+            let sql = "CREATE FUNCTION another() RETURNS trigger LANGUAGE plpgsql AS
+                       $$ BEGIN UPDATE approved_devices SET token_hash = 'another'; RETURN NEW; END $$;
+                       CREATE TRIGGER another AFTER UPDATE OF status ON device_pairing_requests
+                       FOR EACH ROW EXECUTE FUNCTION another()";
+            let conn = store.pool.get().await.unwrap();
+            conn.batch_execute(sql).await.unwrap();
+            drop(conn);
+            crate::store::contract::a_code_approved_as_the_token_changes(store.clone());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_not_to_come() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_token_not_to_come(store);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_whose_token_changed() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_device_whose_token_changed(store);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_registered_after_another() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::a_device_registered_after_another(store.as_ref());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_to_a_device_by_its_token() {
+        with_embedded_pg(|store| async move {
+            crate::store::contract::changes_to_a_device_by_its_token(store.as_ref());
         })
         .await;
     }

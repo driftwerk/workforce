@@ -2040,14 +2040,11 @@ impl workforce_identity::store::IdentityStore for Unreadable {
     ) -> eyre::Result<Option<workforce_identity::types::Identity>> {
         eyre::bail!("the store is down")
     }
-    fn update(&self, _: &workforce_identity::types::Identity) -> eyre::Result<()> {
-        eyre::bail!("the store is down")
-    }
-    fn change_links(
+    fn change_people(
         &self,
-        _: uuid::Uuid,
-        _: workforce_identity::store::LinksChange<'_>,
-    ) -> eyre::Result<bool> {
+        _: workforce_identity::store::Whom<'_>,
+        _: workforce_identity::store::PeopleChange<'_>,
+    ) -> eyre::Result<Vec<workforce_identity::types::Identity>> {
         eyre::bail!("the store is down")
     }
     fn delete(&self, _: Uuid) -> eyre::Result<()> {

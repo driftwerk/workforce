@@ -1125,6 +1125,45 @@ async fn a_system_admins_account_is_a_system_admins_to_change() {
     workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
 }
 
+#[tokio::test]
+async fn an_account_made_a_system_admins_meanwhile_is_theirs_to_change() {
+    let _cells = lock_global_cap_cells().await;
+    wire_fresh_capability_store();
+    let (state, fx) = state_with_fixtures();
+    let admin = fx.token(&fx.admin);
+    let manager = account_manager(&state, &admin).await;
+    let store = state.identity_store.clone().unwrap();
+    let id = fx.member.id;
+    let meanwhile = workforce_hub::meanwhile::Meanwhile::new(Arc::clone(&store), move |store| {
+        store
+            .change(id, &mut |who| {
+                who.set_role_key("system_admin");
+                Ok(true)
+            })
+            .unwrap();
+    });
+    let skills = tempfile::tempdir().unwrap();
+    let raced = crate::support::GatewayParts::new(
+        workforce_hub::agent_registry::AgentRegistry::from_parts(
+            Default::default(),
+            "default".into(),
+        ),
+        Arc::new(meanwhile),
+        skills.path().to_path_buf(),
+    )
+    .state();
+
+    let path = format!("/api/identities/{id}");
+    let body = serde_json::json!({ "email": "new@example.com" });
+    let answer = status(raced, "PUT", &path, Some(&manager), Some(body)).await;
+
+    assert_eq!(answer, StatusCode::FORBIDDEN);
+    let now = store.get_by_id(id).unwrap().unwrap();
+    assert_eq!(now.email, fx.member.email);
+
+    workforce_hub::authz::set_capability_matrix(workforce_hub::authz::CapabilityMatrix::default());
+}
+
 /// `change`, asked for the member by an account manager and by an admin while
 /// another person has `links`, is refused, and made once they don't.
 async fn give_what_another_has(links: &[(&str, &str)], change: serde_json::Value) {
@@ -1307,13 +1346,16 @@ impl workforce_pairing::PairingStore for FailingPairingStore {
         fn update_device_request_status(&self, id: &str, status: workforce_pairing::PairingStatus, approved_by: Option<&str>) -> eyre::Result<()>;
         fn claim_device_request(&self, id: &str, approved_by: &str) -> eyre::Result<bool>;
         fn register_device(&self, device: &workforce_pairing::ApprovedDevice) -> eyre::Result<()>;
+        fn register_device_after(&self, device: &workforce_pairing::ApprovedDevice, earlier: Option<&str>) -> eyre::Result<bool>;
         fn get_device_by_id(&self, id: &str) -> eyre::Result<Option<workforce_pairing::ApprovedDevice>>;
         fn stated_device_kind(&self, id: &str) -> eyre::Result<Option<String>>;
         fn validate_device_token_hash(&self, token_hash: &str) -> eyre::Result<Option<(workforce_pairing::ApprovedDevice, workforce_pairing::TokenMatch)>>;
         fn revoke_device(&self, id: &str) -> eyre::Result<()>;
+        fn revoke_device_with_token(&self, id: &str, token_hash: &str) -> eyre::Result<bool>;
         fn list_devices(&self) -> eyre::Result<Vec<workforce_pairing::ApprovedDevice>>;
         fn update_device_last_used(&self, id: &str) -> eyre::Result<()>;
         fn rotate_device_token(&self, id: &str, new_token_hash: &str, new_expires_at: Option<chrono::DateTime<chrono::Utc>>) -> eyre::Result<()>;
+        fn renew_device_token(&self, id: &str, token_hash: &str, new_token_hash: &str, new_expires_at: Option<chrono::DateTime<chrono::Utc>>) -> eyre::Result<bool>;
         fn set_device_pending_token(&self, id: &str, token: &str) -> eyre::Result<()>;
         fn clear_device_pending_token(&self, id: &str) -> eyre::Result<()>;
         fn take_device_pending_token(&self, id: &str) -> eyre::Result<Option<String>>;
@@ -1385,6 +1427,41 @@ async fn agents_route_pairing_store_failure_gets_503_not_empty_roster() {
         StatusCode::SERVICE_UNAVAILABLE,
         "an unverifiable token must fail closed with 503, not fail open to anonymous"
     );
+}
+
+/// A code is approved, each way there is, while it can't be looked up.
+#[tokio::test]
+async fn approving_a_code_with_no_pairing_store_gets_503() {
+    for path in [
+        "/api/pair/approve/ABCDEFGH",
+        "/api/pair/device/approve-self",
+        "/api/pair/device/approve",
+    ] {
+        let (state, fx) = state_with_parts(
+            false,
+            Some(pairing_service(Arc::new(FailingPairingStore))),
+            None,
+            None,
+            shared_skills_dir(),
+        );
+        let body = serde_json::json!({
+            "code": "ABCDEFGH",
+            "identity_id": fx.member.id.to_string(),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {}", fx.token(&fx.admin)))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let answer = router(state).oneshot(req).await.unwrap();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await;
+        let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert!(body.contains("Reading the pairing code failed"), "{body}");
+    }
 }
 
 // ── /ws/agent: only the gateway token or a live paired device connects ──────

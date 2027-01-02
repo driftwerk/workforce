@@ -133,6 +133,11 @@ export function PendingRequests() {
 
   return (
     <>
+      {approveMutation.isError && (
+        <p className="mb-3 text-sm text-destructive" role="alert">
+          {approveMutation.variables}: {pairErrorMessage(approveMutation.error)}
+        </p>
+      )}
       <div className="border rounded-lg overflow-hidden">
         <table className="w-full">
           <thead>

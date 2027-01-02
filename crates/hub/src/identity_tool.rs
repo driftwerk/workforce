@@ -141,7 +141,7 @@ impl Tool for WhoAmIIdentityTool {
 mod tests {
     use super::*;
     use uuid::Uuid;
-    use workforce_identity::store::{IdentityFilter, IdentityStore};
+    use workforce_identity::store::{IdentityFilter, IdentityStore, PeopleChange, Whom};
     use workforce_identity::types::{Identity, IdentityRole};
 
     #[derive(Default)]
@@ -173,21 +173,8 @@ mod tests {
                 .find(|i| i.linked_ids.get(platform).map(|s| s.as_str()) == Some(platform_id))
                 .cloned())
         }
-        fn update(&self, identity: &Identity) -> Result<()> {
-            let mut all = self.identities.lock();
-            if let Some(slot) = all.iter_mut().find(|i| i.id == identity.id) {
-                *slot = identity.clone();
-            }
-            Ok(())
-        }
-        fn change_links(
-            &self,
-            id: Uuid,
-            change: workforce_identity::store::LinksChange<'_>,
-        ) -> Result<bool> {
-            let mut all = self.identities.lock();
-            let found = all.iter_mut().find(|i| i.id == id);
-            Ok(found.map(|i| change(&mut i.linked_ids)).is_some())
+        fn change_people(&self, _: Whom<'_>, _: PeopleChange<'_>) -> Result<Vec<Identity>> {
+            unimplemented!()
         }
         fn delete(&self, id: Uuid) -> Result<()> {
             self.identities.lock().retain(|i| i.id != id);
