@@ -973,6 +973,34 @@ mod tests {
         );
     }
 
+    /// The background job leads a process group of its own (`set -m`), so it
+    /// outlives the command and keeps its pipes open.
+    #[tokio::test]
+    async fn shell_refuses_cut_off_output_though_an_escaped_process_holds_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, fake) = worker(dir.path(), None).await;
+        std::fs::create_dir_all(fake.map(SCOPE_WORK_ROOT)).unwrap();
+        let sandbox = RemoteSandbox {
+            endpoint,
+            scope: ScopeId::new("thread-1"),
+            workdir: PathBuf::from(SCOPE_WORK_ROOT),
+            setup: Vec::new(),
+            fresh: true,
+            hub_tools: Vec::new(),
+            jobs: false,
+        };
+        let flood = format!(
+            "set -m; sleep 30 & head -c {} /dev/zero | tr '\\0' 'x'",
+            MAX_OUTPUT_SIZE + 4096
+        );
+        let err = sandbox
+            .shell("exec bash -c \"$1\"", &[flood], None)
+            .await
+            .err()
+            .expect("output over the cap is refused");
+        assert!(err.to_string().contains("output exceeds"), "{err}");
+    }
+
     #[tokio::test]
     async fn the_remote_sandbox_runs_commands_and_files_inside_the_scope() {
         let dir = tempfile::tempdir().unwrap();

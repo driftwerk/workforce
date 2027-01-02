@@ -826,6 +826,40 @@ pub(crate) mod tests {
         assert!(summary.truncated);
     }
 
+    /// Under `set -m` a background job leads a process group of its own, so
+    /// the group kill misses it and the pipes it holds never reach EOF. What
+    /// was read from them still counts towards the cap.
+    #[tokio::test]
+    async fn output_over_the_cap_is_truncated_though_an_escaped_process_holds_a_pipe() {
+        let flood = format!(
+            "head -c {} /dev/zero | tr '\\0' 'x'",
+            MAX_OUTPUT_SIZE + 4096
+        );
+        let run = |escaped: &str| {
+            let script = format!("set -m; {escaped} & {flood}");
+            async move { run_collect(&req("bash", &["-c", &script]), &[]).await }
+        };
+        let (stderr_held, both_held) = tokio::join!(run("sleep 30 >/dev/null"), run("sleep 30"));
+        for (held, (out, _err, summary)) in [("stderr", stderr_held), ("both", both_held)] {
+            assert_eq!(out.len(), MAX_OUTPUT_SIZE + 4096, "{held} held");
+            assert_eq!(summary.exit_code, Some(0), "{held} held");
+            assert!(summary.truncated, "{held} held");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_retried_though_an_escaped_process_holds_the_pipes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tried = tmp.path().join("tried").display().to_string();
+        let script = "[ -e \"$1\" ] && exit 0; touch \"$1\"; \
+                      set -m; sleep 30 & echo 'Connection refused' >&2; exit 1";
+        let mut r = req("bash", &["-c", script, "bash", &tried]);
+        r.allow_retry = true;
+        let (_out, _err, summary) = run_collect(&r, &[]).await;
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.exit_code, Some(0));
+    }
+
     #[tokio::test]
     async fn transient_failure_retries_to_cap() {
         let mut r = req("sh", &["-c", "echo 'Connection refused' >&2 && exit 1"]);
