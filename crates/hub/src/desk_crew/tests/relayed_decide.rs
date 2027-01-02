@@ -556,7 +556,8 @@ async fn a_machine_unbinds_the_homes_boss_only_while_its_home_holds_it_and_takes
     .await;
 }
 
-const SARAH_FULL: &str = "[oversight]\nenabled = true\ngroup = \"acme\"\nlevel = \"full\"\n\
+pub(super) const SARAH_FULL: &str =
+    "[oversight]\nenabled = true\ngroup = \"acme\"\nlevel = \"full\"\n\
     [oversight.full]\nrepos = []\nworkflows = []\nbudget_usd_per_day = 25\n";
 
 /// On the Mac: while Desk relays and Act fully is in force for Sarah here,

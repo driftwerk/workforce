@@ -91,6 +91,7 @@ mod needs_you;
 mod news;
 mod notifications;
 mod observe;
+mod only_edits;
 mod orchestrator;
 mod own_settings;
 pub(crate) mod phone_intake;

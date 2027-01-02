@@ -1997,6 +1997,7 @@ impl CrewHub {
                         true => order.held_elsewhere.as_deref(),
                         false => Some(&[]),
                     },
+                    !unbound,
                 ))
                 .await
                 {

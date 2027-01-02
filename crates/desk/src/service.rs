@@ -5552,7 +5552,14 @@ impl Desk {
         judged: Option<&crate::model::Request>,
     ) -> Result<SessionView, DeskError> {
         let (closer, why) = answerer(by.as_ref());
+        // Who it was, and never what was asked or why: that may quote
+        // anything.
+        let (kind, who) = match &by {
+            Some(b) => (b.party.kind, b.party.id.clone()),
+            None => (crew::PartyKind::You, "you".to_string()),
+        };
         let view = self.decide_now(id, approval, decision, by, judged)?;
+        let _ = (kind, who);
         let key = crate::open_item::approval_key(&id.to_string(), &approval.to_string());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let d = self.clone();
