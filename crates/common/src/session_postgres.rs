@@ -5384,6 +5384,44 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// A person's DM threads with one agent are listed for that agent alone,
+    /// though another agent of theirs on the same hub has a thread on a
+    /// message of the same id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_persons_threads_are_listed_only_for_their_own_agent() {
+        with_embedded_pg_pool(|pool| async move {
+            let scout = PostgresSessionStore::with_pool(pool.clone(), "scout")
+                .await
+                .expect("run migrations");
+            let lead = PostgresSessionStore::with_shared_pool(pool, "lead");
+            let thread = |store: &PostgresSessionStore, agent: &str, channel: &str| -> String {
+                let mut session = store.get_or_create(channel, "u", agent).unwrap();
+                session.messages.push(user_msg(agent));
+                store.save(&session).unwrap();
+                session.id
+            };
+            let scouts = thread(&scout, "scout", "desk:thread:p1");
+            let mut leads = [
+                thread(&lead, "lead", "desk:thread:p1"),
+                thread(&lead, "lead", "desk:thread:p2"),
+            ];
+            leads.sort();
+            let listed = |store: &PostgresSessionStore| -> Vec<String> {
+                let mut ids: Vec<String> = store
+                    .list_for_owner_on("u", "desk:thread", 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|session| session.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(listed(&scout), [scouts]);
+            assert_eq!(listed(&lead), leads);
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn save_refreshing_keeps_later_saves_uncontended() {
         with_store(|store| async move {

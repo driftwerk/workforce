@@ -6389,41 +6389,9 @@ async fn a_desk_message_that_starts_a_thread_is_kept_in_the_dm_and_answered_in_t
         Some("ref-1".into()),
         "reply-1".into(),
     );
-    let MessageProgress {
-        mut progress_rx,
-        handle,
-        ..
-    } = service
-        .process_message_with_progress(
-            &channel,
-            "owner-1",
-            None,
-            "what shall we ship?",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&desk),
-        )
+    run_desk_turn(&service, &channel, "what shall we ship?", &desk)
         .await
         .unwrap();
-    while progress_rx.recv().await.is_some() {}
-    handle.await.unwrap().unwrap();
 
     // In the DM, under the id it was sent with, marked as starting a thread.
     let dm = service
@@ -6452,6 +6420,144 @@ async fn a_desk_message_that_starts_a_thread_is_kept_in_the_dm_and_answered_in_t
     let roles: Vec<_> = said.iter().map(|m| m.role.clone()).collect();
     assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
     assert_eq!(said[0].external_id.as_deref(), Some(parent.as_str()));
+}
+
+/// An ordinary agent's turn in a thread of the person's DM: told it is in
+/// that thread with the DM's lines up to its message, answered in the
+/// thread under the id the client was promised, the DM left as it was, and
+/// the thread listed among the DM's: on a message of it, and that person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_agents_dm_thread_turn_is_told_its_thread_and_answered_there() {
+    use workforce_common::channels::desk::{
+        dm_thread_channel, DeskLine, DeskPlace, DeskSpeaker, DeskTurn, DeskTurnContext,
+        DESK_CHANNEL,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, server) = service_on_mock_llm(tmp.path()).await;
+    let asked = uuid::Uuid::from_u128(41);
+    desk_dm_ask(&service, "the deploy failed overnight", asked, None)
+        .await
+        .unwrap();
+    let dm = service
+        .sessions
+        .find(DESK_CHANNEL, "owner-1")
+        .unwrap()
+        .unwrap();
+    let dm_before = dm.messages.len();
+    // Desk starts a thread on the message as the hub keeps it, by its id.
+    let parent = dm
+        .messages
+        .iter()
+        .find(|m| m.external_id.as_deref() == Some(asked.to_string().as_str()))
+        .expect("the DM keeps the person's message")
+        .id
+        .clone();
+    let channel = dm_thread_channel(&parent);
+    let reply = uuid::Uuid::from_u128(42);
+    let turn = DeskTurn {
+        place: DeskPlace::Dm {
+            thread: Some(parent.clone()),
+        },
+        speaker: DeskSpeaker::Person,
+        hop: 0,
+        context: vec![DeskLine {
+            from: "You".into(),
+            text: "the deploy failed overnight".into(),
+        }],
+        message: Some(reply),
+        spoken: false,
+        voice: None,
+        members: Vec::new(),
+        edit: None,
+        starts_thread: false,
+    };
+    let desk = DeskTurnContext::new(
+        turn.validated(&channel).unwrap(),
+        &channel,
+        None,
+        false,
+        Some("ref-2".into()),
+        "reply-2".into(),
+    );
+    run_desk_turn(&service, &channel, "was it the cache?", &desk)
+        .await
+        .unwrap();
+
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    let told = bodies
+        .iter()
+        .find(|b| b.contains("was it the cache?"))
+        .expect("the thread's turn asked the model");
+    assert!(
+        told.contains("conversation: a thread in a direct message with"),
+        "{told}"
+    );
+    assert!(
+        told.contains("Your reply is posted into this thread."),
+        "{told}"
+    );
+    assert!(
+        told.contains("## Earlier in this thread\\nYou: the deploy failed overnight"),
+        "{told}"
+    );
+
+    let thread = service.sessions.find(&channel, "owner-1").unwrap().unwrap();
+    let said: Vec<_> = thread
+        .messages
+        .iter()
+        .filter(|m| m.role != MessageRole::System)
+        .collect();
+    let roles: Vec<_> = said.iter().map(|m| m.role.clone()).collect();
+    assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
+    assert_eq!(said[0].content, "was it the cache?");
+    assert_eq!(said[0].external_id, Some(reply.to_string()));
+    assert_eq!(said[1].id, "reply-2");
+    assert_eq!(
+        said[1].desk.as_ref().and_then(|d| d.in_reply_to),
+        Some(reply),
+        "the answer names the message it answers"
+    );
+    assert_eq!(
+        service
+            .sessions
+            .find(DESK_CHANNEL, "owner-1")
+            .unwrap()
+            .unwrap()
+            .messages
+            .len(),
+        dm_before,
+        "answered in the thread, not the DM"
+    );
+    assert!(
+        crate::desk_conversations::parent_in_dm(
+            service.sessions.as_ref(),
+            &dm.id,
+            "owner-1",
+            &parent
+        )
+        .unwrap(),
+        "the thread is on a message of the DM, so the DM lists it"
+    );
+    let listed: Vec<String> =
+        crate::desk_surface::dm_threads(service.sessions.as_ref(), "owner-1", 10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.channel)
+            .collect();
+    assert_eq!(listed, std::slice::from_ref(&channel));
+    assert!(
+        crate::desk_surface::dm_threads(service.sessions.as_ref(), "owner-2", 10)
+            .unwrap()
+            .is_empty(),
+        "another person's DM has no thread of it"
+    );
 }
 
 /// Asks `text` in owner-1's Desk DM under the client id `asked`, as an edit
@@ -6485,13 +6591,23 @@ async fn desk_dm_ask(
         Some("ref-1".into()),
         format!("reply-{asked}"),
     );
+    run_desk_turn(service, DESK_CHANNEL, text, &desk).await
+}
+
+/// Runs owner-1's Desk turn `desk`, saying `text` on `channel`, to its end.
+async fn run_desk_turn(
+    service: &Arc<AgentService>,
+    channel: &str,
+    text: &str,
+    desk: &workforce_common::channels::desk::DeskTurnContext,
+) -> Result<()> {
     let MessageProgress {
         mut progress_rx,
         handle,
         ..
     } = service
         .process_message_with_progress(
-            DESK_CHANNEL,
+            channel,
             "owner-1",
             None,
             text,
@@ -6514,7 +6630,7 @@ async fn desk_dm_ask(
             None,
             None,
             None,
-            Some(&desk),
+            Some(desk),
         )
         .await?;
     while progress_rx.recv().await.is_some() {}
@@ -6683,41 +6799,9 @@ async fn a_desk_room_turn_is_told_where_it_is_and_keeps_its_place() {
         Some("ref-1".into()),
         "reply-1".into(),
     );
-    let MessageProgress {
-        mut progress_rx,
-        handle,
-        ..
-    } = service
-        .process_message_with_progress(
-            &channel,
-            "owner-1",
-            None,
-            "and the release?",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&desk),
-        )
+    run_desk_turn(&service, &channel, "and the release?", &desk)
         .await
         .unwrap();
-    while progress_rx.recv().await.is_some() {}
-    handle.await.unwrap().unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let body = String::from_utf8_lossy(&requests.last().unwrap().body).into_owned();
