@@ -1600,9 +1600,10 @@ impl CrewHub {
                 || self
                     .overseer_named(boss)
                     .is_some_and(|(s, o)| self.unbound_given(s.agent_id.as_str(), &o));
-            let conflict = Box::pin(self.request_conflict(boss, view.id, p, home.as_deref()))
-                .await
-                .filter(|_| !lifted);
+            let conflict =
+                Box::pin(self.conflict_closing(boss, view.id, p, home.as_deref(), !lifted))
+                    .await
+                    .filter(|_| !lifted);
             if let Some(conflict) = conflict {
                 if !still() {
                     return Outcome::NotOurs;

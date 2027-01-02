@@ -385,6 +385,11 @@ fn says_to_done(text: &str) -> bool {
     after.contains("to Done")
 }
 
+/// How long a request waits, in all, for what may close the jobs in its way
+/// to be read: a machine and GitHub. A home and its machine may each do so
+/// in one relayed allow, which waits 30 s.
+const CLOSES_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What Desk found that shows an assignment's work finished.
 #[derive(Debug)]
 pub(super) struct Finished {
@@ -472,11 +477,16 @@ impl CrewHub {
         jobs: &'a [Assignment],
     ) -> BoxFuture<'a, HashSet<Uuid>> {
         async move {
+            let by = tokio::time::Instant::now() + CLOSES_WITHIN;
             let looked = join_all(
                 jobs.iter()
-                    .filter(|a| a.irreversible && a.state == AssignmentState::Open)
+                    .filter(|a| {
+                        a.irreversible
+                            && matches!(a.state, AssignmentState::Open | AssignmentState::Held)
+                    })
                     .map(|a| async move {
-                        match self.check_for(a).await {
+                        let check = tokio::time::timeout_at(by, self.check_for(a));
+                        match check.await.ok()? {
                             Ok(Check::Pull(repo, n, since)) => Some((a, repo, n, since)),
                             _ => None,
                         }
@@ -493,9 +503,11 @@ impl CrewHub {
                 let merged = match self.overseer_named(boss) {
                     Some((service, _)) => match self.person(Some(&service)) {
                         Some(person) => {
-                            CURRENT_USER_ID
-                                .scope(person, self.pull_merged(&service, repo, *n))
+                            let read = CURRENT_USER_ID
+                                .scope(person, self.pull_merged(&service, repo, *n));
+                            tokio::time::timeout_at(by, read)
                                 .await
+                                .unwrap_or_else(|_| Err("it wasn't read in time".into()))
                         }
                         None => Err("nobody's GitHub to read it with".to_string()),
                     },
@@ -921,6 +933,40 @@ mod tests {
         assert_eq!(ticket, Ok(Check::Ticket("ACM-3".into(), None)));
     }
 
+    /// A record says only that it can't be undone, not whether its boss said
+    /// so or an older reading of its words did. Words that give no reason
+    /// today leave it open, whichever it was (VEL-160).
+    #[test]
+    fn a_fix_or_review_whose_words_give_no_reason_today_stays_open() {
+        let marked = |kind: &str, text: &str| {
+            let mut a = kept(kind, "acme/web", "pr-8-review-m2", "crew.nudge", json!({}));
+            a.irreversible = true;
+            a.text = text.into();
+            check_of(&a, None)
+        };
+        for text in [
+            "Review PR 8 and say if it is mergeable. Do not merge.",
+            "Fix what the review of #8 found. Do not merge.",
+        ] {
+            let why = marked("fix", text).unwrap_err();
+            assert!(why.contains("doesn't say what can't be"), "{text}: {why}");
+        }
+        // The name of what it works on, read as what it may ask for.
+        for text in [
+            "Review PR 8. The `release` function frees the lock twice.",
+            "Fix #8: the `releasing` flag is never cleared. Do not merge it.",
+        ] {
+            let why = marked("review", text).unwrap_err();
+            assert!(why.contains("something besides #8"), "{text}: {why}");
+        }
+        for text in [
+            "Review #8 and say whether to merge it.",
+            "Fix what the review of #8 found. Desk will merge it.",
+        ] {
+            assert!(marked("review", text).is_ok(), "{text}");
+        }
+    }
+
     #[test]
     fn work_shows_finished_only_by_a_merge_after_it_was_sent() {
         let at = |t: &str| t.parse::<DateTime<Utc>>().ok();
@@ -1040,6 +1086,6 @@ mod tests {
         // A session started for a ticket, whose order holds no other job.
         let mut a = Assignment::new("desk", Uuid::new_v4(), "Ticket ACM-4 is yours to work on.");
         a.action = Some(json!({ "tool": "crew.assign_ticket" }));
-        assert_eq!(check_of(&a), ticket("ACM-4"));
+        assert_eq!(check_of(&a, None), ticket("ACM-4"));
     }
 }
