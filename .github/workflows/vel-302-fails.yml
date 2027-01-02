@@ -1,0 +1,153 @@
+name: VEL-302 test check
+
+# Throwaway: runs VEL-302's tests with its change altered. Never merged.
+
+on:
+  push:
+    branches: [vel-302-ci-fails-2]
+
+permissions: {}
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  POSTGRESQL_VERSION: "=17.9.0"
+
+jobs:
+  without-the-fix:
+    name: Tests with the change taken out
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Take the change out
+        run: |
+          set -euo pipefail
+          f=crates/hub/src/desk_crew/decide.rs
+          test "$(grep -cF 'crew.forget_unanswered(&tx, view.id, p.id, boss);' "$f")" = 1
+          sed -i '/crew.forget_unanswered(&tx, view.id, p.id, boss);/d' "$f"
+          git diff
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: mkdir -p ui/dist
+      - name: Give the build room to swap
+        uses: ./.github/actions/swap
+      - name: Build the tests
+        run: .github/scripts/held-to-memory.sh cargo test -p workforce-hub --all-features --lib --no-run --jobs 2
+      - uses: ./.github/actions/start-postgres
+        with:
+          name: postgres
+          user: postgres
+      - name: Each must fail at its own assertion
+        env:
+          GITHUB_TOKEN: ''
+          WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          RUST_MIN_STACK: "16777216"
+        run: |
+          set -euo pipefail
+          ulimit -n "$(ulimit -Hn)"
+          built="$(cargo test -p workforce-hub --all-features --lib --no-run --message-format=json)"
+          wrong=0
+          check() {
+            local crate="$1" name="$2" expected="$3" status=0 bin log
+            bin="$(jq -r --arg src "/crates/$crate/src/lib.rs" 'select(.reason == "compiler-artifact" and .profile.test
+              and .executable != null and (.target.src_path | endswith($src))) | .executable' <<<"$built")"
+            test -x "$bin"
+            log="$RUNNER_TEMP/$crate.log"
+            (cd "crates/$crate" && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$bin" --exact "$name") > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" = 101 ] && grep -q '^running 1 test$' "$log" && grep -qF "$expected" "$log"; then
+              echo "AS EXPECTED: $name failed with: $expected"
+            else
+              echo "::error::$name ended $status, expected to fail with: $expected"
+              wrong=1
+            fi
+          }
+          check hub desk_crew::tests::codex_hidden::a_question_hidden_as_its_bosss_call_ends_is_asked_again \
+            'the boss asked again never happened'
+          check hub desk_crew::tests::codex_hidden::a_question_behind_an_approval_is_still_asked_of_its_boss \
+            ': to be forgotten'
+          # The two guards: they pass with the change taken out too.
+          guard="$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null
+            and (.target.src_path | endswith("/crates/hub/src/lib.rs"))) | .executable' <<<"$built")"
+          for name in a_hidden_question_the_person_took_is_not_forgotten a_codex_question_that_closed_is_asked_of_nobody; do
+            (cd crates/hub && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$guard" --exact \
+              "desk_crew::tests::codex_hidden::$name") | tee "$RUNNER_TEMP/$name.log"
+            grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/$name.log" || wrong=1
+          done
+          exit "$wrong"
+
+  forgetting-too-much:
+    name: Test with the check widened
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Widen the check
+        run: |
+          set -euo pipefail
+          f=crates/hub/src/desk_crew/decide.rs
+          sed -i 's/self.desk.question_held(session, question)/self.desk.dialog_open(session, question)/' "$f"
+          grep -qF 'self.desk.dialog_open(session, question)' "$f"
+          git diff
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: mkdir -p ui/dist
+      - name: Give the build room to swap
+        uses: ./.github/actions/swap
+      - name: Build the tests
+        run: .github/scripts/held-to-memory.sh cargo test -p workforce-hub --all-features --lib --no-run --jobs 2
+      - uses: ./.github/actions/start-postgres
+        with:
+          name: postgres
+          user: postgres
+      - name: Each must fail at its own assertion
+        env:
+          GITHUB_TOKEN: ''
+          WORKFORCE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          RUST_MIN_STACK: "16777216"
+        run: |
+          set -euo pipefail
+          ulimit -n "$(ulimit -Hn)"
+          built="$(cargo test -p workforce-hub --all-features --lib --no-run --message-format=json)"
+          wrong=0
+          check() {
+            local crate="$1" name="$2" expected="$3" status=0 bin log
+            bin="$(jq -r --arg src "/crates/$crate/src/lib.rs" 'select(.reason == "compiler-artifact" and .profile.test
+              and .executable != null and (.target.src_path | endswith($src))) | .executable' <<<"$built")"
+            test -x "$bin"
+            log="$RUNNER_TEMP/$crate.log"
+            (cd "crates/$crate" && CARGO_MANIFEST_DIR="$PWD" timeout 600 "$bin" --exact "$name") > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" = 101 ] && grep -q '^running 1 test$' "$log" && grep -qF "$expected" "$log"; then
+              echo "AS EXPECTED: $name failed with: $expected"
+            else
+              echo "::error::$name ended $status, expected to fail with: $expected"
+              wrong=1
+            fi
+          }
+          check hub desk_crew::tests::codex_hidden::a_hidden_question_the_person_took_is_not_forgotten \
+            'theirs, not to be forgotten'
+          exit "$wrong"
