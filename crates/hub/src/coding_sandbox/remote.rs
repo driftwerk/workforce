@@ -996,8 +996,7 @@ mod tests {
         let err = sandbox
             .shell("exec bash -c \"$1\"", &[flood], None)
             .await
-            .err()
-            .expect("output over the cap is refused");
+            .expect_err("output over the cap is refused");
         assert!(err.to_string().contains("output exceeds"), "{err}");
     }
 
