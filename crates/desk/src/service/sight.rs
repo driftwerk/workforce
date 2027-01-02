@@ -633,6 +633,7 @@ fn read_files(
     shells: &[String],
     prev: Option<&Sample>,
     redactor: Option<&dyn Redactor>,
+    began: Option<DateTime<Utc>>,
 ) -> Files {
     let Looked {
         records: seen,
@@ -646,6 +647,7 @@ fn read_files(
         SHELL_TOOL,
         prev.map_or(&[][..], |p| &p.followed[..]),
         redactor,
+        began,
     );
     let Some(folder) = tasks.and_then(|t| listed(&t, prev.and_then(|p| p.folder.as_ref()))) else {
         return Files {
@@ -962,6 +964,11 @@ impl Desk {
                     .collect()
             })
             .unwrap_or_default();
+        // When its own process, first in its tree, started.
+        let began = table.zip(tree.first()).and_then(|((_, listed), root)| {
+            let ran = i64::try_from(root.elapsed_secs).ok()?;
+            listed.checked_sub_signed(chrono::Duration::try_seconds(ran)?)
+        });
         let mut files = {
             let desk = self.clone();
             let record = d.record.clone();
@@ -982,6 +989,7 @@ impl Desk {
                     &shells,
                     before.as_ref(),
                     redactor.as_deref(),
+                    began,
                 )
             })
             .await
@@ -1944,6 +1952,53 @@ mod tests {
             Some(own),
             "its own, made at T2"
         );
+    }
+
+    #[test]
+    fn the_main_calls_and_a_sub_agents_each_have_their_own_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let record = |path: &str, side: bool, id: &str, since: u64| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let line = serde_json::json!({"type": "assistant", "isSidechain": side,
+                "timestamp": to_utc(at(since)).to_rfc3339(), "message": {
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": id, "name": "Bash",
+                    "input": {"command": "make test"}}]}});
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            path
+        };
+        let records = [
+            record("cli-1.jsonl", false, "toolu_main", 1000),
+            record("cli-1/subagents/agent-1.jsonl", true, "toolu_sub", 1010),
+        ];
+        let output = |name: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "").unwrap();
+            p
+        };
+        let (main, sub) = (output("m1.output"), output("s1.output"));
+        let folder = TaskFolder {
+            path: dir.path().to_path_buf(),
+            first: at(0),
+            changed: at(0),
+            names: HashSet::new(),
+            born: vec![(main.clone(), at(1001)), (sub.clone(), at(1011))],
+        };
+        let looked = open_calls::look(&records, Engine::Claude, SHELL_TOOL, &[], None, None);
+        let file_of = |id: &str| {
+            let (id, since) = looked.claims.iter().find(|(held, _)| held == id)?;
+            let call = OpenCall {
+                id: id.clone(),
+                tool: SHELL_TOOL.into(),
+                input: String::new(),
+                since: *since,
+            };
+            call_file(&call, &looked.claims, &folder, &[]).map(|t| t.path)
+        };
+        assert_eq!(file_of("toolu_main"), Some(main));
+        assert_eq!(file_of("toolu_sub"), Some(sub));
     }
 
     #[test]

@@ -26,7 +26,13 @@ use crate::memory::record::Part;
 /// (`isMeta`, the tags it writes for slash and shell commands, `<synthetic>`
 /// replies) are no one's words; any other prompt, `<` or not, is.
 pub fn claude_part(v: &Value) -> Vec<Part> {
-    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+    claude_part_with(v, false)
+}
+
+/// [`claude_part`], a side line's parts too when `side_lines`: for reading a
+/// sub-agent's own record, where every line is one.
+pub(crate) fn claude_part_with(v: &Value, side_lines: bool) -> Vec<Part> {
+    if !side_lines && v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return Vec::new();
     }
     let Some(at) = time(v, "/timestamp") else {
