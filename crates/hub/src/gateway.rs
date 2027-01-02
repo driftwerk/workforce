@@ -1963,6 +1963,7 @@ fn features_with(of_a_person: bool, talks_kept: bool) -> Vec<String> {
                     workforce_common::channels::desk::DeskSignal::Appearance.feature(),
                     workforce_common::channels::desk::DeskSignal::Voices.feature(),
                     workforce_desk::voices::HEARING_FEATURE,
+                    crate::desk_phones::voice_key::FEATURE,
                 ]
                 .into_iter(),
             )
