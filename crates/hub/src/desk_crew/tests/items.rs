@@ -889,6 +889,41 @@ async fn an_answer_the_boss_stays_too_busy_for_opens_its_item_again() {
     .await;
 }
 
+/// An answer whose turn the person stopped as it was still being set up,
+/// kept nowhere yet, is never lost: the item is open again and the person is
+/// told.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_stopped_before_its_boss_has_it_opens_its_item_again() {
+    use crate::hub_core::live_turns::{Applied, Control};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, d, _llm) = overseeing(dir.path(), pool, "ok", ACT, &[]).await;
+        let dm = overseer
+            .sessions
+            .get_or_create(DESK_CHANNEL, PERSON, overseer.agent_id.as_str())
+            .unwrap();
+        overseer.sessions.save(&dm).unwrap();
+        let closed = answered(&d, "Ship the docs today?").await;
+        // Stopped as soon as it is live, long before it is set up.
+        let stop = {
+            let overseer = Arc::clone(&overseer);
+            tokio::spawn(async move {
+                while matches!(
+                    overseer.live_turns.apply(&dm.id, Control::Cancel).await,
+                    Applied::NotLive
+                ) {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        crew.answer_delivered(&overseer, PERSON, &closed, "Tomorrow")
+            .await;
+        stop.await.unwrap();
+        reopened(&d, &overseer, &closed).await;
+    })
+    .await;
+}
+
 /// An answer the boss already took from the item (its proposal applied)
 /// goes no further: not delivered again, and never reopened as lost.
 #[tokio::test(flavor = "multi_thread")]

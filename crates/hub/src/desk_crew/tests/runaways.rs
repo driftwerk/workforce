@@ -289,6 +289,108 @@ async fn a_stop_made_in_a_turn_is_asked_as_it_ends_and_its_ask_closes_as_it_laps
     .await;
 }
 
+/// What the boss's own wake for `work`'s person failed with, and whether
+/// that is the person's Stop.
+async fn wake_failed(crew: &CrewHub, overseer: &Arc<AgentService>, work: &Work) -> (String, bool) {
+    let ran = crew
+        .run_turn_with(
+            overseer,
+            owner_of(work),
+            DESK_CHANNEL,
+            "Notices: DES-3 is waiting.",
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    match ran {
+        Ok(_) => panic!("it ran"),
+        Err(e) => (format!("{e:#}"), super::super::deliver::stopped(&e)),
+    }
+}
+
+/// The boss's DM with `work`'s person, kept: its session's id.
+fn dm_kept(overseer: &AgentService, work: &Work) -> String {
+    let dm = overseer
+        .sessions
+        .get_or_create(DESK_CHANNEL, owner_of(work), "desk")
+        .unwrap();
+    overseer.sessions.save(&dm).unwrap();
+    dm.id
+}
+
+/// The person's Stop as the plan guard's word on a turn is still being
+/// worked out is their Stop, though the guard holds the turn too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_as_the_plan_guard_holds_it_was_stopped() {
+    use crate::hub_core::live_turns::Control;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, work, _llm) = crew_for(dir.path(), pool.clone()).await;
+        let dm = dm_kept(&overseer, &work);
+        // Asking the person of the guard's stop waits for the test.
+        let items = pool.get().await.unwrap();
+        items
+            .batch_execute("BEGIN; LOCK TABLE boss_open_items IN EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let guard = overseer.cost_governor.plan_guard();
+        guard.stop(&work.key, WHY.into(), chrono::Utc::now());
+        let turn = {
+            let (crew, overseer, work) = (Arc::clone(&crew), Arc::clone(&overseer), work.clone());
+            tokio::spawn(async move { wake_failed(&crew, &overseer, &work).await })
+        };
+        // It can't settle yet: a Stop that is still waited for has landed.
+        eventually("the Stop landed", async || {
+            let stop = overseer.live_turns.apply(&dm, Control::Cancel);
+            tokio::time::timeout(Duration::from_millis(200), stop)
+                .await
+                .is_err()
+                .then_some(())
+        })
+        .await;
+        items.batch_execute("COMMIT").await.unwrap();
+        let (why, stopped) = turn.await.unwrap();
+        assert!(stopped, "{why}");
+    })
+    .await;
+}
+
+/// The person's Stop as a turn is still being set up is their Stop, not a
+/// turn that didn't run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_as_it_is_set_up_was_stopped() {
+    use crate::hub_core::live_turns::{Applied, Control};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let (overseer, crew, _d, work, llm) = crew_for(dir.path(), pool).await;
+        let dm = dm_kept(&overseer, &work);
+        // Stopped as soon as it is live, long before it is set up.
+        let stop = {
+            let overseer = Arc::clone(&overseer);
+            tokio::spawn(async move {
+                while matches!(
+                    overseer.live_turns.apply(&dm, Control::Cancel).await,
+                    Applied::NotLive
+                ) {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let (why, stopped) = wake_failed(&crew, &overseer, &work).await;
+        assert!(stopped, "{why}");
+        stop.await.unwrap();
+        let asked = llm.received_requests().await.unwrap();
+        let ran = asked
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains("DES-3 is waiting"));
+        assert!(!ran, "stopped only once it ran");
+    })
+    .await;
+}
+
 /// What only the person settles (a runaway stop, a plan-limit pause, a
 /// plan's ending) the boss can't close, with an answer or without.
 #[tokio::test(flavor = "multi_thread")]

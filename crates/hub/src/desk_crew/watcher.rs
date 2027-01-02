@@ -68,8 +68,31 @@ const UNBOUND_SWEEP_MINUTES: u32 = 2;
 /// found, while it keeps work (open goals, running plans or sessions): the
 /// net under the deterministic looks, its hour counted from Desk's start.
 const UNBOUND_SWEEP_NET_MINUTES: u32 = 60;
-/// What a check-in tried again is marked with: tried again once only.
+/// What a check-in tried again is marked with: the wake loop's once only,
+/// news of Desk's own ([`super::news`]) for as long as it is told again.
 const RETRIED: &str = "(again, as the last check-in didn't run) ";
+/// The same once a check-in on it began and failed: that one may have acted.
+pub(super) const UNFINISHED: &str =
+    "(again, as an earlier check-in on this didn't finish: check first what it did) ";
+
+/// `line` without the mark of one tried again, and whether it had one.
+pub(super) fn unmarked(line: &str) -> (&str, bool) {
+    match [RETRIED, UNFINISHED]
+        .iter()
+        .find_map(|mark| line.strip_prefix(mark))
+    {
+        Some(plain) => (plain, true),
+        None => (line, false),
+    }
+}
+
+/// `line` marked as tried again after a check-in that gave no answer
+/// (`why`). Once one of them began, it stays said.
+pub(super) fn marked(line: &str, why: Unanswered) -> String {
+    let began = why == Unanswered::Failed || line.starts_with(UNFINISHED);
+    let mark = if began { UNFINISHED } else { RETRIED };
+    format!("{mark}{}", unmarked(line).0)
+}
 
 /// Why a check-in has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1289,9 +1312,8 @@ impl CrewHub {
         }
     }
 
-    /// Wakes the overseer `service` with `triggers`, as one check-in: each
-    /// in its scope, as it was routed.
-    /// Whether its turn ran.
+    /// Whether the turn [`Self::woken`] began ran, for tests.
+    #[cfg(test)]
     pub(super) async fn wake(
         &self,
         service: Arc<AgentService>,
@@ -1301,13 +1323,24 @@ impl CrewHub {
         self.woken(service, o, triggers).await.is_ok()
     }
 
-    /// [`Self::wake`], and why its turn gave no answer.
+    /// Wakes the overseer `service` with `triggers`, as one check-in: each
+    /// in its scope, as it was routed. Why its turn gave no answer, if it
+    /// gave none.
     pub(super) async fn woken(
         &self,
         service: Arc<AgentService>,
         o: Oversight,
-        triggers: Vec<Trigger>,
+        mut triggers: Vec<Trigger>,
     ) -> Result<(), Unanswered> {
+        // Asked here, with the boss's mind held: news that waited for it may
+        // have been overtaken meanwhile, or hold no more.
+        if !triggers.is_empty() {
+            self.drop_stale(service.agent_id.as_str(), &mut triggers)
+                .await;
+            if triggers.is_empty() {
+                return Ok(());
+            }
+        }
         let Some(owner) = self.person(Some(&service)) else {
             tracing::info!("the overseer has no Desk conversation to check in on yet");
             return Err(Unanswered::NotRun);
@@ -1433,31 +1466,36 @@ impl CrewHub {
     /// queued at once. Why its turn gave no answer decides what becomes of
     /// `t`. Kept back by another turn holding the DM, it goes to the wake
     /// loop once that turn is over ([`Self::after_the_dms_turn`]), never
-    /// past the person's Stop. Stopped, not run otherwise, or begun and
-    /// failed (what it did stands), it is let be.
+    /// past the person's Stop. Not run otherwise, or begun and failed, or
+    /// its boss gone, it waits to be told again ([`super::news`]). Stopped,
+    /// it is let be.
     pub(super) fn wake_on_its_own(&self, boss: &str, what: &'static str, t: Trigger) {
+        self.news_begun(boss, &t);
         let Some((service, o)) = self.overseer_named(boss) else {
-            tracing::info!(%boss, what, line = %t.line, "no boss here to wake");
+            self.news_waits(boss, vec![t], 0);
             return;
         };
         let crew = self.me();
         let boss = boss.to_string();
         tokio::spawn(async move {
-            if crew.orchestrates(&boss) {
-                crew.wake(service, o, vec![t]).await;
-                return;
+            // A notice waits for nothing: its own turn does. Act fully may
+            // end before it is one: it is a check-in then, answered as any.
+            let notice = crew.orchestrates(&boss);
+            if !notice {
+                crew.yield_to_person(&boss).await;
             }
-            crew.yield_to_person(&boss).await;
-            let woken = crew
-                .with_mind(
-                    &boss,
-                    what,
-                    crew.woken(Arc::clone(&service), o, vec![t.clone()]),
-                )
-                .await;
-            if woken == Err(Unanswered::Held) {
-                let again = Trigger { routine: true, ..t };
-                crew.after_the_dms_turn(&service, vec![again]).await;
+            let telling = crew.woken(Arc::clone(&service), o, vec![t.clone()]);
+            let woken = match notice {
+                true => telling.await,
+                false => crew.with_mind(&boss, what, telling).await,
+            };
+            match woken {
+                Ok(()) | Err(Unanswered::Stopped) => {}
+                Err(Unanswered::Held) => {
+                    let again = Trigger { routine: true, ..t };
+                    crew.after_the_dms_turn(&service, vec![again]).await;
+                }
+                Err(why) => crew.news_failed(&boss, vec![t], why),
             }
         });
     }
@@ -1849,10 +1887,14 @@ pub(super) fn wake_loop(
                         }
                     }
                 }
-                Some((id, back)) = handed_back.recv() => {
-                    let w = waking.entry(id).or_default();
-                    w.window.get_or_insert_with(Instant::now);
-                    hold(&mut w.pending, back);
+                Some((id, mut back)) = handed_back.recv() => {
+                    // Before it takes the place of newer news that waits here.
+                    crew.drop_replaced(&id, &mut back);
+                    if !back.is_empty() {
+                        let w = waking.entry(id).or_default();
+                        w.window.get_or_insert_with(Instant::now);
+                        hold(&mut w.pending, back);
+                    }
                 }
                 Some((id, again)) = retried.recv() => {
                     tracing::warn!(agent = %id, held = again.len(), "the overseer's check-in didn't run; trying it again");
@@ -1918,8 +1960,15 @@ pub(super) fn wake_loop(
                             }));
                         }
                     }
-                    // An overseer gone has nothing waiting.
-                    waking.retain(|id, _| overseers.iter().any(|(s, _)| s.agent_id.as_str() == id));
+                    // An overseer gone has nothing waiting here: its news,
+                    // which outlasts a moment's absence, waits elsewhere.
+                    waking.retain(|id, w| {
+                        let here = overseers.iter().any(|(s, _)| s.agent_id.as_str() == id);
+                        if !here {
+                            crew.news_waits(id, std::mem::take(&mut w.pending), 0);
+                        }
+                        here
+                    });
                 }
             }
             let now = Utc::now();
@@ -1968,7 +2017,7 @@ pub(super) fn wake_loop(
                     .filter(|(_, o)| o.runtime == Runtime::Classic)
                 else {
                     w.window = None;
-                    w.pending.clear();
+                    crew.news_waits(&id, std::mem::take(&mut w.pending), 0);
                     continue;
                 };
                 // A check-in that speaks in the DM waits while the person types
@@ -1990,7 +2039,7 @@ pub(super) fn wake_loop(
                 // checked in on is on the Floor for the person.
                 if crew.desk.agent_held(&id).is_some() {
                     w.window = None;
-                    w.pending.clear();
+                    crew.news_waits(&id, std::mem::take(&mut w.pending), 1);
                     continue;
                 }
                 // What it gathered of a group that has since become another's
@@ -2031,15 +2080,6 @@ pub(super) fn wake_loop(
                 }
                 let crew = Arc::clone(&crew);
                 let retry = retry.clone();
-                let again: Vec<Trigger> = triggers
-                    .iter()
-                    .filter(|t| !t.line.starts_with(RETRIED))
-                    .map(|t| Trigger {
-                        line: format!("{RETRIED}{}", t.line),
-                        routine: true,
-                        ..t.clone()
-                    })
-                    .collect();
                 let handed: Vec<uuid::Uuid> = triggers.iter().filter_map(|t| t.handed).collect();
                 w.firing = Some(tokio::spawn(async move {
                     // Its prompt is written once it holds its mind.
@@ -2061,14 +2101,43 @@ pub(super) fn wake_loop(
                         // Never past the person's Stop.
                         Err(Unanswered::Stopped) => {}
                         Err(Unanswered::Held) => crew.after_the_dms_turn(&service, triggers).await,
-                        Err(_) if !again.is_empty() => {
-                            let _ = retry.send((id, again));
+                        Err(why) => {
+                            let again: Vec<Trigger> = triggers
+                                .iter()
+                                .filter(|t| !unmarked(&t.line).1 && !crew.is_news(&id, t))
+                                .map(|t| Trigger {
+                                    line: marked(&t.line, why),
+                                    routine: true,
+                                    ..t.clone()
+                                })
+                                .collect();
+                            crew.news_failed(&id, triggers, why);
+                            if !again.is_empty() {
+                                let _ = retry.send((id, again));
+                            }
                         }
-                        Err(_) => {}
                     }
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod marks_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_tried_again_says_whether_a_check_in_on_it_began() {
+        let not_run = marked("a promise is due", Unanswered::NotRun);
+        assert_eq!(not_run, format!("{RETRIED}a promise is due"));
+        let failed = marked(&not_run, Unanswered::Failed);
+        assert_eq!(failed, format!("{UNFINISHED}a promise is due"));
+        // One began before: still so when the next didn't run.
+        assert_eq!(marked(&failed, Unanswered::NotRun), failed);
+        assert_eq!(unmarked(&not_run), ("a promise is due", true));
+        assert_eq!(unmarked(&failed), ("a promise is due", true));
+        assert_eq!(unmarked("a promise is due"), ("a promise is due", false));
     }
 }
 

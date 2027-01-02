@@ -2204,3 +2204,40 @@ async fn a_plan_the_plan_limit_pauses_stays_its_bosss_until_the_limit_lifts() {
     })
     .await;
 }
+
+/// News that waited for a boss while its group became another boss's
+/// boundary is not its any more: only the rest is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_group_that_became_another_boss_s_is_not_told() {
+    use super::super::watcher::Trigger;
+    use super::updates::check_ins_with;
+    const KEPT: &str = "a loose assignment wasn't sent";
+    const MOVED: &str = "a moved assignment wasn't sent";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool.clone()).await;
+        eventually("Acme to be Sarah's", async || {
+            let (boss, _) = c.crew.overseer_of_group(Some("acme"))?;
+            (boss.agent_id == c.sarah.agent_id).then_some(())
+        })
+        .await;
+        let waits: Vec<Trigger> = [(MOVED, Some("acme")), (KEPT, None)]
+            .into_iter()
+            .map(|(line, group)| Trigger {
+                about: Some(format!("assignment:{}", uuid::Uuid::new_v4())),
+                group: group.map(str::to_string),
+                ..Trigger::line(line.into())
+            })
+            .collect();
+        for t in &waits {
+            c.crew.news_begun("desk", t);
+        }
+        c.crew.news_waits("desk", waits, 0);
+        eventually("the rest told", async || {
+            (check_ins_with(&pool, KEPT, true).await > 0).then_some(())
+        })
+        .await;
+        assert_eq!(check_ins_with(&pool, MOVED, false).await, 0, "told");
+    })
+    .await;
+}

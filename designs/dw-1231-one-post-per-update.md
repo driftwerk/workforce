@@ -136,19 +136,42 @@ must not be lost when the person's own turn starts while its wake-up waits for t
   with no wait for the person's turn or the mind;
 - otherwise it yields to the person's turn and runs under the mind, as `woken`.
 
-`woken` is `wake` that says why its turn gave no answer (`Unanswered`): the person
-stopped it, it never ran because another turn held the DM (`session_turn_claim::held`,
-whose claim-held error a crew turn now keeps by type), it never ran for another reason,
-or it began and failed (`deliver::failed`). Only the held case goes on:
-`after_the_dms_turn` waits for the turn live in the DM to end (`live_turns.ended`), however
-long it runs, past the person's yield too, and only then hands the trigger, marked
-`routine`, to the wake loop through `wake_back`. The wake loop does the same with a
-check-in of its own that the DM refused: its triggers go back as they were, their one
-retry unspent, so news is never dropped for a DM held through several tries. A turn the
-person stopped is not tried again, and neither is one that failed, since what it did
-stands. The wake loop, which tries a check-in that didn't run once more, no longer does
-so for one the person stopped. A DM held by a turn on another hub process has no live
-turn here to wait for, and is tried again at the loop's pace.
+`woken` is `wake` that says why its turn gave no answer (`Unanswered`): the person stopped
+it, it never ran because another turn held the DM (`session_turn_claim::held`, whose
+claim-held error a crew turn now keeps by type), it never ran for another reason, or it
+began and failed (`deliver::failed`). In the held case `after_the_dms_turn` waits for the
+turn live in the DM to end (`live_turns.ended`), however long it runs, past the person's
+yield too, and only then hands the trigger, marked `routine`, to the wake loop through
+`wake_back`. The wake loop does the same with a check-in of its own that the DM refused:
+its triggers go back as they were, their one retry unspent, so news is never dropped for a
+DM held through several tries. A turn the person stopped is not tried again. The wake loop,
+which tries a check-in that didn't run once more, no longer does so for one the person
+stopped. A DM held by a turn on another hub process has no live turn here to wait for, and
+is tried again at the loop's pace.
+
+News whose turn failed, or never ran for another reason, waits in memory in the boss's own
+queue (`news.rs`), wherever it was told: it is told again a minute later, then each half
+hour, all that waits in one check-in, marked `routine`. It waits on while the person types
+to the boss, Desk's breaker holds it or its check-ins are spent, and is let go once its
+group is another boss's. What joins others that wait already goes when they do, not a
+minute later. A turn that never ran counts for nothing, and has no limit on how often it is
+tried again. One that began and failed may have acted, so news is told in three of those at
+most, and each time after the first it says that an earlier check-in on it didn't finish
+and to check what that did. A boss gone for a moment (its config reloading) is looked for
+five times, a minute apart, then its news is let go. A hub restart loses what waits.
+
+At Act fully this queue holds only what couldn't be queued as a notice (its boss gone, or
+no Desk conversation yet). A notice whose turn failed stays in the boss's running
+conversation, which tries it again with no limit (`run_notices`), and says as above whether
+an earlier turn on it began.
+
+Newer news about the same thing (its `about`) replaces the older. `woken` asks it with the
+boss's mind held, and so does a notices turn at Act fully before it writes its prompt
+(`still_news`; one with nothing left to tell starts no turn), so older news isn't told
+after it wherever it waited, and the wake loop asks it of what is handed back, which so
+never takes a newer one's place there. News that no longer holds (`still_holds`: a promise
+closed, a session that ended or moved on, an assignment that went out or was closed) isn't
+told either, the first time too; what can't be read counts as holding.
 
 An assignment's news is about the assignment (`assignment:{id}`), so two assignments in one
 session don't stand for each other. A close of a machine's sessions whose answer can't be
@@ -198,6 +221,9 @@ Fixing that means linking a wake-up's triggers to the sessions and accounts the 
 tells (`Trigger` carries neither), and deciding when a turn-end wake-up should wait for the
 account. That is a design change of its own.
 
+News raised again in the same words while the first still waits elsewhere (for the DM's turn,
+or for the boss's mind) isn't known as the same news, and can be told twice.
+
 ## Tests
 
 `desk_crew::tests::updates`, at Suggest, drives a crew whose loops stop as they start, with
@@ -229,6 +255,8 @@ a writer that holds its first write until the test lets it go:
   the DM, its row has no reply. The next look tells it, and the DM has it once.
 - **A failed check-in, then a card:** the DM has the prompt and then a needs-you card of
   Desk's own. The next look posts the update, once.
+- **A check-in cut off by a restart, whose rerun failed too:** the DM has the prompt and
+  then only the hub's apology, which is no answer. The next look posts the update, once.
 - **An assignment's news** waits for the person's turn and then for the boss's busy mind
   before its check-in begins.
 - **A wake-up under the boss's mind** takes the update a look handed to a check-in of its
@@ -238,6 +266,15 @@ a writer that holds its first write until the test lets it go:
   nothing; once their turn is over the news is told, and told once.
 - **News whose turn the person stopped** is not told again, whether stopped as it is first
   told or once the wake loop tells it.
+- **News whose turns fail** is told in three of them, then let go. It isn't told again while
+  the person types.
+- **A boss gone for a moment** is told all that waited in one check-in, or by notices at Act
+  fully; one gone for good has it let go. What waited of a group that became another boss's
+  isn't told.
+- **Older news** that waited, or is handed back late, is never told after newer news about
+  the same thing.
+- **A promise closed** while its news waited, for the person's turn, for the DM's or as a
+  notice, isn't said to be due.
 - **A DM held past the wake loop's tries:** a turn holds the DM, without the person's
   mark, through the wake loop's try and its retry. The news's check-in is tried once while
   it runs, and the news is told once after.

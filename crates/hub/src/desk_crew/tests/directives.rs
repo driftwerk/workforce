@@ -16,7 +16,7 @@ const WATCH: &str = "[oversight]\nenabled = true\nlevel = \"watch\"\n";
 
 /// Writes `toml` as the boss's config, its time moved on a second so it is
 /// read afresh (two writes in one clock tick would share a time).
-fn set_level(overseer: &AgentService, toml: &str) {
+pub(super) fn set_level(overseer: &AgentService, toml: &str) {
     write_config(overseer, toml);
     let path = overseer
         .workspace

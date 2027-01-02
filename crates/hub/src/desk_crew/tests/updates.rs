@@ -5,6 +5,7 @@
 
 use super::super::actions::{Action, Target};
 use super::super::updates::UpdateWriter;
+use super::slow_bosses::failing;
 use super::*;
 use workforce_common::channels::desk::{DeliveryKind, DeskPlace, DeskTarget};
 use workforce_desk::account::{Account, Done, Ref, RefKind};
@@ -953,6 +954,14 @@ async fn an_update_answered_in_the_dm_but_never_kept_is_not_posted_again() {
     in_the_dm_after_its_check_in(vec![said("Here is where things are.")], true).await;
 }
 
+/// A check-in cut off by a restart, whose rerun failed too, leaves its update
+/// to be posted: the hub's apology is no answer of the check-in's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_whose_cut_off_check_in_was_only_apologised_for_is_still_posted() {
+    let apology = said(crate::slack_manager::RESUME_APOLOGY);
+    in_the_dm_after_its_check_in(vec![apology], false).await;
+}
+
 /// A check-in that failed, followed by a card of Desk's own, leaves its
 /// update to be posted: the card is no answer of the check-in's.
 #[tokio::test(flavor = "multi_thread")]
@@ -1184,7 +1193,11 @@ async fn a_wake_up_takes_the_update_that_waits_for_the_bosss_mind() {
 const NEWS: &str = "a held assignment wasn't sent";
 
 /// How many of the boss's check-ins that say `news` ran, or were begun.
-async fn check_ins_with(pool: &workforce_postgres::PostgresPool, news: &str, ran: bool) -> i64 {
+pub(super) async fn check_ins_with(
+    pool: &workforce_postgres::PostgresPool,
+    news: &str,
+    ran: bool,
+) -> i64 {
     let client = pool.get().await.unwrap();
     let sql = "SELECT count(*) FROM check_ins \
                WHERE strpos(prompt, $1) > 0 AND (reply IS NOT NULL OR NOT $2)";
@@ -1203,15 +1216,22 @@ struct Apart {
 }
 
 async fn told_apart(dir: &Path, pool: &workforce_postgres::PostgresPool) -> Apart {
-    let (overseer, crew, d, llm) = overseeing(
-        dir,
-        pool.clone(),
-        "Here is where things are.",
-        "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
-         wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n",
-        &[],
-    )
-    .await;
+    told_apart_at(dir, pool, FAST).await
+}
+
+/// Suggest, with nothing that wakes the boss by itself.
+const APART: &str = "[oversight]\nenabled = true\nlevel = \"suggest\"\n\
+    wake = { quiet_minutes = 0, waiting_minutes = 0, on_finish = false }\n";
+
+/// [`told_apart`], its crew keeping `timing`.
+async fn told_apart_at(
+    dir: &Path,
+    pool: &workforce_postgres::PostgresPool,
+    timing: Timing,
+) -> Apart {
+    let reply = "Here is where things are.";
+    let (overseer, crew, d, llm) =
+        overseeing_at(dir, pool.clone(), reply, APART, &[], timing).await;
     let writer = Arc::new(Holding::default());
     crew.set_update_writer(writer.clone());
     begun(&crew).await;
@@ -1375,6 +1395,56 @@ async fn news_handed_back_whose_turn_the_person_stopped_is_not_told_again() {
             ..crew.news_about("desk", s, format!("assignment:{s}"), NEWS.into())
         };
         crew.wake_back.0.send(("desk".into(), vec![t])).unwrap();
+    })
+    .await;
+}
+
+/// A re-check after the person's answer still finds a session stuck when a
+/// refresh said an older line of its again since: that is nothing done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_only_said_again_hides_no_stuck_session_from_its_re_check() {
+    const STILL: &str = "It still says it waits or is stuck";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (d, s) = (&boss.d, boss.s);
+        boss.writer.open.notify_one();
+        let re_check = async || {
+            let mut due = NewItem::ask(
+                "desk",
+                OpenKind::Promise,
+                Some(s),
+                "Check again on acme-web.",
+            );
+            let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            due.dedupe_key = format!("recheck:{s}:{}", at.to_rfc3339());
+            due.said = false;
+            due.sessions = vec![s];
+            due.holding_up = Some("the release key".into());
+            due.done_when = Some("after the person's answer".into());
+            d.store().item_open(&due).await.unwrap();
+        };
+        // Its own newest line says so.
+        account(d, s, &["Blocked on the release key"], "", "").await;
+        re_check().await;
+        eventually("the boss told it is stuck", async || {
+            (check_ins_with(&pool, STILL, true).await == 1).then_some(())
+        })
+        .await;
+        // Its newest is an older one, only said again.
+        let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+        again.done.push(Done {
+            text: "Set up the release checklist".into(),
+            refs: vec![],
+            at: chrono::Utc::now(),
+            restated: true,
+        });
+        d.store().session_account_put(&again).await.unwrap();
+        re_check().await;
+        eventually("the boss told it is still stuck", async || {
+            (check_ins_with(&pool, STILL, true).await == 2).then_some(())
+        })
+        .await;
     })
     .await;
 }
@@ -2014,6 +2084,480 @@ async fn a_look_waited_for_waits_its_turn_behind_the_loops_own() {
             .await
             .unwrap();
         assert!(state.since <= looked, "{} > {looked}", state.since);
+    })
+    .await;
+}
+
+/// Once `n` check-ins that say `news` were begun, and none is under way.
+async fn begun_with(
+    boss: &Apart,
+    pool: &workforce_postgres::PostgresPool,
+    news: &'static str,
+    n: i64,
+) {
+    eventually("the news tried", async || {
+        let begun = check_ins_with(pool, news, false).await;
+        (begun >= n && boss.crew.mind_holder("desk").is_none()).then_some(())
+    })
+    .await;
+}
+
+async fn told_with(pool: &workforce_postgres::PostgresPool, news: &'static str) {
+    eventually("the news told", async || {
+        (check_ins_with(pool, news, true).await > 0).then_some(())
+    })
+    .await;
+}
+
+/// Past when news is told again after its second time: 30 of the test's
+/// minutes.
+const PAST_THE_NEXT: Duration = Duration::from_millis(3500);
+
+/// The crew's minute long enough to act within one.
+const A_SECOND: Timing = Timing {
+    minute: Duration::from_secs(1),
+    ..FAST
+};
+
+fn assignment() -> String {
+    format!("assignment:{}", uuid::Uuid::new_v4())
+}
+
+/// The boss's config no longer has it oversee.
+async fn gone(boss: &Apart) {
+    super::directives::set_level(&boss.overseer, "[oversight]\nenabled = false\n");
+    eventually("the boss gone", async || {
+        boss.crew.overseer_named("desk").is_none().then_some(())
+    })
+    .await;
+}
+
+/// A turn that began and failed may have acted: news is told in three of
+/// those at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_whose_turns_fail_is_let_go_after_the_third() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        failing(&boss.llm, NEWS, 3).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        begun_with(&boss, &pool, NEWS, 3).await;
+        tokio::time::sleep(PAST_THE_NEXT + Duration::from_secs(1)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, false).await,
+            3,
+            "told in a fourth"
+        );
+        let unfinished = super::super::watcher::UNFINISHED;
+        assert_eq!(
+            check_ins_with(&pool, unfinished, false).await,
+            2,
+            "said to check what the last one did"
+        );
+    })
+    .await;
+}
+
+/// A boss gone for a moment (its config reloading) is told its news once it
+/// oversees again, all of it in one check-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_that_waits_for_a_boss_gone_for_a_moment_is_told_at_once() {
+    const FIRST: &str = "the first assignment wasn't sent";
+    const SECOND: &str = "the second assignment wasn't sent";
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        gone(&boss).await;
+        for line in [FIRST, SECOND] {
+            boss.crew
+                .wake_about("desk", boss.s, assignment(), line.into());
+        }
+        super::directives::set_level(&boss.overseer, APART);
+        told_with(&pool, FIRST).await;
+        told_with(&pool, SECOND).await;
+        let client = pool.get().await.unwrap();
+        let sql = "SELECT count(*) FROM check_ins \
+                   WHERE strpos(prompt, $1) > 0 OR strpos(prompt, $2) > 0";
+        let row = client.query_one(sql, &[&FIRST, &SECOND]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1, "one for both");
+    })
+    .await;
+}
+
+/// A boss gone for good has its news let go: none is kept for one that
+/// comes much later.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_for_a_boss_gone_for_good_is_let_go() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        gone(&boss).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        assert!(!boss.crew.news_settled("desk"), "it waits a moment");
+        eventually("the news let go", async || {
+            boss.crew.news_settled("desk").then_some(())
+        })
+        .await;
+        super::directives::set_level(&boss.overseer, APART);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "told late");
+    })
+    .await;
+}
+
+/// News isn't told again while the person types to the boss, but once they
+/// pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_told_again_waits_while_the_person_types() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        failing(&boss.llm, NEWS, 1).await;
+        boss.crew
+            .wake_about("desk", boss.s, assignment(), NEWS.into());
+        begun_with(&boss, &pool, NEWS, 1).await;
+        // Told again a second from now; their typing holds it for three at
+        // most.
+        let typing = std::time::Instant::now();
+        while typing.elapsed() < Duration::from_millis(1600) {
+            assert!(boss.crew.typing_in("desk"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            check_ins_with(&pool, NEWS, false).await,
+            1,
+            "told as they type"
+        );
+        told_with(&pool, NEWS).await;
+    })
+    .await;
+}
+
+const LOST: &str = "may never have received your message";
+const ARRIVED: &str = "received your message after all";
+
+/// Newer news about the same takes the place of news that waits to be told
+/// again: the boss never hears the older one, least of all last.
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_news_takes_the_place_of_older_that_waits() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        failing(&boss.llm, LOST, 2).await;
+        boss.crew
+            .wake_about("desk", boss.s, about.clone(), LOST.into());
+        // Told next in 30 of its minutes.
+        begun_with(&boss, &pool, LOST, 2).await;
+        boss.crew.wake_about("desk", boss.s, about, ARRIVED.into());
+        told_with(&pool, ARRIVED).await;
+        tokio::time::sleep(PAST_THE_NEXT).await;
+        assert_eq!(check_ins_with(&pool, LOST, true).await, 0, "the older told");
+        assert_eq!(check_ins_with(&pool, ARRIVED, true).await, 1, "told once");
+    })
+    .await;
+}
+
+/// Nor is it told when newer news about the same came while both waited for
+/// the person's own turn, before either was first told.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_news_is_not_told_once_newer_waits_with_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        let person = boss.crew.person_turn_began("desk");
+        for line in [LOST, ARRIVED] {
+            boss.crew
+                .wake_about("desk", boss.s, about.clone(), line.into());
+        }
+        drop(person);
+        told_with(&pool, ARRIVED).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(check_ins_with(&pool, LOST, false).await, 0, "told too");
+    })
+    .await;
+}
+
+/// Older news handed back once the DM's turn is over comes after newer news
+/// about the same: it is not told, and takes no newer one's place as they
+/// wait in the wake loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_news_handed_back_never_follows_newer() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        boss.writer.open.notify_one();
+        let about = format!("unreceived:{}", uuid::Uuid::new_v4());
+        for line in [LOST, ARRIVED] {
+            boss.crew
+                .wake_about("desk", boss.s, about.clone(), line.into());
+            told_with(&pool, line).await;
+        }
+        // As the DM's turn hands them back: the newer, then the older.
+        for line in [ARRIVED, LOST] {
+            let t = boss
+                .crew
+                .news_about("desk", boss.s, about.clone(), line.into());
+            let back = ("desk".to_string(), vec![t]);
+            boss.crew.wake_back.0.send(back).unwrap();
+        }
+        eventually("the newer told again", async || {
+            (check_ins_with(&pool, ARRIVED, true).await == 2).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(check_ins_with(&pool, LOST, false).await, 1, "told after it");
+    })
+    .await;
+}
+
+/// The boss's DM, held by another turn: no check-in runs meanwhile.
+async fn dm_held(boss: &Apart) -> (crate::live_turns::LiveTurn, crate::serve::TurnInbox) {
+    let dm = boss.overseer.sessions.find(DESK_CHANNEL, PERSON).unwrap();
+    hold_session(&boss.overseer, &dm.unwrap().id).await
+}
+
+/// News that no longer holds isn't told again: a promise closed while its
+/// news waited for the DM's turn to end isn't said to be due.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_no_longer_holds_is_not_told_again() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise waits for no writer.
+        boss.writer.open.notify_one();
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let turn = dm_held(&boss).await;
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        begun_with(&boss, &pool, NEWS, 1).await;
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(turn);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            check_ins_with(&pool, NEWS, true).await,
+            0,
+            "told all the same"
+        );
+    })
+    .await;
+}
+
+/// Nor is news told that stopped holding before its first check-in: a
+/// promise closed while that waited for the person's own turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_stopped_holding_while_it_first_waited_is_not_told() {
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::open_item_store::Opened;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        // An update that says the promise waits for no writer.
+        boss.writer.open.notify_one();
+        let store = boss.d.store();
+        let promise = NewItem::ask(
+            "desk",
+            OpenKind::Promise,
+            Some(boss.s),
+            "Report the release",
+        );
+        let Opened::New(promise) = store.item_open(&promise).await.unwrap() else {
+            panic!("a new promise");
+        };
+        let person = boss.crew.person_turn_began("desk");
+        let about = format!("owed:{}", promise.id);
+        boss.crew
+            .wake_on("desk", boss.s, NEWS.into(), about, "a promise due");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "it waits");
+        let closed = store.item_close(promise.id, ClosedBy::Boss, "brought in the DM");
+        assert!(closed.await.unwrap().is_some());
+        drop(person);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(check_ins_with(&pool, NEWS, false).await, 0, "told as due");
+    })
+    .await;
+}
+
+/// News of a hold is told only while it is so: that nothing asks the person
+/// about it, or that its session wasn't told it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_of_a_hold_holds_until_it_is_asked_about_or_held_again() {
+    use workforce_desk::hold_store::{Hold, Until};
+    use workforce_desk::open_item::ClosedBy;
+    use workforce_desk::preference::{PrefState, MAIN};
+    use workforce_desk::rooms::YOU;
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, s, store) = (&boss.crew, boss.s, boss.d.store());
+        let at = chrono::Utc::now();
+        let holds = async |about: &str| crew.still_holds(Some(about), at).await;
+        let ask = async |text: &str| {
+            let ask = NewItem::ask("desk", OpenKind::Ask, Some(s), text);
+            store.item_open(&ask).await.unwrap().item().id
+        };
+        let close = async |id: uuid::Uuid| {
+            let closed = store.item_close(id, ClosedBy::Session, "It ended.").await;
+            assert!(closed.unwrap().is_some());
+        };
+        let held = async |says: &str, question: uuid::Uuid| {
+            let directive = store.directive_own(YOU, MAIN, says).await;
+            let h = Hold {
+                session: s,
+                boss: "desk".into(),
+                owner: YOU.into(),
+                directive_id: directive.unwrap().unwrap().id,
+                question,
+                until: Until::PersonAnswers,
+            };
+            store.hold_put(&h).await.unwrap();
+            h
+        };
+
+        let question = ask("Merge it now?").await;
+        let h = held("Releases need my OK", question).await;
+        let unasked = format!("unasked:{s}:{question}");
+        assert!(!holds(&unasked).await, "its question is open");
+        close(question).await;
+        assert!(holds(&unasked).await, "nothing asks them");
+        let again = ask("Ship it today?").await;
+        assert!(!holds(&unasked).await, "asked again");
+        close(again).await;
+        assert!(holds(&unasked).await, "nothing asks them again");
+
+        let unheld = format!("unheld:{s}:{}", h.directive_id);
+        assert!(!holds(&unheld).await, "still held");
+        let gone = store.preference_set_state(h.directive_id, PrefState::Retired);
+        assert!(gone.await.unwrap().is_some());
+        assert!(holds(&unheld).await, "over, and not told");
+        assert!(!holds(&unasked).await, "its hold ended");
+        held("Migrations need my OK", question).await;
+        assert!(!holds(&unheld).await, "held again on another");
+    })
+    .await;
+}
+
+/// What news is about says whether it still holds when it is told;
+/// what can't be told does.
+#[tokio::test(flavor = "multi_thread")]
+async fn news_holds_until_what_it_is_about_moved_on() {
+    use workforce_desk::assignment::{Assignment, AssignmentState};
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart(dir.path(), &pool).await;
+        let (crew, d, s) = (&boss.crew, &boss.d, boss.s);
+        let at = chrono::Utc::now();
+        let holds = async |about: String| crew.still_holds(Some(&about), at).await;
+
+        for kept in ["stall", "recheck", "close-asked", "assignment", "owed"] {
+            assert!(holds(format!("{kept}:{s}")).await, "{kept}");
+        }
+        assert!(holds(format!("close-asked:studio/{s}")).await);
+        assert!(holds(format!("unreceived:{}", uuid::Uuid::new_v4())).await);
+        assert!(crew.still_holds(None, at).await);
+
+        for (state, still) in [
+            (AssignmentState::Failed, true),
+            (AssignmentState::Done, false),
+        ] {
+            let a = Assignment::new("desk", s, "Release 1.2");
+            d.store().assignment_reserve(&a, None).await.unwrap();
+            assert!(holds(format!("assignment:{}", a.id)).await, "not sent yet");
+            let closed = d.store().assignment_close(a.id, state, "desk", "a test");
+            assert!(closed.await.unwrap().is_some());
+            assert_eq!(holds(format!("assignment:{}", a.id)).await, still);
+        }
+
+        account(d, s, &["Blocked on the release key"], "", "").await;
+        assert!(holds(format!("stall:{s}")).await, "it still says so");
+        let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+        again.done.push(Done {
+            text: "Set up the release checklist".into(),
+            refs: vec![],
+            at: chrono::Utc::now(),
+            restated: true,
+        });
+        d.store().session_account_put(&again).await.unwrap();
+        assert!(holds(format!("stall:{s}")).await, "only said again");
+        assert!(holds(format!("recheck:{s}")).await, "only said again");
+        account(d, s, &["Published the release"], "", "").await;
+        assert!(!holds(format!("stall:{s}")).await, "it moved on");
+        assert!(!holds(format!("recheck:{s}")).await, "it moved on");
+        assert!(holds(format!("close-asked:{s}")).await, "it is open");
+
+        // Of a later stall, its last new line saying nothing of it.
+        let later = chrono::Utc::now();
+        let stalled = async || {
+            let about = format!("stall:{s}");
+            crew.still_holds(Some(&about), later).await
+        };
+        let said_again = async |text: &str| {
+            let mut again = d.session_accounts_of(&[s]).await.unwrap().remove(0);
+            again.done.push(Done {
+                text: text.into(),
+                refs: vec![],
+                at: chrono::Utc::now(),
+                restated: true,
+            });
+            d.store().session_account_put(&again).await.unwrap();
+        };
+        said_again("Put the release out").await;
+        assert!(stalled().await, "nothing but a line said again since");
+        account(d, s, &["Tagged the release"], "", "").await;
+        assert!(!stalled().await, "it did something since");
+        said_again("Stuck on the release key").await;
+        assert!(stalled().await, "it says it is stuck, if only again");
+        account(d, s, &["Closed the milestone"], "", "").await;
+        assert!(!stalled().await, "it moved on");
+    })
+    .await;
+}
+
+/// News of no session (a machine's) that came while the boss of one group
+/// was gone is still that boss's: the DM's turn hands it back, and it is
+/// told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machines_news_for_a_group_s_boss_gone_for_a_moment_is_told() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = told_apart_at(dir.path(), &pool, A_SECOND).await;
+        boss.writer.open.notify_one();
+        boss.d
+            .change_layout(|l| l.create("acme", "Acme", &[], None))
+            .await
+            .unwrap();
+        gone(&boss).await;
+        boss.crew
+            .wake_about("desk", uuid::Uuid::nil(), assignment(), NEWS.into());
+        let turn = dm_held(&boss).await;
+        let of_acme = APART.replacen("enabled = true\n", "enabled = true\ngroup = \"acme\"\n", 1);
+        super::directives::set_level(&boss.overseer, &of_acme);
+        begun_with(&boss, &pool, NEWS, 1).await;
+        drop(turn);
+        told_with(&pool, NEWS).await;
     })
     .await;
 }
