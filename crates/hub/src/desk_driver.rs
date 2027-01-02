@@ -289,7 +289,7 @@ pub(crate) struct VaultKeys {
     calls: Arc<dyn TestCall>,
 }
 
-fn speech_key_path(provider: &str) -> String {
+pub(crate) fn speech_key_path(provider: &str) -> String {
     format!("speech/{provider}/api_key")
 }
 

@@ -118,6 +118,7 @@ const ROUTES: &[Route] = &[
     always("POST", "/api/desk/voices/custom/remove"),
     always("PUT", "/api/desk/voices/default"),
     always("POST", "/api/desk/voices/hear"),
+    always("POST", "/api/desk/voices/key"),
     always("POST", "/api/desk/voices/lookup"),
     always("POST", "/api/desk/voices/sample"),
     hears("POST", "/api/desk/voices/say"),
