@@ -478,6 +478,12 @@ pub struct CrewHub {
     /// How many passes read the plans' machine sessions.
     #[cfg(test)]
     plans_passes: std::sync::atomic::AtomicU64,
+    /// Held by a test to keep the decide loop from looking at anything.
+    #[cfg(test)]
+    decide_gate: tokio::sync::Mutex<()>,
+    /// How many of the boss's turns at a dialog have ended.
+    #[cfg(test)]
+    dialogs_ended: std::sync::atomic::AtomicUsize,
     /// Whether the items loop ended, stopped: no look of its own at the
     /// items, nor any popup it settles, comes after.
     #[cfg(test)]
@@ -1245,6 +1251,10 @@ impl CrewHub {
             plans_watched: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             plans_passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            decide_gate: Default::default(),
+            #[cfg(test)]
+            dialogs_ended: Default::default(),
             #[cfg(test)]
             items_looped: std::sync::atomic::AtomicBool::new(false),
             ungrouped_asked: Mutex::default(),
