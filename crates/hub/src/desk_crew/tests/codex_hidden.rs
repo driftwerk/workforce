@@ -15,6 +15,17 @@ use workforce_desk::model::SessionView;
 
 type Server = WebSocketStream<UnixStream>;
 
+/// [`THEIRS`] without `take_on = "all"`. A boss that takes a session on changes
+/// the permissions Codex should run it in, and Desk then starts it again once
+/// it is between turns: the question in front of it goes with the process, and
+/// the stand-in app-server takes only one connection. The boss answers its
+/// questions for its level, charge or none.
+fn oversight() -> String {
+    let all = "[oversight.work]\ntake_on = \"all\"\n";
+    assert!(THEIRS.contains(all), "what is taken out is there");
+    THEIRS.replace(all, "")
+}
+
 /// What the session asks.
 const QUESTION: &str = "Deploy main or the release branch?";
 const ANSWER: &str = "ANSWER: {\"where\": \"release\"}\nWHY: it is what was tested";
@@ -120,6 +131,14 @@ async fn codex_session(d: &Desk, dir: &Path) -> (uuid::Uuid, Server) {
         json!({"id": resume["id"], "result": {"thread": {"id": "t1"}}}),
     )
     .await;
+    // Its turn under way, as Codex said: nothing said before it is left to
+    // apply when the test goes on.
+    eventually("its turn under way", async || {
+        d.view(s.id)
+            .ok()
+            .filter(|v| v.state == workforce_desk::model::SessionState::Working)
+    })
+    .await;
     (s.id, ws)
 }
 
@@ -130,7 +149,7 @@ async fn held_for_its_boss(
 ) -> (Arc<CrewHub>, Desk, wiremock::MockServer, uuid::Uuid, Server) {
     let cli = fake_cli(base);
     let d = desk_running(pool, base, Default::default(), cli, fake_codex(base)).await;
-    let (_overseer, crew, d, llm) = overseeing_on(base, d, "ok", THEIRS, &[], FAST).await;
+    let (_overseer, crew, d, llm) = overseeing_on(base, d, "ok", &oversight(), &[], FAST).await;
     d.boss_bounds_with(workforce_desk::charge::Bounds {
         home: base.to_path_buf(),
         ..Default::default()
@@ -160,9 +179,15 @@ async fn asks_question(d: &Desk, s: uuid::Uuid, ws: &mut Server) -> SessionView 
     )
     .await;
     eventually("the question held", async || {
-        d.view(s)
-            .ok()
-            .filter(|v| v.pending.as_ref().is_some_and(|p| p.answerable))
+        use workforce_desk::model::SessionState;
+        let v = d.view(s).ok()?;
+        assert!(
+            !matches!(v.state, SessionState::Stopped | SessionState::Starting),
+            "Desk restarted the session under the test (now {:?}): is it in a boss's charge? {}",
+            v.state,
+            d.charge_of(s).is_some(),
+        );
+        Some(v).filter(|v| v.pending.as_ref().is_some_and(|p| p.answerable))
     })
     .await
 }
