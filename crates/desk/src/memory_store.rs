@@ -552,6 +552,23 @@ impl DeskStore {
             .map(|m| m != "off"))
     }
 
+    /// Those of `sessions` whose own memory switch the person turned off.
+    pub async fn sessions_memory_off(
+        &self,
+        sessions: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        let client = self.pool().get().await?;
+        client
+            .query(
+                "SELECT id FROM sessions WHERE id = ANY($1) AND memory = 'off'",
+                &[&sessions],
+            )
+            .await?
+            .iter()
+            .map(|r| Ok(r.try_get(0)?))
+            .collect()
+    }
+
     /// When Desk last kept something of `session`'s conversation.
     pub async fn memory_last_kept(&self, session: Uuid) -> Result<Option<DateTime<Utc>>> {
         let client = self.pool().get().await?;

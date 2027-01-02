@@ -310,6 +310,13 @@ fn pointed_at(name: &str, mine: Option<&str>, other: &Client, dir: &Path) -> Vec
                 false,
             ),
         ],
+        // By what only the other's ticket, session and messages say, by its
+        // ticket's key, and by a ref that is none of its own.
+        "crew.search" => vec![
+            (json!({ "search": "plan" }), false),
+            (json!({ "search": other.ticket }), false),
+            (json!({ "search": other.session.name }), false),
+        ],
         // The person's GitHub, read as them: no scope of Desk's in it.
         "crew.github_pr" => vec![(json!({ "repo": "acme/web", "number": 1 }), false)],
         "crew.github_branch" => vec![(json!({ "repo": "acme/web", "branch": "main" }), false)],
@@ -2238,6 +2245,242 @@ async fn news_of_a_group_that_became_another_boss_s_is_not_told() {
         })
         .await;
         assert_eq!(check_ins_with(&pool, MOVED, false).await, 0, "told");
+    })
+    .await;
+}
+
+/// Runs `boss`'s `tool` with `input`, its answer as text to look in.
+async fn told(boss: &AgentService, tool: &str, input: Value) -> Result<String, String> {
+    let r = boss.tools.get(tool).unwrap().execute(input).await.unwrap();
+    match r.success {
+        true => Ok(r.output.to_string()),
+        false => Err(r.error.unwrap_or_default()),
+    }
+}
+
+/// The hits of `boss`'s search for `q`, in order.
+async fn hits(boss: &AgentService, q: &str) -> Vec<Value> {
+    let r = boss
+        .tools
+        .get("crew.search")
+        .unwrap()
+        .execute(json!({ "search": q }))
+        .await
+        .unwrap();
+    assert!(r.success, "{q}: {r:?}");
+    // These agents keep their sessions in files, whose threads Desk doesn't
+    // search; every other place answers.
+    let missing = r.output["not_searched"].as_array().unwrap();
+    assert_eq!(missing.len(), 1, "{q}: {}", r.output);
+    assert!(
+        missing[0].as_str().unwrap().starts_with("Threads"),
+        "{missing:?}"
+    );
+    let Some(fenced) = r.output["hits"].as_str() else {
+        return Vec::new();
+    };
+    assert!(fenced.contains("EXTERNAL_UNTRUSTED_CONTENT"), "{fenced}");
+    let rows = fenced
+        .lines()
+        .find(|l| l.starts_with('[') && l.ends_with("}]"));
+    serde_json::from_str(rows.unwrap_or_else(|| panic!("{fenced}"))).unwrap()
+}
+
+fn kinds(hits: &[Value]) -> Vec<&str> {
+    hits.iter().filter_map(|h| h["kind"].as_str()).collect()
+}
+
+/// One exchange of `session` in `group`, as the harvest keeps it, as a ref.
+async fn remembered(
+    pool: &workforce_postgres::PostgresPool,
+    session: uuid::Uuid,
+    group: Option<&str>,
+    ask: &str,
+) -> String {
+    let id = uuid::Uuid::new_v4();
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO memory_exchanges (id, engine, key, session, group_id, project, folder, \
+               seq, at, ended, asker, ask, answer, steps) \
+             VALUES ($1, 'claude', $2, $3, $4, 'x', '/x', 1, now(), now(), 'person', $5, 'Done.', '[]')",
+            &[&id, &id.to_string(), &session, &group, &ask],
+        )
+        .await
+        .unwrap();
+    format!("x-{id}")
+}
+
+/// The boss runs the person's own search: a ticket and their conversation
+/// that hold the words typed are at the top, in ⌘K's order, each with what
+/// opens it, an old message too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boss_finds_what_the_persons_own_search_does_and_opens_it() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool.clone()).await;
+        let board =
+            c.d.create_board(NewBoard {
+                name: "Launches".into(),
+                group: None,
+                prefix: Some("LAU".into()),
+            })
+            .await
+            .unwrap();
+        for (title, body) in [
+            ("[Northwind] Go-live checklist", "What is left."),
+            ("Order new chairs", "As the Northwind checklist says."),
+        ] {
+            let t = NewTicket {
+                board: board.id,
+                title: title.into(),
+                body: body.into(),
+                state: Some(TicketState::Todo),
+                needs: vec![],
+            };
+            c.d.create_ticket(t, &By::you()).await.unwrap();
+        }
+        super::plans::person_says(&c.desk, "Can you draft the Northwind go-live checklist?");
+        // Far back in the conversation by now.
+        for n in 0..120 {
+            super::plans::person_says(&c.desk, &format!("Something else, {n}."));
+        }
+        let memory = remembered(&pool, c.loose.id, None, "Northwind: is the checklist sent?").await;
+
+        for q in ["Northwind Checklist", "northwind", "checklist"] {
+            let found = hits(&c.desk, q).await;
+            assert_eq!(found[0]["title"], "[Northwind] Go-live checklist", "{q}");
+            assert_eq!(found[0]["open"]["ticket"], "LAU-1", "{q}");
+            let mut rest = kinds(&found[1..]);
+            rest.sort();
+            assert_eq!(rest, ["memory", "message", "ticket"], "{q}: {found:?}");
+        }
+        let found = hits(&c.desk, "Northwind Checklist").await;
+        let message = found.iter().find(|h| h["kind"] == "message").unwrap();
+        let read = told(&c.desk, "crew.history", message["open"].clone()).await;
+        assert!(read.unwrap().contains("Can you draft the Northwind"));
+        let recalled = found.iter().find(|h| h["kind"] == "memory").unwrap();
+        assert_eq!(recalled["open"]["memory_ref"], memory.as_str());
+        let read = told(&c.desk, "crew.search", recalled["open"].clone()).await;
+        assert!(read.unwrap().contains("is the checklist sent?"));
+
+        // A reply in a thread opens by the message the thread is on, and is
+        // not in the DM itself.
+        let asked = uuid::Uuid::new_v4().to_string();
+        let channel = workforce_core::desk::dm_thread_channel(&asked);
+        let mut thread = c
+            .desk
+            .sessions
+            .get_or_create(&channel, super::PERSON, "desk")
+            .unwrap();
+        thread.add_user_message("And the Northwind invoices?", None);
+        let reply = thread.messages.last().unwrap().clone();
+        c.desk.sessions.save(&thread).unwrap();
+        c.desk
+            .sessions
+            .append_to_archive(&thread.id, &reply)
+            .unwrap();
+        let mut open = json!({ "agent_id": "desk", "dm_id": reply.id });
+        let read = told(&c.desk, "crew.history", open.clone()).await;
+        assert!(read.unwrap_err().contains("No message with that dm_id"));
+        open["thread_of"] = json!(asked);
+        let read = told(&c.desk, "crew.history", open).await;
+        assert!(read.unwrap().contains("And the Northwind invoices?"));
+
+        // A key is that ticket first; a session's name, that session.
+        assert_eq!(hits(&c.desk, "lau-2").await[0]["title"], "Order new chairs");
+        let session = hits(&c.desk, "loose web").await;
+        assert_eq!(session[0]["open"]["session_id"], c.loose.id.to_string());
+        let none = told(&c.desk, "crew.search", json!({ "search": "zeppelin" })).await;
+        assert!(none.unwrap().contains("Nothing found in the rest."));
+    })
+    .await;
+}
+
+/// What Desk remembers of a group is its own boss's alone to find or read,
+/// each read is kept as that overseer's, and nothing is given of a group or
+/// a session whose memory is off, or of what was forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bosss_search_of_memory_keeps_to_its_group_and_to_what_is_on() {
+    with_test_pool(workforce_desk::store::build_pool, |pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let c = clients(dir.path(), pool.clone()).await;
+        let ask = |secret: &str| format!("Is the zanzibar {secret} ready?");
+        let (acme, atlas) = (c.acme.session.id, c.atlas.session.id);
+        let acmes = remembered(&pool, acme, Some("acme"), &ask(ACME_SECRET)).await;
+        let atlases = remembered(&pool, atlas, Some("atlas"), &ask(ATLAS_SECRET)).await;
+
+        let sql = async |q: &str| pool.get().await.unwrap().batch_execute(q).await.unwrap();
+        for (boss, own, other) in [
+            (&c.sarah, Some(&acmes), &atlases),
+            (&c.mia, Some(&atlases), &acmes),
+            (&c.desk, None, &acmes),
+        ] {
+            let found = hits(boss, "zanzibar").await;
+            let refs: Vec<&str> = found
+                .iter()
+                .filter_map(|h| h["open"]["memory_ref"].as_str())
+                .collect();
+            assert_eq!(
+                refs,
+                own.map(|r| r.as_str()).into_iter().collect::<Vec<_>>()
+            );
+            let refused = told(boss, "crew.search", json!({ "memory_ref": other })).await;
+            assert!(refused.unwrap_err().contains("Nothing you may read"));
+        }
+        let readers: Vec<String> = pool
+            .get()
+            .await
+            .unwrap()
+            .query("SELECT DISTINCT reader FROM memory_reads ORDER BY 1", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert!(
+            readers.contains(&"overseer:acme".to_string()),
+            "{readers:?}"
+        );
+        assert!(
+            readers.iter().all(|r| r.starts_with("overseer:")),
+            "{readers:?}"
+        );
+
+        let none = async |why: &str| {
+            assert!(hits(&c.sarah, "zanzibar").await.is_empty(), "{why}");
+            let read = told(&c.sarah, "crew.search", json!({ "memory_ref": acmes })).await;
+            assert!(read.is_err(), "{why}");
+        };
+        c.d.store()
+            .put_setting(
+                &workforce_desk::memory_store::group_key("acme"),
+                &json!({ "harvest": false }),
+            )
+            .await
+            .unwrap();
+        none("its group's memory is off").await;
+        c.d.store()
+            .put_setting(
+                &workforce_desk::memory_store::group_key("acme"),
+                &json!({ "harvest": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits(&c.sarah, "zanzibar").await.len(), 1);
+        sql(&format!(
+            "UPDATE sessions SET memory = 'off' WHERE id = '{acme}'"
+        ))
+        .await;
+        none("its session's memory is off").await;
+        sql(&format!(
+            "UPDATE sessions SET memory = 'on' WHERE id = '{acme}'"
+        ))
+        .await;
+        assert_eq!(hits(&c.sarah, "zanzibar").await.len(), 1);
+        c.d.forget_memory(acme).await.unwrap();
+        none("it was forgotten").await;
     })
     .await;
 }

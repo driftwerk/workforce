@@ -31,7 +31,7 @@ pub const OVERVIEW: &str = "crew.overview";
 
 /// Every `crew.*` tool: the ones it has at every level first (its reads,
 /// and what it asks of the person, which is never gated).
-pub const READ: [&str; 33] = [
+pub const READ: [&str; 34] = [
     OVERVIEW,
     LOGINS,
     "crew.activity",
@@ -43,6 +43,7 @@ pub const READ: [&str; 33] = [
     super::spend::NAME,
     super::board::NAME,
     super::find::NAME,
+    super::search::NAME,
     super::notifications::NAME,
     super::tickets::READ,
     super::items::ASK,
@@ -526,28 +527,40 @@ impl CrewTool {
                 let agent = input["agent_id"]
                     .as_str()
                     .ok_or("Say which agent or session.")?;
-                let service = crew.agent_seen(agent, seen)?;
+                // Its own DM is its own to read, whatever group it is in.
+                let service = match agent == b.service.agent_id.as_str() {
+                    true => Arc::clone(&b.service),
+                    false => crew.agent_seen(agent, seen)?,
+                };
                 let Some(owner) = crew.person(Some(&service)) else {
                     return Ok(json!({ "messages": [] }));
                 };
                 let speaker = workforce_desk::Speaker::agent(agent, &super::name_of(&service));
                 let dm = input["dm_id"].as_str();
+                let channel = match input["thread_of"].as_str().filter(|_| dm.is_some()) {
+                    Some(parent) => workforce_core::desk::dm_thread_channel(parent),
+                    None => workforce_common::channels::DESK_CHANNEL.to_string(),
+                };
                 let mut page = crate::desk_conversations::page(
                     service.sessions.as_ref(),
                     &speaker,
                     &owner,
-                    workforce_common::channels::DESK_CHANNEL,
-                    workforce_desk::Cursor::Newest,
-                    dm.map_or(limit, |_| DM_LOOKBACK),
+                    &channel,
+                    dm.map_or(
+                        workforce_desk::Cursor::Newest,
+                        workforce_desk::Cursor::Around,
+                    ),
+                    dm.map_or(limit, |_| DM_AROUND),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| match (dm, e) {
+                    (Some(_), workforce_desk::ConversationError::Invalid(_)) => NO_DM.to_string(),
+                    (_, e) => e.to_string(),
+                })?;
                 crate::desk_conversations::with_authors(&crew.desk, &mut page).await;
                 let said = |m: &workforce_desk::conversations::Said, text: String| json!({ "from": m.from, "author": m.author, "text": text, "at": m.at });
                 let messages = match dm {
                     Some(dm) => {
-                        let m = page.messages.iter().find(|m| m.id == dm).ok_or(
-                            "No message with that dm_id among the agent's recent Desk DM.",
-                        )?;
+                        let m = page.messages.iter().find(|m| m.id == dm).ok_or(NO_DM)?;
                         json!([said(m, m.text.clone())])
                     }
                     None => json!(page
@@ -583,6 +596,7 @@ impl CrewTool {
             }
             super::board::NAME => Box::pin(crew.board_tool(b, input)).await,
             super::find::NAME => crew.find_tickets_tool(b, input).await,
+            super::search::NAME => Box::pin(crew.search_tool(b, input)).await,
             super::notifications::NAME => crew.notifications_tool(b, input).await,
             super::digests::NAME => crew.digest_tool(b, input).await,
             super::machines::MACHINES | super::machines::FOLDERS => {
@@ -1326,8 +1340,10 @@ const HISTORY_LIMIT: usize = 20;
 
 /// How much of each message of an agent's Desk DM crew.history shows.
 const DM_CHARS: usize = 1500;
-/// How far back crew.history looks for the DM message `dm_id` names.
-const DM_LOOKBACK: usize = 100;
+/// How many messages crew.history reads to find the one `dm_id` names,
+/// wherever in the DM it is.
+const DM_AROUND: usize = 3;
+const NO_DM: &str = "No message with that dm_id in the agent's Desk DM.";
 
 /// `text`, a message `id` of `agent`'s Desk DM, as crew.history lists it:
 /// cut to [`DM_CHARS`], saying so and how to read it whole.
@@ -1386,6 +1402,7 @@ pub(crate) fn describe(name: &str) -> &'static str {
             super::mutes::NAME => super::mutes::DESCRIPTION,
             super::board::NAME => super::board::DESCRIPTION,
             super::find::NAME => super::find::DESCRIPTION,
+            super::search::NAME => super::search::DESCRIPTION,
             super::notifications::NAME => super::notifications::DESCRIPTION,
             super::digests::NAME => super::digests::DESCRIPTION,
             super::tickets::READ => super::tickets::READ_DESCRIPTION,
@@ -1471,6 +1488,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
         super::mutes::NAME => super::mutes::schema(),
         super::board::NAME => super::board::schema(),
         super::find::NAME => super::find::schema(),
+        super::search::NAME => super::search::schema(),
         super::notifications::NAME => super::notifications::schema(),
         super::digests::NAME => super::digests::schema(),
         super::inside::NAME => super::inside::schema(),
@@ -1517,6 +1535,7 @@ pub(crate) fn schema(name: &str, engines: impl Fn() -> Vec<&'static str>) -> Val
             "session_id": session_schema(),
             "message_id": { "type": "string", "description": "A message on a session's Desk line, by its full id: read it whole" },
             "dm_id": { "type": "string", "description": "With agent_id: one message of its Desk DM, by its id, read whole, as a cut one says" },
+            "thread_of": { "type": "string", "description": "With dm_id: the DM message whose thread it is in, as a search says" },
             "reply_from": { "type": "integer", "minimum": 0, "maximum": workforce_desk::crew::REPLY_FROM_MAX, "description": "With session_id: read its reply on from this character, as a cut reply says" },
             "turn": { "type": "string", "description": "With reply_from: the turn the cut reply said, so a reply replaced since isn't read on" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
@@ -1855,6 +1874,7 @@ mod tests {
                 super::super::spend::NAME,
                 super::super::board::NAME,
                 super::super::find::NAME,
+                super::super::search::NAME,
                 super::super::notifications::NAME,
                 super::super::tickets::READ,
                 super::super::items::OPEN,

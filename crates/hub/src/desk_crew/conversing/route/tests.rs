@@ -91,6 +91,12 @@ fn reads_and_its_own_bookkeeping_are_never_weighed_as_acting() {
         ),
         ("crew.tickets", json!({ "ticket": "ACM-1" }), tickets::READ),
         ("crew.tickets", json!({}), find::NAME),
+        (
+            "crew.read",
+            json!({ "search": "northwind checklist" }),
+            search::NAME,
+        ),
+        ("crew.read", json!({ "memory_ref": "x-1" }), search::NAME),
         ("crew.github", json!({ "kind": "run" }), github::CI),
         (
             "crew.machines",

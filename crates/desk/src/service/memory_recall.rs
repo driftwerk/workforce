@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use uuid::Uuid;
 
+use super::memory::GroupMemory;
 use super::{Desk, DeskError};
 use crate::memory::index::IndexQuery;
 use crate::memory::passage::PassageKind;
@@ -16,6 +17,7 @@ use crate::memory::rank::{rank, Candidate, HitKind, NEAR_ENOUGH};
 use crate::memory::reach::{bound, may_see, one_group, Bound, Reach, Reader, Row};
 use crate::memory::words::Typed;
 use crate::memory_index_store::RecallRow;
+use crate::memory_store::group_key;
 
 /// What is asked of session memory.
 #[derive(Debug, Clone, Default)]
@@ -54,6 +56,18 @@ pub const SESSION_REACH: &str = "memory.session_reach";
 /// Relevance given a hit found by its words in Postgres, beside the index's:
 /// as the index's own words-only hits are weighed.
 const WORDS_ONLY: f32 = 0.5;
+
+/// The sessions and groups whose memory is off.
+pub(super) struct MemoryOff {
+    sessions: HashSet<Uuid>,
+    groups: HashSet<String>,
+}
+
+impl MemoryOff {
+    pub(super) fn holds(&self, session: Uuid, group: Option<&str>) -> bool {
+        self.sessions.contains(&session) || group.is_some_and(|g| self.groups.contains(g))
+    }
+}
 
 impl Desk {
     /// The hits `reader` may read for `r`.
@@ -157,6 +171,14 @@ impl Desk {
                 (row, c)
             })
             .collect();
+        if matches!(reader, Reader::Overseer(_)) {
+            let of: Vec<_> = candidates
+                .iter()
+                .map(|(r, _)| (r.session, r.group.clone()))
+                .collect();
+            let off = self.memory_off(&of).await?;
+            candidates.retain(|(r, _)| !off.holds(r.session, r.group.as_deref()));
+        }
         let words = match &typed {
             Some(t) => self.holding(t, &candidates).await?,
             None => HashSet::new(),
@@ -207,6 +229,29 @@ impl Desk {
             session_reach,
             words,
         })
+    }
+
+    /// What of `rows`, each a row's session and group, the person has turned
+    /// memory off for since. The switches say what is kept, and a session
+    /// still recalls what was; an overseer, who reads across sessions, is
+    /// given nothing of one that is off.
+    pub(super) async fn memory_off(
+        &self,
+        rows: &[(Uuid, Option<String>)],
+    ) -> Result<MemoryOff, DeskError> {
+        let sessions: Vec<Uuid> = rows.iter().map(|(s, _)| *s).collect();
+        let mut off = MemoryOff {
+            sessions: self.0.store.sessions_memory_off(&sessions).await?,
+            groups: HashSet::new(),
+        };
+        let groups: HashSet<&String> = rows.iter().filter_map(|(_, g)| g.as_ref()).collect();
+        for g in groups {
+            let set = self.0.store.setting(&group_key(g)).await?;
+            if !GroupMemory::of(set.as_ref()).harvest {
+                off.groups.insert(g.clone());
+            }
+        }
+        Ok(off)
     }
 
     /// Those of `found` that hold every word of `typed`, in what was said

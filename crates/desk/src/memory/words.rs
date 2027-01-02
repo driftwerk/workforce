@@ -22,6 +22,20 @@ pub fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether each word of `q` starts a word of `text`; never for no words.
+pub fn has_words(q: &str, text: &str) -> bool {
+    let (asked, held) = (words_of(q), words_of(text));
+    !asked.is_empty()
+        && asked
+            .iter()
+            .all(|w| held.iter().any(|h| h.starts_with(w.as_str())))
+}
+
+/// Whether the words of `q` are all of `name`'s, in its order.
+pub fn names_all(q: &str, name: &str) -> bool {
+    words_of(q) == words_of(name)
+}
+
 /// Words that follow one another; the last may be only the start of one.
 #[derive(Debug, Clone, PartialEq)]
 struct Run {

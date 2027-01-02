@@ -13,7 +13,7 @@ use crate::boss::roundup::{Line, Written};
 
 use super::super::{
     assignments, board, closing, digests, directives, find, github, inside, items, machines,
-    notifications, plan, plan_conversing, preferences, rich, tickets, tools, watches,
+    notifications, plan, plan_conversing, preferences, rich, search, tickets, tools, watches,
 };
 
 /// What a tool's call is, as the crew does it.
@@ -179,6 +179,7 @@ fn crew_calls(tool: &str) -> Vec<&'static str> {
             inside::NAME,
             notifications::NAME,
             rich::NAME,
+            search::NAME,
         ],
         "crew.start" => vec![
             "crew.start_session",
@@ -271,6 +272,9 @@ pub(crate) fn route(tool: &str, input: &Value) -> Result<Call, String> {
         ) {
             (Some(true), _, _, _) => Call::Read(rich::NAME, input.clone()),
             (_, Some(true), _, _) => Call::Read(notifications::NAME, input.clone()),
+            _ if text(input, "search").is_some() || text(input, "memory_ref").is_some() => {
+                Call::Read(search::NAME, input.clone())
+            }
             (_, _, Some(_), _) => Call::Read(inside::NAME, input.clone()),
             (_, _, _, true) => Call::Read(digests::NAME, input.clone()),
             _ => Call::Read("crew.history", input.clone()),
