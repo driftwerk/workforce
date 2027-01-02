@@ -172,6 +172,29 @@ impl Asks {
     }
 }
 
+/// What a request does of merging a pull request, as Desk reads it
+/// ([`Desk::merge_seen`](crate::Desk::merge_seen)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// It merges none.
+    No,
+    /// It seems to, or Desk can't tell that it doesn't: a commit's message
+    /// that mentions one, a command in a variable.
+    Unclear,
+    /// It merges one.
+    Merges,
+}
+
+/// Why a request by a session held for `directive` that Desk can't tell
+/// merges nothing is refused.
+pub fn held_unclear_why(directive: Uuid) -> String {
+    let short = directive.simple().to_string();
+    format!(
+        "This session is on hold for the person's directive {}, and Desk can't tell that this merges nothing.",
+        &short[..8]
+    )
+}
+
 /// Why a merge by a session held for `directive` is refused.
 pub fn held_why(directive: Uuid) -> String {
     let short = directive.simple().to_string();

@@ -45,7 +45,7 @@ use workforce_common::subscription::{Origin, Served};
 use workforce_desk::computer::boss::Class;
 use workforce_desk::crew::{By, Kind, Party, Spend, Turn};
 use workforce_desk::decision::{BossDecision, How, Need};
-use workforce_desk::merging::Asks;
+use workforce_desk::merging::{Asks, Seen};
 use workforce_desk::model::{DeskEvent, PendingApproval, SessionView};
 use workforce_desk::plan::{PrRef, PrReview};
 use workforce_desk::update_cadence::Saying;
@@ -87,6 +87,13 @@ pub(crate) fn judging_effort(chosen: Option<Effort>) -> Effort {
 /// The most characters of the person's preferences said beside a merge.
 const RULES_CHARS: usize = 2_400;
 
+/// How much of one of them: a long one is cut, never the whole list.
+const RULE_CHARS: usize = 700;
+
+/// What Desk's own facts of a merge begin with in a decision's prompt: what
+/// tells its home that it is one ([`CrewHub::rules_away`]).
+pub(super) const MERGE_FACTS: &str = "Desk's own facts of this merge:";
+
 /// What starts every decision call: how a reader (or a test) knows one.
 pub(crate) const MARK: &str = "[Desk decision]";
 
@@ -110,7 +117,8 @@ are DENY: a session merges its own pull request with gh pr merge pinned to its h
 (--match-head-commit), whose checks Desk reads itself. ",
     super::watcher::who_merges!(),
     ". Such a merge \
-comes to you when the person has standing directives, or when its session runs on another computer \
+comes to you when the person has standing directives, or a saved preference that may ask for more \
+than passed checks, or when its session runs on another computer \
 than yours, whether they have any or not: ALLOW it unless one holds it, the \
 session is on hold, or one of theirs asks for a review, or anything else, that nothing here shows \
 is done; Desk's own facts of it, given with it, say the reviews it recorded and at which head. \
@@ -1340,25 +1348,29 @@ impl CrewHub {
         let reads = only_reads && risky.is_none();
         // Whether it merges a pull request, whatever else it does (its class
         // is the riskiest step in it) and however it is run.
-        let merges = !reads && (class == Class::GhPrMerge || Desk::seems_to_merge(p));
-        // A held session merges nothing, whoever would allow it.
-        let held = match merges {
-            true => self.desk.merge_hold(view.id).await,
-            false => None,
+        // One that only reads merges nothing, whatever it mentions.
+        let seen = match class {
+            _ if only_reads => Seen::No,
+            Class::GhPrMerge => Seen::Merges,
+            _ => Desk::merge_seen(p),
         };
+        // A held session merges nothing, whoever would allow it.
+        let held = self.desk.merge_hold(view.id, seen).await;
         // Why a merge isn't allowed at once, when the person's rules may ask
-        // for more than passed checks. Of a boss relayed from its home, whose
-        // rules are kept there, a plain one still is: its home is asked of it
-        // all the same (`checked`, below).
-        let asks = match merges && held.is_none() {
+        // for more than passed checks. Only what does merge is asked of a
+        // boss whose rules are kept elsewhere: what merely mentions one (a
+        // commit's message) isn't.
+        let asks = match seen != Seen::No && held.is_none() {
             true => self.desk.merge_asks(view.id, boss).await,
             false => None,
         }
-        .filter(|a| {
-            !(*a == Asks::Elsewhere
-                && class == Class::GhPrMerge
-                && super::relayed_decide::relayed_party(boss))
-        });
+        .filter(|a| *a != Asks::Elsewhere || seen == Seen::Merges);
+        // A plain one of a boss relayed from its home has its checks read
+        // here first, and its home is asked of it then (`checked`, below).
+        let home_asked = asks == Some(Asks::Elsewhere)
+            && class == Class::GhPrMerge
+            && super::relayed_decide::relayed_party(boss);
+        let asks = asks.filter(|_| !home_asked);
         // What the boss is told of a merge's checks, when none applies.
         let mut unchecked = None;
         let mut decided = match (reads, class) {
@@ -1395,7 +1407,7 @@ impl CrewHub {
         if let Some(Verdict::Allow(why)) = &decided {
             if why != ACT_FULLY_ALLOWS
                 && super::relayed_decide::relayed_party(boss)
-                && super::assignments::cant_be_undone(p)
+                && (home_asked || super::assignments::cant_be_undone(p))
             {
                 checked = Some(why.clone());
                 decided = None;
@@ -1547,10 +1559,7 @@ impl CrewHub {
             Verdict::Allow(why) if called.is_some() || class != Class::GhPrMerge => {
                 // Its session may have been held since, and no word of its
                 // boss's lets a held one merge.
-                let hold = match merges {
-                    true => self.desk.merge_hold(view.id).await,
-                    false => None,
-                };
+                let hold = self.desk.merge_hold(view.id, seen).await;
                 let held = if hold.is_some() {
                     hold
                 } else if called.is_some() && super::relayed_decide::relayed_party(boss) {
@@ -1821,7 +1830,7 @@ impl CrewHub {
             .push_kind(view.id, p.id, boss)
             .map(|k| format!("Desk read its push as: {} (own_branch is the session's own branch to origin).\n\n", k.as_str()))
             .unwrap_or_default();
-        let merges = class == Class::GhPrMerge || Desk::seems_to_merge(p);
+        let merges = class == Class::GhPrMerge || Desk::merge_seen(p) != Seen::No;
         let class = format!(
             "Desk read its class as: {} (the riskiest step in it; other is what Desk can't read for certain).\n\n",
             class.as_str()
@@ -1851,18 +1860,66 @@ impl CrewHub {
             return String::new();
         }
         match self.desk.merge_preferences(session, boss).await {
-            Ok(prefs) if prefs.is_empty() => String::new(),
-            Ok(prefs) => format!(
-                "The person's saved preferences that may bear on this merge. Passed checks are \
-                 enough unless one of them asks for more: then what it asks for must be shown done \
-                 here, or the merge waits for it. A review still running holds nothing by itself.\n{}\n\n",
-                workforce_desk::preference::listed(&prefs, self.desk.timezone(), RULES_CHARS).trim_end()
-            ),
+            Ok(prefs) => self.rules_said("saved preferences", &prefs),
             Err(e) => {
                 tracing::info!(%session, error = %format!("{e:#}"), "the person's preferences couldn't be read for a merge");
                 "The person's saved preferences couldn't be read just now: one of them may ask for more than passed checks.\n\n".into()
             }
         }
+    }
+
+    /// The person's rules on a merge, kept here, for the prompt of a request
+    /// a session on another computer makes of `agent`, in its group `group`:
+    /// that computer keeps none of them. Nothing when it isn't a merge, as
+    /// Desk's facts there say ([`MERGE_FACTS`]), or there are none.
+    pub(super) async fn rules_away(&self, agent: &str, group: &str, prompt: &str) -> String {
+        if !prompt.contains(MERGE_FACTS) {
+            return String::new();
+        }
+        let said = match self.desk.merge_rules_away(agent, group).await {
+            Ok(rules) => self.rules_said("standing directives and saved preferences", &rules),
+            Err(e) => {
+                tracing::info!(%agent, error = %format!("{e:#}"), "the person's rules couldn't be read for a merge on another computer");
+                "The person's directives and saved preferences couldn't be read just now: one of them may ask for more than passed checks.".into()
+            }
+        };
+        match said.is_empty() {
+            true => said,
+            false => format!("\n\n{}", said.trim_end()),
+        }
+    }
+
+    /// `rules`, the person's `kind`, beside a merge, in their words: each cut
+    /// to a length, so that a long one hides no other.
+    fn rules_said(&self, kind: &str, rules: &[workforce_desk::preference::Preference]) -> String {
+        if rules.is_empty() {
+            return String::new();
+        }
+        let (mut lines, mut left) = (String::new(), rules.len());
+        for r in rules {
+            let whole = r.line(self.desk.timezone()).replace('\n', " ");
+            let mut line: String = whole.chars().take(RULE_CHARS).collect();
+            if line.len() < whole.len() {
+                line.push_str("… (cut short: the rest may ask for more)");
+            }
+            if lines.len() + line.len() > RULES_CHARS {
+                break;
+            }
+            lines.push_str(&line);
+            lines.push('\n');
+            left -= 1;
+        }
+        if left > 0 {
+            lines.push_str(&format!(
+                "- and {left} more there is no room for here: any may ask for more\n"
+            ));
+        }
+        format!(
+            "The person's {kind} that may bear on this merge. Passed checks are enough unless one \
+             of them asks for more: then what it asks for must be shown done here, or the merge \
+             waits for it. One for a repository bears only on a merge there. A review still running \
+             holds nothing by itself.\n{lines}\n"
+        )
     }
 
     /// The reviews of a pull request in `prs`, or for `session`'s work, that
@@ -1978,10 +2035,7 @@ impl CrewHub {
                     .into(),
             );
         }
-        format!(
-            "Desk's own facts of this merge: {hold}; {}.\n\n",
-            reviews.join("; ")
-        )
+        format!("{MERGE_FACTS} {hold}; {}.\n\n", reviews.join("; "))
     }
 
     /// One call to `service`'s own model for a decision: its text, and

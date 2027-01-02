@@ -2015,18 +2015,21 @@ impl CrewHub {
         if let (crew::PartyKind::Manager, Action::Approve { session, approval }) =
             (by.party.kind, action)
         {
-            let merges = self
+            use workforce_desk::merging::{Seen, HOLD_UNREAD_INSTEAD};
+            // One that only reads is never held, whatever it mentions.
+            let seen = self
                 .desk
                 .view(*session)
                 .ok()
-                .and_then(|v| v.pending)
-                .is_some_and(|p| p.id == *approval && workforce_desk::Desk::seems_to_merge(&p));
-            if merges {
-                if let Some((why, _)) = self.desk.merge_hold(*session).await {
-                    return Err(Refused::other(format!(
-                        "Not allowed: {why} End its hold first, once what it waits on is settled."
-                    )));
-                }
+                .and_then(|v| v.pending.map(|p| (v.cwd.clone(), p)))
+                .filter(|(cwd, p)| p.id == *approval && !read_only_in(cwd, p))
+                .map_or(Seen::No, |(_, p)| workforce_desk::Desk::merge_seen(&p));
+            if let Some((why, instead)) = self.desk.merge_hold(*session, seen).await {
+                let then = match instead == HOLD_UNREAD_INSTEAD {
+                    true => "Try again in a few minutes.",
+                    false => "End its hold first, once what it waits on is settled.",
+                };
+                return Err(Refused::other(format!("Not allowed: {why} {then}")));
             }
         }
         // A session the person took back gets nothing from any boss,
