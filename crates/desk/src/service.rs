@@ -9982,8 +9982,9 @@ impl Desk {
                 && self.holds_dialog_for_boss(id);
             if matches!(&event, CodexEvent::Question { .. }) {
                 eprintln!(
-                    "DIAG question for_boss={for_boss} answerer={}",
-                    self.0.state.lock().charges.dialogs.contains_key(&id),
+                    "DIAG question for_boss={for_boss} seen={} stale={}",
+                    self.answerers_saw(id),
+                    self.answerers_stale(),
                 );
             }
             // Its reply, and at its turn's end its rollout's: whole, and
