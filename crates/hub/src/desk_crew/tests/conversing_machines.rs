@@ -5,6 +5,7 @@
 //! result; at Suggest it is a card here, never one on devbox.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use uuid::Uuid;
 use workforce_desk::decision::DecisionKind;
@@ -13,7 +14,7 @@ use super::conversing::{conversing, heard, with_stores, Boss};
 use super::*;
 use crate::boss::store::NoticeKind;
 use crate::desk_crew::relay::{RelayAnswer, RelayCall};
-use crate::desk_crew::relayed_decide::TAKE;
+use crate::desk_crew::relayed_decide::{FRESH, HOLD, TAKE};
 use crate::desk_crew::relayed_work::{NOTICES, WORK_TAKE};
 use crate::desk_crew::served::ServedStatus;
 
@@ -34,6 +35,11 @@ const REFUSED: &str = "Acme's grant doesn't let you interrupt its sessions.";
 /// leaves its request to the boss once, and, when it `holds`, holds a take
 /// asked to as long as it was asked. Every call it was sent is kept.
 struct Devbox {
+    /// Its takes, each with when it came, by a clock that is never set back.
+    takes: Arc<parking_lot::Mutex<Vec<(Instant, RelayCall)>>>,
+    /// How long it is before it answers a take, besides any hold: no time,
+    /// unless a test makes it a slow one.
+    late: Arc<parking_lot::Mutex<Duration>>,
     vel9: Uuid,
     ask: Uuid,
     report: Uuid,
@@ -46,6 +52,10 @@ struct Devbox {
 
 impl Devbox {
     fn start(crew: &Arc<CrewHub>, vel9: Uuid, holds: bool) -> Self {
+        let takes: Arc<parking_lot::Mutex<Vec<(Instant, RelayCall)>>> = Arc::default();
+        let came = Arc::clone(&takes);
+        let late: Arc<parking_lot::Mutex<Duration>> = Arc::default();
+        let slowed = Arc::clone(&late);
         let (ask, report, approval) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let carried: Arc<parking_lot::Mutex<Vec<RelayCall>>> = Arc::default();
         let notes: Arc<parking_lot::Mutex<Vec<Value>>> = Arc::default();
@@ -66,6 +76,9 @@ impl Devbox {
                 loop {
                     for c in crew.relay_take(Duration::from_millis(200)).await {
                         carried.lock().push(c.clone());
+                        if c.tool == TAKE {
+                            came.lock().push((Instant::now(), c.clone()));
+                        }
                         let body = match c.tool.as_str() {
                             WORK_TAKE => {
                                 let acked = c.input["taken"]
@@ -116,8 +129,13 @@ impl Devbox {
                             true => c.input["holdMs"].as_u64().map(Duration::from_millis),
                             false => None,
                         };
+                        let late = match c.tool == TAKE {
+                            true => *slowed.lock(),
+                            false => Duration::ZERO,
+                        };
                         let crew = Arc::clone(&crew);
                         tokio::spawn(async move {
+                            tokio::time::sleep(late).await;
                             if let Some(hold) = hold {
                                 tokio::time::sleep(hold).await;
                             }
@@ -128,6 +146,8 @@ impl Devbox {
             })
         };
         Self {
+            takes,
+            late,
             vel9,
             ask,
             report,
@@ -319,49 +339,110 @@ async fn a_devbox_sessions_question_reaches_the_boss_as_a_notice_and_its_answer_
     .await;
 }
 
-/// How many takes the Mac sends devbox, holding them or not as `holds`
-/// says, over 5 s at Act fully once it asks devbox to hold one.
-async fn takes_at_act_fully(holds: bool) -> (usize, Vec<RelayCall>) {
-    let window = Duration::from_secs(5);
-    let counted = Arc::new(parking_lot::Mutex::new(None));
-    let kept = Arc::clone(&counted);
+/// The takes devbox is sent at Act fully, holding them or not as `holds`
+/// says and answering each `late`, from the first it is asked to hold, once
+/// the times between them are `enough`, within 30 s; and those times, by
+/// when each came.
+async fn takes_at_act_fully(
+    holds: bool,
+    late: Duration,
+    enough: fn(&[Duration]) -> bool,
+) -> (Vec<Duration>, Vec<RelayCall>) {
+    let taken = Arc::new(parking_lot::Mutex::new(None));
+    let kept = Arc::clone(&taken);
     with_stores(|pool, store| async move {
         let dir = tempfile::tempdir().unwrap();
         let (b, devbox) = acme_on(dir.path(), pool, store, "full", "", holds).await;
+        *devbox.late.lock() = late;
         b.crew.read_spent_today(&b.crew.overseers()).await;
-        eventually("a take asked to be held", async || {
-            devbox
-                .sent(TAKE)
+        let since = Instant::now();
+        let took = loop {
+            let (came, takes): (Vec<Instant>, Vec<RelayCall>) = devbox
+                .takes
+                .lock()
                 .iter()
-                .any(|c| c.input.get("holdMs").is_some())
-                .then_some(())
-        })
-        .await;
-        let before = devbox.sent(TAKE).len();
-        tokio::time::sleep(window).await;
-        let takes = devbox.sent(TAKE);
-        *kept.lock() = Some((takes.len() - before, takes[before..].to_vec()));
+                .skip_while(|(_, c)| c.input.get("holdMs").is_none())
+                .cloned()
+                .unzip();
+            let apart: Vec<Duration> = came.windows(2).map(|w| w[1] - w[0]).collect();
+            if enough(&apart) {
+                break (apart, takes);
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(30),
+                "holding its takes: {holds}, taken from at {apart:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        *kept.lock() = Some(took);
     })
     .await;
-    let counted = counted.lock().take();
-    counted.expect("counted")
+    let taken = taken.lock().take();
+    taken.expect("taken")
 }
 
+/// Between how often a machine that doesn't hold its takes is taken from,
+/// about every second, and one that does, about every [`HOLD`].
+const BETWEEN: Duration = Duration::from_secs(2);
+const _: () = assert!(BETWEEN.as_millis() < HOLD.as_millis());
+
+/// Whether some four takes in a row came closer together than [`BETWEEN`] on
+/// average. Taken from as rarely as one that holds, no four would.
+fn four_close(apart: &[Duration]) -> bool {
+    apart
+        .windows(4)
+        .any(|four| four.iter().sum::<Duration>() < BETWEEN * 4)
+}
+
+/// Whether takes came as rarely as held ones do, and more often than the
+/// home's word lapses ([`FRESH`]), both on average.
+fn held_apart(apart: &[Duration]) -> bool {
+    let all: Duration = apart.iter().sum();
+    let takes = apart.len() as u32;
+    all >= BETWEEN * takes && all < FRESH * takes
+}
+
+/// Judged by the time between takes, four in a row together, not by how
+/// many come in a while. A take delivered late lengthens the time before
+/// it and can shorten the one after, where one sent late moves the next
+/// with it: so one time alone says little, and four together leave room
+/// for 2 s of delay or more either way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_holds_its_take_is_taken_from_about_every_hold_not_every_second() {
-    let (held, takes) = takes_at_act_fully(true).await;
-    assert!((1..=3).contains(&held), "{held} takes in 5 s");
+    let (apart, takes) = takes_at_act_fully(true, Duration::ZERO, |apart| apart.len() >= 4).await;
+    assert!(held_apart(&apart), "taken from at {apart:?}");
     assert!(
         takes
             .iter()
             .all(|c| c.input["inForce"] == true && c.input.get("holdMs").is_some()),
         "each still says Act fully is in force, and asks to be held"
     );
-    let (polled, _) = takes_at_act_fully(false).await;
-    assert!(
-        polled >= 4,
-        "{polled} takes in 5 s from a machine that doesn't hold"
-    );
+    takes_at_act_fully(false, Duration::ZERO, four_close).await;
+}
+
+/// Answers 1.3 s late put takes about 1.5 s apart: more than 5 s to four,
+/// so that counting them over 5 s would find 3, as on a busy runner, though
+/// nothing was wrong. The time between them still tells the machine from one
+/// that holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_answers_its_takes_late_is_still_taken_from_more_often_than_one_that_holds()
+{
+    let late = Duration::from_millis(1_300);
+    let (apart, _) =
+        takes_at_act_fully(false, late, |apart| apart.len() >= 8 && four_close(apart)).await;
+    // Not slowed, they come about 1.25 s apart: eight short of this.
+    let eight: Duration = apart.iter().take(8).sum();
+    assert!(eight >= late * 8, "not slowed: {apart:?}");
+}
+
+/// What each kind of machine is held to fails the other's usual times.
+#[test]
+fn the_times_between_takes_of_one_kind_of_machine_dont_pass_for_the_others() {
+    let every = |ms| vec![Duration::from_millis(ms); 4];
+    let (second, hold) = (every(1_250), every(2_750));
+    assert!(four_close(&second) && !held_apart(&second));
+    assert!(held_apart(&hold) && !four_close(&hold));
+    assert!(!held_apart(&every(5_000)), "the home's word lapses");
 }
 
 #[tokio::test(flavor = "multi_thread")]
