@@ -344,11 +344,27 @@ BN8Z7ilJ9x6e7aTOtFWGhRXtuJDhfroLRx0kpEq4WIS/EATF0/8AYlxsNkrcGSBG
     #[test]
     fn hs256_confusion_rejected() {
         // Forge alg=HS256, signing with the RSA public-key bytes as the HMAC secret.
-        let key = EncodingKey::from_secret(PUB_PEM.as_bytes());
+        let key = EncodingKey::from_secret(PUB_PEM.as_bytes()).unwrap();
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("test-key".to_string());
         let token = encode(&header, &claims(serde_json::json!({})), &key).unwrap();
         assert!(verify_connector_token(&token, &pub_key(), APP_ID, SERVICE_URL).is_err());
+    }
+
+    #[test]
+    fn missing_or_malformed_required_claim_rejected() {
+        for claim in ["exp", "aud", "iss"] {
+            let mut missing = claims(serde_json::json!({}));
+            missing.as_object_mut().unwrap().remove(claim);
+            let malformed = claims(serde_json::json!({ claim: { "not": "a value" } }));
+            for c in [missing, malformed] {
+                let token = sign(Algorithm::RS256, c);
+                assert!(
+                    verify_connector_token(&token, &pub_key(), APP_ID, SERVICE_URL).is_err(),
+                    "{claim}"
+                );
+            }
+        }
     }
 
     #[test]

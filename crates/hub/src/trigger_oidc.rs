@@ -326,11 +326,41 @@ BN8Z7ilJ9x6e7aTOtFWGhRXtuJDhfroLRx0kpEq4WIS/EATF0/8AYlxsNkrcGSBG
     fn hs256_token_rejected() {
         // An attacker forging `alg=HS256` and signing with the public key bytes
         // as an HMAC secret must not pass against the RSA decoding key.
-        let key = EncodingKey::from_secret(PUB_PEM.as_bytes());
+        let key = EncodingKey::from_secret(PUB_PEM.as_bytes()).unwrap();
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some("test-key".to_string());
         let token = encode(&header, &claims(serde_json::json!({})), &key).unwrap();
         assert!(verify_token_claims(&token, &pub_key(), "https://issuer", "wf-triggers").is_err());
+    }
+
+    #[test]
+    fn altered_token_rejected() {
+        // One valid token's signature on another's claims.
+        let signed = sign(claims(serde_json::json!({})));
+        let other = sign(claims(serde_json::json!({ "sub": "svc-other" })));
+        let (_, signature) = signed.rsplit_once('.').unwrap();
+        let (body, _) = other.rsplit_once('.').unwrap();
+        let altered = format!("{body}.{signature}");
+        assert!(
+            verify_token_claims(&altered, &pub_key(), "https://issuer", "wf-triggers").is_err()
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_required_claim_rejected() {
+        for claim in ["exp", "aud", "iss"] {
+            let mut missing = claims(serde_json::json!({}));
+            missing.as_object_mut().unwrap().remove(claim);
+            let malformed = claims(serde_json::json!({ claim: { "not": "a value" } }));
+            for c in [missing, malformed] {
+                let token = sign(c);
+                assert!(
+                    verify_token_claims(&token, &pub_key(), "https://issuer", "wf-triggers")
+                        .is_err(),
+                    "{claim}"
+                );
+            }
+        }
     }
 
     fn auth(principals: &[&str]) -> OidcTriggerAuth {
